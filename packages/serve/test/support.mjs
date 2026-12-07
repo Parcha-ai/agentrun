@@ -69,13 +69,15 @@ export const SELF_HOST_FACTS = () => ({ apiOnly: false, host: "127.0.0.1", token
 export const SECRET_WRITE_PATHS = [
   { methods: ["PUT", "DELETE"], path: /^\/settings\/tool-keys\/[^/]+$/ },
   { methods: ["POST"], path: /^\/triggers$/ },
-  { methods: ["POST"], path: /^\/triggers\/[^/]+\/secret$/ },
+  { methods: ["POST", "PUT"], path: /^\/triggers\/[^/]+\/secret$/ },
   { methods: ["PUT"], path: /^\/settings\/webhook$/ },
   // MCP (mcp-secret-writes.ts): a saved server's PUT (a token or headers it carries, or one that drops its credential)
   // and DELETE, a sign-in's start, and the private-network OAuth hosts.
   { methods: ["PUT", "DELETE"], path: /^\/settings\/mcp-servers\/[^/]+$/ },
   { methods: ["POST"], path: /^\/settings\/mcp-servers\/[^/]+\/oauth\/start$/ },
   { methods: ["PUT"], path: /^\/settings\/mcp-servers\/oauth\/private-hosts$/ },
+  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts).
+  { methods: ["PUT"], path: /^\/settings\/secret-grants$/ },
   // Connecting and disconnecting a GitHub App (github-connection.ts), and forgetting a saved sign-in (sign-ins-secrets.ts).
   { methods: ["POST"], path: /^\/integrations\/github\/connect$/ },
   { methods: ["DELETE"], path: /^\/integrations\/github$/ },
@@ -808,12 +810,13 @@ export function journalOf(data, runId) {
  *  Ledger.paid) over a fresh memory store, as a claim opens it: under `cap` (USD, or a function read at each check;
  *  undefined: no cap). Its `spend(usd)` books a step already settled at `usd` (owed: never refused), what the run spent
  *  before; `records()`, its runner records as written; `modelRequest(inputTokens)`, the run's one rule asked for a model
- *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit. */
-export async function toolLedger(cap, { model } = {}) {
+ *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit.
+ *  `allowances`: the run's per-provider allowances ({ provider, usd }[]), as a launch's limits hand them to its cap. */
+export async function toolLedger(cap, { model, allowances } = {}) {
   const [{ memorySessionStore }, kernelCap] = await Promise.all([import("@parcha/agentrun-kernel/testing"), import("@parcha/agentrun-kernel/kernel/cap")]);
   const store = memorySessionStore();
   const writer = await store.open(kernelCap.TOOL_SESSION);
-  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined) });
+  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined), ...(allowances ? { allowances: () => allowances } : {}) });
   const paid = await run.tools(writer);
   let turns = 0;
   const modelRequest = (inputTokensMax) => run.before({ key: "run:test", label: "run:test", model: model?.id, turn: (turns += 1), maxTurns: null, spentUsd: 0, inputTokensMax });
@@ -974,12 +977,13 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false, r
     req.on("end", () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
-      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer.
+      // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer. An
+      // `incomplete` that is a string is the provider's reason (content_filter); true, the output limit's.
       const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};
       const item = { type: "message", id: "msg_1", role: "assistant", status: cut ? "incomplete" : "completed", content: [{ type: "output_text", text: said, annotations: [] }] };
       const usage = { input_tokens: tokens, output_tokens: tokens, total_tokens: 2 * tokens };
       const end = cut
-        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [item], usage } }
+        ? { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: typeof cut === "string" ? cut : "max_output_tokens" }, output: [item], usage } }
         : { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item], usage } };
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const event of [

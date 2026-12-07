@@ -18,7 +18,7 @@ export const VERCEL = defineProvider({
 	// All three are ours: root in the microVM makes a network namespace (unverified until the live run), so init's fence
 	// holds none and its egress proxy open and a list (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its spec names one.
 	prepareImage: true,
 	load: () => import("../vercel.js"),

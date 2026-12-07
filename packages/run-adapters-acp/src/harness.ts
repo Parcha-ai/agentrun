@@ -18,7 +18,7 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, toolKey, transcriptOf, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import type { ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -35,6 +35,8 @@ import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
+/** The run's log line when a resume starts a new agent session because instructions the last one started with were withdrawn. */
+export const SESSION_RESTARTED = "This turn starts a new session of the agent, given the conversation so far as a note: part of the instructions the earlier session started with was withdrawn since, and the agent holds those in its history.";
 /** One record per session/prompt sent (written just before it): the turns a plan-billed run counts. */
 export const PROMPT_STREAM = "acp.prompt";
 /** Our tools' calls as the MCP server took them (`seen`, before the gate) and as they ended (`answered`). */
@@ -90,6 +92,11 @@ export interface AcpHarnessOptions {
   tools: HostTool[];
   /** The session's instructions. */
   instructions?: string;
+  /** This launch's withdrawable digests (SessionSpec.withdrawable). An agent with no system prompt of its own holds the
+   *  instructions in its history from the first prompt, and a load does not give them again. So a session that started
+   *  with a digest missing here is not loaded: a new session starts with the conversation so far, and the run is told so
+   *  (a `notice`). An agent with a system prompt is given this launch's at every load: nothing changes for it. */
+  withdrawable?: readonly string[];
   /** The session's own directory: its private HOME, tmp and (with no `cwd`) work directory are made in it. */
   dir: string;
   /** The workspace the agent runs in (absolute), or `<dir>/work`. */
@@ -174,10 +181,11 @@ interface Runtime {
   counted: Set<string>;
   /** The permission call ids this agent process's requests took: each request of the open turn takes one of its own. */
   claimed: Set<string>;
-  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay), and one look at
-   *  the processes below the launch (the watch's tick). */
+  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay) by ownFind after
+   *  the agent answered initialize, one look at the processes below the launch (the watch's tick), and the find. */
   ownWay?: ReadonlySet<number>;
   ownLook?: () => void;
+  ownFind?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -875,14 +883,19 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const layers = agent.layers;
           const look = () => {
             const below = ownProcesses(pid);
-            rt.ownWay ??= agentWay(pid, argvOf(pid), below, layers, own);
-            const way = rt.ownWay;
+            // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
+            // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
+            // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
+            const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
             const stray = strayOf(below, way, bridge);
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
           };
           rt.ownLook = look;
+          rt.ownFind = () => {
+            rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
+          };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
           const stop = () => clearInterval(watch);
@@ -911,8 +924,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // The agent answered, so its own process runs: under ownTools "refused" it is found now, or never. A command that
       // runs another program (a launcher script) leaves no process the launch can name as the agent's, and what that
       // starts could not be told from the agent: the start is refused before any session opens.
-      if (rt.ownLook) {
+      // It is read from the processes as they are now that it answered, never from a look taken while its launch was
+      // still starting.
+      if (rt.ownLook && rt.ownFind) {
         for (let tries = 0; !rt.ownWay && !tripped && tries < OWN_FIND_TRIES; tries += 1) {
+          rt.ownFind();
           rt.ownLook();
           if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
         }
@@ -947,7 +963,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const last = journalRecords<{ sessionId?: unknown }>(ctx.state(), SESSION_STREAM).map((r) => r.data?.sessionId).filter((id): id is string => typeof id === "string").at(-1);
       /** What session/load or session/new answered: the models it lists, for one. */
       let opening: unknown;
-      if (recipe.declares.load && last) {
+      // The digests the session to load started with: on its first record, when it had any.
+      const startedWith = journalRecords<{ sessionId?: unknown; withdrawable?: unknown }>(ctx.state(), SESSION_STREAM).find((r) => r.data?.sessionId === last)?.data?.withdrawable;
+      const restart = recipe.declares.load === true && !systemPrompt && last !== undefined && withdrawnSince(Array.isArray(startedWith) ? startedWith.filter((d): d is string => typeof d === "string") : undefined, options.withdrawable);
+      if (restart) ctx.live({ type: "notice", text: SESSION_RESTARTED });
+      if (recipe.declares.load && last && !restart) {
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         rt.loading = true;
         try {
@@ -980,7 +1000,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}) });
+        journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
         if (instructions && !systemPrompt) {

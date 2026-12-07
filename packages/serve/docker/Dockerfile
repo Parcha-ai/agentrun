@@ -7,22 +7,25 @@
 # /data: mount one volume there, the same one in each.
 # The base is pinned by digest (a multi-arch index); the dependencies by the workspace's pnpm-lock.yaml, dev ones
 # included: the pi packages the server loads are the workspace's development dependencies, peers of its packages.
-# Node is 24.22.3, Node's November 2026 security release, installed from nodejs.org by install-node.sh, which verifies
-# the release's signed checksums: the official node:24.22.3 image was not yet published for amd64 and arm64 when this
-# was pinned. The base is plain Debian trixie, so no other Node is in any layer. Moves back to the official node image
-# next release.
+# Node is 26.13.0, the official build, installed from nodejs.org by install-node.sh, which verifies
+# the release's signed checksums (the image has run Node 24.22.3 until now, and the package's `engines` floor is unchanged). The
+# base is plain Debian trixie, so no other Node is in any layer. Node 26 holds more runs per runner pod than Node 24 (the
+# memory the runner and each run process keep is smaller); the PR that moved it has the measurements.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS node
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils libatomic1 >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 COPY packages/serve/docker/install-node.sh /usr/local/sbin/install-node.sh
 ARG TARGETARCH
 # The key that signed this release's SHASUMS256.txt, by fingerprint, read from nodejs/release-keys at a pinned commit.
-ARG NODE_VERSION=24.22.3
-ARG NODE_SIGNER=5BE8A3F6C8A5C01D106C0AD820B1A390B168D356
+ARG NODE_VERSION=26.13.0
+ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
-# npm 11.21.3 in place of the 11.19.1 this Node ships: 11.19.1 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
+# Node 26's binary links libatomic, which Debian's slim base lacks. Each stage that takes this Node also takes the library
+# from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes read
+# /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin.
+# npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
 # install fetches nothing (--offline).
@@ -60,6 +63,7 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 # of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
 
 # The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
@@ -70,6 +74,7 @@ RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.m
 # does.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS computerd
 COPY --from=node /opt/node/ /usr/local/
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/computer
@@ -82,21 +87,24 @@ RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
  && (cd daemon && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/computerd-fixture-linux-amd64 ./cmd/fixture) \
  && chmod -R a+rX,go-w dist
 
-# agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, built for this
-# image's architecture alone, from its own folder; the final stage copies it.
+# agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, and agentrun-jail
+# (its jail/ folder), which starts a codemode script's host, or a pane's CLI, confined, each built for this image's
+# architecture alone, from their own folder; the final stage copies them.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runas
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/serve/runas
 COPY packages/serve/runas/ ./
 RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
-    go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas .
+    go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas . \
+ && go build -trimpath -ldflags=-s -o /opt/runas/agentrun-jail ./jail
 
 # phoned, the phone's driver (dist/phoned.jar), which the phone provider pushes to each phone, from
 # packages/computer/daemon-android and the package's version alone, with a JDK 17 and the Android SDK's files (the android
 # stage), which stay here. Its dist ends a+rX,go-w too.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS phoned
 COPY --from=node /opt/node/ /usr/local/
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 COPY --from=android /opt/jdk-17 /opt/jdk-17
 COPY --from=android /opt/android-sdk /opt/android-sdk
 WORKDIR /src/packages/computer
@@ -117,7 +125,8 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 # again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and rebuilds those three.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
-RUN [ "$(node --version)" = v24.22.3 ]
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
+RUN [ "$(node --version)" = v26.13.0 ]
 COPY --from=inputs /out/pnpm-version /tmp/pnpm-version
 RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \
  && [ "$(pnpm --version)" = "$(cat /tmp/pnpm-version)" ]
@@ -128,21 +137,24 @@ RUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store 
 
 # The console (apps/console, its own lockfile), built from its own inputs alone: its folder (its test files too: its
 # build type-checks them and Tailwind reads class names from them), the sources it imports through its aliases (INPUTS in
-# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls and pi-browser's core), the
+# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls, pi-browser's core and the
+# workflow views'), the
 # run-export fixture its share page's fixture imports, and the scripts its build runs. An edit to anything else leaves
 # this stage cached, and an import of a file it does not copy fails its build: the stage holds nothing else to read in
 # its place. (A glob over a folder it lacks would match nothing in silence; the one its build reads, Tailwind's
-# `content`, stays inside apps/console, and docker-context.test.mjs holds it there.)
+# `content`, stays inside apps/console and the folders this stage copies, and docker-context.test.mjs holds it there.)
 FROM deps AS console
 COPY --from=inputs /out/console/ ./
 RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
  && rm -rf /tmp/pnpm-store
 COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
+COPY packages/dsl/schema packages/dsl/schema
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
+COPY packages/workflow-ui/src packages/workflow-ui/src
 COPY packages/serve/test/fixtures/run-export/golden.json packages/serve/test/fixtures/run-export/
 COPY scripts/build-console.mjs scripts/is-main.mjs scripts/pnpm-command.mjs scripts/pnpm-lock.mjs scripts/
 RUN cd apps/console && pnpm run build
@@ -192,6 +204,16 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
     install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
  && chmod -R go-w /opt/harnesses
+# The pinned Codex a Codex pane runs (runner/codex-attach.ts ATTACH_CODEX_VERSION: its agent loop on the server), laid at
+# /opt/agentrun-codex (BAKED_CODEX, outside the tree image-check.sh reads) by the pane's own script, its platform package
+# checked against the pinned integrity before it is unpacked (scripts/bake-pane-codex.mjs). A pane's start then fetches
+# no Codex on the server: the script finds this copy first. AGENTRUN_BAKE_PANE_CODEX=0 leaves it out, and a pane fetches it
+# on first use, as before.
+ARG AGENTRUN_BAKE_PANE_CODEX=1
+RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
+    install -d -m 0755 /opt/agentrun-codex \
+ && if [ "$AGENTRUN_BAKE_PANE_CODEX" = 1 ]; then node packages/serve/scripts/bake-pane-codex.mjs /opt/agentrun-codex; fi \
+ && chmod -R a+rX,go-w /opt/agentrun-codex
 
 # Every package the release packs (scripts/pack-packages.mjs, the list verify-packages packs and checks), packed from this
 # build as npm packs it, the computer package with the daemon its own stage built for both architectures. The image is laid
@@ -212,12 +234,12 @@ FROM deps AS runtime-deps
 RUN rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-ai/claude-agent-sdk-* \
       node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
       node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
-      node_modules/@parcha/agentrun-computer-bench \
+      node_modules/@parcha/agentrun-computer-bench node_modules/@parcha/agentrun-slack \
  && find /src/node_modules ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 
 # The packages the image runs, each laid from its archive (lay-packages.mjs) beside its own node_modules from the install,
 # so the image runs the files npm ships and none of the checkout's: no source, no test, no build script. The workspace's
-# other packages (computer-bench, which the release does not pack) go, and their links went above. Then what the image
+# other packages (computer-bench and slack, which the release does not pack) go, and their links went above. Then what the image
 # adds that no package ships, each named: serve's docker/ (the entrypoint's start.sh, the checks the build runs), the two
 # operator scripts an image runs (dial-conformance.mjs, and bake-harnesses.mjs, which an image built from this one bakes
 # its harnesses with), phoned and the computerd fixture (their own stages). Every file ends readable by all and writable
@@ -314,6 +336,7 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 # The node user (1000:1000) the official node image has, which the server runs as and /data belongs to.
 RUN groupadd --gid 1000 node && useradd --uid 1000 --gid node --shell /bin/bash --create-home node
 # A run's process runs as a user of its own: slot s of a runner as uid and gid 1001 + s (s < 256, the helper's compiled
@@ -373,6 +396,13 @@ RUN chown root:node /usr/local/bin/agentrun-runas && chmod 0750 /usr/local/bin/a
  && [ "$(stat -c '%U:%G %a' /usr/local/bin/agentrun-runas)" = "root:node 750" ] \
  && setpriv --reuid=node --regid=node --init-groups /usr/local/bin/agentrun-runas check \
  && flock --version >/dev/null
+# The script jail (the runas stage): root:root 0755 with no file capabilities, so a run's process starts it whatever uid
+# the run has, and it never holds a capability. The build fails unless getcap reads none and the mode is exactly that.
+COPY --from=runas /opt/runas/agentrun-jail /usr/local/bin/agentrun-jail
+RUN chown root:root /usr/local/bin/agentrun-jail && chmod 0755 /usr/local/bin/agentrun-jail \
+ && caps="$(getcap /usr/local/bin/agentrun-jail)" \
+ && { [ -z "$caps" ] || { echo "the script jail has capabilities: $caps" >&2; exit 1; }; } \
+ && [ "$(stat -c '%U:%G %a' /usr/local/bin/agentrun-jail)" = "root:root 755" ]
 # The workspace's dependencies (the runtime-deps stage), the tree's node_modules, by far the image's largest layer: it is
 # laid before the build's tree, so a source edit keeps it. One COPY, so the files pnpm linked to one inode stay one.
 COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_modules
@@ -381,11 +411,12 @@ COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_
 COPY --from=layout --chown=root:root /src/packages /opt/agentrun/packages
 COPY --from=layout --chown=root:root /src/scripts /opt/agentrun/scripts
 COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
+COPY --from=build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
-# One Node in the image, the verified 24.22.3: the build fails on any other executable named node.
-RUN [ "$(node --version)" = v24.22.3 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
+# One Node in the image, the verified 26.13.0: the build fails on any other executable named node.
+RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written
@@ -396,6 +427,28 @@ RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/ag
 # The build fails unless the recorder, run on the ffmpeg above, turns PNG frames and then JPEG frames into H.264 files
 # (docker/ffmpeg-check.mjs).
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
+# The programs that hold a secret while they run are root's and 0711: their users may execute them, not read them.
+# node is the server, its runner and each run's process; sh is the launcher and docker/start.sh; tini is PID 1, which
+# keeps the launcher's pipe; perl is the subreaper shim each run's process starts under where runs share the server's
+# uid (AGENTRUN_RUN_USER=same, src/runner/subreaper.ts), holding the run's keys and its channel to the runner until it
+# execs node. The kernel starts a program its user cannot read with fs.suid_dumpable as its dumpable flag:
+# at 0 or 2 (the launcher refuses to start at any other), another process of the same uid opens none of its environment,
+# descriptors, maps or memory, at any ptrace_scope: neither a run's own tool (the run's process holds the run's keys) nor
+# a program of the server's user (the server holds them all). Every other program is readable, so neither the launcher
+# nor docker/start.sh runs one holding a secret or its pipe. This is the last change to the four files, and the build
+# fails unless docker/dumpable-check.mjs, run as node, finds each one refused, docker/exec-only-probe.mjs, run as node,
+# is refused the environment of a node and of a perl it starts, and docker/exec-window-check.mjs, run as node, reads no
+# canary from the launcher's chain (launcher, tini, node) through any fork or exec of it, nor from a run's process
+# started as the runner starts one under AGENTRUN_RUN_USER=same (the shim, then node), its keys on fd 3.
+RUN chown root:root /usr/local/bin/node /usr/bin/dash /usr/bin/tini /usr/bin/perl \
+ && chmod 0711 /usr/local/bin/node /usr/bin/dash /usr/bin/tini /usr/bin/perl \
+ && [ "$(readlink -f /bin/sh)" = /usr/bin/dash ] \
+ && [ "$(readlink -f /usr/bin/perl)" = /usr/bin/perl ] \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/dumpable-check.mjs \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-only-probe.mjs \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-only-probe.mjs /usr/bin/perl -e 'sleep 15' \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-window-check.mjs \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-window-check.mjs --run
 WORKDIR /opt/agentrun
 USER node
 # AGENTRUN_IN_IMAGE: this image says it is itself (place-offers.ts containerOf), where Kubernetes and containerd mark nothing.

@@ -103,6 +103,10 @@
       "types": "./dist/freestyle.d.ts",
       "default": "./dist/freestyle.js"
     },
+    "./archil": {
+      "types": "./dist/archil.d.ts",
+      "default": "./dist/archil.js"
+    },
     "./maritime": {
       "types": "./dist/maritime.d.ts",
       "default": "./dist/maritime.js"
@@ -153,10 +157,20 @@
   "sideEffects": false,
   "optionalDependencies": {
     "@boxd-sh/sdk": "0.3.1",
-    "disk": "1.12.0",
-    "e2b": "2.63.0",
+    "disk": "1.15.1",
     "modal": "0.11.1",
     "ssh2": "1.17.0"
+  },
+  "peerDependencies": {
+    "e2b": "2.63.0"
+  },
+  "peerDependenciesMeta": {
+    "e2b": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "e2b": "2.63.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -4,7 +4,7 @@
 // the same name in the directory it is given in, and never a built-in harness's id; each command says which resolved.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -66,6 +66,25 @@ test("--harness-recipe antigravity adds the shipped recipe's harness to a server
   assert.ok(table.tableIds(env).includes("antigravity"));
   assert.equal(table.harnessIds(env).includes("antigravity"), false);
   assert.match(table.harnessOf(env, "antigravity").hidden(env), new RegExp(`^HARNESS_NOT_INSTALLED: .*Install it with: agentrun harness install antigravity --data ${data}`));
+});
+
+test("agentrun-serve install-harness --list names the harnesses it installs by name, one a line, and the shipped recipe's among them; with anything else it is refused", (t) => {
+  const dir = scratchDir(t);
+  const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: process.env.TMPDIR ?? tmpdir(), HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9", AGENTRUN_TELEMETRY: "0" };
+  const run = (args) => spawnSync(process.execPath, [CLI, "install-harness", ...args], { cwd: dir, encoding: "utf8", env, timeout: 60_000 });
+  const listed = run(["--list"]);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(listed.stdout.trim().split("\n"), ["goose", "cursor", "agy", ...acp.BUNDLED_RECIPES]);
+  // The names it lists are the ones its refusal names.
+  const other = run(["codex", "--data", join(dir, "data")]);
+  assert.equal(other.status, 2);
+  assert.match(other.stderr, new RegExp(`it installs ${listed.stdout.trim().split("\n").join(" or ")}, not codex`));
+  for (const args of [["--list", "goose"], ["--list", "--recipe", "antigravity"]]) {
+    const refused = run(args);
+    assert.equal(refused.status, 2, args.join(" "));
+    assert.match(refused.stderr, /--list takes nothing else/);
+  }
+  assert.deepEqual(readdirSync(dir), [], "nothing was written");
 });
 
 test("agentrun-serve install-harness antigravity installs the shipped recipe's release, and says which recipe it is; with --recipe too it is refused", (t) => {

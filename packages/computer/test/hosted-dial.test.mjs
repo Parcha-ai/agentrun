@@ -197,6 +197,16 @@ test("a token store that never answers a revoke holds a delete back no longer th
 	]);
 });
 
+test("network none on a dial machine: a probe that never answers is tried once, and deletes the computer in the probe's words; a second try would wait on the one socket the machine dialed", async () => {
+	const { fake, provider } = setup({ box: { tripwire: "hang" } }, { timeouts: { ...TIMEOUTS, probeMs: 300 } });
+	const ref = made(await create(provider));
+	const wire = await ref.tripwire;
+	assert.equal(wire.ok, false);
+	assert.equal(wire.error.code, "refused");
+	assert.match(wire.error.message, /the probe in computer-[0-9a-f]{12} did not answer within 0\.3 s$/, "tried once, never on a bridge of its own");
+	assert.equal(fake.machines.get(ref.id).deleted, true);
+});
+
 // A runner apart from the server (serve's dial-relay.ts): the server keeps its refusal to relay a machine's dial on the
 // token's row, and the runner's create reads it (MachineTokens refused) instead of waiting out createMs.
 test("a machine whose dial the server refused ends create at once in the server's words, which name no token, and is deleted", async () => {
@@ -328,7 +338,7 @@ test("HostedProvider's default daemonPath is hostedDaemonPath(facts.arch): the s
 			assert.equal(env.AGENTRUN_DAEMON_SHA256, createHash("sha256").update(readFileSync(path)).digest("hex"), arch);
 		} else {
 			// No build here (npm run build:daemon makes them): the create names the file it read.
-			assert.equal(result.error?.code, "not_found");
+			assert.equal(result.error?.code, "no_daemon");
 			assert.equal(result.error.message.includes(`no daemon binary at ${path}:`), true, result.error.message);
 		}
 	}

@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { stringify } from "yaml";
 import { LOOPBACK } from "./mcp-oauth.js";
-import { INPUT_KEYS, ITEM_KEYS, MANIFEST, memoryFiles, onServerNames, type Package, PackageError, readPackage, uncappedTriggers } from "./templates.js";
+import { INPUT_KEYS, ITEM_KEYS, MANIFEST, memoryFiles, onServerNames, type Package, PackageError, readPackage } from "./templates.js";
 import { isMcpName, isMonidName, mcpToolName, parseToolName } from "./tool-names.js";
 import { isPinKeys, permissionKeys, SHELL_FAMILY } from "./tool-gate.js";
 import { toolOf } from "./tools.js";
@@ -17,6 +17,7 @@ import { CATCHUP_WINDOW_S } from "./triggers.js";
 import { isObject, type Json, MODEL_TIER_NAMES, stable } from "./validate.js";
 import { fileIssues } from "./filed-tool.js";
 import { PAIRED_ID_PREFIX } from "./workspace/attached-computers.js";
+import { FAL_TOOL, falModelsOf } from "./fal-gateway-models.js";
 
 /** A package's file as the API carries it: text as itself, anything else base64. */
 export type PackageFile = { path: string; encoding: "utf8" | "base64"; content: string };
@@ -206,12 +207,15 @@ export function agentPackage(input: ExportInput): AgentPackage {
   if (typeof computer?.provider === "string" && computer.provider.startsWith(PAIRED_ID_PREFIX)) remade.push({ kind: "paired_computer", name: computer.provider, reason: "A computer paired with this server: pair one with the target." });
 
   // Its model: the agent's own, and the tier whose model it is (that tier's entry then left out), else balanced; with no
-  // model, the tier the package it came from names, so the target picks its own model for it.
+  // model, the tier the package it came from names, so the target picks its own model for it. An agent that names no
+  // model and no tier models, from no package that named a tier, gets no entry: it runs on the target's default, read at
+  // each run, as it ran on this server's (an entry's tier would have the target's apply pin the model it has for it).
   const model = typeof definition.model === "string" ? definition.model : undefined;
   const tiers = (isObject(definition.model_tiers) ? definition.model_tiers : {}) as Record<string, string>;
   const ownTier = model ? MODEL_TIER_NAMES.find((tier) => tiers[tier] === model) : undefined;
   const tier = ownTier ?? (model ? "balanced" : origin?.model?.tier ?? "balanced");
-  const modelEntry = { tier, ...(model ? { prefer: model } : {}), ...Object.fromEntries(MODEL_TIER_NAMES.flatMap((one) => (one !== ownTier && typeof tiers[one] === "string" ? [[one, tiers[one]]] : []))) };
+  const tierModels = Object.fromEntries(MODEL_TIER_NAMES.flatMap((one) => (one !== ownTier && typeof tiers[one] === "string" ? [[one, tiers[one]]] : [])));
+  const modelEntry = model || origin?.model?.tier || Object.keys(tierModels).length ? { tier, ...(model ? { prefer: model } : {}), ...tierModels } : undefined;
 
   // Its triggers, as POST /triggers bodies with no agent: a composio one's server read as its need's toolkit, and what
   // this server set on it (its instance, its hook, its sealed values) left out.
@@ -300,33 +304,26 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const secrets = [...new Set([...(template?.secrets ?? []), ...((plain ?? []).some(isMonidName) ? ["MONID_API_KEY"] : [])])].sort();
   if (template && !template.secrets) remade.push({ kind: "secrets", name: template.id, reason: `The key names version ${template.version} of ${template.id} declares were not kept when it was applied here, so the package names none: save the keys the agent uses on the target, and name them under secrets in ${MANIFEST}.` });
   const bash = settings.bash?.policy;
+  // fal's models, beside the fal tool alone (templates.ts reads tool_policy.fal only on a package that grants fal).
+  const falModels = plain?.includes(FAL_TOOL) ? falModelsOf((settings[FAL_TOOL] as { models?: unknown } | undefined)?.models) : undefined;
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: { ...falModels } } } : {}) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));
   if (typeof bash === "string" && shellKept.length && !shellKept.includes("bash")) blocked.push({ kind: "tool_policy", name: "bash", reason: `Its bash policy (${bash}) holds ${shellKept.join(", ")}, and a package writes that policy only beside bash: grant bash too, or take ${shellKept.length === 1 ? "it" : "them"} out of the agent.` });
   const description = (agent.description?.trim() || agent.name).slice(0, 1024);
-  // A package's budget is a spend cap per run first. Every run a package's trigger starts is capped, what fires runs
-  // nobody watches: by the budget (the agent's max_cost_usd), else by the trigger's own cap, as readPackage holds it
-  // (uncappedTriggers). A trigger with neither is blocked, and left out, so the read-back does not name it again.
+  // A package's budget is a spend cap per run first: the agent's max_cost_usd. A trigger keeps its own cap, or none.
   const cost = typeof definition.max_cost_usd === "number" ? definition.max_cost_usd : undefined;
   const requests = typeof definition.max_requests === "number" ? definition.max_requests : undefined;
   if (cost === undefined && requests !== undefined) blocked.push({ kind: "budget", name: "max_requests", reason: "It caps each run's requests and not its spend, and a package's budget is a spend cap per run: set the agent's max_cost_usd." });
-  const uncapped = cost === undefined ? uncappedTriggers(triggers) : [];
-  if (uncapped.length) {
-    const names = new Set(uncapped.map((one) => one.name));
-    for (const name of names) blocked.push({ kind: "trigger", name, reason: "It has no spend cap of its own and the agent has no max_cost_usd, and every run a package's trigger starts is capped: give the trigger's target a max_cost_usd, or set the agent's max_cost_usd." });
-    const left = triggers.filter((_, index) => !uncapped.some((one) => one.index === index));
-    triggers.splice(0, triggers.length, ...left);
-    remade.splice(0, remade.length, ...remade.filter((note) => !(note.kind === "trigger" && names.has(note.name))));
-  }
 
   // The manifest, in the order templates.ts reads its fields.
   const manifest: Json = {
     name: pkgName, display_name: agent.name, version: template?.version ?? "1.0.0", description,
-    harness: [definition.harness], model: modelEntry,
+    harness: [definition.harness], ...(modelEntry ? { model: modelEntry } : {}),
     ...(typeof definition.thinking === "string" ? { effort: definition.thinking } : {}),
     ...(plain ? { tools: plain } : {}), ...(mcp.length ? { mcp } : {}),
-    ...(typeof bash === "string" && plain?.includes("bash") ? { tool_policy: { bash } } : {}),
+    ...(Object.keys(policy).length ? { tool_policy: policy } : {}),
     ...(computers ? { computer: computers } : {}), ...(needs ? { needs } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
     ...(inputs ? { inputs } : {}), ...(secrets.length ? { secrets } : {}),

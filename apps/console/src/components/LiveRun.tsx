@@ -2,18 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { useResumed } from "@/components/Connection";
 import { NotHere, ProblemCard } from "@/components/Problem";
 import { RunDetail } from "@/components/RunDetail";
-import type { InFlightItem } from "@/components/InFlight";
+import { decisionIn, type InFlightItem } from "@/components/InFlight";
 import { RunError } from "@/components/RunError";
-import { type GraphActions, GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "@/components/RunGraphView";
+import { type GraphActions, GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "@/workflow-ui/components/RunGraphView";
 import { RunSkeleton } from "@/components/Skeleton";
 import { type Client, ClientError, follow } from "@/lib/client";
 import { APPROVAL_ROW, approvalRefusal } from "@/lib/approval";
 import { keeper, sendOnce } from "@/lib/idempotency";
 import { problem, refusalTitle } from "@/lib/problem";
 import { type HarnessRead, type MessageCaps, messageOffer, readHarness } from "@/lib/liveRun";
-import { costOf, type RunGraph, usd } from "@/lib/runGraph";
+import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
 import { latest } from "@/lib/viewing";
 import { useLearningSettle } from "@/lib/useLearningSettle";
+import { heldRereadIn } from "@/lib/runState";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
 
 // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
@@ -82,6 +83,16 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // A recording being written grows, and is finished a few seconds after the run's end (its encoder lets go of it after
   // the end is saved): while one is unfinished the run is read again, so Export comes once its file is done.
   const recording = run?.recordings?.some((r) => !r.finished) === true;
+  // A start the backend's usage limit holds is tried again at its `retry_at`, with the run still queued: it is read again
+  // then, and after each read that finds it held, so the time the page says is the hold's latest.
+  const [heldReads, setHeldReads] = useState(0);
+  const heldUntil = run?.status === "queued" ? run.queued_for?.retry_at : undefined;
+  useEffect(() => {
+    const wait = heldRereadIn(run, Date.now());
+    if (wait === null) return;
+    const timer = setTimeout(() => { void refresh().then(() => setHeldReads((n) => n + 1)); }, wait);
+    return () => clearTimeout(timer);
+  }, [heldUntil, heldReads, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!recording) return;
     const timer = setInterval(() => { void refresh(); }, RECORDING_REREAD_MS);
@@ -170,6 +181,10 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // open. A server without the route gives the run's other views only.
   const graph = useRunGraph((signal) => v2.getRunGraph(runId, signal), { key: runId, enabled: run?.kind === "workflow" });
   const noGraph = !graph.data && isPermanent(graph.error);
+  // A pause or a resume as the server answered it, until a read of the graph made after it: the graph and the header both
+  // read it, so they say the same.
+  const [said, setSaid] = useState<Said | null>(null);
+  const graphData = withSaid(graph.data, graph.readAt, said);
   if (!run) {
     if (!error) return <RunSkeleton />;
     // A run this server has no record of: said so, with the runs list to find it in.
@@ -178,12 +193,14 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     return <ProblemCard problem={problem(error.cause, "the run")} onRetry={() => { setError(null); void refresh(); setFollows((n) => n + 1); }} />;
   }
   // While it works, the run with the newest page's cost; ended, the run as its own read says (the end-of-run read).
-  const shown = pageCost && !FINAL_RUN.has(run.status) ? { ...run, cost: pageCost } : run;
+  const costed = pageCost && !FINAL_RUN.has(run.status) ? { ...run, cost: pageCost } : run;
+  const headed = run.kind === "workflow" ? headerStatus(run.status, graphData?.run) as Run["status"] : run.status;
+  const shown = headed === run.status ? costed : { ...costed, status: headed };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {error && <div className="border-b p-3"><RunError title={error.title} error={error.api} /></div>}
-      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={FINAL_RUN.has(run.status) ? [] : inFlight} messages={offer.messages} harnessSteers={offer.steers}
-        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} onMoved={rereadAndTell} /> : undefined}
+      <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={FINAL_RUN.has(run.status) ? [] : inFlight} decisionAt={decisionIn(graph.data)} messages={offer.messages} harnessSteers={offer.steers}
+        graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} onMoved={rereadAndTell} /> : undefined}
         costText={run.kind === "workflow" && !FINAL_RUN.has(run.status) && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
@@ -192,29 +209,34 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   );
 }
 
-/** A workflow run's graph from the live server, read every second while the run goes, with pause and resume. A pause
- *  or a resume shows as the server answered it until a fresh read of the graph (one made after it) says otherwise: a
- *  paused run's graph can be slow to read, and the answer's `paused` is exact. */
-function LiveGraph({ v2, runId, graph, onMoved }: { v2: Client; runId: string; graph: ReturnType<typeof useRunGraph>; onMoved: () => void }) {
-  const { data: read, error, readAt, reload } = graph;
+/** A pause's or a resume's answer, and when it came. */
+type Said = { paused: boolean; status?: string; at: number };
+
+/** The graph as read, or, until a read made after it, with a pause or a resume as the server answered it: a paused run's
+ *  graph can be slow to read, and the answer's `paused` is exact. */
+const withSaid = (read: RunGraph | null, readAt: number, said: Said | null): RunGraph | null =>
+  read && said && readAt < said.at ? { ...read, run: { ...read.run, paused: said.paused, ...(said.status ? { status: said.status } : {}) } } : read;
+
+/** A workflow run's graph from the live server, read every second while the run goes, with pause and resume. `data` is
+ *  the graph with the last pause or resume as answered (withSaid), which `onSaid` sets. */
+function LiveGraph({ v2, runId, graph, data, onSaid, onMoved }: { v2: Client; runId: string; graph: ReturnType<typeof useRunGraph>; data: RunGraph | null; onSaid: (said: Said) => void; onMoved: () => void }) {
+  const { error, readAt, reload } = graph;
   const [busy, setBusy] = useState<GraphActions["busy"]>(null);
   const [actError, setActError] = useState<Failure | null>(null);
-  const [said, setSaid] = useState<{ paused: boolean; status?: string; at: number } | null>(null);
   const act = async (what: "pause" | "resume") => {
     setBusy(what);
     try {
       const r = (await (what === "pause" ? v2.pauseRun(runId) : v2.resumeRun(runId))) as { paused: boolean; status?: string };
-      setSaid({ paused: r.paused, status: r.status, at: Date.now() });
+      onSaid({ paused: r.paused, status: r.status, at: Date.now() });
       setActError(null);
     } catch (e) { setActError(failure(e)); }
     setBusy(null); reload(); onMoved();
   };
-  const data = read && said && readAt < said.at ? { ...read, run: { ...read.run, paused: said.paused, ...(said.status ? { status: said.status } : {}) } } : read;
   if (!data) return <GraphUnavailable error={error} />;
   return (
     <div className="flex h-full min-h-0 flex-col">
       {actError && <div className="border-b p-3"><RunError title={actError.title} error={actError.api} /></div>}
-      <div className="min-h-0 flex-1"><RunGraphView data={data} lastRead={readAt} fileUrl={(ref) => v2.fileUrl(runId, ref)} actions={{ onPause: () => void act("pause"), onResume: () => void act("resume"), busy }} /></div>
+      <div className="min-h-0 flex-1"><RunGraphView data={data} lastRead={readAt} readFile={(ref, signal) => v2.readFileBlob(runId, ref, signal)} actions={{ onPause: () => void act("pause"), onResume: () => void act("resume"), busy }} /></div>
     </div>
   );
 }

@@ -343,22 +343,23 @@ test("a capped pi run stopped mid-answer goes on while its cap allows: in its pr
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "go on" })).body.mode, "follow_up");
   let run = await finished(api, runId);
   assert.deepEqual([run.status, run.error?.code ?? null, run.result.final_answer], ["completed", null, "On go on: done."], "the same process admits the next request");
-  assert.equal(run.cost.usd, null, "the stopped request's cost shows unknown, never $0");
-  const stoppedUsage = (await api("GET", `/runs/${runId}/timeline`)).body.rows.findLast((r) => r.kind === "usage")?.usage;
-  assert.deepEqual([stoppedUsage?.usd, stoppedUsage?.requests, stoppedUsage?.unpriced], [null, 2, 1], "the stopped request is booked: counted, at an unknown cost, the one charge with no price");
-  assert.ok(stoppedUsage.so_far_usd > 0 && stoppedUsage.so_far_usd === run.cost.so_far_usd, `the follow-up's known cost so far, as the run says: ${JSON.stringify([stoppedUsage, run.cost])}`);
-  const spent = await capSpentOf(store, runId);
   // Stopped before it streamed anything, on the faux model's free input: 1,024 tokens at $100 a million, and the answer
-  // since; never the $1.64 it was held at.
-  assert.ok(Math.abs(spent - (1_024 * 100 / 1e6 + run.cost.so_far_usd)) < 1e-6, `the store says what the cap counts: the stop's $0.1024 and the answer since, $${spent}`);
+  // since; never the $1.64 it was held at, and never unknown (a host billing the run's cost would bill the stop $0).
+  const stop = 1_024 * 100 / 1e6;
+  assert.ok(run.cost.usd > stop && run.cost.basis === "estimate", `the stopped request costs what it was booked at, an estimate: ${JSON.stringify(run.cost)}`);
+  const stoppedUsage = (await api("GET", `/runs/${runId}/timeline`)).body.rows.findLast((r) => r.kind === "usage")?.usage;
+  assert.deepEqual([stoppedUsage?.usd, stoppedUsage?.requests, stoppedUsage?.unpriced], [run.cost.usd, 2, undefined], `the stopped request is booked: counted, at its figure, as the run says: ${JSON.stringify([stoppedUsage, run.cost])}`);
+  const spent = await capSpentOf(store, runId);
+  assert.ok(Math.abs(spent - run.cost.usd) < 1e-6, `the store says what the cap counts: the stop's $0.1024 and the answer since, $${spent}`);
   // Completed, the run's process is gone: the next message opens a new one, which reads its spend from the store.
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "and again" })).body.mode, "follow_up");
+  const before = run.cost.usd;
   run = await finished(api, runId);
   assert.deepEqual([run.status, run.error?.code ?? null, run.result.final_answer], ["completed", null, "On and again: done."], "a later process admits it too");
-  assert.equal(run.cost.usd, null);
+  assert.ok(run.cost.usd > before, `the stop still counted, and the answer since: ${JSON.stringify(run.cost)}`);
 });
 
-test("a capped pi run stopped mid-answer, when what the stopped request counts leaves no room for another request's least: the next request is refused with the cap's message, the run pauses at its cap, and its cost shows unknown, never $0", async (t) => {
+test("a capped pi run stopped mid-answer, when what the stopped request counts leaves no room for another request's least: the next request is refused with the cap's message, the run pauses at its cap, and its cost is what the stop was booked at, never $0", async (t) => {
   // $0.15: the request is clamped to what $0.15 buys; stopped before it streamed anything, it counts its 1,024-token
   // allowance, $0.1024, and leaves $0.0476: not another's least, 1,024 tokens at $0.0001.
   const { api } = await serve(t, { faux: OUTPUT_PRICED });
@@ -367,7 +368,7 @@ test("a capped pi run stopped mid-answer, when what the stopped request counts l
   const run = await pausedOrEnded(api, runId);
   assert.deepEqual(pausedState(run), PAUSED, JSON.stringify(run));
   assert.match(run.pending.said, /^Not sent: this run has spent \$0\.10 of its \$0\.15 cap, and the next step needs at least \$0\.11\. Raise the cap to at least \$0\.2\d to continue\.$/);
-  assert.equal(run.cost.usd, null, "the refusal never balances the stopped request: unknown, not $0");
+  assert.ok(Math.abs(run.cost.usd - 1_024 * 100 / 1e6) < 1e-9, `the refusal costs nothing, and the stopped request its $0.1024: ${JSON.stringify(run.cost)}`);
 });
 
 test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out, goes on: the stop counts what it can have cost (nothing streamed and 1,024 tokens, $0.1024), never the rest of the cap, in its process and in its store", async (t) => {
@@ -386,7 +387,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
   assert.ok(Math.abs(stops[0].bookedUsd - 1_024 * 100 / 1e6) < 1e-12, `the stopped request's booking says what the cap counts it at: ${JSON.stringify(stops[0])}`);
   assert.equal(stops[0].heldUsd, stops[0].bookedUsd, "and keeps it (heldUsd), so a later process counts it the same");
   const spent = await capSpentOf(store, runId);
-  assert.ok(Math.abs(spent - (0.1024 + run.cost.so_far_usd)) < 1e-6, `the store says the stop's $0.1024 and the follow-up's cost: $${spent}, so far $${run.cost.so_far_usd}`);
+  assert.ok(run.cost.usd > 0.1024 && Math.abs(spent - run.cost.usd) < 1e-6, `the store says the stop's $0.1024 and the follow-up's cost, as the run does: $${spent}, $${run.cost.usd}`);
 });
 
 test("a capped pi run refused for room with no stop pauses at its cap: its cost stays the known total it spent, and the refused request counts as no request", async (t) => {

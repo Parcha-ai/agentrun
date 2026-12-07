@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext", "moduleResolution": "Bundler", "resolveJsonModule": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"], "jsx": "react-jsx", "types": [],
+    "rootDir": "src", "outDir": "dist", "emitDeclarationOnly": true,
+    "paths": { "@dsl/*": ["../dsl/dist/*"] }
+  },
+  "include": ["src/index.ts"]
+}

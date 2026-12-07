@@ -262,6 +262,35 @@ test("Modal keeps its tags packed: a computer with more labels than Modal's 10 t
 	assert.deepEqual(tight.rec.calls, [], "create refused before any SDK call: no app lookup, no listing, no sandboxes.create");
 });
 
+test("a run's hosted create keeps its server marker when the packed labels fit", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 7) });
+	const request = { requestId: "run-with-labels#3" };
+	const server = "0123456789ab";
+	const labels = { "agentrun.run": "run-with-labels", "agentrun.epoch": "3", "agentrun.run.server": server };
+	const original = setup();
+	await original.provider.create({ ...SPEC, labels }, request);
+	const marked = labelsIn(original.rec.params().tags);
+	assert.notEqual(marked[NAME], computerNameFor(request.requestId));
+	assert.equal(marked["agentrun.run.server"], server);
+
+	const { ["agentrun.run.server"]: _, ...unmarked } = marked;
+	const contents = Array.from({ length: 6 }, (_, i) => createHash("sha512").update(String(i)).digest("base64url")).join("");
+	const room = { count: 10, bytes: 512 };
+	const candidates = Array.from({ length: contents.length }, (_, i) => contents.slice(0, i + 1));
+	const padding = candidates.find((value) => {
+		const small = packLabels({ ...unmarked, padding: value }, marked[NAME], room);
+		const large = packLabels({ ...marked, padding: value }, marked[NAME], room);
+		return "labels" in small && bytesOf(small.labels) <= 503 && "problem" in large;
+	});
+	assert.ok(padding, "the required labels fit and the extra marker would go over the budget");
+	const tight = setup();
+	await tight.provider.create({ ...SPEC, labels: { ...labels, padding } }, request);
+	const sent = labelsIn(tight.rec.params().tags);
+	assert.equal(sent[NAME], marked[NAME], "the name is still scoped");
+	assert.equal(sent.padding, padding);
+	assert.equal(sent["agentrun.run.server"], undefined);
+});
+
 test("a caller's label under the packed map's keys (agentrun, agentrun-<n>) is refused at check() and at create, in words naming them, before any SDK call: it could pass for a packed map where tags are read as given", async () => {
 	const { provider, rec } = setup();
 	for (const key of ["agentrun", "agentrun-0", "agentrun-3"]) {
@@ -616,7 +645,8 @@ function upgradeModal({ rawId, packedId, name }) {
 }
 
 test("across the upgrade, a request's raw sandbox (an older server's) and its packed one (this server's) converge on one: the oldest by Modal's id is kept and the other deleted, whichever form each is", async () => {
-	// The raw one is older: this server's packed sandbox is deleted and the create goes on with the raw one.
+	// The raw one is older: this server's packed sandbox is deleted and the create goes on with the raw one. The packed
+	// one's start runs beside the read that finds the raw one (#createBeside), so it may begin there, never after its delete.
 	{
 		const requestId = "req-modal-twin-raw";
 		const name = computerNameFor(requestId);
@@ -627,10 +657,11 @@ test("across the upgrade, a request's raw sandbox (an older server's) and its pa
 		assert.equal(modal.calls.filter(([what]) => what === "sandboxes.create").length, 1, "one sandbox made by this server");
 		assert.deepEqual(terminated, ["sb-1-packed"], `the packed one, the newer, is deleted and the raw one kept: ${JSON.stringify(created.error)}`);
 		assert.ok(modal.calls.some(([what, id]) => what === "exec" && id === "sb-0-raw"), "the create goes on with the raw one, the one kept");
-		assert.ok(!modal.calls.some(([what, id]) => what === "exec" && id === "sb-1-packed"), "nothing runs in the deleted one");
+		const gone = modal.calls.findIndex(([what, id]) => what === "terminate" && id === "sb-1-packed");
+		assert.ok(!modal.calls.slice(gone).some(([what, id]) => what === "exec" && id === "sb-1-packed"), "nothing runs in the deleted one once it is deleted");
 		assert.doesNotMatch(created.error?.message ?? "", /machines carry the name/, "never refused as two of one name");
 	}
-	// The packed one is older: the raw one is deleted before this server prepares its own.
+	// The packed one is older: the raw one is deleted, and this server's create goes on with its own.
 	{
 		const requestId = "req-modal-twin-packed";
 		const name = computerNameFor(requestId);
@@ -639,7 +670,8 @@ test("across the upgrade, a request's raw sandbox (an older server's) and its pa
 		const created = await provider.create(SPEC, { requestId });
 		const order = modal.calls.filter(([what]) => what === "terminate" || what === "exec").map(([what, id]) => `${what} ${id}`);
 		assert.equal(modal.calls.filter(([what]) => what === "sandboxes.create").length, 1, "one sandbox made by this server");
-		assert.equal(order[0], "terminate sb-9-raw", `the raw one, the newer, is deleted first: ${JSON.stringify(order)}`);
+		// (This Modal's exec refuses every command, so the create then fails and deletes its own: after the raw one.)
+		assert.equal(order.find((one) => one.startsWith("terminate")), "terminate sb-9-raw", `the raw one, the newer, is the first deleted: ${JSON.stringify(order)}`);
 		assert.ok(order.includes("exec sb-1-packed"), "the create goes on with its own packed one, the one kept");
 		assert.ok(!order.includes("exec sb-9-raw"), "nothing runs in the deleted one");
 		assert.doesNotMatch(created.error?.message ?? "", /machines carry the name/, "never refused as two of one name");
@@ -1279,4 +1311,41 @@ test("the conformance module's daemon: an option's path, and the drifted twin up
 	const drifted = await create(await createDriftedProvider({ ...options, ModalClient: fakeClient().ModalClient }));
 	assert.equal(drifted.ok, false);
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
+});
+
+test("Modal's bake hook: the seed's snapshotFilesystem with a day's TTL, answered as the image's id and its end; images.delete forgets one; its scope is the server's, the token id's and the app's, never the secret; no hook without a token in the client's profile, or on dial", async () => {
+	const calls = [];
+	const seed = {
+		sandboxId: "sb-seed",
+		snapshotFilesystem: async (params) => {
+			calls.push(["snapshotFilesystem", params]);
+			return { imageId: "im-baked1" };
+		},
+	};
+	const sdkOf = (tokenId, serverUrl = "https://api.modal.com") => {
+		const { sdk } = recorder();
+		return {
+			...sdk,
+			profile: { serverUrl, tokenId, tokenSecret: "not-a-secret" },
+			sandboxes: { ...sdk.sandboxes, fromId: async (id) => (calls.push(["sandboxes.fromId", id]), seed) },
+			images: { ...sdk.images, delete: async (id) => void calls.push(["images.delete", id]) },
+		};
+	};
+	const made = (options) => new ModalProvider({ app: APP, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	const { bake } = made({ sdk: sdkOf("ak-fake-test-1") }).host;
+	const before = Date.now();
+	const image = await bake.snapshot("sb-seed", "agentrun-seed-0123456789ab-01234567", { timeoutMs: 120_000 });
+	assert.equal(image.image, "im-baked1");
+	assert.deepEqual(calls.find(([name]) => name === "snapshotFilesystem")[1], { timeoutMs: 120_000, ttlMs: DAY_MS });
+	assert.ok(image.expiresAt.getTime() >= before + DAY_MS && image.expiresAt.getTime() <= Date.now() + DAY_MS, "it ends when Modal drops it");
+	await bake.forget("im-baked1", { timeoutMs: 1_000 });
+	assert.deepEqual(calls.at(-1), ["images.delete", "im-baked1"]);
+	assert.match(bake.scope, /^[0-9a-f]{64}$/);
+	const scopeOf = (options) => made(options).host.bake.scope;
+	assert.equal(scopeOf({ sdk: sdkOf("ak-fake-test-1") }), bake.scope, "the same account and app");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-2") }), bake.scope, "another token");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-1"), app: "other" }), bake.scope, "another app");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-1", "https://modal.example") }), bake.scope, "another server");
+	assert.equal(setup().provider.host.bake, undefined, "a client whose profile holds no token id");
+	assert.equal(made({ sdk: sdkOf("ak-fake-test-1"), connect: "dial" }).host.bake, undefined, "a dial machine fetches its daemon itself");
 });

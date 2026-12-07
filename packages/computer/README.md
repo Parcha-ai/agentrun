@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -245,20 +245,33 @@ Where a vendor reads no network policy back, `computerd probe` stands for one, a
 **nothing answers within 10 s**: a target counts as reached only when bytes come back from it. One rule for every
 provider.
 
-- **The gate, before the first call.** A hosted provider (Modal, E2B and the others built on `HostedProvider`)
-  starting a computer with network none proves it from the sandbox's own state before `create` answers, in the
-  targetless probe it already runs for its uid, gid and kernel (no exec of its own): no interface up but `lo`, no route
-  out (no default route, IPv4 or IPv6, and none on another interface; an `unreachable`, `blackhole` or `prohibit`
-  route drops what it matches and is no way out), and no resolver the namespace can reach (`nameservers` read, and no
-  port-53 listener in the namespace). Routes, nameservers or listeners it could not read prove nothing and refuse
-  alike. On any refusal the computer is deleted and `create` fails `refused` in words, such as `network: declared
-  none, read back a route out: inet unicast 0.0.0.0/0 dev eth0`; the run's first call never goes out. It costs one
-  route dump (about 1 ms) and the port-53 listing's reads, which run beside the rest of the probe. Open and allow are
-  not gated; attach and `network(ref)` read as before. A unix socket that reaches out of the sandbox is not a route and
-  is not read here.
-- **The tripwire, beside the first call.** The outside-address probe (the targets below) no longer runs before
-  `create` answers: it starts once the gate passed and runs beside the run's first calls, as
-  `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
+- **The gate, before the first call, on every network.** A hosted provider (Modal, E2B and the others built on
+  `HostedProvider`) starting a computer proves from the sandbox's own state before `create` answers, in the targetless
+  probe it already runs for its uid, gid and kernel (no exec of its own), that its programs have no way out of their
+  namespace: no interface up but `lo`, no route out (no default route, IPv4 or IPv6, and none on another interface; an
+  `unreachable`, `blackhole` or `prohibit` route drops what it matches and is no way out), and no resolver the
+  namespace can reach (`nameservers` read, and no port-53 listener in the namespace). The rule is the same under none,
+  open and a list: under open or a list the programs' namespace is network none's, and they reach out only through
+  init's relay on their own loopback (`127.0.0.1:3128`), which carries each connection over a Unix socket to the
+  egress proxy outside, where names resolve; so no resolver is needed inside. Routes, nameservers or listeners it could
+  not read prove nothing and refuse alike. On any refusal the computer is deleted and `create` fails `refused` in
+  words naming the network declared, such as `network: declared none, read back a route out: inet unicast 0.0.0.0/0
+  dev eth0`, `network: declared open, …` or, for a list, by its count, `network: declared allow (3 hosts), …`; the
+  run's first call never goes out. It costs one route dump (about 1 ms) and the port-53 listing's reads, which run
+  beside the rest of the probe. Orgo's Linux desktop (network none alone) runs the same gate at create, and on an
+  agent's computer whose daemon an attach installs again. Attach and `network(ref)` read as before. A unix socket that
+  reaches out of the sandbox is not a route and is not read here.
+- **Open and a list: the outside addresses before the answer.** After the gate, a computer under open or a list tries
+  the outside addresses and init's relay before `create` answers, as before: a direct answer from any outside address
+  refuses it, the relay must answer, and the proxy's policy file must serve the form asked. The outside is reachable
+  through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
+- **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
+  before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The probe runs on create's own
+  connection, which the first connect shares; a probe that gets no answer there within its bound (`probeMs` and 5 s of
+  slack: a big answer can hold the stream behind it) is tried once more on a bridge of its own before anything is
+  read of it, so a tripwire that fails for no answer takes up to twice that bound (70 s at the defaults). A probe the
+  daemon answers, whatever it says, is never tried again. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
@@ -512,7 +525,7 @@ in the kernel's tool registry, keyed by these groups.
   | id | label | kinds | keys (required unless marked) | mounts | metered |
   | --- | --- | --- | --- | --- | --- |
   | docker | Docker | sandbox, desktop | none | bind | no |
-  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
+  | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS`, `DAYTONA_WARM_POOL` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
   | modal | Modal | sandbox | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | archil | yes |
   | e2b | E2B | sandbox, desktop | `E2B_API_KEY`; `AGENTRUN_E2B_DOMAIN`, `AGENTRUN_E2B_API_URL`, `AGENTRUN_E2B_TEMPLATE` (optional) | archil | yes |
   | orgo | Orgo | desktop (Linux; Windows and macOS with `os`) | `ORGO_API_KEY` | none | yes |
@@ -752,6 +765,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
+  | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -1389,6 +1403,12 @@ runs on the VM runtime, or on gVisor for a GPU computer (below). Its unit tests 
   Modal's command router, not the sandbox's network, so network none still works. A Docker-gated test
   (`test/docker/pid1-commands.docker.test.mjs`) runs the entrypoint, the install and the bridge in a root container with
   no network.
+- **After the first create, from a baked image.** The provider bakes the image with the daemon installed
+  (`Sandbox.snapshotFilesystem`, kept a day, `ttlMs`) from a seed sandbox made for it alone (command `sleep 300`),
+  which is terminated once the image is made. Each later create is a new sandbox from that image (`images.fromId`).
+  Its one `verify` command reads the daemon back, checks it against the create's sha256 and writes the marker the
+  entrypoint waits for: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). The bake is scoped
+  to the client's token id, server and app, so it needs a token id in the client's profile.
 - **The daemon becomes the computer's user.** Modal containers always run as root and ignore an image's `USER`, so
   `--user` is how a Modal computer gets the non-root default the protocol asks for (2510:2510, or the `daemonUser`
   option), or the uid its spec asks for (`spec.user`, a uid or uid:gid in numbers). Init leaves itself and every program
@@ -1573,6 +1593,81 @@ the sandbox from its default snapshot; the provider never guesses a snapshot's n
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
 
+On connect exec a Daytona computer is baked by Daytona's own build ([PROVIDERS.md](PROVIDERS.md), "A baked image",
+`build`), never by a snapshot of a machine: Daytona's hosted cloud refuses a snapshot over a sandbox's commit
+("imageName may not reference an internal Daytona snapshot registry"). After the first create of a snapshot, the
+provider builds `<prefix>-<8 hex>-<12 hex>` (`agentrun-seed` unless `bake.prefix` says otherwise) with five Dockerfile
+lines (`src/daytona-bake.ts`):
+
+- `FROM` the snapshot's image, pinned to the digest Daytona registered it with. A snapshot that is not active, not
+  registered from a digest, or `default` is not built from, and its creates install as before.
+- `COPY` the daemon and `baked-start` into `/opt/agentrun`.
+- `RUN sha256sum -c` of both against the sha256 the provider computed, then make them root's, mode 755.
+- `ENTRYPOINT ["sh", "/opt/agentrun/baked-start"]`. It only idles (`exec sleep 2147483647`): nothing starts as the
+  sandbox boots, so a warm pool's sandbox, booted before any create, is the same as one booted for it.
+
+The build context goes to Daytona's object storage with the keys `GET /object-storage/push-access` hands out, in one
+SigV4-signed PUT (`src/hosted/s3-put.ts`); those keys sign that put alone and reach no log, note or error. The key
+needs `write:snapshots`, plus `delete:snapshots` for the sweep. Without them the build is refused, said once on
+`onNote`, and creates install as before.
+
+A create on connect exec sends no env (a warm pool serves only such a create). A create of the built image starts in
+one session command, the bridge's own (`HostFacts.readyInBridge`): `ready && stdio`. `ready` runs as root: it makes
+the root-only paths root's, reads the daemon back and holds it to the sha256 the provider passes as the command's
+argument, makes init's home and socket folder, closes the session buses in `/tmp` and starts init with the run's flags
+under `setsid`, its output in its log. Every word of it goes to stderr, none to stdout, where the protocol's first
+frame is the first byte the client reads. Once it passed it says so on stderr, waits (bounded) for init's socket, and
+`exec`s the daemon's stdio. A daemon that reads another sha256 starts nothing (exit 7) and runs no bridge: the bridge
+ends before `hello`, the provider reads ready's words from its stderr, and the create is refused in them, never as a
+hello timeout. The sandbox is deleted and the image forgotten, and the next create installs the daemon. A bridge that
+ends after ready passed missed the daemon alone, and is tried again as stdio alone: ready, and init's start, run once.
+
+A create that is not baked runs every command with no input (`boot`: install and start, after the upload) in one
+`POST /toolbox/{id}/process/execute` (`MachineHost.run`): one request where a session command is four. The toolbox
+pipes the command into its shell's stdin, runs it in a process group of its own, kills that group after `timeout`
+seconds (a 408), and answers the exit code and the output, stdout and stderr in one
+(`apps/daemon/pkg/toolbox/process/execute.go:55-99`, daytonaio/daytona@b5a5d9e7). So the line ends `</dev/null`, its
+`timeout` is the provider's `execMs` in whole seconds (60 by default), and it is never sent twice: a second `boot` is a
+second start. The daemon's upload is not in it: that is Daytona's file upload, bounded by `uploadMs` (120 s by
+default), and `boot` runs once the file is there, so a slow upload never counts against `boot`'s 60 s (`boot` took 96
+ms at p50 and 102 ms at most, 3 creates on 12-04). Init is started under `setsid` with its output in its log, so it is out of the killed group and holds
+no pipe the toolbox waits on.
+
+The bridge writes `hello` and the daemon's four reads before its log stream opens. The stream reads the command's
+log file from its start: `session/execute.go:51` creates the file before the command runs, `session/log.go:43` opens it
+on each upgrade, and `internal/util/log_reader.go:15-26` reads from offset 0 (daytonaio/daytona@b5a5d9e7). A name
+Daytona holds is refused 409, so a create lists nothing first. The convergence reads run beside the start, and the
+POST's answer stands for the read of the sandbox.
+
+`warmPool` (serve's `DAYTONA_WARM_POOL`; a whole number, default 0) keeps that many sandboxes of the current bake's
+snapshot started in `DAYTONA_TARGET`, which it needs. Daytona hands a pooled sandbox to a create of that snapshot that
+names the pool's target and sends no env. Measured on our account on 12-03, with a settled pool and the provider's own
+create body (name, labels, `public`, `ttlMinutes`, `autoStopInterval`, `autoDeleteInterval`): 4/4 served with
+`networkBlockAll` true and 4/4 with it false, the POST 62-118 ms. A create with env, or with no target, was never
+served. Creates closer together than the pool refills are not served: about 1 s apart, 3 of 12 were. The provider
+makes the pool (`POST /warm-pools {snapshot, pool, target}`) once the bake reads active, in the build or the first
+find of the process, and sets its size (`PATCH /warm-pools/{id} {pool}`) where it differs. In the sweep it deletes
+the pools on the old bake's snapshot by id (`DELETE /warm-pools/{id}`), then the snapshot; pools it cannot list keep
+the snapshot for the next sweep. It only ever touches a pool whose `snapshot` is its own bake's name or id, whole:
+never a pool on another snapshot, whoever made it. A pool it cannot make is said on `onNote`, and creates start cold.
+At 0 it makes no pool call at all, so a pool left from an earlier value is the operator's to delete. Each pooled
+sandbox is billed as a running one. api.json names no permission of its own for `/warm-pools`.
+
+Measured in the test org on 12-04, N=20 a row, interleaved, from agentrun-box-91bc4d1eed97 (the vendor's create, then
+everything after it, p50/p90/max ms):
+
+| | create | after create | whole start |
+| --- | --- | --- | --- |
+| install per create (main, its pool serving 20 of 20) | 66/106/137 | 2436/4927/5315 | 2566/4991/5372 |
+| built image, ready in the bridge, a warm pool of 2 (19 of 20 served) | 59/85/915 | 255/392/512 | 313/549/1216 |
+
+With the pool, 11 of 20 starts were under 300 ms after the create. What comes after the create is the bridge's one
+session command (its session `POST` and exec `POST`, 55-214 ms), then ready in the sandbox, init's socket and `hello`
+over the log stream (85-141 ms), then the daemon's four reads. The middle part is flat. The spread is the two toolbox
+calls: 91-129 ms in the 11 starts under 300 ms, 150-214 ms in the 9 over it. A run of the same shape earlier the same day
+landed 5 of its 20 on one runner whose calls all took longer (the exec call
+423-463 ms, after the create 805-945 ms); the other 15 gave 181-473 ms.
+
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
 declares `capabilities().mount` `[]`, and `check()` refuses an Archil mount up front, code `refused`, in the
@@ -1742,13 +1837,14 @@ the TTL.
   name lists, as a retry does (or answers `exists` when none lists). A create that fails without a 4xx
   answer, or is aborted, may still have made the sandbox, so the adapter deletes the name it chose. Then it waits for
   `started` (polling `GET /sandbox/{id}`), pushes in and starts the daemon, checks the daemon and probes its network
-  none from inside, and waits until the label listing shows the new computer twice running. Daytona's `GET /sandbox`
-  is eventually consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`:
-  an OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past
-  15 s. So a sandbox still unlisted after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by
-  its id: one that reads `started` with its labels is kept, with a note naming the labels, the sandbox and the wait,
-  and `list()` leaves it out until the listing shows it; a retry of its request on the same provider finds it by its
-  id. Any other answer fails create `timeout` in those words. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
+  none from inside, and answers: it never waits for the label listing. Daytona's `GET /sandbox` is eventually
+  consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`: an
+  OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past 15 s.
+  So until the listing shows the new sandbox twice running, `list()` (and every sweep through it) and a retry of its
+  request on the same provider read it by its id, and a check after create polls the listing. A sandbox still unlisted
+  after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by its id: one that reads `started`
+  with its labels is kept, one that reads otherwise is deleted, and either is said on `onNote`, naming the labels, the
+  sandbox and the wait. Release, or create's signal ending, stops the check. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
   `errorReason`. Any failure or abort after the sandbox exists deletes it, and create never returns ok once its signal
   has aborted.
 - `attach({ id })` takes a sandbox id (or a computer's name, which Daytona answers to as well); `attach({ labels })`
@@ -2046,10 +2142,25 @@ and its X11 shim drives it. With `kind: "linux"` it is kind `linux` on any templ
 provider, minus the X server, so it costs nothing to offer. A caller that names a template (`create({ image })`) gets
 that one: E2B Desktop's own, `desktop`, still works for kind `desktop`, since computerd needs only Xvfb and xfwm4 from
 it. Every call goes through the host's E2B JS SDK, the `e2b` package's `Sandbox` class, whose types `src/e2b.ts` imports
-as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import. The
-package is one of this package's `optionalDependencies`, pinned exactly, as Modal's, boxd's, ssh2 and Archil's `disk`
-are: a plain `npm install` brings it, and after `npm install --omit=optional` `create` refuses with `E2B needs the e2b
-package: npm install e2b@2.63.0`. `@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
+as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import.
+
+The `e2b` package is opt-in. Unlike Modal's, boxd's, ssh2 and Archil's `disk`, which are `optionalDependencies` that a
+plain `npm install` brings, it is an optional peer, pinned exactly: npm never installs it, so installing this package
+(or serve) brings no `e2b` and no tar 7, which `e2b` requires (`^7.5.22`, through its latest release) and on which npm's
+audit names high advisories. Without it, `create` refuses with `E2B needs the e2b package: npm install e2b@2.63.0`, and
+serve's Settings shows those words. To use the provider, install it beside this package, and, if your project uses
+npm's `overrides`, take tar 8 for it, as this repository does (`e2b` only packs a template's build context with
+`tar.create`):
+
+```json
+{
+  "dependencies": { "e2b": "2.63.0" },
+  "overrides": { "tar@>=7.5.22 <8.0.0": "^8.0.4" }
+}
+```
+
+The server image builds from this repository's workspace, so it carries `e2b` with tar 8 and needs neither step.
+`@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
 and with no bound or abort (`@e2b/desktop@2.5.0` `dist/index.mjs:387-415`), and the provider needs none of its other
 calls.
 
@@ -2102,6 +2213,35 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 | Tencent Cloud Agent Runtime | `AGENTRUN_E2B_DOMAIN`, the endpoint its docs give | not yet run live |
 
 ### How the daemon gets in, and how it is reached
+
+The steps below are the first create of a template. After it, the provider bakes the template with the daemon
+installed into a full snapshot, memory and disk (`Sandbox.createSnapshot`, `mode: "full"`, named
+`agentrun-seed-<account and template, 8 hex>-<daemon's sha256, 12>`) from a seed sandbox made for it alone, which is
+killed once the snapshot is made. The name is the same in every process: one that starts again finds it
+(`Sandbox.listSnapshots`) and bakes nothing, and a bake of a name E2B holds builds over that template, never beside it.
+Each later create is a new sandbox resumed from that snapshot. Nothing of ours runs in the seed when it is taken: its
+env is E2B's alone, the upload and the install have exited, and init never started, so the only thing of ours in it is
+computerd at `/opt/agentrun/computerd` (0755, root's, its bytes read back to the daemon's sha256). Its one `ready`
+command reads the daemon back and checks it against the create's sha256, then closes the session buses and starts
+init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). E2B keeps a snapshot until it is
+deleted, so after each bake the provider lists this key's snapshots of the same account and template
+(`Sandbox.listSnapshots`: each one's id, `team/name:tag`, and its names, `team/name`), reads each one's template by
+the name it listed (`GET /templates/aliases/{team/name}` for its template id, then `GET /templates/{templateID}`;
+`GET /templates/{snapshot id}` answers 404) and deletes, by the id the listing gave (`Sandbox.deleteSnapshot`), those
+of another daemon build whose `lastSpawnedAt`, else `createdAt`, is more than 7 days old (`bake.sweepAfterMs`), never
+the current build's. Live on 12-03, a sandbox made from a snapshot left its template's `lastSpawnedAt` null and
+`spawnCount` 0, so an E2B snapshot's age counts from its making: an old build still in use by a process of another
+daemon build is deleted all the same, and that process's next create from it fails `not_found`, drops the image and
+installs and bakes again. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
+`onNote`, and installs as before.
+
+Sandboxes resumed from one snapshot share the seed's kernel memory, its `boot_id` too, as plain creates from one E2B
+template already do (three creates from E2B's base template read one `boot_id` live on 12-03). One thing in this repo
+keys off `boot_id`: serve's `processIdentity` (packages/serve/src/harness-install.ts), `<boot_id>:<process start>`,
+the owner of an install or CLI-learning hold (`takeHold`) on the server's own host, which tells a live owner from one a
+reboot ended. It never runs in a computer, and no hold is in a snapshot: the seed runs the daemon's upload and install
+alone, never serve, a harness install or a hook. A hold written in one sandbox is on that sandbox's disk, which no
+other reads, so sandboxes that share a `boot_id` never judge one hold.
 
 E2B's envd is the sandbox's first process, a systemd service with `Restart=always` (e2b-dev/infra
 `envd.service.tpl:26-30`), so computerd is a `child`, as on Daytona, and init's exit leaves the sandbox:
@@ -2256,9 +2396,10 @@ words, whatever its value, and every sandbox is made with public traffic off.
   `cpus`, `memoryMb` or `pids` (a template's size is its own), `user`, `workdir` and any other field.
 - `create` waits for the sandbox to run; E2B's create options are not read back. Then the daemon: hello (version,
   `linux`, `amd64`, kind and groups), `/proc/self/status` (uid and gid 1000, no groups, `NoNewPrivs` 1, every
-  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It waits until the label
-  listing shows the new computer, or, still unlisted after `listedMs`, keeps it when a read by its id finds it running
-  with its labels (the shared adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
+  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It never waits for the
+  label listing: until the listing shows the new computer, `list()` and a retry read it by its id, and a check after
+  create reads it by its id at `listedMs`, keeping one that runs with its labels and deleting any other (the shared
+  adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
   create never returns ok once its signal has aborted.
 - `attach({ id })` or `attach({ labels })` reads the computer from E2B and, for a running computer, the daemon, as at
   create. `image` is the template create was asked for, from its label.
@@ -3347,8 +3488,10 @@ What Groundbox refuses or this host works around:
   `"default"` for kind desktop; the box image has both, and Xfce's terminal, text editor and file manager (Thunar),
   Firefox ESR and xdotool as its apps.
 - Groundbox's own image keeps toolchains under `/opt` (corepack's pnpm under
-  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`), deeper than the isolation probe's
-  8 levels, so `isolation.vendor-agent` can't prove the socket fence on it. That is why the box image is the default.
+  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`). The isolation probe once
+  stopped 8 levels below each root, so `isolation.vendor-agent` couldn't prove the socket fence there, which is why the
+  box image is the default. The probe now walks to any depth within a 12 s budget per root, the roots at once; whether
+  this image's `/opt` fits that budget has not been run since.
 - A refused WebSocket upgrade hides its status from the client, so when a stream does not open the host reads the
   sandbox to say why (`not_found` for one that is gone).
 - Sizes are whole CPUs (1 to 16) and whole GB of memory (at most 4 a CPU); `check()` refuses any other. A team's plan
@@ -3397,7 +3540,7 @@ cases and Full 14/27, in 17 minutes; the exec pre-check passed all ten checks ag
 `{"swept":0,"gone":0,"stillThere":[],"leftAlone":0}`.
 
 On 2026-11-18, on Groundbox's own image, two `--long` runs passed Core 66/67: `isolation.vendor-agent` failed both
-times on folders under `/opt` deeper than the probe's 8 levels (above). On the same image, a command was held for 65
+times on folders under `/opt` deeper than the probe's 8 levels, its depth bound then (above). On the same image, a command was held for 65
 minutes, past the hour any one connection may last: Groundbox closed its socket four times meanwhile (code 1013), the
 host attached again each time, the command's 1950 lines came back once each and in order, and a write made after the
 hour reached it. A command read across sockets dropped mid-output (close code 4000) also came back whole.
@@ -3688,6 +3831,55 @@ ping; output trailing the `completion` message, and the socket closing after it;
 name answering 409; a service's id being its name; the annotations read back on `get` as given; the quickstart's scale
 call after create being needed or harmless; a deleted service answering 404; amd64, with no vendor agent on TCP; and
 root making a network namespace.
+
+## Archil
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key and the region are the caller's to pass (serve's ARCHIL_API_KEY and its archilRegion setting).
+const archil = await providerFor("archil", { apiKey, region: "aws-us-east-1" });
+const image = await archil.prepareImage();
+const made = await archil.create(
+	{ image: image.value, lifetimeMs: 600_000, network: "none", mount: { kind: "archil", disk, region: "aws-us-east-1", folder, token } },
+	{ requestId: "r1#3" },
+);
+```
+
+An Archil computer is one of Archil's persistent sandboxes, a microVM from the box image's public tag (`prepareImage()`,
+no call) or the spec's image, in the region the provider is made for (`aws-us-east-1`, `aws-us-west-2`,
+`aws-eu-west-1` or `gcp-us-central1`; no default, since a key and a disk are each one region's). It is a sandbox alone.
+Archil runs on the shared machine-host adapter ([PROVIDERS.md](PROVIDERS.md)): `src/archil.ts` is its `MachineHost`,
+over the `disk` SDK (1.15.1, an optional dependency loaded on first use).
+
+| MachineHost | Archil |
+| --- | --- |
+| `create` | `sandboxes.create` with the request's name, the image as `baseImage`, the labels (packed: Archil takes a value of 1 to 63 letters, digits and `._-`), the size when the spec gives one (1 to 32 vCPU, 256 to 65536 MiB), `maxTtlSeconds` at the backstop (60 s to 24 hours) with `onTimeout` delete, `idleTtlSeconds` 0 (off), and Archil's egress deny for a request with no way out (network `none` and no Archil mount); it answers without waiting for the boot |
+| `get` | `sandboxes.get`: Archil's status as `starting`, `running`, `stopped` (paused ones marked `parked`) or `gone`, with the vCPUs and memory it runs at; a 404 or a deleted sandbox is none |
+| `list` | `sandboxes.list()`, every page, kept by the `computer-` name prefix and every asked label |
+| `delete` | a stop, unless the sandbox is stopping, stopped or ended already, then a delete; a 404 is done |
+| `exec` | `sandbox.run` with `collectOutput: false`: the argv as `AGENTRUN_ARGV_<n>` environment variables, which the shell command execs, so nothing is quoted into it; stdout and stderr apart, stdin and its end, the exit code, and the SDK's kill. Archil ends what an exec started when the exec exits attached, so the command marks its exit and the host detaches first: a daemon it started outlives it |
+| `upload` | gzip, then base64 through exec's stdin, decoded and unpacked by root: about a third of the daemon's bytes |
+| `pause`, `resume` | the sandbox's own: `facts.parks` is `"pause"`, so release `stop` (a run's park) pauses it and attach resumes it |
+
+The run's folder is the shared `archil` mount kind: the box image's root helper mounts the run's folder with the run's
+own minted token, given on its stdin. Archil's native mount is never used: its client's token, readable by root in the
+box, reaches the disk's other folders. A sandbox Archil stopped (not paused) is gone to attach, so a run's claim starts
+a new one; its folder is on the disk. No `extend` (the janitor moves the deadline label). Archil's errors map by
+status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invalid`, 429 and 503 `limit`.
+
+serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
+([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).
+
+The conformance module, `dist/conformance/archil-sandbox.js`, checks `AGENTRUN_COMPUTER_LIVE_ARCHIL=1` first, then
+reads `COMPUTER_ARCHIL_API_KEY` and `COMPUTER_ARCHIL_REGION`, both required, and `COMPUTER_ARCHIL_DAEMON` and
+`COMPUTER_ARCHIL_MAX_LIFETIME_MS`, never `ARCHIL_API_KEY`. The mount cases run where `COMPUTER_ARCHIL_DISK`,
+`COMPUTER_ARCHIL_TOKEN` and `COMPUTER_ARCHIL_S3_URL` name a disk in that region; they skip otherwise. Its own cases are
+`archil.pause-resume` (a process kept across a pause) and `archil.leftovers` (the sweep finds and deletes a run's
+sandbox). Every computer of a run lives at most 30 minutes.
+
+Live in aws-us-east-1 (2026-12-03): processes run as root; a paused sandbox keeps its processes and comes back in
+about 0.3 s; Archil's GCP region has no sandboxes.
 
 ## Conformance
 
@@ -4030,7 +4222,7 @@ export const FLY = defineProvider({
 	metered: true,
 	mounts: [],
 	network: ["none", "open"], // the network forms its computers make: none, open, allow
-	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"] }], // one per configuration
+	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" }], // one per configuration
 	load: () => import("../fly.js"),
 });
 ```
@@ -4040,7 +4232,8 @@ registry, the kind registry or the package root loads no provider and no vendor 
 it is declared (`descriptorProblems`), in words. Its fields: `id`, `label`, `keys` (each key's name, the option it
 fills, and whether it is required), `settings` (a setting that is no key but fills an option, with its default),
 `metered`, `mounts`, `network` (the network forms its computers make, at least one of none, open and allow),
-`capabilities` (the kind and groups of each configuration), `defaultImage` (by setting kind),
+`capabilities` (the kind, groups and isolation of each configuration, the isolation its provider's `capabilities()`
+declares when built with the configuration's options: the router's isolation need reads it), `defaultImage` (by setting kind),
 `prepareImage` (a provider whose `prepareImage()` answers its image before a run: it builds, pulls or names it), `imageEnv` (the server's environment variable
 that, when set, names the image of every computer of the provider, as Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`), `connect`
 (whether its machines dial the server: `dial` always, as Fly Machines' and Cloudflare's; `either`, as its `connect`

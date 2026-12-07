@@ -46,17 +46,18 @@ test("the run's key is laid as a reader on the tool environment, only for the ga
   assert.equal(gatewayRunKeyOf(later)?.(), "sk-from-a-message", "read at each request: a message's key from then on");
 });
 
-test("fal is a host tool of the table, every harness's, never replayed after a crash, needing a model gateway", () => {
+test("fal is a host tool of the table, every harness's, never replayed after a crash, needing a model gateway or the server's own fal key", () => {
   assert.equal(FAL_TOOL, "fal");
   assert.ok(TOOLS.fal, "in the table");
   assert.ok(isTableTool("fal") && isWebHostTool("fal") && isHostTool("fal") && isAskable("fal"));
   assert.equal(replayOf("fal"), "never", "a submit is a charge: a call a crash cut off is answered interrupted, never sent again");
-  assert.deepEqual(TOOLS.fal.needs, ["AGENT_MODEL_BASE_URL"]);
+  assert.deepEqual([TOOLS.fal.needs, TOOLS.fal.needsOneOf], [[], ["AGENT_MODEL_BASE_URL", "FAL_KEY"]]);
   const off = toolsView({}).find((one) => one.name === "fal");
   assert.equal(off.available, false);
-  assert.match(off.reason, /AGENT_MODEL_BASE_URL/);
-  const on = toolsView({ AGENT_MODEL_BASE_URL: "https://gw.example" }).find((one) => one.name === "fal");
-  assert.equal(on.available, true);
+  assert.match(off.reason, /AGENT_MODEL_BASE_URL, set where the server starts; or a fal key: save one in Settings → API Keys/);
+  for (const env of [{ AGENT_MODEL_BASE_URL: "https://gw.example" }, { FAL_KEY: "fal-server-key-1" }]) {
+    assert.equal(toolsView(env).find((one) => one.name === "fal").available, true, JSON.stringify(Object.keys(env)));
+  }
 });
 
 test("an agent's fal models: its own setting, each an exact fal model id at a price per job", () => {

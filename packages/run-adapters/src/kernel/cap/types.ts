@@ -1,6 +1,7 @@
 // The kernel cap's requests and answers: one door (Cap.admit) for every paid step a run takes, a model request on any
 // harness, a priced tool, a decision; the same rule and the same words for each. Not exported from the package until the
 // cutover.
+import type { InputRead } from "../../booking.js";
 import type { Ended } from "../../booking.js";
 import type { InputShape } from "../../host/overhead.js";
 import type { CapMarks } from "./marks.js";
@@ -51,6 +52,15 @@ export interface ModelCapRequest {
   readonly model: CapModel;
   /** Its input bound: one token per UTF-8 byte of what is sent. Undefined: not measured. */
   readonly inputTokens: number | undefined;
+  /** Of its input bound, the tokens its provider is expected to read from its cache (the model proxy's `cachedAfter`: the
+   *  session's last billed request on its model, which it carries whole, within CACHE_WARM_MS): priced at the cache-read
+   *  rate (price.ts pricingOf). Set only on a run that prices "expected" (BeforeRequestOptions.capPricing). Absent: its
+   *  whole input priced uncached, the worst case. */
+  readonly cachedInputTokens?: number;
+  /** The host's dollars one of its provider's dollars counts at against the cap (serve's `limits.rates`, the port's
+   *  rateOf): its price and every figure priced from it (its hold, least and uncut figure) are multiplied by it. Set only
+   *  on a run with rates. Absent: its provider's dollars, as ever. */
+  readonly rate?: number;
   /** What its provider adds server-side, by what it carries (tools, images). */
   readonly shape?: InputShape;
   /** What its hosted tools read into its input that its body does not hold (a native search's allowance). */
@@ -114,7 +124,7 @@ export interface Admission {
   readonly fitUsd?: number;
   readonly outputTokensMax?: number;
   readonly thinkingBudget?: number;
-  stoppedUsd(streamedTokens: number): number;
+  stoppedUsd(streamedTokens: number, input?: InputRead): number;
 }
 
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,
@@ -148,6 +158,9 @@ export type Settled = Ended | { end: "charged"; usd: number | null };
 export interface CapOptions {
   /** The run's cap, read before every paid check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
+  /** Its host's ceiling (`ceiling_usd`), read with the cap: the wrap-up counts what is left against the higher of the two
+   *  (capReachOf). Undefined: the cap alone. */
+  ceilingUsd?(): number | undefined;
   /** What the run has spent when the cap opens (null: unknown). openCap reads it from `marks`. */
   spentUsd?: number | null;
   now?: () => number;

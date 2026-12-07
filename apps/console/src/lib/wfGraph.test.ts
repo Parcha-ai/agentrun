@@ -2,9 +2,9 @@ import { workflowGraph } from "@dsl/graph";
 import { describe, expect, it } from "vitest";
 import { BATCH_MID, batchRunAt } from "@/demo/dwf/runs";
 import { kybWorkflow } from "@/demo/dwf/workflows";
-import { runMarks } from "./runGraph";
-import { drawWorkflowGraph, hitOf } from "./wfGraph";
-import { nodeMeta } from "./workflowDoc";
+import { type RunGraph, runMarks } from "@/workflow-ui/lib/runGraph";
+import { drawWorkflowGraph, hitOf } from "@/workflow-ui/lib/wfGraph";
+import { nodeMeta } from "@/workflow-ui/lib/workflowDoc";
 
 const svg = () => document.createElementNS("http://www.w3.org/2000/svg", "svg") as SVGSVGElement;
 
@@ -63,6 +63,28 @@ describe("drawWorkflowGraph", () => {
     expect(cell.getAttribute("class")).toContain("tone-bad");
     expect(cell.querySelector(".cell-out")?.textContent).toBe("reject");
   });
+  it("says a judged item's answer beside its probability: a no at P(yes) 0.08 reads \"no 0.92\", never a bare 0.92", () => {
+    const workflow = { v: 2, schemas: { V: { type: "object", properties: { valid: { type: "boolean", description: "Valid?" } } } },
+      root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "judge", label: "check", state: { text: "{item}" }, out: "V", as: "v" } } };
+    const graph = workflowGraph(workflow);
+    const judged = (item: number, noul: number) => ({ id: `d${item}`, node: "/root/body", executionPath: `/root/items/${item}/body`, item, kind: "judge", provider: "jev", model: null, status: "answered" as const,
+      questions: { valid: { type: "noul" as const, instructions: "Valid?" } }, answers: { valid: { type: "noul" as const, noul } }, rule: { kind: "judge" as const }, action: null, cost_usd: 0, latency_ms: 10 });
+    const run: RunGraph = {
+      run: { id: "r", agent: "a", revision: "1", status: "completed", paused: false, startedAt: "2026-10-30T00:00:00Z", endedAt: "2026-10-30T00:00:09Z" },
+      workflow, graph, decisions: [judged(0, 0.08), judged(1, 0.97)], effects: [], totals: { cost_usd: 0, decisions: 2, effects: 0, elapsed_ms: 9000 },
+      nodes: { "/root": { status: "done", items: [{ index: 0, status: "done", executionPath: "/root/items/0", label: "a.pdf" }, { index: 1, status: "done", executionPath: "/root/items/1", label: "b.pdf" }] } },
+    };
+    const s = svg();
+    drawWorkflowGraph(s, run.graph, runMarks(run, null));
+    const p = (i: number) => s.querySelector(`.rcell[data-item="${i}"] .cell-p`)?.textContent;
+    expect([p(0), p(1)]).toEqual(["no 0.92", "yes 0.97"]);
+    // A choice reads the probability of the option taken, as the drawer does, never its confidence (0.50 for 0.75 of two).
+    run.decisions = [{ ...judged(0, 0), questions: { kind: { type: "choice", instructions: "Which?", criteria: { first: null, second: null } } },
+      answers: { kind: { type: "choice", choice: "first", probabilities: { first: 0.75, second: 0.25 }, confidence: 0.5 } } }];
+    const t = svg();
+    drawWorkflowGraph(t, run.graph, runMarks(run, null));
+    expect(t.querySelector('.rcell[data-item="0"] .cell-p')?.textContent).toBe("first 0.75");
+  });
   it("puts data in text nodes only", () => {
     const w = { v: 2, root: { node: "code", label: '<img src=x onerror="alert(1)">', code: "(s) => s" } };
     const s = svg();
@@ -76,7 +98,7 @@ describe("drawWorkflowGraph", () => {
 // (runMarks reads the run's nodes[path].model and .tier); a call node does not.
 describe("drawWorkflowGraph, a run's model nodes and their models", () => {
   it("a model node's card reads its kind, tier and model; one of no tier its kind and model; a call node as before", async () => {
-    const { runMarks } = await import("./runGraph");
+    const { runMarks } = await import("@/workflow-ui/lib/runGraph");
     const flow = { v: 2, name: "t", root: { node: "chain", steps: [
       { node: "extract", label: "quick look", tier: "fast", instructions: "Look.", out: "Out", as: "a" },
       { node: "extract", label: "final answer", instructions: "Answer.", out: "Out", as: "b" },
@@ -118,7 +140,7 @@ describe("drawWorkflowGraph, a decision's hover", () => {
 // The count a page prints beside a graph is the boxes the drawing shows: on a workflow with a fan, frames and nesting too.
 describe("drawnNodeCount", () => {
   it("counts the boxes the drawing shows, not the root chain the steps sit on", async () => {
-    const { drawnNodeCount, nodesWord } = await import("./wfGraph");
+    const { drawnNodeCount, nodesWord } = await import("@/workflow-ui/lib/wfGraph");
     const g = workflowGraph(kybWorkflow);
     const s = svg();
     drawWorkflowGraph(s, g);

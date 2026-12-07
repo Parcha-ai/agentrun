@@ -4,6 +4,8 @@
 //   first request: the marks time from the main one;
 // - an attempt whose stream the provider ended in an error event (an answer with the error label: the client drops it and
 //   asks again) is no answer: the response is the retry's.
+// - the request's booking says when it left (runner.request `at`, a trace's model span's start): at or before the mark,
+//   which the loop says once the booking let it leave.
 // The origin is a script (no network).
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -85,7 +87,30 @@ async function run(t, script, { failing, fails = 0, opened } = {}) {
     assert.equal(found.length, 1, `${step} once:\n${lines.join("\n")}`);
     return found[0];
   };
-  return { at, row, one };
+  return { at, row, one, requests: await ownRequestsOf(store) };
+}
+
+/** Each runner.request of run-1's own (never a side call's, the host's or a paid step's), every session read. */
+async function ownRequestsOf(store) {
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
+  const { journalSessions } = await import("../dist/runner/sessions.js");
+  const row = await store.runs.get("run-1");
+  const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  try {
+    const sessions = journalSessions(harness, ctx, store);
+    const out = [];
+    for (const key of await sessions.keys()) {
+      for (const record of await sessions.read(key)) {
+        const data = record.data ?? {};
+        if (record.kind === "runner.request" && data.side !== true && data.host === undefined && data.paid === undefined) out.push(data);
+      }
+    }
+    return out;
+  } finally {
+    await harness.close(ctx);
+  }
 }
 
 test("pi through the adapter: a side request before the session's own first request is not it: loop.model.request and its response time from the main request", async (t) => {
@@ -115,4 +140,17 @@ test("pi through the adapter: an attempt the provider ended in an error event is
   assert.ok(request.start <= at[0] + 5, "the request is the session's first");
   assert.ok(response.end >= at[1] - 5, `the response is the retry's answer, ended after the retry left: ${response.end - at[1]}ms`);
   assert.equal(response.start, request.start, "timed from the session's first request");
+});
+
+test("pi through the adapter: the request's booking says when it left (runner.request `at`), at or before loop.model.request: a trace's model span never starts after the mark", async (t) => {
+  const { at, row, one, requests } = await run(t, [{ say: "done" }]);
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(at.length, 1, "the session's one request reached the provider");
+  assert.equal(requests.length, 1, `one own request booked: ${JSON.stringify(requests)}`);
+  const left = Date.parse(requests[0].at);
+  assert.ok(Number.isFinite(left), `its booking says when it left: ${JSON.stringify(requests[0])}`);
+  const request = one("loop.model.request");
+  // The mark reads performance.timeOrigin + performance.now(), the booking Date.now(): a few ms between the two clocks.
+  assert.ok(left <= request.start + 5, `the booking's \`at\` is at or before the mark: ${request.start - left}ms before it`);
+  assert.ok(left <= at[0] + 5, `and at or before it reached the provider: ${at[0] - left}ms`);
 });

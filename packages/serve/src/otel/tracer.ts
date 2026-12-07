@@ -27,9 +27,10 @@ import { keyBase } from "@parcha/agentrun-computer";
 import type { Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { runnerSecrets, secretRedactor } from "../runner/redact.js";
 import { keyValues, otlpHeaderCut } from "../secrets.js";
-import { capturedValue, claimContent, contentOn, held, MESSAGES_MAX } from "./content.js";
+import { capturedValue, claimContent, contentOn, held, HELD_MAX, MESSAGES_MAX } from "./content.js";
 import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 import { otelEnv } from "./sentry-env.js";
+import { serveFile } from "../serve-file.js";
 
 /** The most often a collector that keeps failing is said in the log: the failures between are counted in the next line. */
 export const FAILURE_LINE_MS = 60_000;
@@ -290,12 +291,26 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
         else if (tracing.content && event.type === "text" && kept(event.delta) !== undefined) trace.event({ type: "text", delta: kept(event.delta)! });
         else if (tracing.content && event.type === "text_end") trace.event({ type: "text_end" });
         else if (tracing.content && event.type === "input" && kept(event.text) !== undefined) trace.event({ type: "input", text: kept(event.text)! });
-        else if (tracing.content && event.type === "instructions" && Array.isArray(event.parts)) trace.event({ type: "instructions", parts: event.parts.slice(-MESSAGES_MAX).flatMap((part) => kept(part) ?? []) });
+        else if (tracing.content && event.type === "instructions" && Array.isArray(event.parts)) trace.event({ type: "instructions", parts: newestWithin(event.parts.slice(-MESSAGES_MAX).flatMap((part) => kept(part) ?? [])) });
         else if (event.type !== "input" && event.type !== "instructions") trace.event({ type: "other" });
       } else if (method === "end") void trace.end(args[0] === undefined || args[0] === null ? undefined : (shaped(args[0], FAILURE_CODE) ?? "run-error"));
     },
     end: async (failed) => trace?.end(failed),
   };
+}
+
+/** The newest of `parts` (each held already) whose characters come to at most HELD_MAX in all, oldest dropped: what one
+ *  instructions event has redacted on the runner's event loop, where 64 parts of HELD_MAX each would hold it for
+ *  seconds. The newest part is kept whatever its length (it is held to HELD_MAX itself). */
+function newestWithin(parts: readonly string[]): string[] {
+  const out: string[] = [];
+  let total = 0;
+  for (let at = parts.length - 1; at >= 0; at--) {
+    total += parts[at]!.length;
+    if (out.length > 0 && total > HELD_MAX) break;
+    out.unshift(parts[at]!);
+  }
+  return out;
 }
 
 /** For tests: the exporter in place of OTLP's (the SDK's InMemorySpanExporter), spans exported as each ends, the log
@@ -339,7 +354,7 @@ export async function flushTraces(): Promise<void> {
 /** A trace id for `runId`: the same for every claim of the run. */
 export const traceIdOf = (runId: string): string => createHash("sha256").update(`agentrun-run:${runId}`).digest("hex").slice(0, 32);
 
-export const serveVersion = (): string => (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export const serveVersion = (): string => (JSON.parse(readFileSync(serveFile("package.json"), "utf8")) as { version: string }).version;
 
 /** The tracing's log (`given`, else the runner's console): each `[otel]` line cut first by the runner's redactor over
  *  `env` (runner/redact.ts runnerSecrets: its OTLP header values among them), since an exporter's error may quote a

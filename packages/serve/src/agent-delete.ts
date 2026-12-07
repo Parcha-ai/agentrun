@@ -20,6 +20,7 @@
 import { unnameRun } from "./agent-run-learning.js";
 import { ApiError } from "./errors.js";
 import { LearningInFlight } from "./learn/delete.js";
+import { purgedRun, purgingRun } from "./purged-workflow.js";
 import { learningChildrenOf } from "./learning-work.js";
 import { sendCommand } from "./runner/commands.js";
 import { FINAL_STATES, type PurgeKept, RunFinal, type RunState, RunsMadeFromLeft, type Store, StoreConstraint, TriggersLeft } from "./store/index.js";
@@ -201,6 +202,18 @@ async function endLearningWork(host: AgentDeleteHost, runId: string): Promise<vo
 /** The setting that marks agent `agentId`'s purge begun and not finished (purgeAgent). */
 export const purgingKey = (agentId: string): string => `agent.purging.${agentId}`;
 
+/** The 410 a read of run `runId`'s content answers once a purge of it has begun: its own tombstone (purgedRun), or its
+ *  agent's purge mark (purgingKey, purgingRun), set before the agent's disk is deleted and kept until its tombstone is
+ *  written, so a read in between never asks Archil for a folder on a disk that is gone. Undefined while neither has
+ *  begun, or when there is no such run. */
+export async function purgeBegun(store: Pick<Store, "runs" | "settings">, runId: string): Promise<ApiError | undefined> {
+  const row = await store.runs.get(runId);
+  if (row === undefined) return undefined;
+  if (row.purgedAt !== null) return purgedRun(row);
+  if ((await store.settings.get(purgingKey(row.agentId))) !== undefined) return purgingRun(row);
+  return undefined;
+}
+
 /** Purges run `runId` with every run made from it, as the header says. 404 not_found when it is not there; 409
  *  run_not_final, nothing purged, while it or a run made from it is live. Its learning work still going is ended first
  *  (endLearningWork). A purged run's only work is its name's take-out and forgetCopies again, which find nothing left
@@ -220,8 +233,7 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   await host.at?.("run_made_from_gone", runId);
   await host.forgetCopies(run.agentId, runId);
   await purgeOneOrRefuse(host, run.agentId, runId, runId, true);
-  // Again after the purge committed: a copy written meanwhile (an SDK start's inbox, which checks its writers after it is
-  // written) is seen by this pass, or saw the purge itself.
+  // Catch SDK inboxes committed between the first scan and the purge. A later SDK start sees the tombstone.
   await host.forgetCopies(run.agentId, runId);
 }
 

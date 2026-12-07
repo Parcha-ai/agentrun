@@ -6,14 +6,20 @@
  * A path says how its request ended (`Ended`), and `bookRequest` gives its figure:
  * - `answered`: a whole answer, at the cost its usage (or its gateway) says, else the hold. A figure the provider reported
  *   above the hold (the request's worst case at list) is not believed: the table's figure beside it, else the hold. A
- *   200 stream the provider ended in its error event after it reported tokens is one too (`error`): those tokens at list;
+ *   200 stream the provider ended in its error event after it reported tokens is one too (`error`): those tokens at list.
+ *   One that said no usage but says what it can have streamed (`streamedTokens`: its content, and the reasoning its
+ *   model can have streamed in the time it was open) is priced by them as a stop is, never past the hold;
  * - `nothing`: the provider answered a status before any event (not a gateway's timeout), the request provably never
  *   left (`isConnectCode`), or the provider refused it inside its answer (its error event in a 200 stream, an overload or
  *   a rate limit, before it reported any token): 0;
  * - `lost`: anything that can have been billed and says no cost (a transport error once it left, a cut answer, a
  *   gateway's 504 or 524, an answer after an attempt that was lost, which can have been billed twice, a crash): the hold;
- * - `stopped`: our abort, its client gone part way: what streamed (its content, and the part of a hidden reasoning
- *   budget that did not stream), priced by the path (`stoppedPrice`), never past the hold.
+ * - `stopped`: our abort, its client gone part way (a person's cancel or stop, the run's cap): what streamed (its input,
+ *   its content, and, only when none of its content streamed, the part of a hidden reasoning budget its model can have
+ *   reasoned in the time it was open), priced by the path (`stoppedPrice`),
+ *   never past the hold. That figure is the request's cost, an estimate (turnCostOf): the provider bills a request it was
+ *   streaming when the stop cut it, and its usage never comes. At the hold (no price for what streamed, or one that
+ *   reached it) it is `atMost`: the most it can have cost.
  * With no hold (no cap), a figure no one knows is `null`, as it always was. A request on a free model (`free`: its known
  * price is $0 for every token) is 0 however it ended: whatever it was billed for costs nothing.
  */
@@ -22,23 +28,39 @@
  *  `answered`'s `filtered` (a content-filter end: its reported usage, else the hold, as any answer). An answer's
  *  `tableUsd`: beside a figure the provider reported (`usd`), the price table's for the same usage. A refusal's or an
  *  error's `reason`: the provider's own words, the credential cut. */
+/** The input a request's answer reported before it was cut (Anthropic's message_start, Gemini's usageMetadata): its
+ *  uncached input, what was read from the cache, and what was written to it, in tokens. A stop priced by it counts its
+ *  input as the provider bills it, never the whole input bound uncached. */
+export type InputRead = { input: number; cacheRead: number; cacheWrite?: number };
+
 export type Ended =
-  | { end: "answered"; usd: number | null; label?: "filtered"; tableUsd?: number | null }
-  | { end: "answered"; usd: number | null; label: "error"; reason?: string; tableUsd?: number | null }
+  | { end: "answered"; usd: number | null; label?: "filtered"; tableUsd?: number | null; streamedTokens?: number }
+  | { end: "answered"; usd: number | null; label: "error"; reason?: string; tableUsd?: number | null; streamedTokens?: number }
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
-  | { end: "stopped"; streamedTokens: number };
+  | { end: "stopped"; streamedTokens: number; input?: InputRead };
 
 /** What a path prices a request with: what its cap held for it, and what it counts at when stopped having streamed
  *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price). `free`: its model's
  *  known price is $0 for every token, with no fee beside (runner.ts Admitted.free). */
-export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number) => number; free?: boolean };
+export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number, input?: InputRead) => number; free?: boolean };
 
-/** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. */
-export type Booked = { usd: number | null; rule: string };
+/** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. `atMost`: a
+ *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. */
+export type Booked = { usd: number | null; rule: string; atMost?: true };
 
 const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+
+/** An input read whose every count is a whole number of 0 or more and whose sum is above 0, else none: a count that is
+ *  not one prices nothing, and the stop counts its whole input bound as before. */
+export function inputReadOf(read: InputRead | undefined): InputRead | undefined {
+  if (read === undefined || read === null || typeof read !== "object") return undefined;
+  const whole = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!whole(read.input) || !whole(read.cacheRead) || !(read.cacheWrite === undefined || whole(read.cacheWrite))) return undefined;
+  if (read.input + read.cacheRead + (read.cacheWrite ?? 0) === 0) return undefined;
+  return { input: read.input, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+}
 
 /** The one booking of a request: `ended` priced by `priced`. */
 export function bookRequest(ended: Ended, priced: Priced): Booked {
@@ -53,6 +75,12 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       // A provider's figure above what the cap held for the request (its worst case at list) is not what it can have
       // cost: the table's figure for the same usage stands, else the hold. A table's own figure (no `tableUsd`) is not judged.
       if (usd !== undefined && hold !== undefined && usd > hold && ended.tableUsd !== undefined) return { usd: figure(ended.tableUsd) ?? hold, rule: `${rule}:over_hold` };
+      // No usage said, but what it can have streamed: priced by that as a stop is, never past the hold.
+      if (usd === undefined && hold !== undefined && priced.stoppedPrice) {
+        const streamed = figure(ended.streamedTokens);
+        const counted = streamed === undefined ? undefined : figure(priced.stoppedPrice(streamed));
+        if (counted !== undefined && counted < hold) return { usd: counted, rule };
+      }
       return { usd: usd ?? hold ?? null, rule };
     }
     case "nothing":
@@ -61,8 +89,9 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       return { usd: hold ?? null, rule };
     case "stopped": {
       const streamed = figure(ended.streamedTokens);
-      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed)) : undefined;
-      return { usd: stopped === undefined ? hold ?? null : Math.min(hold!, stopped), rule };
+      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input))) : undefined;
+      if (hold === undefined) return { usd: null, rule };
+      return stopped !== undefined && stopped < hold ? { usd: stopped, rule } : { usd: hold, rule, atMost: true };
     }
   }
 }

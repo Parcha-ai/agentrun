@@ -25,7 +25,7 @@ export const MARITIME = defineProvider({
 	// dials it.
 	network: ["none", "open", "allow"],
 	// A linux computer alone: no desktop until the live run.
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: Maritime's templates have no agentrun-dial, so every computer starts from the box snapshot its
 	// prepareImage() answers (agentrun-box-<recipe hash>-<build hash>, found in the account's snapshots or built there).
 	prepareImage: true,

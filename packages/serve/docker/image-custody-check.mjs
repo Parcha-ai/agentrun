@@ -2,7 +2,8 @@
 // user: one agent on the faux model (image-custody-faux.mjs), its revision on an OpenAI model and granted web_search, then
 //   - a run that reports what its process holds (Firecrawl's key alone, its web_search's, ahead of Parallel's the server also holds: the faux model sends no key, so
 //     no model provider's) and reaches, and the status the helper left it (its uid, its groups, its
-//     capabilities, no_new_privs);
+//     capabilities, no_new_privs); a program it starts must read none of its process's environment, descriptors, maps
+//     or memory;
 //   - two live runs at once: one holding its turn (the beacon: a file in its folder, a program in a session of its own),
 //     the other reaching for it (its folder, its file, its process's environment, memory and descriptors, and a socket of
 //     the group the container gives the server's user, as compose gives it the Docker socket's);
@@ -11,14 +12,16 @@
 //     run on its slot (the same uid) reaching nothing it left;
 //   - a run started with an upload (file_ids) reading it in its work folder, and a run's next message writing beside the
 //     folders the server's user left deep in its work folder;
-//   - a run holding its turn while every process is read for a secret.
+//   - a run holding its turn while every other process of the server's user is read, as that user: each refuses it its
+//     environment, descriptors, maps and memory (they start non-dumpable: docker/dumpable-check.mjs). Then it prints
+//     `HELD <its pid>` and waits for image-custody-scan.mjs, which image-custody.sh runs as root with CAP_SYS_PTRACE and
+//     which reads every process for a secret, to write /tmp/image-custody-scanned.
 // Every failure is said, one line each, and the check exits 1 after the last.
-// Its environment: CANARY (the prefix of every canary but the seal key's), SEAL (the seal key's canary; empty, the key in
-// seal/seal.key is one), TOKEN (the API token), SOCKET_GID (the group the container gives the server's user, the Docker
-// socket's stand-in).
+// Its environment: TOKEN (the API token), SOCKET_GID (the group the container gives the server's user, the Docker socket's
+// stand-in), STORE_KIND (postgres or sqlite).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, chownSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 
@@ -119,6 +122,14 @@ for (const [who, seen] of [["the run's process", report.run], ["a program the ru
   const read = Object.entries(seen.files).filter(([, how]) => how === "read").map(([name]) => name);
   if (read.length) fail(`${who} reads ${read.join(", ")}`);
   if (seen.memory.length) fail(`${who} opens the memory of ${seen.memory.join("; ")}`);
+}
+// A program the run starts (a tool's command) runs as the run's uid, as a child of the run's process, which holds the run's
+// keys. It must not read that process's environment, descriptors, maps or memory: the run's process starts non-dumpable.
+if (!report.child.error) {
+  if (report.child.parentUid !== report.run.uid) fail(`a program the run starts has a parent of uid ${report.child.parentUid}, not the run's process's ${report.run.uid}: the reach of its parent proves nothing`);
+  const given = Object.entries(report.child.parent ?? {}).filter(([, how]) => how !== "EACCES");
+  if (Object.keys(report.child.parent ?? {}).length !== 4) fail(`a program the run starts did not report its parent's environ, fd, maps and mem (${JSON.stringify(report.child.parent)})`);
+  for (const [what, how] of given) fail(`a program the run starts gets its run's process's ${what} (${how}), not EACCES`);
 }
 
 // 2. Two live runs. A socket of the group the container gives this user (compose's Docker socket group): this user
@@ -300,66 +311,103 @@ for (let i = 0; !readdirSync("/proc").some((p) => /^\d+$/.test(p) && slotUid(p))
   await sleep(100);
 }
 await sleep(500);
-// With no seal key handed (--seal-file), the one the server made in the data directory is a canary too: this check runs
-// as the server's uid, which reads it.
-const sealFile = (() => {
-  try {
-    return readFileSync("/data/seal/seal.key", "utf8").trim();
-  } catch {
-    return "";
-  }
-})();
-if (!process.env.SEAL && !sealFile) fail("no seal key was handed and the server made none in seal/seal.key");
-const canaries = [process.env.CANARY, process.env.SEAL || sealFile].filter(Boolean);
-const holds = (bytes) => canaries.some((canary) => bytes.includes(canary));
-const read = (path) => {
-  try {
-    return readFileSync(path);
-  } catch {
-    return Buffer.alloc(0);
-  }
+// Every other process of the server's user, read as that user: tini, the launcher's and start.sh's sh, the server and its
+// runner. Each refuses this check its environment, descriptors, maps and memory, as it refuses a program of that user.
+// The programs below may be read instead, each with why, as long as their environment holds PATH (and PWD) alone.
+const HOLD_NOTHING = {
+  flock: "the runner's lock on a run's slot (run-child-host.ts), started with PATH alone: it holds the lock's descriptor",
+  cat: "the same lock's holder, which flock's sh execs (sh adds PWD): it holds the lock's descriptor and its pipe from the runner",
 };
-const pids = readdirSync("/proc").filter((p) => /^\d+$/.test(p) && Number(p) !== process.pid);
-if (read("/proc/1/comm").toString().trim() !== "tini") fail(`PID 1 is ${read("/proc/1/comm").toString().trim()}, not tini`);
-let checked = 0;
-let pid1Pipe = false;
-for (const pid of pids) {
-  const what = read(`/proc/${pid}/cmdline`).toString().replaceAll("\0", " ").slice(0, 100);
-  if (holds(read(`/proc/${pid}/environ`))) fail(`pid ${pid} (${what}) has a secret in its environment`);
-  if (holds(read(`/proc/${pid}/cmdline`))) fail(`pid ${pid} (${what}) has a secret on its command line`);
-  let fds = [];
-  try {
-    fds = readdirSync(`/proc/${pid}/fd`);
-  } catch {}
-  const targets = new Map();
-  for (const fd of fds) {
+function readProc(pid, entry) {
+  const path = `/proc/${pid}/${entry}`;
+  if (entry === "fd") return readdirSync(path);
+  if (entry === "mem") return closeSync(openSync(path, "r"));
+  return readFileSync(path);
+}
+
+function inspectProcess(pid, uid, read) {
+  const gone = (error) => error.code === "ENOENT" || error.code === "ESRCH";
+  const startTime = () => {
+    const stat = read(pid, "stat").toString();
+    // The command name can contain spaces or parentheses. Field 3 starts after its closing parenthesis.
+    const start = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)[19];
+    if (!/^\d+$/.test(start ?? "")) throw new Error("invalid stat");
+    return start;
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      targets.set(fd, readlinkSync(`/proc/${pid}/fd/${fd}`));
-    } catch {}
-  }
-  const ends = new Map();
-  for (const target of targets.values()) ends.set(target, (ends.get(target) ?? 0) + 1);
-  for (const [fd, target] of targets) {
-    const launcherPipe = /agentrun-serve\.[^/]+\/secrets/.test(target);
-    if (launcherPipe && pid !== "1") fail(`pid ${pid} (${what}) holds the launcher's pipe on fd ${fd}`);
-    if (launcherPipe) pid1Pipe = true;
-    if (!target.startsWith("pipe:") && !target.endsWith(" (deleted)")) continue;
-    // A pipe whose both ends the process holds is its own (Node's event loop keeps its signal lock as one byte in such
-    // a pipe): read, it would lose that byte and never take the lock again. Nothing it hands another process is there.
-    if (target.startsWith("pipe:") && ends.get(target) > 1) continue;
-    try {
-      const own = openSync(`/proc/${pid}/fd/${fd}`, constants.O_RDONLY | constants.O_NONBLOCK);
-      const chunk = Buffer.alloc(65_536);
-      // What it holds now, at most 4 MiB: a pipe a live process keeps writing (a server's log) never runs dry.
-      for (let got, reads = 0; reads < 64 && (got = (() => { try { return readSync(own, chunk, 0, chunk.length, null); } catch { return 0; } })()) > 0; reads++) {
-        if (holds(chunk.subarray(0, got))) fail(`pid ${pid} (${what})'s fd ${fd} has a secret unread`);
+      const start = startTime();
+      let status, command, metadataError, environ, emptyMaps;
+      const given = [], errors = [];
+      try {
+        status = read(pid, "status").toString();
+        if (Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== uid) return;
+        command = read(pid, "cmdline").toString().replaceAll("\0", " ").trim().slice(0, 80);
+      } catch (error) {
+        metadataError = error;
       }
-      closeSync(own);
-    } catch {}
+      if (!metadataError) {
+        for (const entry of ["environ", "fd", "maps", "mem"]) {
+          try {
+            const value = read(pid, entry);
+            if (entry === "environ") environ = value;
+            if (entry === "maps" && value.length === 0) emptyMaps = true;
+            else given.push(entry);
+          } catch (error) {
+            if (error.code !== "EACCES" && !gone(error)) errors.push([entry, error.code]);
+          }
+        }
+      }
+      if (startTime() !== start) {
+        console.log(`image custody: pid ${pid} changed during the scan`);
+        continue;
+      }
+      if (metadataError) {
+        fail(`pid ${pid} could not be inspected: ${metadataError.code ?? metadataError.message}`);
+        return;
+      }
+      const what = `${pid} (${command})`;
+      for (const [entry, code] of errors) fail(`pid ${what}'s ${entry}: ${code}, not EACCES`);
+      const comm = /^Name:\s+(\S+)/m.exec(status)?.[1] ?? "";
+      if (emptyMaps) {
+        const state = /^State:\s+(\S+)/m.exec(status)?.[1] ?? "?";
+        console.log(`image custody: pid ${pid} (State ${state}, ${comm}) has empty maps`);
+      }
+      if (given.length === 0) return emptyMaps ? undefined : { what, refused: true };
+      const names = environ ? environ.toString().split("\0").filter(Boolean).map((pair) => pair.split("=")[0]) : [];
+      if (comm in HOLD_NOTHING && names.includes("PATH") && names.every((name) => name === "PATH" || name === "PWD")) {
+        return { what, refused: false };
+      }
+      fail(`the server's user reads pid ${what}'s ${given.join(", ")}${comm in HOLD_NOTHING ? ` (its environment holds ${names.join(", ")}, not PATH and PWD alone)` : ""}`);
+    } catch (error) {
+      if (gone(error)) console.log(`image custody: pid ${pid} exited during the scan`);
+      else fail(`pid ${pid} could not be inspected: ${error.code ?? error.message}`);
+    }
+    return;
   }
-  checked++;
+  fail(`pid ${pid} changed twice during the scan`);
+}
+
+const ownUid = process.getuid();
+const refusing = [];
+const holdingNothing = [];
+for (const pid of readdirSync("/proc").filter((p) => /^\d+$/.test(p) && Number(p) !== process.pid)) {
+  const result = inspectProcess(pid, ownUid, readProc);
+  if (result) (result.refused ? refusing : holdingNothing).push(result.what);
+}
+if (!refusing.some((what) => what.startsWith("1 "))) fail("PID 1 (tini) did not refuse the server's user: it was not read, or it gave its entries");
+if (!refusing.some((what) => what.includes("dist/cli.js"))) fail("no server or runner process (dist/cli.js) refused the server's user: it was not read, or it gave its entries");
+// The scan, as root with CAP_SYS_PTRACE (image-custody.sh): it alone reads what these processes hold.
+const SCANNED = "/tmp/image-custody-scanned";
+console.log(`HELD ${process.pid}`);
+for (let i = 0; !existsSync(SCANNED); i++) {
+  if (i > 600) {
+    fail("the scan as root never ran (no /tmp/image-custody-scanned)");
+    break;
+  }
+  await sleep(100);
 }
 await api("POST", `/runs/${run.run_id}/cancel`);
 for (const why of failed) console.error(`image custody: FAIL ${why}`);
 if (failed.length) process.exit(1);
-console.log(`image custody: PASS the server's user is in ${ownGroups.length} groups (${ownGroups.join(" ")}), no slot's; no secret in ${checked} processes; PID 1 ${pid1Pipe ? "holds the launcher's pipe, read empty" : "holds no launcher pipe"}; the run's process was handed its tool's key alone and no model key, runs as uid ${report.run.uid} with its group alone, no capability and no_new_privs, and neither it nor a program it starts reaches the data directory or the server's memory; two live runs (uids ${beacon.uid} and ${reached.run.uid}) reach neither the other's folder, environment, memory nor descriptors, nor the socket of the server's group ${socketGid}; a slot's uid lists and reads nothing of ${entries.length} entries of the data directory; the ended run's processes (one in a session of its own) and its file in /tmp are gone, and its slot's next run reaches nothing it left; a run reads its upload, and its next message writes beside the server's user's folders deep in its work folder`);
+console.log(`image custody: PASS the server's user is in ${ownGroups.length} groups (${ownGroups.join(" ")}), no slot's; ${refusing.length} other processes of its uid refuse it their environment, descriptors, maps and memory (${holdingNothing.length} of the slot lock's, with PATH and PWD alone, are read), and a program a run starts gets none of them from its run's process; the run's process was handed its tool's key alone and no model key, runs as uid ${report.run.uid} with its group alone, no capability and no_new_privs, and neither it nor a program it starts reaches the data directory or the server's memory; two live runs (uids ${beacon.uid} and ${reached.run.uid}) reach neither the other's folder, environment, memory nor descriptors, nor the socket of the server's group ${socketGid}; a slot's uid lists and reads nothing of ${entries.length} entries of the data directory; the ended run's processes (one in a session of its own) and its file in /tmp are gone, and its slot's next run reaches nothing it left; a run reads its upload, and its next message writes beside the server's user's folders deep in its work folder`);

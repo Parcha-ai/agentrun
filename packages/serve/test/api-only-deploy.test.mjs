@@ -497,7 +497,7 @@ test("an API-only server with the launch hook takes the backend's release of a f
   const released = await send(server, "POST", path, { body: { error: "The job failed at launch (launch_failed)." } });
   assert.equal(released.status, 200, JSON.stringify(released.body));
   assert.deepEqual([released.body.key, released.body.status, released.body.error], [sent.firing_id, "failed", { code: "host_released", message: "The job failed at launch (launch_failed)." }]);
-  assert.equal((await server.store.triggers.activeKeys(made.id, clock.now())).length, 0, "its room is free");
+  assert.equal((await server.store.triggers.roomTaken(made.id, clock.now())).length, 0, "its room is free");
   assert.deepEqual(await runsOf(server, applied.body.agent_id), [], "no run started here");
 });
 

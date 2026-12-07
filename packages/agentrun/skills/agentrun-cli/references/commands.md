@@ -213,6 +213,22 @@ Check native CLI and sign-in without a paid model call.
 
 Route: `POST /agents/{agent_id}/native/verify`.
 
+## agy
+
+### `agentrun agy`
+
+EXPERIMENTAL: agy on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
+
+Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/agy`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_AGY_AGENT, else the agent agy)
+- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
+- `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "agy session")
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--effort LEVEL` (string, this CLI's own): low, medium or high: agy's effort (default: the agent's)
+- `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
+
 ## api-keys
 
 ### `agentrun api-keys list`
@@ -236,6 +252,22 @@ Route: `GET /capacity`.
 Whether this server's process is up and its event loop turns.
 
 Route: `GET /live`.
+
+## claude
+
+### `agentrun claude`
+
+EXPERIMENTAL: Claude Code on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
+
+Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/claude`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CLAUDE_AGENT, else the agent claude)
+- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its last terminal as it was left
+- `--new` (boolean, this CLI's own): a new conversation, beside the others the pane has (the default only for a pane this starts)
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Claude Code session")
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--effort LEVEL` (string, this CLI's own): low, medium or high: Claude Code's effort (default: the agent's)
+- `--stats` (boolean, this CLI's own): at the end, the session's numbers: the round trip to the runner, the time to the first screen, the bytes each way
 
 ## cli-learning
 
@@ -311,6 +343,94 @@ Route: `POST /cli-learning/connections/{connection_id}/runs`.
 - `--instructions STRING` (string, required)
 - `--policy-complete` (boolean, required)
 - `--model STRING` (string)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+## codex
+
+### `agentrun codex`
+
+EXPERIMENTAL: your own Codex TUI on a run whose agent loop and tools run in AgentRun (its tools in the run's sandbox).
+
+Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)
+- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its latest conversation
+- `--new` (boolean, this CLI's own): with no arguments for Codex, a new conversation beside the others the session has, not its latest (the default only for a pane this starts); arguments given go to Codex as given
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "Codex session")
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
+- `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.172.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
+- `-- ARGS` (string, this CLI's own): passed to codex after --remote (default -C /workspace unless given). None: on a pane this starts a new conversation; joining the agent's live pane, or with --run, its latest (`resume --last`). `resume` picks an earlier one
+
+## computers
+
+### `agentrun computers call ID`
+
+Send a held computer one protocol call.
+
+Route: `POST /computers/held/{id}/call`.
+
+- `--method apps.install|apps.launch|apps.list|apps.terminate|deadline.extend|exec.run|files.list|files.mkdir|files.move|files.read|files.remove|files.stat|files.write|hello|input.actions|mount.sync|ping|process.list|process.read|process.resize|process.signal|process.start|process.wait|process.write|screen.read|screen.shot|screen.watch|tar.pull.begin|tar.pull.end|tar.pull.read|tar.push.begin|tar.push.end|tar.push.write|ui.act|ui.observe` (string, one of these, required): The protocol method.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun computers exec ID`
+
+Start a command in the background on a held computer.
+
+Route: `POST /computers/held/{id}/exec`.
+
+- `--cwd STRING` (string): Where it runs, absolute or from the user's home. Absent: the computer's own.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun computers get ID`
+
+A held computer: where its start is, or the computer.
+
+Route: `GET /computers/held/{id}`.
+
+### `agentrun computers list`
+
+The computers held for you now.
+
+Route: `GET /computers/held`.
+
+### `agentrun computers providers`
+
+The providers a held computer of a kind would be tried on, best first, and why each other is skipped.
+
+Route: `GET /computers/providers`.
+
+- `--kind sandbox|desktop|phone` (string, one of these): The kind. Absent: each kind, under `kinds`.
+- `--prefer fast|cheap` (string, one of these): How the picks are ranked.
+- `--region STRING` (string): Where the caller is: rows measured there rank first.
+- `--image STRING` (string): An image the computer starts from: only providers that may start it are picked (a pick's `images`).
+- `--isolation container|gvisor|microvm|vm|machine` (string, one of these)
+- `--gpu-type STRING` (string): With gpu_count: a GPU type a provider declares.
+- `--gpu-count INTEGER` (integer): With gpu_type: how many.
+
+### `agentrun computers release ID`
+
+Let a held computer go.
+
+Route: `DELETE /computers/held/{id}`.
+
+### `agentrun computers start`
+
+Get a computer: a sandbox, desktop or phone from the best provider here, held for you.
+
+Route: `POST /computers/held`.
+
+- `--idempotency-key STRING` (string): Makes a start safe to retry: a retry under the same key answers the computer the first start got (`why` `replayed`, with `Idempotent-Replayed: true`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most 200 characters.
+- `--kind sandbox|desktop|phone` (string, one of these, required): The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone.
+- `--provider STRING` (string): A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks.
+- `--prefer fast|cheap` (string, one of these): How the picks are ranked (GET /computers/providers).
+- `--region STRING` (string): Where the caller is: rows measured there rank first.
+- `--hold-minutes INTEGER` (integer): How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30.
+- `--max-cost-usd NUMBER` (number): The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap.
+- `--wait` (boolean): True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -444,7 +564,7 @@ Deploy an agent's package to another AgentRun: upload, plan, apply, lock (deploy
 
 Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 
-- `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)
+- `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud); left out on a folder's first, the server agentrun login signed this CLI in to
 - `--yes` (boolean, this CLI's own): apply without asking (needed off a terminal)
 - `--force` (boolean, this CLI's own): replace an agent edited on the target since the last deploy; apply an up-to-date package again
 - `--params FILE` (string, this CLI's own): the package's parameters, a JSON object
@@ -536,11 +656,51 @@ Route: `PUT /files/{file_id}`.
 - `--body JSON|@FILE|-` (application/octet-stream, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/octet-stream; any other than JSON is sent as given.
 
+## fs
+
+### `agentrun fs cat PATH`
+
+EXPERIMENTAL: one file of the workspace's own disk, raw.
+
+Route: `GET /workspace/disk/files/{path}`. It prints the answer's bytes as they are. PATH keeps its slashes.
+
+- `--download INTEGER` (integer): `1` forces a download.
+
+### `agentrun fs disk`
+
+EXPERIMENTAL: the workspace's own Archil disk, once it is made.
+
+Route: `GET /workspace/disk`.
+
+### `agentrun fs ls`
+
+EXPERIMENTAL: files on the workspace's own disk.
+
+Route: `GET /workspace/disk/files`.
+
+- `--under STRING` (string): A folder of the disk to list instead of `desk/` and `agents/`, from its root.
+
+### `agentrun fs setup`
+
+EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again.
+
+Route: `POST /workspace/disk`.
+
+### `agentrun fs write PATH`
+
+EXPERIMENTAL: write one file under desk/ or an agent's folder.
+
+Route: `PUT /workspace/disk/files/{path}`. PATH keeps its slashes.
+
+- `--content STRING` (string, required): The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON.
+- `--body JSON|@FILE|-` (application/json, application/octet-stream, `*/*`, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json, application/octet-stream, `*/*`; any other than JSON is sent as given.
+
 ## harness
 
 ### `agentrun harness install HARNESS`
 
-Install a harness AgentRun runs only once its owner installs it (goose, cursor, agy, antigravity, or a recipe file's), then restart AgentRun.
+Install a harness AgentRun runs only once its owner installs it (by a name its server installs, or a recipe file's), then restart AgentRun.
 
 Route: none, it runs on this machine.
 
@@ -761,6 +921,12 @@ The prices this server meters computer time and browser time at, with where each
 
 Route: `GET /settings/prices`.
 
+### `agentrun local get-secret-grants`
+
+The keys granted to agents' panes from 1Password: names and references, never a value.
+
+Route: `GET /settings/secret-grants`.
+
 ### `agentrun local get-suggestion SUGGESTION_ID`
 
 One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it.
@@ -768,6 +934,24 @@ One suggested agent whole: its instructions, the files a create adds, and whethe
 Route: `GET /suggestions/{suggestion_id}`.
 
 - `--name STRING` (string): The agent's name a create would be sent (`POST .../create` `name`): `files` are rendered with it, as the create pushes them. 422 when it is not 3 to 60 characters.
+
+### `agentrun local get-template-sample TEMPLATE FILE`
+
+A file one of a template package's samples names.
+
+Route: `GET /templates/{template}/samples/{file}`. It prints the answer's bytes as they are.
+
+### `agentrun local get-trigger-conversation TRIGGER_ID KEY`
+
+One conversation of a webhook trigger with `conversation`, by its key: its state and its run.
+
+Route: `GET /triggers/{trigger_id}/conversations/{key}`.
+
+### `agentrun local get-trigger-firing TRIGGER_ID FIRING_ID`
+
+One firing of the trigger, by its key: its run once started.
+
+Route: `GET /triggers/{trigger_id}/firings/{firing_id}`.
 
 ### `agentrun local get-workspace-archil`
 
@@ -893,11 +1077,11 @@ Route: `GET /capabilities, then its device sign-in; else GET /agents?limit=1, to
 
 ### `agentrun logout`
 
-Remove the config file login wrote, its address and token (with --share, the share host's entry alone).
+Revoke the key login kept on its server, where the server offers that, then remove the config file login wrote (with --share, the share host's entry alone).
 
-Route: none, it runs on this machine.
+Route: `DELETE /caller where capabilities.features.caller_revoke says the server serves it, with the kept key`.
 
-- `--share` (boolean, this CLI's own): remove the share host's entry alone (agentrun login --share); the server's address and token stay
+- `--share` (boolean, this CLI's own): remove the share host's entry alone (agentrun login --share); the server's address and token stay, nothing is revoked
 
 ## mcp-servers
 
@@ -958,6 +1142,20 @@ Route: none, it runs on this machine.
 
 - `--data DIR` (string, this CLI's own): the data directory of the AgentRun to open (default ~/.agentrun)
 - `--setup-only` (boolean, this CLI's own): open nothing once the owner's password is set (the installer's last step)
+
+## pi
+
+### `agentrun pi`
+
+EXPERIMENTAL: pi's TUI on a run whose agent loop runs in AgentRun and whose tools run in the agent's sandbox.
+
+Route: `POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/pi`.
+
+- `--agent AGENT_ID` (string, this CLI's own): the agent whose pane to start, or to join when one is live (its computer a sandbox) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi)
+- `--run RUN_ID` (string, this CLI's own): attach to a pane already started, waking it if it parked, at its session as it was left
+- `--task TEXT` (string, this CLI's own): the run's input, as its record names it (default: "pi session")
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--effort LEVEL` (string, this CLI's own): low, medium or high: pi's thinking level at the session's start (default: the agent's)
 
 ## race
 
@@ -1055,18 +1253,22 @@ Route: `POST /runs`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--agentrun-replay-only true` (string, one of these): `true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates.
+- `--agentrun-fetch-group STRING` (string): The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header.
 - `--note STRING` (string): What the version changes, kept with its revision by the version's first run (GET /agents/{agent_id}/revisions); not part of its definition.
 - `--effort low|medium|high` (string, one of these): How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note.
 - `--max-cost-usd NUMBER` (number): This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`.
 - `--quote-id STRING` (string): Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`.
+- `--cap-pricing expected` (string, one of these): How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).
+- `--ceiling-usd NUMBER` (number): How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).
 - `--raises never` (string, one of these): Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422).
 - `--model-key STRING` (string): The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call.
 - `--workflow-first` (boolean): Whether a run of an agent that learns may start on one of its learned workflows. On (absent or true), a run whose input fits exactly one active learned workflow (its input schema has a required field, and the run's input passes it) runs that workflow first, with no turn of the agent's model: its answer is the run's answer, and if it hands the job back (it escalates, a step fails), the same run goes on with the agent, given what the workflow found. The run keeps which path it took: `workflow`, `handed_back` or `agent`. false: the agent takes the run from its first turn.
 - `--learning use` (string, one of these): `use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). 422 not_an_option for anything else.
 - `--repo STRING` (string): The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.
-- `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
-- `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
+- `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
+- `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.
+- `--pane codex|pi|claude|agy` (string, one of these): EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -1175,7 +1377,8 @@ Route: `POST /runs/{run_id}/messages`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--content STRING` (string, required): At most `limits.max_message_chars`. Not only whitespace.
-- `--said STRING` (string): The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. Offered where `features.messages.said` is true.
+- `--question-asked-at STRING` (string): The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.
+- `--said STRING` (string): The person's own words, when `content` is a host's text around them (a preamble, an earlier report, turn instructions): what the run's learning keeps of this message (the one line it appends to the agent's corrections.md, and the follow-up in its compile turn's traces), in place of `content`. The model gets `content` only, never `said`; `said` need not appear inside it. Absent, learning keeps `content`, as before, or nothing with `learn: false`. 422 `input_invalid` at `said`, nothing written: reason `wrong_type` when it is not a string, `empty` when it is empty after trimming, `too_long` past 4000 characters, counted in Unicode code points (an emoji is one). Text shaped like a secret is not refused here: the learning's checks refuse its line, as any correction's. 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `said` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.64 or later or a canary of this server's own build. That runner could apply the message and end its run, and would keep the whole `content` in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.said` is true.
 - `--learn` (boolean): `false`: the run's learning keeps nothing of this message: no line in the agent's corrections.md, and no follow-up in its compile turn's traces. For a host whose `content` wraps the person's words in its own text (a preamble, an earlier report, turn instructions) and that cannot send them as `said` (past 4000 characters, or not told apart): without it, learning would keep the host's whole text as the person's correction. The model gets `content` as with any message; the run is otherwise the same. `true` or absent: learning keeps `said`, else `content`, as before. 422 `input_invalid` at `learn`, nothing written: reason `wrong_type` when it is not a boolean, `not_allowed` when `false` comes with `said` (`said` is what learning keeps; `false` keeps nothing: send one). 503 `unavailable`, retryable, with `retry_after_ms`, nothing written, while a runner that does not know `learn` is there (a deploy that rolls the server before its runners): any runner but a release of 0.1.0-beta.70 or later or a canary of this server's own build (a release before it even when its version is this server's, a canary of another build, another pre-release tag, build metadata, no build). A server built between two releases refuses it, its own runners included, until the release of 0.1.0-beta.70. That runner could apply the message and end its run, and would keep its content in the run's learning. Send it again once every runner runs such a build. Offered where `features.messages.learn` is true.
 - `--model-key STRING` (string): The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
@@ -1189,12 +1392,15 @@ Pause a workflow run.
 
 Route: `POST /runs/{run_id}/pause`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
 ### `agentrun runs raise-cap RUN_ID`
 
 Raise a run's spend cap.
 
 Route: `PATCH /runs/{run_id}`.
 
+- `--ceiling-usd NUMBER` (number): The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422).
 - `--max-cost-usd NUMBER` (number): The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
@@ -1215,6 +1421,8 @@ Resume a paused workflow run.
 
 Route: `POST /runs/{run_id}/resume`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
+
 ### `agentrun runs start AGENT_ID`
 
 Start a run.
@@ -1223,17 +1431,22 @@ Route: `POST /agents/{agent_id}/runs`.
 
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--agentrun-replay-only true` (string, one of these): `true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates.
+- `--agentrun-fetch-group STRING` (string): The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header.
 - `--effort low|medium|high` (string, one of these): How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note.
 - `--max-cost-usd NUMBER` (number): This run's cap, for every turn of it. Default the definition's `max_cost_usd`, else none. A hosted install may apply its own default cap, and the run read names it in `cost.cap_usd`.
 - `--quote-id STRING` (string): Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`.
+- `--revision STRING` (string): The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started.
+- `--cap-pricing expected` (string, one of these): How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).
+- `--ceiling-usd NUMBER` (number): How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422).
 - `--raises never` (string, one of these): Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422).
 - `--model-key STRING` (string): The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what the run's cap leaves then (none left: it is dropped, nothing spent), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call.
 - `--workflow-first` (boolean): Whether a run of an agent that learns may start on one of its learned workflows. On (absent or true), a run whose input fits exactly one active learned workflow (its input schema has a required field, and the run's input passes it) runs that workflow first, with no turn of the agent's model: its answer is the run's answer, and if it hands the job back (it escalates, a step fails), the same run goes on with the agent, given what the workflow found. The run keeps which path it took: `workflow`, `handed_back` or `agent`. false: the agent takes the run from its first turn.
 - `--learning use` (string, one of these): `use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). An object `{settings?}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers, whatever its revision's `learning` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own `model_key` inside its own `max_cost_usd`: its compile turn inside its claim, a check's replay runs each on its share of what the cap leaves (one that does not fit is dropped, nothing spent, `learning_work.dropped` says so), an audit's shadow on what is left after. Without both `model_key` and `max_cost_usd` it is `400 learning_needs_cap` and nothing starts or is stored; settings a definition's `learning` would refuse are 422 at `learning.settings.<field>`. On a server whose learning is off it is `400 learning_off` ("Learning is off on this server.") and nothing starts or is stored. The agent's own learning reads (its view's `learning.pending`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring `model_key` (its `max_cost_usd` still caps it), else `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (`trigger_firing`) or on a workflow revision's is 422 not_an_option at `learning`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else.
 - `--repo STRING` (string): The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.
-- `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
-- `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
+- `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
+- `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.
+- `--pane codex|pi|claude|agy` (string, one of these): EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 - `--wait` (boolean, this CLI's own): then wait until the run ends or waits on a person, and print it as runs wait does. A start the server answers as retryable (a run still starting, a busy store, a server restarting) or as 409 idempotency_in_progress, or whose connection closes before its answer, is sent again with the same body and Idempotency-Key (--idempotency-key, else one made for this command; none for a trigger_firing body, the firing being its key), after the wait it asks for (retry_after_ms, else Retry-After, else 2 s), until --timeout (else 120 s); past that it exits 1, naming the key, and the run when the server named one
@@ -1250,7 +1463,7 @@ Route: `POST /runs/{run_id}/start`.
 
 ### `agentrun runs stop RUN_ID`
 
-End the current turn.
+End the current turn; a TUI pane's run ends for good.
 
 Route: `POST /runs/{run_id}/stop`.
 
@@ -1483,6 +1696,15 @@ Route: none, it runs on this machine.
 
 ## slack
 
+### `agentrun slack bridge`
+
+Put an agent in Slack: run the Slack bridge (agentrun-slack) against this AgentRun; a mention starts a run, it streams into the thread, replies steer it.
+
+Route: none, it runs on this machine.
+
+- `--base-url URL` (string, this CLI's own): the AgentRun the bridge talks to (default: as every command finds it)
+- `--data DIR` (string, this CLI's own): the data directory of the AgentRun on this machine (default ~/.agentrun)
+
 ### `agentrun slack deliveries`
 
 Slack's last 50 attempts, newest first.
@@ -1634,7 +1856,7 @@ Route: `PUT /settings/tools`.
 
 ### `agentrun triggers create`
 
-Make a trigger: a schedule or a signed webhook that starts a capped run of an agent, or messages a run.
+Make a trigger: a schedule or a signed webhook that starts a run of an agent, or messages a run.
 
 Route: `POST /triggers`.
 
@@ -1674,7 +1896,7 @@ Route: `GET /triggers/{trigger_id}`.
 
 ### `agentrun triggers list`
 
-The triggers: schedules and signed webhooks that start an agent's capped runs or message a run.
+The triggers: schedules and signed webhooks that start an agent's runs or message a run.
 
 Route: `GET /triggers`.
 

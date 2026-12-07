@@ -37,7 +37,12 @@ const SPEC = { image: "snap", lifetimeMs: 60_000, network: "none", labels: LABEL
 const HELPER_SHA = createHash("sha256").update(readFileSync(new URL("../box/agentrun-archil", import.meta.url))).digest("hex");
 const ok = (value) => ({ ok: true, value });
 const fail = (code, message) => ({ ok: false, error: { code, message } });
-const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
+/** The workspace view's own token: a read-only disk user's, never TOKEN. */
+const VIEW_TOKEN = "tok-archil-view-ro-fedcba9876543210";
+const noToken = (value, what) => {
+	assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
+	assert.ok(!JSON.stringify(value ?? null).includes(VIEW_TOKEN), `${what} holds the view's token`);
+};
 
 /** What a computer's preflight prints when it is as the image makes it. */
 const GOOD_PREFLIGHT = ["uid 0", `helper ${HELPER_SHA} -rwxr-xr-x 0 0`, "archil Archil Client: v0.10.1-1793222256, 1001, proto=Version2", "tool 2510:2510", "sudo none", "fuse present"].join("\n");
@@ -82,6 +87,35 @@ test("archilRefusals: an Archil spec takes the run and epoch labels, the helper'
 	noToken(archilRefusals({ ...SPEC, mount: { ...MOUNT, folder: TOKEN } }), "a token in the folder");
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: undefined }), [], "no mount: nothing to refuse here");
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: { kind: "bind", path: "/x" } }), [], "a bind is not this rule's");
+});
+
+// EXPERIMENTAL (a Codex pane): an agent's workspace, agents/<agent>/workspace, the one folder each pane of the agent
+// mounts in place of its run's. It carries no run, so the run label's equality is a run folder's rule alone.
+const WORKSPACE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace" };
+
+test("archilRefusals: an agent's workspace folder passes; a run folder of another run is still refused; nothing else of the workspace's shape passes", () => {
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: WORKSPACE_MOUNT }), [], "agents/<agent>/workspace, under the run's labels");
+	assert.ok(archilRefusals({ ...SPEC, labels: { [EPOCH_LABEL]: "3" }, mount: WORKSPACE_MOUNT }).some(({ message }) => /agentrun\.run/.test(message)), "still made for a run: its label is required");
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, folder: "agents/a1/runs/r2/work" } }).some(({ message }) => /run r2.*agentrun\.run/.test(message)), "another run's folder");
+	for (const folder of ["agents/a1/workspace/", "agents/a1/workspace/x", "agents/a1/workspaces", "agents/../workspace", "agents//workspace", "agents/.a/workspace", "agents/a1/runs/r1/workspace", "agents/a1/work", "workspace", "/agents/a1/workspace"]) {
+		const refusals = archilRefusals({ ...SPEC, mount: { ...MOUNT, folder } });
+		assert.ok(refusals.some(({ field, message }) => field === "mount" && /mount\.folder/.test(message)), `${folder}: ${JSON.stringify(refusals)}`);
+	}
+});
+
+test("archilLabels and recordedMount round-trip an agent's workspace as well as a run's folder; a run folder's label is as before", () => {
+	const run = archilLabels(MOUNT);
+	assert.equal(run[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1" }), "a run folder's label unchanged: an earlier build's reads the same");
+	assert.deepEqual(recordedMount({ ...LABELS, ...run }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: MOUNT.folder });
+	const workspace = archilLabels(WORKSPACE_MOUNT);
+	assert.equal(workspace[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace" }));
+	noToken(workspace, "the workspace's label");
+	assert.deepEqual(recordedMount({ ...LABELS, ...workspace }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: WORKSPACE_MOUNT.folder });
+	assert.deepEqual(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "run" }) }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: MOUNT.folder }, "place run names the run's");
+	for (const place of ["work", "agents/a1/workspace", "", 7, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place }) }), undefined, `place ${JSON.stringify(place)} is no place this provider writes`);
+	const line = `${MOUNT.disk}:/${WORKSPACE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
+	const read = archilReadBack({ mounts: `proc /proc proc rw,hidepid=invisible 0 0\n${line}\n`, epoch: 3, served: true, recorded: recordedMount({ ...LABELS, ...workspace }) });
+	assert.deepEqual(read, computer.readBackOf(WORKSPACE_MOUNT, 3), "the mount table reads the workspace back");
 });
 
 test("archilMount's preflight gives the helper back to root, 0755, a regular file never through a link, before it reads the helper's sha256", async () => {
@@ -608,4 +642,148 @@ test("archilRelease: a final sync through computerd, then checkin as root; nothi
 
 test("helperSha256 is the shipped helper's", () => {
 	assert.equal(helperSha256(), HELPER_SHA);
+});
+
+// EXPERIMENTAL: an agent's workspace on its workspace's disk, with the whole disk read-only at /ws (`view`).
+const PANE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace", view: true, viewToken: VIEW_TOKEN };
+const HELD_PANE = { exitCode: 1, output: `mount failed: ${MOUNT.disk}:/${PANE_MOUNT.folder} has an outstanding delegation` };
+const isView = (call) => call.argv[0] === "sh" && call.argv[2] === computer.ARCHIL_VIEW;
+/** fakeRoot's verbs, with the view script named "view". */
+const verbsOf = (root) => root.calls.map((call) => (isView(call) ? "view" : call.argv[0] === ARCHIL_HELPER ? call.argv[1] : "preflight"));
+/** A root channel whose view script answers `view` (default exit 0). */
+const paneRoot = (answers = {}) => {
+	const root = fakeRoot(answers);
+	const run = root.run.bind(root);
+	root.run = async (argv, options) => {
+		if (argv[0] === "sh" && argv[2] === computer.ARCHIL_VIEW) {
+			root.calls.push({ argv: [...argv], stdin: options.stdin });
+			const answer = answers.view ?? { exitCode: 0, output: "" };
+			return "ok" in answer ? answer : ok(answer);
+		}
+		return run(argv, options);
+	};
+	return root;
+};
+
+test("archilRefusals: an agent's workspace takes view; a run's folder never does; view is true or false", () => {
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: PANE_MOUNT }), []);
+	const { viewToken: _viewToken, ...noView } = PANE_MOUNT;
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: { ...noView, view: false } }), []);
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, view: true, viewToken: VIEW_TOKEN } }).some(({ message }) => /mount\.view .*agents\/<agent>\/workspace/.test(message)), "a run folder takes no view");
+	assert.deepEqual(computer.checkMount(PANE_MOUNT, ["archil"]), [], "the generic rule takes view");
+	assert.ok(computer.checkMount({ ...PANE_MOUNT, view: "yes" }, ["archil"]).some(({ message }) => /mount\.view is true or false/.test(message)));
+});
+
+test("the workspace view mounts with a read-only disk user of its own: a view with no viewToken, with the folder's token as its viewToken, or a viewToken with no view, is refused before anything runs", async () => {
+	const { viewToken: _viewToken, ...bare } = PANE_MOUNT;
+	for (const [mount, words] of [
+		[bare, /mount\.viewToken is required with mount\.view/],
+		[{ ...PANE_MOUNT, viewToken: TOKEN }, /mount\.viewToken is mount\.token/],
+		[{ ...bare, view: false, viewToken: VIEW_TOKEN }, /mount\.viewToken goes only with mount\.view/],
+	]) {
+		const found = computer.checkMount(mount, ["archil"]);
+		assert.ok(found.some(({ message }) => words.test(message)), JSON.stringify(found));
+		noToken(found, "a refusal");
+	}
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...PANE_MOUNT, viewToken: "short" } }).some(({ message }) => /mount\.viewToken is not a disk token/.test(message)));
+	noToken(archilLabels(PANE_MOUNT), "the pane's label");
+});
+
+test("archilLabels and recordedMount round-trip an agent's workspace with its view; the table reads /ws back only as a read-only archil mount of the same disk", () => {
+	const labels = archilLabels(PANE_MOUNT);
+	assert.equal(labels[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace", view: true }));
+	noToken(labels, "the pane's label");
+	const recorded = recordedMount({ ...LABELS, ...labels });
+	assert.deepEqual(recorded, { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: PANE_MOUNT.folder, view: true });
+	assert.equal(archilLabels({ ...PANE_MOUNT, view: false, viewToken: undefined })[MOUNT_LABEL], archilLabels(WORKSPACE_MOUNT)[MOUNT_LABEL], "no view: the label as before");
+	for (const view of [false, "true", 1, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace", view }) }), undefined, `view ${JSON.stringify(view)} is never written`);
+	assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }) }), undefined, "a view goes with an agent's workspace alone");
+
+	const own = `${MOUNT.disk}:/${PANE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
+	const viewAt = (source, options = "ro,relatime") => `${source} /mnt/agentrun-view/disk fuse.archil rw 0 0\n${source} /ws fuse.archil ${options} 0 0`;
+	const read = (lines) => archilReadBack({ mounts: `${own}\n${lines}\n`, epoch: 3, served: true, recorded });
+	assert.deepEqual(read(viewAt(`${MOUNT.disk}[${MOUNT.region}]`)), computer.readBackOf(PANE_MOUNT, 3), "the view, as the client shows a whole disk");
+	assert.deepEqual(read(viewAt(`${MOUNT.disk}:/`)), computer.readBackOf(PANE_MOUNT, 3));
+	assert.equal(read(viewAt(MOUNT.disk, "rw,relatime")).view, undefined, "a writable /ws is no view");
+	assert.equal(read(viewAt("dsk-0000000000000bad")).view, undefined, "another disk's is no view");
+	assert.equal(read("").view, undefined, "nothing at /ws");
+	assert.deepEqual(computer.mountDrift(computer.readBackOf(PANE_MOUNT, 3), read("")), [`mount: declared archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, the whole disk read-only at /ws, epoch 3, read back archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, epoch 3`]);
+});
+
+test("archilMount with view: the helper's mount, then the package's view script as root (the token on its stdin alone, never in an argv or a word), then serve; never a revoke, even after a release of lower epochs", async () => {
+	const root = paneRoot();
+	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released([{ id: "old", name: "old" }]), timeoutMs: 1000 }), ok(undefined));
+	assert.deepEqual(verbsOf(root), ["preflight", "mount", "view", "serve"]);
+	assert.deepEqual(root.calls[2].argv, ["sh", "-c", computer.ARCHIL_VIEW, "sh", MOUNT.disk, MOUNT.region, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
+	assert.equal(root.calls[2].stdin, `${VIEW_TOKEN}\n`, "the view's own read-only token, never the folder's");
+	assert.equal(root.calls[1].stdin, `${TOKEN}\n`, "the helper's mount: the folder's token");
+	for (const call of root.calls) noToken(call.argv, "an argv");
+	assert.ok(!computer.ARCHIL_VIEW.includes(TOKEN));
+	// The script hands the token to the client in its exec's environment alone, mounts --read-only, and binds /ws read-only.
+	assert.match(computer.ARCHIL_VIEW, /ARCHIL_MOUNT_TOKEN=\$token "\$archil" mount --read-only "\$disk" "\$at" --region "\$region"/);
+	assert.match(computer.ARCHIL_VIEW, /mount --bind "\$at" "\$view" && mount -o remount,bind,ro "\$view"/);
+	assert.ok(!/echo .*\$token|printf .*\$token/.test(computer.ARCHIL_VIEW), "the token is never printed");
+	// No view asked: none mounted.
+	const plain = paneRoot();
+	await archilMount({ root: plain, mount: WORKSPACE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 });
+	assert.deepEqual(verbsOf(plain), ["preflight", "mount", "serve"]);
+	// A view that fails fails the create in words with no token, even one the computer printed, and serve never runs.
+	const refused = paneRoot({ view: { exitCode: 4, output: `agentrun-archil view: the disk is mounted, but it could not be bound read-only at /ws (${TOKEN} ${VIEW_TOKEN})` } });
+	const failed = await archilMount({ root: refused, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 });
+	assert.equal(failed.ok, false);
+	assert.match(failed.error.message, /^archil view in the computer failed \(exit 4\): .*read-only at \/ws/);
+	noToken(failed, "the view's failure");
+	assert.deepEqual(verbsOf(refused), ["preflight", "mount", "view"]);
+});
+
+test("the view's own archil client mounts the disk outside every folder computerd walks at its start (isolate.SystemSockets, probe.SocketRoots): a walk of the whole disk there, over the network, held every pane's hello past its timeout once the disk held a big tree", async () => {
+  const root = paneRoot();
+  assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self: { id: "c", name: "c" }, releaseOlder: released(), timeoutMs: 1000 }), ok(undefined));
+  const view = root.calls.find(({ argv }) => argv[2] === computer.ARCHIL_VIEW);
+  const at = view.argv[7];
+  const daemon = (path) => readFileSync(new URL(`../daemon/internal/${path}`, import.meta.url), "utf8");
+  const walked = [/const SystemSockets = "([^"]+)"/.exec(daemon("isolate/isolate.go"))[1], ...JSON.parse(`[${/var SocketRoots = \[\]string\{([^}]*)\}/.exec(daemon("probe/sockets.go"))[1]}]`)];
+  assert.ok(walked.includes("/run") && walked.includes("/workspace"), `the daemon's walked roots read: ${walked.join(" ")}`);
+  const under = walked.filter((folder) => at === folder || at.startsWith(`${folder}/`));
+  assert.deepEqual(under, [], `the view client's mountpoint ${at} is under no root computerd walks`);
+  assert.notEqual(at, computer.WORKSPACE_VIEW);
+});
+
+test("archilMount with view, its folder held: the server's takeover runs with boxGone (no other computer of this provider records the folder), then one more mount; a refused takeover, or none, mounts nothing and forces nothing", async () => {
+	let mounts = 0;
+	const root = paneRoot({ mount: () => ok(mounts++ === 0 ? HELD_PANE : { exitCode: 0, output: "" }) });
+	const asked = [];
+	const takeOver = async ({ disk, folder, boxGone }) => {
+		asked.push({ disk, folder, gone: await boxGone() });
+		return ok(undefined);
+	};
+	const self = { id: "new", name: "new" };
+	const holders = async () => ok([self]);
+	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, takeOver, holders }), ok(undefined));
+	assert.deepEqual(asked, [{ disk: MOUNT.disk, folder: PANE_MOUNT.folder, gone: true }], "only this computer records the folder: the holder's box is gone");
+	assert.deepEqual(verbsOf(root), ["preflight", "mount", "mount", "view", "serve"], "never a revoke");
+
+	// Another computer recording the folder (a paused box, or a live pane), or a listing that fails: not gone.
+	for (const [what, listed] of [["another box", ok([self, { id: "paused", name: "paused" }])], ["a failed listing", fail("vendor", "list failed")]]) {
+		const seen = [];
+		await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, holders: async () => listed, takeOver: async ({ boxGone }) => (seen.push(await boxGone()), fail("refused", "not taken")) });
+		assert.deepEqual(seen, [false], what);
+	}
+
+	const refusing = paneRoot({ mount: HELD_PANE });
+	const words = "The folder agents/a1/workspace is checked out by a live client (1 delegation not orphaned): its pane is still running, so it is not taken.";
+	const refused = await archilMount({ root: refusing, mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, holders, takeOver: async () => fail("refused", words) });
+	assert.deepEqual(refused, fail("refused", `the pane's folder ${PANE_MOUNT.folder} is held, and it was not taken over, so nothing is mounted: ${words}`));
+	assert.deepEqual(verbsOf(refusing), ["preflight", "mount"]);
+
+	const none = paneRoot({ mount: HELD_PANE });
+	const unhandled = await archilMount({ root: none, mount: PANE_MOUNT, self, releaseOlder: released([{ id: "old", name: "old" }]), timeoutMs: 1000 });
+	assert.deepEqual(unhandled, fail("refused", `the pane's folder ${PANE_MOUNT.folder} is held by another client, and nothing here may take it over`));
+	assert.deepEqual(verbsOf(none), ["preflight", "mount"], "no takeover given: refused, never forced");
+
+	// A twin of the claim's own epoch holding it: refused before any takeover.
+	let tookOver = false;
+	const twin = await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: async () => ok({ released: [], kept: [self, { id: "twin", name: "twin" }], unproven: [] }), timeoutMs: 1000, holders, takeOver: async () => ((tookOver = true), ok(undefined)) });
+	assert.match(twin.error.message, /held, and the run has twin at this claim's same epoch/);
+	assert.equal(tookOver, false);
 });

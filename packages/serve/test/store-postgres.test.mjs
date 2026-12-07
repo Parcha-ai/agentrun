@@ -556,7 +556,7 @@ test("a backend that dies while its client is checked out (a transaction open) f
   await holder.query("BEGIN");
   await holder.query("SELECT 1 FROM runs WHERE id = 'run-0' FOR UPDATE");
   const holderPid = (await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-  const renew = runner.renewMany([claim], { leaseMs: 30_000 });
+  const renew = runner.renew(claim, { leaseMs: 30_000 });
   renew.catch(() => undefined);
   // Watched from a session of its own: inside the holder's transaction pg_stat_activity is one snapshot, taken at its
   // first read, and would never show the renew's wait.
@@ -1003,4 +1003,34 @@ test("a pause past the database's idle-in-transaction timeout loses the session:
   await assert.rejects(done, (error) => error instanceof StoreDeadline, "the lost session is a deadline, retryable");
   assert.ok(second instanceof StoreDeadline, `the next statement itself answered StoreDeadline, on the ended session: ${second}`);
   assert.deepEqual(await sql(schema, `SELECT key FROM ${schema}.held`), [], "nothing of it is kept");
+});
+
+// GREP-3K2: the same pause, with the next statement sent at once (the event loop let go and the request's read goes on).
+// Then the database's FATAL (25P03) is not heard as the client's error before it: pg hands it to that statement, which
+// step() wraps as the store's own error with the code on its cause. It is still a session the database ended, so the read
+// answers StoreDeadline (home_busy, retryable), never "the store's Postgres: terminating connection due to
+// idle-in-transaction timeout" as an internal error. A read (REPEATABLE READ READ ONLY), as the failing request's was.
+test("a statement sent at once after a pause past the idle-in-transaction timeout meets the ended session: the read answers StoreDeadline, never an internal error", { ...ONLY, timeout: 60_000 }, async (t) => {
+  const schema = await schemaFor(t);
+  await sql(schema, `CREATE SCHEMA ${schema}`);
+  await sql(schema, `CREATE TABLE ${schema}.held (key text PRIMARY KEY)`);
+  await sql(schema, `INSERT INTO ${schema}.held (key) VALUES ('kept')`);
+  const connection = await PgConnection.open({ url: PG_URL, schema });
+  t.after(() => connection.close());
+  let second;
+  const done = connection.transaction(async (tx) => {
+    await tx.get("SELECT key FROM held");
+    const until = Date.now() + 7_000;
+    while (Date.now() < until);
+    try {
+      await tx.get("SELECT key FROM held");
+    } catch (error) {
+      second = error;
+      throw error;
+    }
+    return "done";
+  }, { read: true, deadlineMs: 1_000 });
+  await assert.rejects(done, (error) => error instanceof StoreDeadline, "the lost session is a deadline, retryable");
+  assert.ok(second instanceof StoreDeadline, `the statement that met the ended session answered StoreDeadline: ${second}`);
+  assert.equal(await connection.transaction(async (tx) => (await tx.get("SELECT key FROM held")).key, { read: true }), "kept", "the calls after it go on");
 });

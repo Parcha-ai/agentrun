@@ -52,8 +52,10 @@ async function processOf(path) {
 }
 const field = (status, name) => new RegExp(`^${name}:\\s+(.*)$`, "m").exec(status)?.[1]?.trim();
 
-/** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`. */
-async function codexServe(t, gw, model = "gpt-test", more = {}) {
+/** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`; `standInEnv`
+ *  the stand-in's own (fake-app-server.mjs's FAKE_CODEX_* settings); with `childLog`, each run a process of its own (as the
+ *  CLI's start runs them), its lines (its step marks among them) on `childLog`. */
+async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog } = {}) {
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -64,14 +66,14 @@ async function codexServe(t, gw, model = "gpt-test", more = {}) {
   });
   Object.assign(process.env, {
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" } }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv } }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: model,
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
     AGENT_MODEL_PRICE: "1,2,0.5",
     ...more,
   });
-  const { api, data } = await serve(t, { faux: undefined });
+  const { api, data } = await serve(t, { faux: undefined, ...(childLog ? { childRuns: { log: childLog } } : {}) });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
   return { api, standIn, data };
 }
@@ -153,11 +155,11 @@ test("behind a gateway, a codex agent naming no model runs on AGENT_MODEL as the
   assert.equal(gw.seen[0].body.model, "team/model", "the gateway gets its own id, as configured");
 });
 
-test("behind a gateway, AGENT_MODEL_CODEX names codex's own default: a codex agent naming no model is sent that id, priced at its own price, while pi stays on AGENT_MODEL", { timeout: 90_000 }, async (t) => {
+test("a codex run in its own process uses AGENT_MODEL_CODEX and books it at AGENT_MODEL_CODEX_PRICE", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
   // The gateway's default is a Claude model, which codex's catalog does not list; the operator names codex's own. The
   // gateway takes bare ids, and codex's goes as configured all the same, never cut at its slash.
-  const { api } = await codexServe(t, gw, "claude-test", { AGENT_MODEL_CODEX: "team/gpt-test-codex", AGENT_MODEL_CODEX_PRICE: "3,4", AGENT_MODEL_GATEWAY_IDS: "bare" });
+  const { api } = await codexServe(t, gw, "claude-test", { AGENT_MODEL_CODEX: "team/gpt-test-codex", AGENT_MODEL_CODEX_PRICE: "3,4", AGENT_MODEL_GATEWAY_IDS: "bare" }, { childLog: () => {} });
   const harnesses = (await api("GET", "/capabilities")).body.harnesses;
   const offer = (id) => harnesses.find((h) => h.id === id);
   assert.equal(offer("codex").default_model, "agent-model/team/gpt-test-codex");
@@ -211,4 +213,26 @@ test("a codex run's model proxy reports a refusal in the server's log: one harne
   const said = lines.filter((l) => l.event === "harness" && /^model proxy \(.+\): refused$/.test(l.message ?? "") && l.userAgent === PROBE_AGENT);
   assert.deepEqual(said.map((l) => [l.harness, l.status, l.method, l.path]), [["codex", 401, "GET", "/"]], `the refusal, once, in the server's log: ${log}`);
   for (const secret of [CANARY, GATEWAY_KEY]) assert.ok(!log.includes(secret), `${secret} is not in the server's log`);
+});
+
+test("a codex run's app-server starts with its session, and the run's first message reaches it only after the loop.user_message mark: one process for the turn", { timeout: 90_000 }, async (t) => {
+  const logged = [];
+  const gw = await gateway(t);
+  gw.release();
+  const frames = join(await scratch(t), "frames.jsonl");
+  const { api } = await codexServe(t, gw, "gpt-test", {}, { standInEnv: { FAKE_CODEX_FRAMES: frames }, childLog: (line) => logged.push(line) });
+  const MESSAGE = "Say what you did, early-start-3c1d.";
+  const run = await api("POST", "/agents/coder/runs", { input: { content: MESSAGE } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
+  const marked = new RegExp(`^at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
+  assert.ok(marked, `the run's loop.user_message mark is in its log: ${logged.join("\n").slice(-2000)}`);
+  const markAt = Date.parse(marked[1]);
+  const received = (await readFile(frames, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const carrying = received.filter((f) => JSON.stringify(f.frame).includes("early-start-3c1d"));
+  assert.ok(carrying.length >= 1, "the message reached Codex's process");
+  for (const f of carrying) assert.ok(f.at >= markAt, `${f.frame.method} carried the run's message ${markAt - f.at} ms before its loop.user_message mark`);
+  for (const f of received.filter((one) => ["thread/start", "turn/start"].includes(one.frame.method))) assert.ok(f.at >= markAt, `${f.frame.method} came before the loop.user_message mark`);
+  assert.equal(received.filter((f) => f.frame.method === "initialize").length, 1, "one app-server start for the run's turn");
+  assert.equal(new Set(received.map((f) => f.pid)).size, 1, "one process");
 });

@@ -96,9 +96,11 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
  *  the ones its manifest names in its dependencies, peers or optional dependencies (the edges `releaseLayers` orders by), the ones
  *  their manifests name, and so on. The publish step runs it before the launcher's publish: npm accepts a package whose pins it does
  *  not list yet, and an install of it then fails with ETARGET, at any depth (the launcher pins serve, which pins dsl, the kernel and
- *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. Returns the
- *  packages it waited for, in the plan's order. */
-export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+ *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. With `self`,
+ *  `selected` is waited for too, in the same wait: the launcher, uploaded under a holding tag beside the others, becomes latest only
+ *  once npm lists it as well as what it pins. Then it waits until npm serves each one's tarball, the bytes the plan verified
+ *  (waitForTarballs): listed is not yet installable. Returns the packages it waited for, in the plan's order. */
+export async function waitForPins(root, selected, { self = false, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
@@ -112,9 +114,51 @@ export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sl
       if (pkg && pkg.directory !== selected && !needed.has(pkg)) { needed.add(pkg); queue.push(pkg.directory); }
     }
   }
+  if (self) needed.add(plan.packages.find(pkg => pkg.directory === selected));
   const pins = plan.packages.filter(pkg => needed.has(pkg));
+  const started = now();
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
+  if (pins.length) await waitForTarballs(plan.registry, pins, { fetchImpl, wait, now, budgetMs: Math.max(0, budgetMs - (now() - started)) });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
+}
+
+/** Waits until npm serves each package's tarball, and checks that it is the archive the plan verified. A version both packuments
+ *  list can still answer 404 for its tarball: beta.151's launcher moved to latest at 13:33:12Z, once npm listed every pin, and an
+ *  install of it at 13:33:18Z failed with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Each package's version
+ *  document names its tarball; a 404 for either is npm still processing, asked again every LISTING_POLL_MS, and a registry in trouble
+ *  is asked with the backoff (a body that breaks off included), all within one wall budget. The packages are asked one after another: npm serves them in its own
+ *  time, so a tarball served while an earlier one was waited for answers at once. */
+export async function waitForTarballs(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+  const started = now();
+  const left = () => Math.max(0, budgetMs - (now() - started));
+  for (const pkg of packages) {
+    const spec = `${pkg.name}@${pkg.version}`;
+    const document = await servedBody(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, `the version document of ${spec}`, response => response.json(), { fetchImpl, wait, now, timeoutMs: 10_000, budgetMs: left() });
+    assert.ok(document.response.ok, `Registry never served the version document of ${spec}: HTTP ${document.response.status}`);
+    const url = new URL(document.body.dist.tarball);
+    assert.equal(url.origin, new URL(registry).origin, `${spec}'s tarball is not on the registry: ${url}`);
+    const tarball = await servedBody(url, `the tarball of ${spec}`, async response => Buffer.from(await response.arrayBuffer()), { fetchImpl, wait, now, timeoutMs: 30_000, budgetMs: left() });
+    assert.ok(tarball.response.ok, `Registry never served the tarball of ${spec}: HTTP ${tarball.response.status}`);
+    assert.equal(createHash('sha256').update(tarball.body).digest('hex'), pkg.sha256, `The tarball npm serves for ${spec} differs from the verified archive`);
+  }
+}
+
+// A 200 whose body breaks off (the connection dropped, or the request's timeout ran out mid-download) is a registry in trouble like a
+// 5xx: asked again with the backoff, within the same budget. What the body says is the caller's to check, and a wrong one fails at once.
+async function servedBody(url, what, read, { fetchImpl, wait, now, timeoutMs, budgetMs }) {
+  const started = now();
+  let waited = 0;
+  const left = () => budgetMs - Math.max(waited, now() - started);
+  for (let troubled = 0; ; troubled++) {
+    const response = await registryResponse(url, { fetchImpl, wait, now, retryNotFound: true, timeoutMs, budgetMs: Math.max(0, left()) });
+    if (!response.ok) return { response };
+    try { return { response, body: await read(response) }; }
+    catch (error) {
+      const delay = registryBackoffMs(troubled);
+      if (delay > left()) throw new Error(`Registry's body of ${what} broke off: ${error.message}`, { cause: error });
+      await wait(delay); waited += delay;
+    }
+  }
 }
 
 // The consumer has no lockfile of its own, so an @earendil-works package that another one depends on by range floats to the newest release
@@ -218,23 +262,23 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
 }
 
 /** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
- *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` alone (wait for the release
- *  packages one package pins; see waitForPins). Anything else throws the usage line. */
+ *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` (wait for the release packages
+ *  one package pins), then optionally `--self` (and for that package too; see waitForPins). Anything else throws the usage line. */
 export function commandArgs(argv) {
-  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins';
+  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins [--self]';
   const flags = argv.slice(4);
-  const pins = flags.length === 1 && flags[0] === '--pins' && argv[3] !== 'all';
+  const pins = flags[0] === '--pins' && (flags.length === 1 || (flags.length === 2 && flags[1] === '--self')) && argv[3] !== 'all';
   assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || (flags.every(flag => ['--allow-absent', '--canary'].includes(flag)) && new Set(flags).size === flags.length)), usage);
-  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins };
+  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins, self: pins && flags.includes('--self') };
 }
 
 if (isMain(import.meta)) {
-  const { selected, allowAbsent, canary, pins } = commandArgs(process.argv);
+  const { selected, allowAbsent, canary, pins, self } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   if (pins) {
     try {
-      const listed = await waitForPins(root, selected);
-      console.log(listed.length ? `Registry lists every release package ${selected} pins: ${listed.join(', ')}.` : `${selected} pins no release package.`);
+      const listed = await waitForPins(root, selected, { self });
+      console.log(listed.length ? `Registry lists, and serves the verified tarball of, every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
       console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
       process.exitCode = 1;

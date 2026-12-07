@@ -3,10 +3,26 @@
 // same URL and secret, the same Standard Webhooks signature), with `kind` in the signed body saying which:
 //   - `learning_correction`: corrections.md as the merge would save it (`file`, served to every later run under
 //     `# Learned`) and the line this round adds to it (`line`);
-//   - `learning_workflow`: a compiled draft that passed every other check, its workflow.json and README.md.
+//   - `learning_workflow`: a compiled draft that passed every other check, its workflow.json and README.md, and the
+//     README's description (its front matter's), the line a run's learned_workflow tool shows the model.
 // The host answers 2xx with `{"verdict": "keep"}` or `{"verdict": "refuse", "category": "..."}`. Any other answer, none
 // within LEARNING_JUDGE_MS, or no hook on an API-only server is unjudged, and unjudged is refused for the learned text:
 // nothing of it is kept. Never for the run: a learning run reads completed before its learning end asks anything.
+//
+// The same hook, signature, bound and paths carry a third kind, on any server with a launch hook: `tool_check`, one call
+// of a run's tool that a tool quota checks (tool-quotas.ts `check`), asked once the call would run, with the tool as its
+// settings key asks it, the call's arguments, and the run's labels (the host's own names for whose run it is). The host
+// answers `{"verdict": "allow"}` or `{"verdict": "refuse", "message": "..."}`, its message the words the refusal says;
+// anything else is unjudged, and an unjudged call is refused, never run (runner/adapter-run-spec.ts).
+//
+// And a fourth, on an API-only server with a launch hook: `learning_served`, what a run is about to be given of what its
+// agent learned, asked at each claim before the run is given any of it (runner/learning-served.ts): its corrections as
+// its # Learned section would hold them, and each learned workflow its tool would run (name, its README's description,
+// its workflow.json), all in one ask, with the run's labels. Text kept before its server judged learning, or before this
+// kind, is put to the host as any other. The host answers `{"verdicts": [{"id": "...", "verdict": "keep" | "refuse"}]}`;
+// an item it does not keep, or any other answer, is withheld from the run, which runs on without it. Any other server
+// asks nothing (a hook there may be a trigger receiver alone), and its runs are given what their agents learned as they
+// always were.
 //
 // The secret is the server's alone (runner/runner-check.ts SERVER_ONLY), so a runner never signs the ask itself:
 //   - a runner beside the server, in its process, asks the server's judge directly (besideLearningJudge);
@@ -22,6 +38,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
+import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
 import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
 import type { Settings } from "./store/index.js";
@@ -45,18 +62,45 @@ const RELAY_IN_FLIGHT_MAX = 8;
 const ANSWER_MAX_BYTES = 16 * 1024;
 /** A category as the host may name it: lower case, digits and underscores; any other is left out. */
 const CATEGORY = /^[a-z0-9_]{1,64}$/;
+/** The most characters of the host's words for a refusal that are kept. */
+export const MAX_HOST_WORDS = 500;
+/** The word the host answers yes with, by the ask's kind. */
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", learning_served: "keep" };
+/** The most items one `learning_served` answer is read for. */
+const SERVED_ITEMS_MAX = 256;
 
 /** What the host is asked, less its id: a correction (corrections.md as it would be saved, and its new line) or a
  *  compiled workflow, of run `run_id`'s end (`round`, its first 1) on agent `agent_id`. */
 export type LearningQuestion =
   | { readonly kind: "learning_correction"; readonly agent_id: string; readonly run_id: string; readonly round: number; readonly correction: { readonly line: string; readonly file: string } }
-  | { readonly kind: "learning_workflow"; readonly agent_id: string; readonly run_id: string; readonly round: number; readonly workflow: { readonly name: string; readonly workflow: string; readonly readme: string } };
+  | { readonly kind: "learning_workflow"; readonly agent_id: string; readonly run_id: string; readonly round: number; readonly workflow: { readonly name: string; readonly workflow: string; readonly readme: string; readonly description: string } };
+/** What the host is asked about one call of run `run_id`'s tool that a tool quota checks, before it runs: `tool`, the
+ *  settings key the call is asked as (`email_send`, `mcp:<server>/<tool>`), `arguments`, as the model made the call, and
+ *  `labels`, the run's as its start gave them. */
+export type ToolCheckQuestion = { readonly kind: "tool_check"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly tool: string; readonly arguments: unknown };
+/** One thing a run is about to be given of what its agent learned: its corrections, as its # Learned section would hold
+ *  them (`text`), or one learned workflow its learned_workflow tool would run (its name, the line its README says what it
+ *  does with, and its workflow.json whole). `id`: `corrections`, or `workflow:<name>`. */
+export type ServedItem =
+  | { readonly id: string; readonly kind: "corrections"; readonly text: string }
+  | { readonly id: string; readonly kind: "workflow"; readonly name: string; readonly description: string; readonly workflow: string };
+/** What the host is asked before run `run_id` of agent `agent_id` is given what its agent learned: every item at once,
+ *  and the run's labels, as its start gave them. */
+export type ServedQuestion = { readonly kind: "learning_served"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly items: readonly ServedItem[] };
+/** Any question the host is asked: a learning end's, a tool check's, or what a run is about to be given. */
+export type HostQuestion = LearningQuestion | ToolCheckQuestion | ServedQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
+export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
 
-/** The host's answer: keep it; refused (`category`, the host's name for why, when it gave one in CATEGORY's shape); or
- *  unjudged, in words that say why (no hook, a status, no answer in time). */
-export type LearningVerdict = { readonly keep: true } | { readonly refused: true; readonly category?: string } | { readonly unjudged: string };
+/** The host's answer: yes (`keep`: the learned text kept, the call run; to a `learning_served` ask, an answer in its
+ *  shape, its verdict on each item it named in `items`); refused (`category`, the host's name for why, when it gave one
+ *  in CATEGORY's shape; `message`, its words for it, on one line); or unjudged, in words that say why (no hook, a status,
+ *  no answer in time). */
+export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[] } | { readonly refused: true; readonly category?: string; readonly message?: string } | { readonly unjudged: string };
+/** The host's verdict on one item of a `learning_served` ask, by its id. */
+export type ItemVerdict = { readonly id: string; readonly verdict: "keep" | "refuse" };
+export type LearningVerdict = HostVerdict;
 
 /** Asks the host about one question: undefined when this server judges nothing (the learned text is kept as it always
  *  was). Never throws: a failure is unjudged. */
@@ -94,40 +138,75 @@ export async function readLearningJudge(settings: Pick<Settings, "get">): Promis
   return { judged: row.judged, relay: row.relay };
 }
 
+const LONE_SURROGATES = new RegExp(LONE_SURROGATE.source, "gu");
+/** The host's words for a refusal as a refusal says them: on one line, whole characters, at most MAX_HOST_WORDS of them;
+ *  undefined for none (not text, or nothing left). */
+export function hostWordsOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const line = value.replace(LONE_SURROGATES, "").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
+  const characters = [...line];
+  return characters.length === 0 ? undefined : characters.length > MAX_HOST_WORDS ? `${characters.slice(0, MAX_HOST_WORDS - 1).join("")}…` : line;
+}
+
+/** A refusal's `category` and `message` as the host gave them, each left out when it is not in its shape. */
+function refusedOf(one: { category?: unknown; message?: unknown }): HostVerdict {
+  const message = hostWordsOf(one.message);
+  return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}), ...(message === undefined ? {} : { message }) };
+}
+
+/** The verdicts of a `learning_served` answer, each item's first, in its shape (an id, and keep or refuse); any other
+ *  entry is left out, and its item is unjudged. Undefined when it is not a list. */
+function itemVerdictsOf(value: unknown): ItemVerdict[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const items: ItemVerdict[] = [];
+  for (const one of value.slice(0, SERVED_ITEMS_MAX) as { id?: unknown; verdict?: unknown }[]) {
+    if (typeof one !== "object" || one === null || typeof one.id !== "string" || (one.verdict !== "keep" && one.verdict !== "refuse") || seen.has(one.id)) continue;
+    seen.add(one.id);
+    items.push({ id: one.id, verdict: one.verdict });
+  }
+  return items;
+}
+
 /** A verdict as a row or an answer holds it, or undefined when it is none. */
-export function verdictOf(value: unknown): LearningVerdict | undefined {
+export function verdictOf(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const one = value as { keep?: unknown; refused?: unknown; category?: unknown; unjudged?: unknown };
-  if (one.keep === true) return { keep: true };
-  if (one.refused === true) return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}) };
+  const one = value as { keep?: unknown; refused?: unknown; category?: unknown; message?: unknown; unjudged?: unknown; items?: unknown };
+  if (one.keep === true) {
+    const items = itemVerdictsOf(one.items);
+    return items ? { keep: true, items } : { keep: true };
+  }
+  if (one.refused === true) return refusedOf(one);
   if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
   return undefined;
 }
 
-/** The host's answer body read as a verdict: `{"verdict": "keep"}` or `{"verdict": "refuse", "category"?}`. */
-function answerVerdict(text: string): LearningVerdict {
+/** The host's answer body to an ask of `kind` read as a verdict: `{"verdict": <its yes word>}` (YES) or
+ *  `{"verdict": "refuse", "category"?, "message"?}`; to a `learning_served` ask, `{"verdicts": [{"id", "verdict"}]}`. */
+function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
   let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {
     return { unjudged: "the host's answer is not JSON" };
   }
-  const verdict = (body as { verdict?: unknown } | null)?.verdict;
-  if (verdict === "keep") return { keep: true };
-  if (verdict === "refuse") {
-    const category = (body as { category?: unknown }).category;
-    return { refused: true, ...(typeof category === "string" && CATEGORY.test(category) ? { category } : {}) };
+  if (kind === "learning_served") {
+    const items = itemVerdictsOf((body as { verdicts?: unknown } | null)?.verdicts);
+    return items ? { keep: true, items } : { unjudged: "the host's answer names no verdicts" };
   }
+  const verdict = (body as { verdict?: unknown } | null)?.verdict;
+  if (verdict === YES[kind]) return { keep: true };
+  if (verdict === "refuse") return refusedOf(body as { category?: unknown; message?: unknown });
   return { unjudged: "the host's answer names no verdict" };
 }
 
 /** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, never past LAUNCH_HOOK_TIMEOUT_MS) or
  *  by `stop`. A redirect is not followed. Never throws. */
-export async function askHost(hook: LaunchHook, ask: LearningAsk, until: number, stop?: AbortSignal, now: () => number = Date.now): Promise<LearningVerdict> {
+export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, stop?: AbortSignal, now: () => number = Date.now): Promise<HostVerdict> {
   const left = Math.min(LAUNCH_HOOK_TIMEOUT_MS, until - now());
   if (left <= 0) return { unjudged: `the host was not asked within ${LEARNING_JUDGE_MS / 1000} s` };
   const body = JSON.stringify(ask);
-  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, "agentrun-serve-learning-judge/1");
+  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : "agentrun-serve-learning-judge/1");
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
   try {
     const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
@@ -146,7 +225,7 @@ export async function askHost(hook: LaunchHook, ask: LearningAsk, until: number,
       }
       chunks.push(value);
     }
-    return answerVerdict(Buffer.concat(chunks).toString("utf8"));
+    return answerVerdict(Buffer.concat(chunks).toString("utf8"), ask.kind);
   } catch (error) {
     if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
     if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
@@ -156,7 +235,7 @@ export async function askHost(hook: LaunchHook, ask: LearningAsk, until: number,
 
 /** An ask's settings row: `asked` by its runner, `taken` by a relay (one, by compare and set), `answered` with its
  *  verdict and when the relay wrote it (`answeredAt`, ms). `until`: its bound, ms. */
-type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: LearningAsk; readonly verdict?: LearningVerdict; readonly answeredAt?: number };
+type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: HostAsk; readonly verdict?: HostVerdict; readonly answeredAt?: number };
 const askRowOf = (value: unknown): AskRow | undefined => {
   const row = value as Partial<AskRow> | null;
   return typeof row === "object" && row !== null && row.v === 1 && typeof row.until === "number" && typeof row.ask === "object" && row.ask !== null && (row.state === "asked" || row.state === "taken" || row.state === "answered") ? (row as AskRow) : undefined;
@@ -164,7 +243,7 @@ const askRowOf = (value: unknown): AskRow | undefined => {
 
 /** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
  *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
-export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: LearningAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<LearningVerdict> {
+export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<HostVerdict> {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
@@ -175,7 +254,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
     return { unjudged: "the ask could not be written" };
   }
   let seen: unknown = asked;
-  const answered = async (value: unknown): Promise<LearningVerdict | undefined> => {
+  const answered = async (value: unknown): Promise<HostVerdict | undefined> => {
     const row = askRowOf(value);
     if (row?.state !== "answered") return undefined;
     await settings.removeIf(key, value).catch(() => undefined);
@@ -202,7 +281,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
  *  and set), asks `hook`, and writes the verdict on its row; an ask its runner never took back is removed
  *  LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the next poll; close() stops it and cuts
  *  the asks in flight. */
-export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string) => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
   const inFlight = new Set<Promise<void>>();
@@ -221,7 +300,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       if (failing) deps.log?.("learning judge: the relay reads its asks again");
       failing = false;
     } catch (error) {
-      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`);
+      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`, "error");
       failing = true;
       return;
     }
@@ -259,8 +338,8 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
   };
 }
 
-/** The judge a server answers runners beside it with, in its process, by the data directory they share. */
-const beside = new Map<string, (ask: LearningAsk, until: number) => Promise<LearningVerdict>>();
+/** The host a server answers runners beside it with, in its process, by the data directory they share. */
+const beside = new Map<string, (ask: HostAsk, until: number) => Promise<HostVerdict>>();
 const dataKey = (data: string): string => {
   try {
     return realpathSync(resolve(data));
@@ -272,7 +351,7 @@ const dataKey = (data: string): string => {
 /** Sets the judge runners beside a server on `data` ask in its process (the server's hook); answers its removal. */
 export function besideLearningJudge(data: string, hook: LaunchHook): () => void {
   const key = dataKey(data);
-  const judge = (ask: LearningAsk, until: number) => askHost(hook, ask, until);
+  const judge = (ask: HostAsk, until: number) => askHost(hook, ask, until);
   beside.set(key, judge);
   return () => {
     if (beside.get(key) === judge) beside.delete(key);
@@ -289,9 +368,52 @@ export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" |
     if (row === undefined || (row !== "unreadable" && !row.judged)) return undefined;
     if (row === "unreadable") return { unjudged: "whether this server checks what an agent learns could not be read" };
     if (!row.relay) return { unjudged: "this server checks what an agent learns with its launch hook's host, and it has no launch hook" };
-    const ask: LearningAsk = { ...question, event_id: `lrn_${randomUUID().replaceAll("-", "")}` };
-    const until = now() + LEARNING_JUDGE_MS;
-    const here = beside.get(dataKey(data));
-    return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
+    return asked(settings, data, { ...question, event_id: `lrn_${randomUUID().replaceAll("-", "")}` }, now() + LEARNING_JUDGE_MS, clock);
   };
 }
+
+/** `ask` put to the server's host: in this process when the runner is beside it, else through the store. */
+const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, data: string, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number }): Promise<HostVerdict> => {
+  const here = beside.get(dataKey(data));
+  return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
+};
+
+/** Asks the host about one call a tool quota checks. Never throws: a failure is unjudged, and so is a server with no
+ *  hook to ask (or a row that can't be read): a checked call is never let through unasked. */
+export type ToolCheck = (question: ToolCheckQuestion) => Promise<HostVerdict>;
+
+/** The check a run's gate on `data` asks, by the server's row read at each ask (its `relay`: whether the server has a
+ *  hook): the server's host in this process when the runner is beside it, else an ask through the store. */
+export function toolCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ToolCheck {
+  const now = clock.now ?? Date.now;
+  return async (question) => {
+    const row = await readLearningJudge(settings);
+    if (row === "unreadable") return { unjudged: "whether this server has a host to check calls with could not be read" };
+    if (row === undefined || !row.relay) return { unjudged: "this server has no launch hook to check calls with" };
+    return asked(settings, data, { ...question, event_id: `chk_${randomUUID().replaceAll("-", "")}` }, now() + LEARNING_JUDGE_MS, clock);
+  };
+}
+
+/** Asks the host about what a run is about to be given of what its agent learned. Undefined where the server has no hook
+ *  to ask (or is from before the row): nothing is asked, and the run is given what its agent learned as it always was.
+ *  Never throws: a failure, or a row that can't be read, is unjudged. */
+export type ServedCheck = (question: ServedQuestion) => Promise<HostVerdict | undefined>;
+
+/** The check a claim on `data` puts what its run is about to be given of what its agent learned to, by the server's row
+ *  read at each ask: on an API-only server with a hook (`judged` and `relay`, the server whose host judges what its
+ *  agents learn as it is kept), the server's host, in this process when the runner is beside it, else an ask through the
+ *  store. Any other server asks nothing (undefined): a hook's host on a server not API-only was never told it judges
+ *  learning, and would answer an ask it does not know with no verdict, which would withhold everything its agents learned. */
+export function servedCheckOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ServedCheck {
+  const now = clock.now ?? Date.now;
+  return async (question) => {
+    const row = await readLearningJudge(settings);
+    if (row === "unreadable") return { unjudged: "whether this server has a host to check what its agents learned with could not be read" };
+    if (row === undefined || !row.judged || !row.relay) return undefined;
+    return asked(settings, data, { ...question, event_id: `srv_${randomUUID().replaceAll("-", "")}` }, now() + LEARNING_JUDGE_MS, clock);
+  };
+}
+
+/** Run `run`'s check of its calls, each by the settings key it is asked as and its arguments, put to `check`. */
+export const runToolCheck = (check: ToolCheck, run: { readonly agentId: string; readonly runId: string; readonly labels: Readonly<Record<string, string>> }) => (tool: string, args: unknown): Promise<HostVerdict> =>
+  check({ kind: "tool_check", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, tool, arguments: args });

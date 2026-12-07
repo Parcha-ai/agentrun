@@ -177,9 +177,10 @@ test('an operation the document marks x-agentrun-browser-only gets no method in 
   assert.ok(!tableText(ops, MAP).includes('"operationId": "getRun"'), 'no CLI command');
   assert.ok(tableText(operationsOf(DOC), MAP).includes('"operationId": "getRun"'), 'unmarked, the command is there');
   assert.ok(pythonText(operationsOf(DOC), MAP, commandOf, 'h'.repeat(64)).includes('._call("getRun"'), 'unmarked, the method is there');
-  // The server's own document: the routes only the owner's browser reaches, each marked with why.
+  // The server's own document: the routes only the owner's browser reaches (an MCP sign-in's start, Connect GitHub and its
+  // returns, and the owner's operations only the console's session makes, audience.ts BROWSER_ONLY), each marked with why.
   const served = operationsOf(await servedDocument()).filter((op) => op.browserOnly).map((op) => op.operationId).sort();
-  assert.deepEqual(served, ['connectGitHub', 'gitHubCallback', 'gitHubInstalled', 'startMcpOAuth']);
+  assert.deepEqual(served, ['answerApproval', 'approveLearningFile', 'connectGitHub', 'getAuthSession', 'getRunBrowser', 'getRunComputer', 'gitHubCallback', 'gitHubInstalled', 'handBackRunBrowser', 'putMcpPrivateHosts', 'putSecretGrants', 'restoreLearningFile', 'startLearnedWorkflowReplay', 'startMcpOAuth']);
   const generated = readFileSync(GENERATED, 'utf8');
   for (const id of served) {
     assert.ok(generated.includes(`    "${id}": Operation(`), `${id} stays in the committed table`);

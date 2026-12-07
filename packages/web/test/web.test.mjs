@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
-import * as web from "../dist/index.js";
+import * as web from "./fixtures/web-entries.mjs";
 import { SEARCH_UNAVAILABLE, searchBusy } from "../dist/search.js";
 import { answers, dailyLimit, FIRECRAWL_DAILY_INJECTION, firecrawlServer, refusal } from "./fixtures/fake-firecrawl.mjs";
 import fakeExa, { resetFauxExa } from "./fixtures/faux-exa.mjs";
@@ -48,7 +48,7 @@ async function fakes(t, firecrawl = () => undefined) {
     pay: async (fee, send) => {
       cap.fees.push(fee);
       if (cap.refuse) throw new web.PaidRefused(cap.refuse);
-      return send();
+      return web.settledCharge(await send(fee.usd), fee.usd);
     },
     words: WORDS,
     now: () => clock.now,
@@ -72,7 +72,7 @@ async function run(f, w, steps, label) {
     Object.assign(process.env, step.set ?? {});
     if (step.at !== undefined) f.clock.now = START + step.at;
     const before = await f.asked();
-    const { answer, receipt } = step.url === undefined ? await w.search(step.query, step.options) : await w.fetch(step.url, step.part ?? {});
+    const { answer, receipt } = step.url === undefined ? await w.search({ objective: step.query }, step.options) : await w.fetch(step.url, step.part ? { part: step.part } : {});
     const after = await f.asked();
     const reached = Object.keys(after).filter((fake) => after[fake] > before[fake]).sort();
     const names = { "firecrawl-keyless": "firecrawl", "exa-keyless": "exa", parallel: "parallel", native: "native", direct: "dialled" };
@@ -165,16 +165,16 @@ test("keyless Exa past its daily count, a 429 naming a wait of 65,796 s (Exa's a
   ], "exa-keyless daily");
 });
 
-test("Parallel on the run's key, each search sent through the cap at its price: a 429 holds it for its Retry-After, a 402 turns it off", async (t) => {
+test("Parallel on the run's key, each search sent through the cap at its price: a 429 holds it for its Retry-After, a 402 turns it off; neither is billed, and its receipt says $0", async (t) => {
   const f = await fakes(t);
   process.env.AGENTRUN_TEST_FAUX_PARALLEL_SEARCH = "ok;429@20;402";
   const price = web.PARALLEL_SEARCH_USD;
   const w = web.createWeb({ ...f.config, keys: { parallel: CANARY }, order: { search: ["parallel"], fetch: [] } });
   await run(f, w, [
     { query: "widgets", at: 0, asks: ["parallel"], tries: [["parallel", "ok"]], by: "parallel", usd: price },
-    { query: "gadgets", at: 0, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: price },
+    { query: "gadgets", at: 0, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 429, which it does not bill)"]]) },
     { query: "sprockets", at: 5_000, asks: [], tries: [["parallel", "held"]], by: null, usd: 0, check: (answer) => assert.equal(answer.error, searchBusy(15)) },
-    { query: "widgets", at: 21_000, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: price },
+    { query: "widgets", at: 21_000, asks: ["parallel"], tries: [["parallel", "error"]], by: null, usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 402, which it does not bill)"]]) },
     { query: "gadgets", at: 22_000, asks: [], tries: [["parallel", "held"]], by: null, usd: 0, check: (answer) => assert.equal(answer.error, SEARCH_UNAVAILABLE) },
   ], "parallel");
   assert.deepEqual(f.cap.fees.map((fee) => fee.usd), [price, price, price], "the cap was asked once for each search sent");
@@ -235,7 +235,7 @@ test("a search answer too long for one result leaves out its least relevant resu
   const long = Array.from({ length: 25 }, (_, i) => ({ url: `https://long.example/${i}`, title: `Result ${i}`, snippet: "x".repeat(5_000) }));
   f.native.next = () => ({ answer: { provider: "native", query: "q", results: long } });
   const w = web.createWeb({ ...f.config, order: { search: ["native"], fetch: [] } });
-  const { answer, receipt } = await w.search("widgets");
+  const { answer, receipt } = await w.search({ objective: "widgets" });
   assert.deepEqual(answer, web.fitSearch(answer), "the answer is already fitted");
   assert.ok(answer.omitted > 0, "its least relevant results are left out");
   assert.ok(receipt.out.chars <= web.SEARCH_MAX_CHARS, "within the bound");
@@ -266,7 +266,7 @@ test("Parallel's extract on the run's key with the direct fetch behind it: a pub
     { url: PUBLIC, set: mode(""), asks: ["parallel"], tries: [["parallel", "ok"]], by: "parallel", usd: price },
     { url: EVIL, set: mode(""), asks: [], tries: [["parallel", "error"], ["direct", "error"]], by: null, usd: 0, check: (answer) => assert.equal(answer.parallel, "not tried: the URL did not pass the public-host guard") },
     { url: NOTES, set: mode("errors"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: price },
-    { url: `${PUBLIC}?run=a`, set: mode("401"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: price },
+    { url: `${PUBLIC}?run=a`, set: mode("401"), asks: ["parallel", "direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: 0, check: (_answer, receipt) => assert.deepEqual(receipt.cost.lines.map(({ usd, basis }) => [usd, basis]), [[0, "not billed (Parallel answered 401, which it does not bill)"]]) },
     { url: `${PUBLIC}?run=b`, set: mode(""), asks: ["direct"], tries: [["parallel", "error"], ["direct", "ok"]], by: "direct", usd: 0, check: (answer) => assert.equal(answer.parallel, "not tried: refused earlier in this run") },
   ], "fetch parallel");
 });
@@ -449,10 +449,10 @@ test("a fetch stopped while the guard checks its URL for Parallel: the receipt i
   assert.deepEqual(receipt, atReturn, "the stopped call's receipt, as at its return");
 });
 
-test("the package's root entry is its named API: none of the internals it is built from", async () => {
-  const names = Object.keys(await import("../dist/index.js"));
-  // What the root is built from, and the words and codes its answers carry (SEARCH_UNAVAILABLE, HELD_CODE): none is API.
+test("the package's entries (., ./server, ./text-urls) are its named API: none of the internals it is built from", async () => {
+  const names = (await Promise.all(["../dist/index.js", "../dist/server.js", "../dist/text-urls.js"].map((entry) => import(entry)))).flatMap((entry) => Object.keys(entry));
+  // What the entries are built from, and the words and codes their answers carry (SEARCH_UNAVAILABLE, HELD_CODE): none is API.
   const internal = ["sleep", "callTool", "textBlocks", "MAX_BYTES", "PROTOCOL", "TIMEOUT_MS", "retryAfterMs", "waitOf", "searchBusy", "partOfRead", "markdownRead", "isRefused", "SEARCH_UNAVAILABLE", "HELD_CODE"];
-  assert.deepEqual(internal.filter((name) => names.includes(name)), [], "an internal on the root");
+  assert.deepEqual(internal.filter((name) => names.includes(name)), [], "an internal in an entry");
   for (const name of ["createWeb", "webFetch", "webFetchText", "fetchPage", "askedUrl", "searchInTurn", "breakers", "linksOf", "parallelExtract", "parallelSearched", "exaSearch", "firecrawlSearch", "firecrawlScrape", "firecrawlFetch", "PaidRefused", "readerOf", "parallelReads", "searchBreaker", "holdingWords"]) assert.ok(names.includes(name), name);
 });

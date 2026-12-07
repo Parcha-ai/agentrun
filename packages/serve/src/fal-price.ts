@@ -5,8 +5,9 @@
 //    server matches arguments by equality), one endpoint a call, kept PRICE_TTL_MS.
 //  - The units are read from the job's input (unitsBefore). Nothing is guessed: an input that leaves out the size or
 //    length its model would default is unpriceable, and a length is read only from the field that sets it on the
-//    endpoints known to take one (NAMED_LENGTH). A job billed by its media's length reads that media first; a talking
-//    head reads its voice alone (TALKING_HEADS).
+//    endpoints known to take one (NAMED_LENGTH). A job billed by its media's length reads that media first, at the length
+//    it plays; media on another host is copied to fal's storage and the call leaves naming the copy (McpQuote.args), so
+//    fal processes the bytes priced. A talking head reads its voice alone (TALKING_HEADS).
 //  - fal's reply states no cost, so the charge is this estimate (chargeOfJob).
 //  - A job submit_job or submit_jobs leaves running (accepted, not finished) is no charge yet: its step stays open
 //    (McpQuote.openOf) until a later wait_for_jobs or get_submission answer says how it ended (falEnded), and is
@@ -19,7 +20,7 @@ import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { mediaSeconds, voiceSeconds } from "./media-duration.js";
+import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
 
@@ -354,14 +355,62 @@ export function rateOf(endpoint: string, unit: string, input: unknown): { ratio:
 /** A talking head's voice: its input's audio_url when that is an https URL on fal's own media, written as it parses
  *  (TALKING_HEADS). */
 function voiceOf(input: Record<string, unknown>): string | undefined {
-  const url = typeof input.audio_url === "string" ? URL.parse(input.audio_url) : null;
-  // The cap rests on this check. It assumes a file on fal.media never changes: fal gives each file its own path and
-  // never overwrites one, so the voice this meter reads (VOICE_READ, no redirect followed) is the voice fal fetches. If
-  // fal ever serves changing bytes at one fal.media URL, this is where the cap breaks. The host is the parsed URL's, so
-  // fal.media as a user name, a path or a query is not it.
-  // The URL read is the URL fal is sent, as written: one whose parsed form differs (case, spaces, dot segments, a port)
-  // is not priced, so no difference between two URL parsers can make the read and fal's fetch two files.
-  return url?.protocol === "https:" && url.href === input.audio_url && (url.hostname === "fal.media" || url.hostname.endsWith(".fal.media")) ? url.href : undefined;
+  return onFalMedia(input.audio_url);
+}
+
+/** `raw` when it is an https URL on fal's own media (fal.media and its subdomains), written as it parses; else none.
+ *  The cap rests on this check. It assumes a file on fal.media never changes: fal gives each file its own path and never
+ *  overwrites one, so the file this meter reads (FAL_MEDIA_READ or VOICE_READ, no redirect followed) is the file fal
+ *  fetches. If fal ever serves changing bytes at one fal.media URL, this is where the cap breaks. The host is the parsed
+ *  URL's, so fal.media as a user name, a path or a query is not it. The URL read is the URL fal is sent, as written: one
+ *  whose parsed form differs (case, spaces, dot segments, a port) is not priced, so no difference between two URL
+ *  parsers can make the read and fal's fetch two files. */
+export function onFalMedia(raw: unknown): string | undefined {
+  const url = typeof raw === "string" ? URL.parse(raw) : null;
+  return url?.protocol === "https:" && url.href === raw && (url.hostname === "fal.media" || url.hostname.endsWith(".fal.media")) ? url.href : undefined;
+}
+
+/** How a job's input media on fal's own media is read: https only, following no redirect, so a fal.media URL can't send
+ *  the read to a host whose bytes may change. */
+export const FAL_MEDIA_READ = { httpsOnly: true, maxRedirects: 0 } as const;
+/** How a job's input media on another host is read before it is copied to fal's storage (falMeter): https only, under
+ *  VOICE_MAX_BYTES, following no redirect. The bytes read are the bytes uploaded and measured, read once. */
+export const COPIED_MEDIA_READ = { maxBytes: VOICE_MAX_BYTES, httpsOnly: true, maxRedirects: 0 } as const;
+
+/** The largest file fal's upload_file takes as base64 `data` (its tool description: "files up to 64KB"); a larger one
+ *  goes by a signed PUT (`prepare_upload`). */
+export const FAL_DATA_MAX_BYTES = 64_000;
+
+/** A copy of `bytes` on fal's storage, through fal's upload_file, never a URL (fal would fetch the file again), named by
+ *  their kind (an MP3 or a PCM WAV, the only media voiceSeconds reads). Up to FAL_DATA_MAX_BYTES the bytes go as base64
+ *  `data`; a larger file is prepared (`prepare_upload` with its name and size), and its bytes are PUT through `upload` to
+ *  the `upload_url` fal signed, once the `file_url` it will have is known to be on fal's own media. The copy's URL when
+ *  fal answers one on its own media (onFalMedia: cdn_url for a file sent as data, file_url for one PUT), else why there
+ *  is none. */
+async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2], upload: MediaUploader | undefined, signal: AbortSignal): Promise<{ url: string } | { why: string }> {
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const wav = data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WAVE";
+  const fileName = wav ? "input.wav" : "input.mp3";
+  const put = data.byteLength > FAL_DATA_MAX_BYTES;
+  if (put && !upload) return { why: `the file is ${data.byteLength} bytes, over the ${FAL_DATA_MAX_BYTES} upload_file takes as data, and this server can't PUT it to fal's storage` };
+  const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
+  if (!answer) return { why: "upload_file did not answer" };
+  if (answer.isError === true) return { why: "upload_file answered an error" };
+  const body = bodyOf(answer);
+  const target = put && isObject(body) ? body.upload_url : undefined;
+  if (put && (typeof target !== "string" || !target)) return { why: "upload_file answered no upload_url to PUT the file to" };
+  const given = isObject(body) ? (put ? body.file_url : (body.cdn_url ?? body.file_url ?? body.url)) : undefined;
+  if (typeof given !== "string" || !given) return { why: "upload_file answered no URL" };
+  const url = onFalMedia(given);
+  if (!url) return { why: `upload_file answered ${given.slice(0, 200)}, not an https URL on fal.media` };
+  if (put) {
+    try {
+      await upload!(target as string, bytes, signal);
+    } catch (error) {
+      return { why: `the PUT to upload_file's upload_url failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}` };
+    }
+  }
+  return { url };
 }
 
 /** ffmpeg-api/compose's timeline end in seconds: the last keyframe's end across its tracks (timestamp and duration are
@@ -466,6 +515,19 @@ export type MediaRead = { maxBytes?: number; httpsOnly?: boolean; maxRedirects?:
 /** The bytes of a job's input media at `url`, read before the job is sent; it throws when they can't be read. */
 export type MediaReader = (url: string, signal: AbortSignal, read?: MediaRead) => Promise<Uint8Array>;
 
+/** Sends `bytes` to `url` as one PUT, for a copy of a job's input media on fal's storage (copyToFal); it throws when the
+ *  host does not take them. */
+export type MediaUploader = (url: string, bytes: Uint8Array, signal: AbortSignal) => Promise<void>;
+
+/** A MediaUploader over the public-host guard publicMedia reads through (`guard`: its fetch options): https only, no
+ *  redirect followed, so the bytes go to the URL fal signed or nowhere; a status that is not 2xx throws. */
+export const publicMediaUpload = (guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal" | "httpsOnly" | "maxRedirects">>): MediaUploader => async (url, bytes, signal) => {
+  const { publicUpload } = await import("@parcha/pi-browser");
+  const { beforeRedirect: _unused, ...options } = await guard();
+  const answer = await publicUpload(url, bytes, { ...options, signal: AbortSignal.any([signal, AbortSignal.timeout(MEDIA_TIMEOUT_MS)]), userAgent: FETCH_USER_AGENT });
+  if (answer.status < 200 || answer.status >= 300) throw new Error(`the host answered ${answer.status}`);
+};
+
 /** A MediaReader over the public-host guard web_fetch and web_save download through (`guard`: their fetch options),
  *  within web_save's size cap and download slots. */
 export const publicMedia = (guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal" | "httpsOnly" | "maxRedirects">>, slots: SaveSlots = SERVER_SLOTS): MediaReader => async (url, signal, read = {}) => {
@@ -490,7 +552,8 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([...[...TALKING_HEADS]
 /** `unitPrice`: get_pricing's rate times its settings' ratio, plus any charge its settings add per unit (RATE_TIERS);
  *  `units`: the units it was priced at (in whole steps for one billed so).
  *  `step`: billed by a length rounded up to that many seconds (BILLING_STEP), its stated length rounded up too. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number };
+/** `copies`: each input media URL of the job copied to fal's storage, by the URL the job gave, to the copy's (falMeter). */
+type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string> };
 type Unpriced = { job: FalJob; why: string };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
@@ -640,8 +703,17 @@ export const falResults: McpResults = {
 };
 
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
- *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. */
-export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?: () => number } = {}): McpMeter {
+ *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. A job fal bills by its input
+ *  media's length is priced at the length each file plays (voiceSeconds: an MP3's frames or a PCM WAV's samples), never
+ *  one its header states, as a talking head's voice is: whoever sends the job made the file, so an mp4, whose only length
+ *  is its header's, is unpriceable. A file on fal's own media (onFalMedia) is read with FAL_MEDIA_READ and sent as it is.
+ *  A file on another host is read once (COPIED_MEDIA_READ), and those same bytes are measured and uploaded to fal's
+ *  storage (fal's upload_file, through `ask`, a file over FAL_DATA_MAX_BYTES PUT through `upload` to the URL fal signs
+ *  for it: none, such a file is not copied); the call leaves naming fal's copy (McpQuote.args), so fal processes the
+ *  bytes that were priced, never a second fetch from a host that can serve other bytes. A copy that fails leaves the job
+ *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
+ *  copied (a server's own fal key, fal-gateway.ts). */
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -686,16 +758,52 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
       if (reading.get(endpoint) === mine) reading.delete(endpoint);
     }
   };
-  /** The longest of the media at `urls`, in seconds by `measure`, or the URL whose length could not be read. */
-  const longest = async (urls: readonly string[], signal: AbortSignal, read?: MediaRead, measure: (bytes: Uint8Array) => number | undefined = mediaSeconds): Promise<number | { unread: string }> => {
-    const lengths = await Promise.all([...new Set(urls)].map(async (url) => {
+  /** How long the voice at `url` (on fal's own media) plays, read under VOICE_READ; else the URL, unread. */
+  const playedOnFal = async (url: string, signal: AbortSignal): Promise<number | { unread: string }> => {
+    try {
+      return (media && voiceSeconds(await media(url, signal, VOICE_READ))) || { unread: url };
+    } catch {
+      return { unread: url };
+    }
+  };
+  /** Each copy this meter made or is making on fal's storage, by the sha256 of its bytes: the same bytes copied again,
+   *  or at once by another call, name the same copy, so a retry of a job under its submission_key leaves as the same
+   *  request and fal's journal dedupes it. A file on fal's storage never changes (onFalMedia), so the copy holds those
+   *  bytes still. A copy that failed is dropped, so the next call of those bytes copies them again. The map lives as
+   *  long as this meter, one claim's gateway: a resumed run's retry copies again, and fal answers it submission_conflict
+   *  (no second job; the first is found by get_submission under the same key). */
+  const copied = new Map<string, Promise<{ url: string } | { why: string }>>();
+  /** The longest the media at `urls` play (voiceSeconds), each read once: a file on fal's own media with FAL_MEDIA_READ,
+   *  one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal), unless this
+   *  meter copied the same bytes before. Every length is read before anything is uploaded. Else the URL whose length
+   *  could not be read, or the one whose copy failed. */
+  const played = async (urls: readonly string[], ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> => {
+    const files = await Promise.all([...new Set(urls)].map(async (url) => {
+      const onFal = onFalMedia(url) !== undefined;
       try {
-        return (media && measure(await media(url, signal, read))) || { unread: url };
+        const bytes = media ? await media(url, signal, onFal ? FAL_MEDIA_READ : COPIED_MEDIA_READ) : undefined;
+        const seconds = bytes && voiceSeconds(bytes);
+        return bytes && seconds ? { url, onFal, bytes, seconds } : { unread: url };
       } catch {
         return { unread: url };
       }
     }));
-    return lengths.find((one): one is { unread: string } => typeof one !== "number") ?? Math.max(...(lengths as number[]));
+    const unread = files.find((file): file is { unread: string } => "unread" in file);
+    if (unread) return unread;
+    const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
+    const copies = new Map<string, string>();
+    for (const file of read.filter((one) => !one.onFal)) {
+      const sum = createHash("sha256").update(file.bytes).digest("hex");
+      let copying = copied.get(sum);
+      if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask, upload, signal)));
+      const copy = await copying;
+      if ("why" in copy) {
+        if (copied.get(sum) === copying) copied.delete(sum);
+        return { uncopied: file.url, why: copy.why };
+      }
+      copies.set(file.url, copy.url);
+    }
+    return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
   };
   const quoteJob = async (job: FalJob, ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<Priced | Unpriced> => {
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
@@ -705,14 +813,21 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
     const rate = rateOf(job.endpoint, price.unit, job.input);
     if ("unknown" in rate) return { job, why: rate.unknown };
     let units = unitsBefore(job.endpoint, price.unit, job.input);
+    let copies: ReadonlyMap<string, string> | undefined;
     if ("media" in units) {
-      const seconds = await longest(units.media, signal);
-      if (typeof seconds !== "number") return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
-      units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
+      const elsewhere = onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
+      if (elsewhere !== undefined) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${elsewhere.slice(0, 200)} is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` };
+      // The length each file plays (voiceSeconds), never one its header states: whoever sends the job made the file, and a
+      // header can state less than fal processes. A file elsewhere is copied to fal's storage, its bytes as measured.
+      const read = await played(units.media, ask, signal);
+      if ("unread" in read) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length ${read.unread.slice(0, 200)} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` };
+      if ("uncopied" in read) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${read.uncopied.slice(0, 200)} is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` };
+      if (read.copies.size) copies = read.copies;
+      units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
     }
     if ("voice" in units) {
       // The length the voice plays (voiceSeconds), never one its header states: whoever sends the job made the file.
-      const seconds = await longest([units.voice], signal, VOICE_READ, voiceSeconds);
+      const seconds = await playedOnFal(units.voice, signal);
       if (typeof seconds !== "number") return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of the voice at its audio_url, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
       units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: "its voice at audio_url, read before the call" };
     }
@@ -730,7 +845,7 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
     const rated = (moved ? page : scaled) + rate.perUnitUsd;
     const drift = moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [];
     const words = [`fal's price for ${job.endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
-    return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}) };
+    return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
   };
   return {
     bills: falBills,
@@ -744,6 +859,22 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
+      // The call as it leaves when a job's media was copied to fal's storage (McpQuote.args): that job's audio_url and
+      // video_url name fal's copy, and the rest of the call is as the agent made it.
+      const leavingInput = (copies: ReadonlyMap<string, string>, input: Record<string, unknown>): Record<string, unknown> => {
+        const moved = { ...input };
+        for (const field of ["audio_url", "video_url"]) {
+          const url = input[field];
+          if (typeof url === "string" && copies.has(url)) moved[field] = copies.get(url);
+        }
+        return moved;
+      };
+      const copiesAt = (at: number): ReadonlyMap<string, string> | undefined => (quotes[at] as Partial<Priced> | undefined)?.copies;
+      const leaving = !priced.some((quote) => quote.copies)
+        ? undefined
+        : tool === "submit_jobs"
+          ? { ...args, requests: (args.requests as unknown[]).map((request, at) => { const copies = copiesAt(at); return copies && isObject(request) && isObject(request.input) ? { ...request, input: leavingInput(copies, request.input) } : request; }) }
+          : { ...args, input: leavingInput(copiesAt(0)!, args.input as Record<string, unknown>) };
       /** Each job's own entry of `reply`: the reply itself for one job, submit_jobs' entry of its index; undefined for a
        *  submit_jobs reply that lists no job by its index (read as one: each job at its hold). */
       const itemsOf = (reply: Record<string, unknown>): unknown[] | undefined => {
@@ -758,6 +889,7 @@ export function falMeter({ media, now = Date.now }: { media?: MediaReader; now?:
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
         ...(unpriced ? { unpriceable: unpriced.why } : {}),
+        ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.
           if (!reply) return unpriced ? null : holdUsd;

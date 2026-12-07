@@ -180,16 +180,29 @@ const ORDER = [
   "loop.model.request",
   "loop.model.first_token",
   "loop.model.response",
-  // ...and the model's bash call makes it: its image, the vendor's create, the connect, the folder attached and its
-  // scratch folder made.
+  // ...and the model's bash call, through the gate (its parts, then the whole), pi's checkpoint and the flush before its
+  // side effect, makes it: the hop to the runner, its image, the vendor's create, the connect, the provider's read of
+  // the machine under the folder's attach, and its scratch folder made; then the call's computer calls kept, the
+  // beforeResult point, and its result up to the next model request.
+  "loop.gate.intent",
+  "loop.gate.wrap_up",
+  "loop.gate.spec",
+  "loop.gate",
+  "loop.tool.checkpoint",
+  "loop.tool.flush",
+  "computer.hop",
   "computer.image",
   "computer.meter",
   "computer.vendor.create",
   "computer.create",
   "computer.interval",
   "computer.connect",
+  "computer.provider_attach",
   "computer.attach",
   "computer.scratch",
+  "loop.tool.calls",
+  "loop.tool.before_result",
+  "loop.tool.result",
 ];
 
 test("the server's create says the run's create and its queue, each line its run's", { timeout: 60_000 }, async (t) => {
@@ -254,7 +267,8 @@ test("a run on a sandbox in a process of its own: one bash call, and every step 
     assert.ok(!line.includes("fake-test-key"), `a line carries a key: ${line}`);
   }
   for (const line of steps) for (const word of [PROMPT, COMMAND, "Work.", gw.url]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
-  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1)$/, `a step's fields are labels and counts: ${name}=${value}`);
+  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|ordinal=\d+|caller=[a-z_]+)$/, `a step's fields are labels and counts: ${name}=${value}`);
+  assert.deepEqual(marks.find((mark) => mark.step === "computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
 });
 
 const FIXTURE = [
@@ -269,6 +283,18 @@ const FIXTURE = [
   "at=2026-12-02T10:00:01.300Z event=step run=run-a step=loop.model.request ms=0",
   "at=2026-12-02T10:00:01.300Z event=step run=run-a step=claim.secrets ms=bad",
 ].join("\n");
+
+test("a point reads 0 whatever ms its moment falls on: a step under a ms is never 1 by its two ends' rounding", async (t) => {
+  const { stepSpan } = await import("../dist/step-marks.js");
+  const origin = performance.timeOrigin;
+  // A start whose epoch ms ends in .4 and its end 0.2 ms later, in .6: each end rounded alone reads a ms apart.
+  const start = 1000 + 0.4 - (origin % 1);
+  const now = t.mock.method(performance, "now", () => start + 0.2);
+  assert.deepEqual(stepSpan(start), { ms: 0, at: Math.round(origin + start) }, "a point: 0, at its start's ms");
+  // A step past a ms keeps each end read to the ms, so steps begun at one moment share their start.
+  now.mock.mockImplementation(() => start + 5.3);
+  assert.deepEqual(stepSpan(start), { ms: Math.round(origin + start + 5.3) - Math.round(origin + start), at: Math.round(origin + start + 5.3) });
+});
 
 test("run-steps.mjs: each run's steps from a log, in the order they began, offsets from the create's start, as a table and as JSON", () => {
   const json = JSON.parse(execFileSync(process.execPath, [SCRIPT, "--json"], { input: FIXTURE, encoding: "utf8" }));

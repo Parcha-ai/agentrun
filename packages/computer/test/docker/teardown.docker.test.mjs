@@ -14,6 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import { VOLUME_SUBPATH_ENGINE } from "../../dist/index.js";
+import { ENDED_BEFORE_SIGTERM, observeCutoff } from "./cutoff-observer.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -29,6 +30,13 @@ const exists = (name) => {
 	try {
 		real("inspect", "--type", "container", name);
 		return true;
+	} catch {
+		return false;
+	}
+};
+const running = (name) => {
+	try {
+		return real("inspect", "--type", "container", "--format", "{{.State.Running}}", name).trim() === "true";
 	} catch {
 		return false;
 	}
@@ -146,6 +154,7 @@ describe("a test file that is cut off leaves no container or volume it made", { 
 	async function cutOff(file, how, logged = 1) {
 		const log = join(dir, `${file}-${how}.log`);
 		const early = how === "early";
+		const announce = file === "daemon-mode" && how === "sigterm";
 		const bin = mkdtempSync(join(dir, `${file}-${how}-bin-`));
 		writeFileSync(join(bin, "docker"), wrapperOf({ log, real: realDocker, slow: early ? SLOW_SECONDS : 0, slowRm: how === "slow-rm" ? RM_SECONDS : 0 }));
 		chmodSync(join(bin, "docker"), 0o755);
@@ -153,30 +162,24 @@ describe("a test file that is cut off leaves no container or volume it made", { 
 		const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DOCKER_NAME_LOG: log, REAL_DOCKER: realDocker, AGENTRUN_COMPUTER_LIVE_DOCKER: "1" };
 		// This file runs under `node --test`: with its marker left in, the nested one runs the file as a child and skips it.
 		delete env.NODE_TEST_CONTEXT;
-		const flags = how === "crash" ? ["--import", join(dir, "crash.mjs")] : [];
-		const run = spawn(process.execPath, [...flags, "--test", "--test-timeout=900000", join(HERE, `${file}.docker.test.mjs`)], { env, stdio: "ignore" });
+		const flags = how === "crash" ? ["--import", join(dir, "crash.mjs")] : announce ? ["--test-reporter=tap"] : [];
+		const fixture = announce ? "fixtures/daemon-mode-cutoff.mjs" : `${file}.docker.test.mjs`;
+		if (announce) env.TMPDIR = dir;
+		const run = spawn(process.execPath, [...flags, "--test", "--test-timeout=900000", join(HERE, fixture)], { env, stdio: announce ? ["ignore", "pipe", "ignore"] : "ignore" });
 		const ended = new Promise((resolve) => run.once("exit", (code, signal) => resolve({ code, signal })));
-		let finished = false;
-		ended.then(() => {
-			finished = true;
-		});
-		const bound = Date.now() + 240_000;
-		let seen = false;
-		let notYet = false;
-		let atCut = [];
-		while (!finished && Date.now() < bound) {
-			const names = namesIn(log).containers;
-			// Early: cut off as soon as a name is logged, while the slowed `docker run` has not made its container yet.
-			if (early ? names.length > 0 : names.length >= logged && names.some(exists)) {
-				seen = true;
-				notYet = !names.some(exists);
-				atCut = names;
-				break;
-			}
-			await sleep(200);
+		let observation = { seen: false, notYet: false, atCut: [] };
+		let observationError;
+		try {
+			observation = await observeCutoff({ ended, readNames: () => namesIn(log).containers, exists: announce ? running : exists, early, logged, stdout: run.stdout ?? undefined });
+		} catch (error) {
+			observationError = error;
 		}
+		const { seen, notYet, atCut } = observation;
 		for (const name of namesIn(log).containers) everything.containers.add(name);
-		if (seen && how !== "crash") run.kill("SIGTERM");
+		if ((seen && how !== "crash") || observationError) {
+			const signalled = run.kill("SIGTERM");
+			if (announce && !signalled && !observationError) observationError = new Error(ENDED_BEFORE_SIGTERM);
+		}
 		const exit = await Promise.race([ended, sleep(120_000, undefined, { ref: false }).then(() => undefined)]);
 		if (exit === undefined) run.kill("SIGKILL");
 		const made = namesIn(log);
@@ -188,6 +191,8 @@ describe("a test file that is cut off leaves no container or volume it made", { 
 		if (early) await sleep((SLOW_SECONDS + 6) * 1000);
 		const gone = () => made.containers.every((name) => !exists(name)) && made.volumes.every((name) => !volumeExists(name));
 		for (const until = Date.now() + 30_000; !gone() && Date.now() < until; ) await sleep(500);
+		if (observationError) throw observationError;
+		if (announce && exit?.code === 0) throw new Error(ENDED_BEFORE_SIGTERM);
 		// A file that exits by itself may be over before a look finds its container: what it logged it made.
 		return { notYet, seen: seen || (how === "crash" && made.containers.length > 0), atCut, exit, made, left: { containers: made.containers.filter(exists), volumes: made.volumes.filter(volumeExists) } };
 	}

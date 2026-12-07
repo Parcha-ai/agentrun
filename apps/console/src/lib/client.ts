@@ -5,22 +5,22 @@ import type { ConnectorEnrollment, ConnectorEnrollmentCapabilities, RemoteConnec
 import type { Stats } from "./mission";
 import type { Agent, Definition, SaveWarning } from "./agentForm";
 import type { AgentLearning, Corrections, LearningChange, LearningDiff, LearningFile, LearningProblem, RunLearningResultData, Page } from "./learning";
-import type { ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
-import type { RunGraph } from "./runGraph";
+import type { ComposioConnection, ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
+import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { applyPage } from "./timeline";
-import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
+import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
 
 // The refusal type lives in its own module (clientError.ts), so a page that only reads a refusal (the share page, through
 // the Timeline) loads none of the client's routes.
 export { ClientError, type FieldIssue } from "./clientError";
 import { ClientError, type FieldIssue } from "./clientError";
+import type { WorkflowCheck } from "@/workflow-ui/client";
 
 /** A failed request as a page says it: a refusal as the server's `code: message`, any other failure by its message. */
 export const problemOf = (e: unknown) => (e instanceof ClientError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
 
-/** POST /v2/workflows/validate's answer: issues refuse a save, warnings only advise. Paths are JSON Pointers into the
- *  workflow ("" for the document itself). */
-export type WorkflowCheck = { ok: boolean; issues: { path: string; code: string; message: string }[]; warnings: (string | { path?: string; message: string })[] };
+/** POST /v2/workflows/validate's answer, as the workflow views take it (workflow-ui/client.ts). */
+export type { WorkflowCheck };
 
 /** A project the server found on its machine, for the owner to choose at setup: the id setup sends back, its folder, how
  *  many sessions an import would take from it, from which tools, and when the latest of them ended. */
@@ -86,12 +86,13 @@ const SIGNING_IN = new Set(["/auth/sign-in", "/setup"]);
  *  every 401 but signing in's own, so the console knows its session ended (a sign-out in another tab, an expiry) at
  *  the first read the server refuses, whichever page made it. */
 export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), base = "/v2", onSignedOut }: { fetch?: typeof fetch; base?: string; onSignedOut?: () => void } = {}) {
-  async function call<T>(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<T> {
+  async function call<T>(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean; blob?: boolean } = {}): Promise<T> {
     return (await callTagged<T>(method, path, opts)).body;
   }
   /** A request and its response's ETag (an agent's current revision, for the next If-Match). `text`: the body as text
-   *  whatever its type (a run's file is its bytes, never parsed). */
-  async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
+   *  whatever its type (a run's file is its bytes, never parsed). `blob`: the body as its bytes, a Blob of its type (an
+   *  image to draw). */
+  async function callTagged<T>(method: string, path: string, { body, headers = {}, signal, text = false, blob = false }: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal; text?: boolean; blob?: boolean } = {}): Promise<{ body: T; etag: string | null; status: number }> {
     // Every write is JSON, a bodiless DELETE too: the server takes the cookie on a write only with this type.
     const json = body !== undefined || (method !== "GET" && method !== "HEAD");
     // A read, or a write with an Idempotency-Key, rides out a server restarting (restartWait); any other write is sent once.
@@ -125,11 +126,28 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (Array.isArray(e?.problems)) err.problems = e.problems;
       throw err;
     }
-    const out = !text && (res.headers.get("content-type") ?? "").includes("json") ? ((await res.json()) as T) : ((await res.text()) as T);
+    const out = blob ? ((await res.blob()) as T) : !text && (res.headers.get("content-type") ?? "").includes("json") ? ((await res.json()) as T) : ((await res.text()) as T);
     return { body: out, etag: res.headers.get("etag"), status: res.status };
   }
   const agent = (id: string) => `/agents/${encodeURIComponent(id)}`;
+  const diskFileRoute = (path: string): string => {
+    const segments = path.split("/");
+    if (segments.some((s) => s === "" || s === "." || s === "..")) throw new ClientError(400, "invalid_file_path", "the path has an empty, . or .. segment", false);
+    return `/workspace/disk/files/${segments.map(encodeURIComponent).join("/")}`;
+  };
   const run = (id: string) => `/runs/${encodeURIComponent(id)}`;
+  // A run file's route, each segment of its path encoded; none for a path with a "." or ".." segment: encoded or not, a
+  // URL drops or climbs it, and the request would reach another route (another run's files) under the reader's own
+  // credentials. A read refuses such a path (runFile); a URL for one is none (fileUrl).
+  const runFileRoute = (id: string, path: string): string | undefined => {
+    const segments = path.split("/");
+    return segments.some((s) => s === "." || s === "..") ? undefined : `${run(id)}/files/${segments.map(encodeURIComponent).join("/")}`;
+  };
+  const runFile = (id: string, path: string): string => {
+    const route = runFileRoute(id, path);
+    if (route === undefined) throw new Error(`Not a run file's path: ${path}`);
+    return route;
+  };
   const replays = (id: string, name: string, digest: string) => `${agent(id)}/learning/workflows/${encodeURIComponent(name)}/revisions/${encodeURIComponent(digest)}/replays`;
   const mcpServer = (name: string) => `/settings/mcp-servers/${encodeURIComponent(name)}`;
   const trigger = (id: string) => `/triggers/${encodeURIComponent(id)}`;
@@ -310,7 +328,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** A run's file as text, under the run's own cut (`?cut=run`): each held value and secret shape cut, the text withheld
      *  whole where a value still shows in another form (a split literal, one piece a line). The share export and a grader
      *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
-    readFile: (id: string, path: string) => call<string>("GET", `${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}?cut=run`, { text: true }),
+    readFile: async (id: string, path: string) => call<string>("GET", `${runFile(id, path)}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     sendMessage: (id: string, content: string, idempotencyKey: string) =>
       call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),
@@ -333,8 +351,16 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (of) q.set("agent", of);
       return call<Stats>("GET", `/stats${q.size ? `?${q}` : ""}`);
     },
-    /** A run file's URL on this origin (a rendered page's image), for an <img>: the session cookie goes with it. */
-    fileUrl: (id: string, path: string) => `${base}${run(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`,
+    /** A run file's URL on this origin, for a download's link or a recording's player: the session cookie goes with it.
+     *  None for a path with a "." or ".." segment, which the reads above and below refuse: it is called as a page draws,
+     *  so a page leaves that file's link or player out rather than fail. */
+    fileUrl: (id: string, path: string): string | undefined => {
+      const route = runFileRoute(id, path);
+      return route === undefined ? undefined : `${base}${route}`;
+    },
+    /** A run file's bytes as a Blob (a page image the workflow views draw), read as every other request is: the same
+     *  credentials, a 401 ending the session, a restart ridden out. */
+    readFileBlob: async (id: string, path: string, signal?: AbortSignal) => call<Blob>("GET", runFile(id, path), { blob: true, signal, headers: { accept: "*/*" } }),
     /** The tool keys and where each field is set, never a value (a serve extension; 404 on a server without it). */
     listToolKeys: () => call<ToolKeys>("GET", "/settings/tool-keys"),
     /** Saves the given fields of one key (204); its other fields stay. No Idempotency-Key: the same PUT twice is the same
@@ -404,6 +430,14 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     archilOff: () => call<Archil>("DELETE", "/workspace/archil"),
     /** One listing of the disk's root with the saved key. */
     testArchil: () => call<ArchilTest>("POST", "/workspace/archil/test"),
+    /** EXPERIMENTAL: the workspace's own disk, its folders and each agent's; null until it is made. */
+    workspaceDisk: () => call<WorkspaceDisk>("GET", "/workspace/disk"),
+    /** Makes the workspace's disk, or lays it out again (a file people edited is kept). */
+    ensureWorkspaceDisk: () => call<WorkspaceDiskMade>("POST", "/workspace/disk"),
+    /** A file of the workspace's disk, as text; refused for a path with a "." or ".." segment (a URL would drop or climb it). */
+    readWorkspaceDiskFile: (path: string) => call<string>("GET", diskFileRoute(path), { text: true }),
+    /** Writes a file under desk/ or an agent's folder, whole, as JSON {content} (a session's writes are JSON). */
+    writeWorkspaceDiskFile: (path: string, content: string) => call<WorkspaceDiskFile>("PUT", diskFileRoute(path), { body: { content } }),
     /** The API keys made for this server's apps, never a key (a serve extension). */
     apiKeys: () => call<ApiKeys>("GET", "/settings/api-keys"),
     /** Makes a key named `name`: its value is in the answer (`api_key`), this once. No Idempotency-Key: its record would
@@ -449,6 +483,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** A webhook trigger's new signing secret, shown this once; the old one signs nothing from now on. */
     /** No body: the route refuses any, `{}` too, and makes the new secret itself. */
     rotateTriggerSecret: (id: string) => call<TriggerSecret>("POST", `${trigger(id)}/secret`),
+    /** A stream trigger's secret is Stream's own: given as `secret` (PUT), sealed there, answered with its metadata alone. */
+    setTriggerSecret: (id: string, secret: string) => call<TriggerSecretSet>("PUT", `${trigger(id)}/secret`, { body: { secret } }),
     /** A trigger from an app answers `composio` beside it when Composio could not follow a pause or resume. */
     updateTrigger: (id: string, body: TriggerInput) => call<TriggerUpdated>("PATCH", trigger(id), { body }),
     /** None (204), or `composio`'s note when Composio could not follow the delete. */
@@ -486,10 +522,10 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** The Composio preset: a toolkit's actions, for the picker (the owner's session alone; the key goes to Composio). */
     composioTools: (api_key: string, toolkit: string, signal?: AbortSignal) => call<ComposioTools>("POST", "/settings/mcp-servers/composio/tools", { body: { api_key, toolkit }, signal }),
     /** The Composio preset's toolkit picker: the toolkits Composio offers, by name (the owner's session alone). */
-    composioToolkits: (api_key: string, signal?: AbortSignal) => call<{ toolkits: ComposioToolkit[] }>("POST", "/settings/mcp-servers/composio/toolkits", { body: { api_key }, signal }),
+    composioToolkits: (api_key: string, signal?: AbortSignal) => call<{ toolkits: ComposioToolkit[]; connected?: ComposioConnection[] }>("POST", "/settings/mcp-servers/composio/toolkits", { body: { api_key }, signal }),
     /** Has Composio make a managed MCP server for the chosen actions and saves it as an MCP server; `connect_url` when the
      *  toolkit needs the person's account connected; `not_served` names chosen actions Composio's server left out. */
-    saveComposioServer: (name: string, api_key: string, toolkit: string, tools: string[]) => call<{ server: McpServer; connect_url?: string; not_served?: string[]; composio?: { removed: boolean; note: string } }>("PUT", `${mcpServer(name)}/composio`, { body: { api_key, toolkit, tools } }),
+    saveComposioServer: (name: string, api_key: string, toolkit: string, tools: string[], account: { user_id?: string; auth_config_id?: string } = {}) => call<{ server: McpServer; connect_url?: string; not_served?: string[]; composio?: { removed: boolean; note: string } }>("PUT", `${mcpServer(name)}/composio`, { body: { api_key, toolkit, tools, ...account } }),
     refreshMcpServer: (name: string) => call<McpRefresh>("POST", `${mcpServer(name)}/refresh`, { body: {} }),
     /** 204 when it is gone; 200 with a note when a Composio server it made could not be removed there (the row is gone either way). */
     deleteMcpServer: (name: string) => call<{ deleted: true; composio?: { removed: boolean; note: string } } | undefined>("DELETE", mcpServer(name)),
@@ -507,6 +543,10 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     mcpPrivateHosts: () => call<McpPrivateHosts>("GET", "/settings/mcp-servers/oauth/private-hosts"),
     /** Replaces them (the owner's password session alone): the list as the server keeps it. */
     saveMcpPrivateHosts: (hosts: string[]) => call<McpPrivateHosts>("PUT", "/settings/mcp-servers/oauth/private-hosts", { body: { hosts } }),
+    /** The keys granted to agents' panes from 1Password: names and references, never a value. */
+    secretGrants: () => call<SecretGrants>("GET", "/settings/secret-grants"),
+    /** Replaces them whole (the owner's password session alone): the list as the server keeps it. */
+    saveSecretGrants: (grants: SecretGrant[]) => call<SecretGrants>("PUT", "/settings/secret-grants", { body: { grants } }),
     /** Whether this server has a GitHub App, and the App when it does: always a 200, `{connected: false}` with none. */
     githubConnection: () => call<GitHubStatus>("GET", "/integrations/github"),
     /** Starts connecting one: the form the browser posts to GitHub. 409 github_already_connected, github_no_public_url or

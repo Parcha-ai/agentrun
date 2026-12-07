@@ -1154,7 +1154,7 @@ test("the Antigravity recipe loads under the five rules: agy CLI 1.5.14, each pl
   assert.equal(builds.size, 1, "every platform's archive is the one build");
   assert.equal(new Set(Object.values(archives).map((archive) => archive.sha512)).size, 4, "no two archives share a digest: none was copied from another platform");
   assert.deepEqual(recipe.args, ["acp", "--disable-telemetry"]);
-  assert.deepEqual(recipe.env, { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1" });
+  assert.deepEqual(recipe.env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_ACP_FORCE_FILE_STORAGE: "1" });
   assert.deepEqual(recipe.signIn, { args: ["--login"], homeArg: "--gemini-dir", terms: "https://antigravity.google/terms" });
   assert.equal(recipe.model.billing, "plan");
   assert.deepEqual(recipe.keys, ["ANTIGRAVITY_GEMINI_API_KEY"]);

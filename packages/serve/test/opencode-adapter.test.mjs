@@ -725,6 +725,17 @@ test("opencode, a guard: an answer cut at its output limit (response.incomplete,
   assert.notEqual(outcome?.message, FILTERED, "not read as a content-filter stop");
 });
 
+// OpenAI's refusal on a safety policy (cyber_policy, bio_policy: the kernel's PROVIDER_REFUSAL_CODES), on a stream that
+// ends response.failed: read as codex's policy reads it (the kernel's responsesFiltered), so the turn ends in the
+// content-filter text, never in OpenAI's words, after one request.
+for (const code of ["cyber_policy", "bio_policy"]) {
+  test(`opencode: a stream that ends response.failed with OpenAI's ${code} refusal ends the turn at once: failed with the content-filter text, after one request`, { timeout: 60_000 }, async () => {
+    const sent = [];
+    const outcome = await filteredOutcome({ type: "response.failed", response: { id: "resp_1", object: "response", status: "failed", error: { code, message: "This content was flagged. Apply for an access program before retrying." }, incomplete_details: null, usage: null } }, sent, "", true);
+    assert.deepEqual([outcome?.message, sent.filter((url) => url.endsWith("/responses")).length], [FILTERED, 1], `failed with the content-filter text, after one request: ${JSON.stringify(outcome?.message ?? outcome)}`);
+  });
+}
+
 /** The session's writer, held at the first append `match` picks (it gets each record and the prompts' submission ids by
  *  their text) until the test lets it go. */
 function holdingWriter(inner, match) {

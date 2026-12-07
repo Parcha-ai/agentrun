@@ -9,8 +9,10 @@
 //
 // Never let go here: the agent's own computer (a persistent setting: it outlives its runs), a paired computer (a person's
 // own, never made or deleted: its id is no provider of the registry), and --faux's computers (the server's own launch
-// makes them, with no provider to list). A run whose last claim was its first (epoch 1) has no earlier claim's computer to
-// find: its provider is not asked. A vendor or a daemon that does not answer (often the very Docker that failed the later
+// makes them, with no provider to list). A run whose last claim was its first (epoch 1) is asked the same way: that
+// claim's own create, cut off before its computer ran, may have left a part whose removal failed (Docker's egress proxy
+// and volume), and releaseOlder removes what the run's ended claims left with no computer, whatever its age, on a
+// provider that has such parts. A vendor or a daemon that does not answer (often the very Docker that failed the later
 // claim, still hung) is asked again every RUN_END_RETRY_MS until RUN_END_COMPUTERS_MS; a provider that can't be had here
 // at all (its key is not in this runner's environment or the store) is not. Either is said in the runner's log, and the
 // run's end stands. The janitor (computer-janitor.ts) ends a computer of a run that is over on its next sweep too, for a
@@ -55,9 +57,10 @@
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder } from "@parcha/agentrun-computer";
+import { providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import type { Store } from "../store/index.js";
+import { type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { keptMountRevoke } from "./computer-janitor.js";
@@ -190,7 +193,10 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
   const providerOf = async (runId: string, epoch: number) => {
     const run = await store.runs.get(runId);
     if (!run) return undefined;
-    const launch = readLaunchBody((await store.runs.launch(runId)).body);
+    // A run with no launch row was never claimed: a claim builds its spec from that row, so none made a computer.
+    const row = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+    if (!row) return undefined;
+    const launch = readLaunchBody(row.body);
     const computer = (launch as { computer?: ComputerSetting } | undefined)?.computer;
     const setting = await settingOf({ runId, epoch, revisionId: run.revisionId, ...(computer ? { computer } : {}), ...(launch?.place ? { place: launch.place } : {}) }, store);
     if (!setting || setting.kind === "none" || setting.persistent === true || !setting.provider) return undefined;
@@ -200,7 +206,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
-    const options = providerOptions(entry.id, keys, computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
+    const options = providerOptions(entry.id, keys, await providerSettingsNow(computers.settings, store, deps.env), computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
     return endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes);
@@ -276,13 +282,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     }
   };
   return async ({ runId, epoch }) => {
-    // A run whose last claim was its first: no earlier claim's computer to find, but its plane browser sessions, read
-    // once here (a read that fails leaves them to their vendor, said).
-    if (epoch <= 1) {
-      const run = await store.runs.get(runId).catch((error: unknown) => void log(`run ${runId} is over, but its browser sessions could not be let go: the run could not be read (${error instanceof Error ? error.message : String(error)})`));
-      if (run) await endPlaneBrowsers(runId, epoch, run);
-      return;
-    }
     // The run as this end last read it, where no later claim had taken it: its plane browser sessions go once the
     // computers' end is done.
     let read: { readonly revisionId: string; readonly epoch: number } | undefined;
@@ -350,6 +349,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
           if (released.ok) {
             const names = released.value.released.map((ref) => ref.name);
             if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);
+            const { leftovers } = released.value;
+            if (leftovers.length > 0) log(`run ${runId} is over: removed what its claims left with no computer on ${provider.id}, ${leftovers.join(", ")}`);
             return;
           }
           why = `on ${provider.id}, ${released.error.message}`;

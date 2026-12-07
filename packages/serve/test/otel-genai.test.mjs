@@ -20,7 +20,7 @@ import { agent, follow, serve, whenFree, withEnv } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
+const { flushTraces, genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
 const { chatAttributes, routeTrace, toolAttributes, tracedModel, USAGE_ATTRIBUTES, WRITTEN_MAX } = await import("../dist/otel/genai.js");
 const { keepText, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets, otlpHeaderCut } = await import("../dist/secrets.js");
@@ -1282,10 +1282,12 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in well under a second, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
-  const user = `${"a@".repeat(7999)}a`;
-  const header = `X-Upstream=https://${user}@relay.invalid`;
-  // In a child bounded by its own timeout, so a reading that grows with the @ count fails here by time, never hangs the file.
+test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in time that grows with its length, not its square, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
+  // Each shape is timed at 1 KB and at 16 KB in the same child, the sizes taking turns, and the 16 KB median is compared
+  // with the 1 KB median: 16 times the text takes about 16 times the time read in one pass, and about 256 times read once
+  // per URL start, per @ or per nested query. A busy machine slows both sizes alike, so the ratio holds where a bound in
+  // milliseconds does not. The child is bounded by its own timeout, so a reading that grows with the count fails by
+  // time, never hangs the file.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1294,42 +1296,70 @@ test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 
     "const exporter = { export: (spans, done) => done({ code: 0 }), shutdown: async () => {}, forceFlush: async () => {} };",
     "const on = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otlp.invalid:4318' };",
     "await genAiTracing(on, { exporter, log: () => {} });",
-    "const env = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: process.env.TRACER_HEADER };",
-    "const line = `401 from relay: user ${process.env.TRACER_USER}; 2 spans passed`;",
-    "const started = performance.now();",
-    "await genAiTracing(env, { exporter, log: () => {} });",
-    "const otel = otlpHeaderCut(env)(line);",
-    "const runner = secretRedactor(runnerSecrets(env))(line);",
-    "const ms = performance.now() - started;",
-    "const held = runnerSecrets(env).includes(process.env.TRACER_USER);",
-    "const nested = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000)}` };",
-    "const nestedStarted = performance.now();",
-    "await genAiTracing(nested, { exporter, log: () => {} });",
-    "otlpHeaderCut(nested)(line);",
-    "const nestedMs = performance.now() - nestedStarted;",
-    "const queried = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000)}` };",
-    "const queriedStarted = performance.now();",
-    "await genAiTracing(queried, { exporter, log: () => {} });",
-    "otlpHeaderCut(queried)(line);",
-    "const queriedMs = performance.now() - queriedStarted;",
-    // The [otel] cut, which finds every place each value starts, over lines quoting each 16 KB value twice.
-    "const cutStarted = performance.now();",
-    "const cuts = [[env, process.env.TRACER_HEADER.slice('X-Upstream='.length)], [queried, queried.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length)]].map(([of, value]) => otlpHeaderCut(of)(`401 from relay: ${value} ${value}; 2 spans passed`));",
-    "const cutMs = performance.now() - cutStarted;",
-    "console.log(JSON.stringify({ ms, held, otel, runner, nestedMs, queriedMs, cutMs, cuts }));",
+    // `part` is 1 for 16 KB values and 16 for 1 KB ones.
+    "const shapes = (part) => {",
+    "  const user = `${'a@'.repeat(8000 / part - 1)}a`;",
+    "  return {",
+    "    user,",
+    "    at: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` },",
+    "    nested: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000 / part)}` },",
+    "    queried: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000 / part)}` },",
+    "  };",
+    "};",
+    "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
+    "const timed = async (shape) => {",
+    "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
+    "  const ms = {};",
+    "  let started = performance.now();",
+    "  await genAiTracing(shape.at, { exporter, log: () => {} });",
+    "  const otel = otlpHeaderCut(shape.at)(line);",
+    "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
+    "  ms.at = performance.now() - started;",
+    "  started = performance.now();",
+    "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
+    "  otlpHeaderCut(shape.nested)(line);",
+    "  ms.nested = performance.now() - started;",
+    "  started = performance.now();",
+    "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
+    "  otlpHeaderCut(shape.queried)(line);",
+    "  ms.queried = performance.now() - started;",
+    // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
+    "  started = performance.now();",
+    "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
+    "  ms.cut = performance.now() - started;",
+    "  return { ms, otel, runner, cuts };",
+    "};",
+    "const small = shapes(16);",
+    "const large = shapes(1);",
+    "await timed(small);",
+    "const rounds = [];",
+    "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
+    "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
+    "const ratios = Object.fromEntries(['at', 'nested', 'queried', 'cut'].map((phase) => {",
+    "  const of = (size) => median(rounds.map((round) => round[size].ms[phase]));",
+    "  return [phase, { small: of('small'), large: of('large') }];",
+    "}));",
+    "const { otel, runner, cuts } = rounds[0].large;",
+    "const held = runnerSecrets(large.at).includes(large.user);",
+    "console.log(JSON.stringify({ ratios, held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
-  const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href, TRACER_HEADER: header, TRACER_USER: user };
+  const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { ms, held, otel, runner, nestedMs, queriedMs, cutMs, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  assert.ok(cutMs < 1000, `the [otel] cut of two lines each quoting a 16 KB value twice took ${Math.round(cutMs)} ms, under 1 s`);
+  const { ratios, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
+  const what = {
+    at: "starting the tracer on 8,000 @ and cutting a line quoting its user",
+    nested: "starting the tracer on 4,000 URL starts, each inside the last",
+    queried: "starting the tracer on 1,000 URLs with a query, each inside the last's query",
+    cut: "the [otel] cut of two lines each quoting the value twice",
+  };
+  // Three times what a reading in one pass takes, a twelfth of what one read once per piece takes.
+  const grew = Object.entries(ratios).filter(([, { small, large }]) => large > 48 * Math.max(small, 1)).map(([phase, { small, large }]) => `${what[phase]}: ${Math.round(large)} ms at 16 KB, ${Math.round(small)} ms at 1 KB`);
+  assert.deepEqual(grew, [], "16 times the text takes under 48 times the time");
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
-  assert.ok(ms < 1000, `the tracer started and cut a line in ${Math.round(ms)} ms, under 1 s`);
-  assert.ok(nestedMs < 1000, `a 16 KB value of 4,000 URL starts, each inside the last, started the tracer in ${Math.round(nestedMs)} ms, under 1 s`);
-  assert.ok(queriedMs < 1000, `a 16 KB value of 1,000 URLs with a query, each inside the last's query, started the tracer in ${Math.round(queriedMs)} ms, under 1 s`);
   assert.equal(held, true, "the URL's user before the last @ is held");
   assert.equal(otel, "401 from relay: user [redacted]; 2 spans passed", "the [otel] cut takes the user");
   assert.equal(runner.includes("a@a"), false, `the runner's redactor shows no piece of the user (it shows ${runner.slice(0, 80)})`);
@@ -1716,9 +1746,32 @@ test("a claim's end never waits on the collector: with an exporter that never an
 
 test("under the runner subcommand (each run a process of its own), a run's release waits on no collector: its process sends nothing, its runner's exporter takes its spans, and no flush comes before the release", { timeout: 120_000 }, async (t) => {
   // A collector that takes a request and never answers: what a run's process would wait on if it sent its own spans.
-  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span.
+  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span. The endpoint is this process's too, so
+  // the server's own request spans (otel/request-spans.ts, made by the runner's start) go here, on their batch's 5 s timer:
+  // what is read of each post is its spans, to tell the run's from the server's.
+  // Once the run's claim is released the collector answers, what it held first and all after, so this process's flush ends.
   const asked = [];
-  const collector = createServer((req) => void asked.push(`${req.method} ${req.url}`));
+  const posted = [];
+  const held = [];
+  let answering = false;
+  const answer = (res) => res.writeHead(200, { "content-type": "application/json" }).end("{}");
+  const collector = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      if (req.method === "POST") {
+        try {
+          for (const { scopeSpans = [] } of JSON.parse(body).resourceSpans ?? []) for (const { spans = [] } of scopeSpans) for (const { traceId, name } of spans) posted.push({ traceId, name });
+        } catch {
+          posted.push({ traceId: null, name: `(a body that is not OTLP JSON: ${body.slice(0, 80)})` });
+        }
+      }
+      if (answering) answer(res);
+      else held.push(res);
+    });
+  });
   await new Promise((resolve) => collector.listen(0, "127.0.0.1", resolve));
   t.after(() => {
     collector.closeAllConnections();
@@ -1743,7 +1796,13 @@ test("under the runner subcommand (each run a process of its own), a run's relea
   const { last } = await follow(server.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed");
   await until(async () => (await server.store.runs.get(run.body.run_id)).runner === null, "the run's claim was released", 20_000);
-  assert.deepEqual(asked.filter((request) => request.startsWith("POST ")), [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)})`);
+  // This process's own spans, sent now rather than on their timer: once the flush ends, every post they make has come, and
+  // none of them is the run's.
+  answering = true;
+  for (const res of held.splice(0)) answer(res);
+  await flushTraces();
+  const runs = posted.filter((span) => span.traceId === traceIdOf(run.body.run_id) || /^(?:invoke_agent|chat|execute_tool)\b/.test(span.name) || span.traceId === null);
+  assert.deepEqual(runs, [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)}; spans: ${JSON.stringify(posted)})`);
   // The run's process posts its root span's end to the runner and releases its claim without waiting for it (by design),
   // so the release can be seen before the runner has taken the post: the span comes, the order of the two is not ours.
   await until(() => hanging.exported.some((span) => span.name.startsWith("invoke_agent ")), "the runner's exporter took the run's root span", 10_000);
@@ -1887,9 +1946,13 @@ test("pi with content on: the turn's answer is the run's output message, a nativ
     return (now.state === "ended" || now.state === "failed") && now.runner === null && now;
   }, "the run ended and released", 60_000);
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  // The run can release its claim before the trace ends and the exporter receives its root span.
+  const agent = await until(
+    () => exporter.getFinishedSpans().find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent"),
+    "the run's invoke_agent span was exported",
+  );
   const spans = exporter.getFinishedSpans();
   assert.ok(!JSON.stringify(spans.map((span) => span.attributes)).includes(HELD_CONTENT), "every value went through the runner's redactor");
-  const [agent] = spans.filter((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
   assert.deepEqual(JSON.parse(agent.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Follow the script; keep [redacted] out." }]);
   const given = JSON.parse(agent.attributes["gen_ai.input.messages"]);
   assert.equal(given.length, 1, "one input");

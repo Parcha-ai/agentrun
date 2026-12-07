@@ -12,14 +12,22 @@
 //  - a line with a run (`run=`) is in the run's trace: its trace id is the run's (traceIdOf), as every span of the run
 //    has, and its span id one made of the run's id that names no span (a record carries a trace id only beside a valid
 //    span id; Sentry and other backends find a run's logs by its trace id);
-//  - its level is its caller's (LogLevel), never its stream's: a runner writes its log to stderr.
+//  - its level is its caller's (LogLevel), never its stream's: a runner writes its log to stderr. A line in print.ts's
+//    format that says a higher level in its own `level` field (warn or error: print.ts logLine) is at that one, so a
+//    caller that writes every line at one level (the server's log, outLine's info) still ships its trouble as such; a
+//    line's level never lowers its caller's.
+// A second endpoint (logs-on.ts SECOND_LOGS_ENDPOINT, secondLogsExporterConfig) takes every record as well, with no header:
+// an operator's own collector beside the backend above, which keeps its records, its headers and the traces. The OTLP
+// exporter sends the process's OTEL_EXPORTER_OTLP_HEADERS and OTEL_EXPORTER_OTLP_LOGS_HEADERS to every endpoint whatever
+// it is given, so the second endpoint is off while either is set. Each endpoint is said and refused on its own.
 // The batch processor sends in the background: a line never waits on an export. An export that fails or throws is a line
 // on stderr (tracer.ts safeExporter, through console.warn and never back through line-out.ts), at most one a minute, and
 // its records are dropped. The process's close flushes what is batched within its bound (line-out.ts flushLines,
 // flushLogRecords); a process that ends at once (a fatal error's exit) loses what its batch held.
 import { createHash } from "node:crypto";
 import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
-import { logsOn } from "./logs-on.js";
+import { keyBase } from "@parcha/agentrun-computer";
+import { firstLogsEndpointSet, logsOn, SECOND_LOGS_ENDPOINT } from "./logs-on.js";
 import { cutOf, type ExportWords, FLUSH_MS, otelResource, type OtlpConfig, otlpConfig, safeExporter, saidOf, serveVersion, shownEndpoint, traceIdOf } from "./tracer.js";
 
 export { logsOn };
@@ -30,11 +38,28 @@ export type LogLevel = "info" | "warn" | "error";
 /** Each level's severity, as the OpenTelemetry log data model numbers and names it. */
 const SEVERITY: Readonly<Record<LogLevel, readonly [number, string]>> = Object.freeze({ info: [9, "INFO"], warn: [13, "WARN"], error: [17, "ERROR"] });
 
+/** The level a line is at: its caller's, or the line's own `level` field when that names a higher one. */
+const levelOf = (caller: LogLevel, said: string | undefined): LogLevel =>
+  said !== undefined && Object.hasOwn(SEVERITY, said) && SEVERITY[said as LogLevel][0] > SEVERITY[caller][0] ? (said as LogLevel) : caller;
+
 const LOG_WORDS: ExportWords = { what: "log", items: "records" };
 
 /** The logs exporter's settings (tracer.ts otlpConfig): OTEL_EXPORTER_OTLP_LOGS_ENDPOINT as given, else the general
  *  endpoint's /v1/logs; the logs headers over the general ones; the rule of a URL a key goes to. */
 export const logsExporterConfig = (env: NodeJS.ProcessEnv): OtlpConfig => otlpConfig(env, "logs");
+
+/** The second endpoint's settings: SECOND_LOGS_ENDPOINT's /v1/logs, under the same rule of a URL a key goes to (http or
+ *  https, no user, password, query or fragment), with no header: the OTEL_ headers are the first endpoint's. Undefined
+ *  when it is unset; throws in words on a value the rule refuses. */
+export function secondLogsExporterConfig(env: NodeJS.ProcessEnv): OtlpConfig | undefined {
+  const value = env[SECOND_LOGS_ENDPOINT]?.trim();
+  if (!value) return undefined;
+  return { url: `${keyBase(value, SECOND_LOGS_ENDPOINT, ["http:", "https:"])}/v1/logs`, headers: {} };
+}
+
+/** The header variables the OTLP exporter reads from the process's own environment and sends to every endpoint, beside
+ *  the headers it is given (@opentelemetry/otlp-exporter-base reads them for each exporter it makes). */
+const ENV_HEADERS = ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"] as const;
 
 /** A line as a record (logRecordOf). */
 export interface LineRecord {
@@ -54,15 +79,19 @@ const LOG_LINE = /(?:^|\s)at=(\S+) event=(\S+)/;
 /** Each field after them: a key, and its value bare or quoted (print.ts value: a quoted one holds no quote). */
 const FIELD = /\s([^\s="]+)=("[^"]*"|[^\s"]*)/g;
 
-/** `line` as a log record at `level`, written at `writtenAt` (see the module's comment). `ofRun`: the run its caller says
+/** `line` as a log record at `level`, or at the line's own `level` field when that is higher, written at `writtenAt` (see
+ *  the module's comment). `ofRun`: the run its caller says
  *  it is of, for a line in words (a runner's lost claim or error): its record is then in that run's trace, with
  *  `agentrun.run`. A line's own `run` field is its run whatever its caller says. */
 export function logRecordOf(line: string, level: LogLevel, writtenAt: number = Date.now(), ofRun?: string): LineRecord {
-  const [severityNumber, severityText] = SEVERITY[level];
   const found = LOG_LINE.exec(line);
-  if (!found) return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
+  if (!found) {
+    const [severityNumber, severityText] = SEVERITY[level];
+    return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
+  }
   const attributes: Record<string, string> = {};
   for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) attributes[`agentrun.${key}`] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
+  const [severityNumber, severityText] = SEVERITY[levelOf(level, attributes["agentrun.level"])];
   const at = Date.parse(found[1]!);
   if (ofRun && !attributes["agentrun.run"]) attributes["agentrun.run"] = ofRun;
   const run = attributes["agentrun.run"];
@@ -80,29 +109,53 @@ export interface LogShipper {
   flush(boundMs: number): Promise<boolean>;
 }
 
-/** For tests: the exporter in place of OTLP's, and where the `[otel]` lines go. */
+/** For tests: the exporter in place of the first endpoint's OTLP exporter, and where the `[otel]` lines go. */
 export interface LogsTest {
   readonly exporter?: LogRecordExporter;
   readonly log?: (line: string) => void;
 }
 
-/** The log records of a process whose environment is `env`, or undefined when its endpoint is refused or the SDK does
- *  not start (said once, as `[otel] logs are off: ...`). Called once per process (line-out.ts), when logsOn. */
-export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest): Promise<LogShipper | undefined> {
+/** The log records of a process whose environment is `env`, or undefined when every endpoint it names is refused or the
+ *  SDK does not start (each said once, as `[otel] logs are off: ...`, with ` at <variable>` when it names both endpoints).
+ *  Called once per process (line-out.ts), when logsOn. `own`: the environment the OTLP exporter reads its headers from,
+ *  the process's. */
+export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest, own: NodeJS.ProcessEnv = process.env): Promise<LogShipper | undefined> {
   const log = saidOf(env, test?.log);
-  let config: OtlpConfig;
-  try {
-    config = logsExporterConfig(env);
-  } catch (error) {
-    // Refused by the rule of a URL a key goes to: no exporter is built on it and nothing is sent.
-    log(`[otel] logs are off: ${(error as Error).message}`);
-    return undefined;
+  const first = firstLogsEndpointSet(env);
+  const second = Boolean(env[SECOND_LOGS_ENDPOINT]?.trim());
+  const off = (name: string, why: string) => log(`[otel] logs are off${first && second ? ` at ${name}` : ""}: ${why}`);
+  const configs: OtlpConfig[] = [];
+  if (first) {
+    try {
+      configs.push(logsExporterConfig(env));
+    } catch (error) {
+      // Refused by the rule of a URL a key goes to: no exporter is built on it and nothing is sent.
+      off(env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT?.trim() ? "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" : "OTEL_EXPORTER_OTLP_ENDPOINT", (error as Error).message);
+    }
   }
+  if (second) {
+    // Named, never shown: a header's value may be a key.
+    const headers = ENV_HEADERS.filter((name) => own[name]?.trim());
+    if (headers.length > 0) off(SECOND_LOGS_ENDPOINT, `it takes no header, and ${headers.join(" and ")} ${headers.length === 1 ? "is" : "are"} set (the OTLP exporter sends the environment's headers to every endpoint)`);
+    else {
+      try {
+        configs.push(secondLogsExporterConfig(env)!);
+      } catch (error) {
+        off(SECOND_LOGS_ENDPOINT, (error as Error).message);
+      }
+    }
+  }
+  if (configs.length === 0) return undefined;
   try {
     const [api, sdk, resources] = await Promise.all([import("@opentelemetry/api"), import("@opentelemetry/sdk-logs"), import("@opentelemetry/resources")]);
-    const where = shownEndpoint(config.url);
-    const exporter = safeExporter(test?.exporter ?? new (await import("@opentelemetry/exporter-logs-otlp-http")).OTLPLogExporter(config), log, where, Date.now, LOG_WORDS);
-    const provider = new sdk.LoggerProvider({ resource: otelResource(env, resources), processors: [new sdk.BatchLogRecordProcessor({ exporter })] });
+    const wheres = configs.map((config) => shownEndpoint(config.url));
+    const processors = await Promise.all(
+      configs.map(async (config, at) => {
+        const exporter = (at === 0 ? test?.exporter : undefined) ?? new (await import("@opentelemetry/exporter-logs-otlp-http")).OTLPLogExporter(config);
+        return new sdk.BatchLogRecordProcessor({ exporter: safeExporter(exporter, log, wheres[at]!, Date.now, LOG_WORDS) });
+      }),
+    );
+    const provider = new sdk.LoggerProvider({ resource: otelResource(env, resources), processors });
     const logger = provider.getLogger("agentrun", serveVersion());
     const cut = cutOf(env);
     const flush = async (boundMs: number): Promise<boolean> => {
@@ -116,7 +169,7 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest): Promise
     };
     // A process that ends by running out of work (no close, no exit call) flushes once first.
     process.once("beforeExit", () => void flush(FLUSH_MS));
-    log(`[otel] logs are on: records export to ${where}`);
+    for (const where of wheres) log(`[otel] logs are on: records export to ${where}`);
     return {
       flush,
       ship: (line, level, writtenAt, run) => {

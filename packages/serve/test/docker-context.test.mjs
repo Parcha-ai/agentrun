@@ -47,7 +47,7 @@ test("the image's build context holds the workspace and the console's sources, a
   for (const path of dropped) assert.equal(existsSync(join(out, path)), false, `${path} is not in the context`);
 });
 
-test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
+test("every stage builds on one digest-pinned debian trixie base, its Node the verified 26.13.0 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
   assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "pack", "packed", "runtime-deps", "layout", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's, its archives' (pack, packed), the runtime dependencies' and the layout's stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
@@ -58,14 +58,14 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   for (const stage of stages) assert.equal(stage.image, on[stage.name] ?? stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
   const [, node] = dockerfile.split(/^FROM /m);
-  assert.match(node, /^ARG NODE_VERSION=24\.22\.3$/m, "Node 24.22.3, the November 2026 security release");
+  assert.match(node, /^ARG NODE_VERSION=26\.13\.0$/m, "Node 26.13.0, the official build");
   assert.match(node, /^ARG NODE_SIGNER=[0-9A-F]{40}$/m, "the signer pinned by its full fingerprint");
   assert.match(node, /^ARG NODE_RELEASE_KEYS=[0-9a-f]{40}$/m, "nodejs/release-keys pinned by commit");
   assert.match(node, /sh \/usr\/local\/sbin\/install-node\.sh "\$NODE_VERSION" "\$NODE_SIGNER" "\$NODE_RELEASE_KEYS" \/opt\/node/, "installed by the verifying script");
   const takers = dockerfile.split(/^FROM /m).slice(1).filter((stage) => /^COPY --from=node \/opt\/node\/ \/usr\/local\/$/m.test(stage)).map((stage) => /^\S+(?: AS (\S+))?/.exec(stage)?.[1] ?? "runtime");
   assert.deepEqual(takers, ["inputs", "computerd", "phoned", "deps", "runtime"], "each stage that runs node takes that Node, or starts from the deps stage, which has");
   assert.equal(dockerfile.match(/^COPY --from=node /gm)?.length, takers.length, "and only it");
-  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v24\.22\.3 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
+  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v26\.13\.0 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
   assert.match(dockerfile.slice(dockerfile.lastIndexOf("\nFROM ")), runtimeNode, "the runtime fails on any other node binary");
   // A source project's capture needs git (source-sync/capture-git.ts); the image holds itself to 2.40 by its own choice, and
   // trixie's is 2.47.
@@ -165,22 +165,56 @@ async function withImports(entry) {
   return [...seen].sort();
 }
 
-/** The paths outside apps/console that the console's own files import by a relative path. A test's `?raw` read aside: Vite
- *  hands that file to the test's run, and the build's type-check takes its type from vite/client without reading it. */
-async function consoleImportsOutside() {
-  const app = join(ROOT, "apps/console");
-  const outside = new Set();
-  for (const entry of await readdir(app, { recursive: true, withFileTypes: true })) {
+const CONSOLE = join(ROOT, "apps/console");
+/** The console's own code files, its installed dependencies, build output and e2e folder aside: each one's path, its path
+ *  in the console and its text. */
+async function consoleSources() {
+  const out = [];
+  for (const entry of await readdir(CONSOLE, { recursive: true, withFileTypes: true })) {
     const file = join(entry.parentPath, entry.name);
-    const inApp = relative(app, file);
+    const inApp = relative(CONSOLE, file);
     if (!entry.isFile() || !/\.(ts|tsx|mjs|js)$/.test(entry.name) || /^(node_modules|dist|e2e)\//.test(inApp)) continue;
-    for (const [, spec] of (await readFile(file, "utf8")).matchAll(RELATIVE_IMPORT)) {
-      if (spec.includes("?") && /\.test\.tsx?$/.test(entry.name)) continue;
+    out.push({ file, inApp, text: await readFile(file, "utf8") });
+  }
+  return out;
+}
+/** A test's `?raw` read: Vite hands that file to the test's run, and the build's type-check takes its type from
+ *  vite/client without reading it, so the build never reads it. */
+const rawInTest = (inApp, spec) => spec.includes("?") && /\.test\.tsx?$/.test(inApp);
+
+/** The paths outside apps/console that the console's own files import by a relative path, a test's `?raw` read aside. */
+async function consoleImportsOutside() {
+  const outside = new Set();
+  for (const { file, inApp, text } of await consoleSources()) {
+    for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
+      if (rawInTest(inApp, spec)) continue;
       const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
-      if (relative(app, target).startsWith("..")) outside.add(relative(ROOT, target));
+      if (relative(CONSOLE, target).startsWith("..")) outside.add(relative(ROOT, target));
     }
   }
   return [...outside].sort();
+}
+
+const BARE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"'./][^"']*)["']/g;
+/** What the console's own files import outside apps/console through one of its tsconfig's aliases (`paths`, from its
+ *  `baseUrl`, the console's folder), a test's `?raw` read aside: each file reached, with the file that imports it and
+ *  how. An alias names a folder, but a path through it can leave that folder: `@dsl/edit` is under packages/dsl/src,
+ *  `@dsl/../schema/workflow.schema.json` under packages/dsl/schema. */
+async function consoleAliasImportsOutside(paths) {
+  const aliases = Object.entries(paths).map(([alias, [target]]) => ({ alias: alias.replace(/\*$/, ""), target: target.replace(/\*$/, ""), wild: alias.endsWith("*") }))
+    .sort((a, b) => b.alias.length - a.alias.length);
+  const found = [];
+  for (const { inApp, text } of await consoleSources()) {
+    for (const [, spec] of text.matchAll(BARE_IMPORT)) {
+      if (rawInTest(inApp, spec)) continue;
+      const bare = spec.replace(/\?.*$/, "");
+      const alias = aliases.find((a) => (a.wild ? bare.startsWith(a.alias) : bare === a.alias));
+      if (!alias) continue;
+      const target = resolve(CONSOLE, alias.target + (alias.wild ? bare.slice(alias.alias.length) : ""));
+      if (relative(CONSOLE, target).startsWith("..")) found.push({ inApp, spec, path: relative(ROOT, target) });
+    }
+  }
+  return found;
 }
 
 test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
@@ -279,12 +313,23 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   const sources = copiedPaths(stage);
   assert.ok(sources.includes("apps/console"), "the stage copies the console's folder");
   for (const path of needed) assert.ok(sources.some((source) => path === source || path.startsWith(`${source}/`)), `the stage copies ${path}, which the console's build reads`);
+  // An import through an alias reaches outside the console as a relative one does, and can leave the folder the alias
+  // names: each file it reaches is one the stage copies and the build script hashes.
+  const reached = await consoleAliasImportsOutside(paths);
+  assert.ok(reached.some(({ spec }) => spec.startsWith("@dsl/")), "the imports through an alias are read");
+  const under = (path, folders) => folders.some((folder) => path === folder || path.startsWith(`${folder}/`));
+  for (const { inApp, spec, path } of reached) {
+    assert.ok(under(path, sources), `the stage copies ${path}, which apps/console/${inApp} imports as ${spec}`);
+    assert.ok(under(path, named), `build-console.mjs's INPUTS names ${path}, which apps/console/${inApp} imports as ${spec}`);
+  }
   // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
   for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
   // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
-  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole.
+  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole, or inside a
+  // folder outside it that the stage copies (the workflow views' sources).
   const content = [.../^\s*content: \[([^\]]*)\],$/m.exec(await readFile(join(ROOT, "apps/console/tailwind.config.ts"), "utf8"))[1].matchAll(/["']([^"']+)["']/g)].map(([, path]) => path);
-  assert.ok(content.length >= 2 && content.every((path) => path.startsWith("./") && !path.includes("..")), `Tailwind's content stays inside apps/console: ${content.join(", ")}`);
+  const copiedFolder = (path) => /^\.\.\/\.\.\/[^*]+\/\*\*\/[^/]+$/.test(path) && !path.slice("../../".length).includes("..") && under(path.slice("../../".length).replace(/\/\*\*\/[^/]+$/, ""), sources);
+  assert.ok(content.length >= 2 && content.every((path) => (path.startsWith("./") && !path.includes("..")) || copiedFolder(path)), `Tailwind's content stays inside apps/console or a folder the stage copies: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");
@@ -369,7 +414,8 @@ test("the runtime lays what changes least first: the tools, then the dependencie
     "layout --chown=root:root /src/packages /opt/agentrun/packages",
     "layout --chown=root:root /src/scripts /opt/agentrun/scripts",
     "build --chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the laid packages, the one repository script they import, then the baked harnesses");
+    "build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex",
+  ], "the laid packages, the one repository script they import, then the baked harnesses and the pane's pinned Codex");
   assert.ok(at("\nCOPY --from=layout ") > deps, "after the dependencies, by far the image's largest layer");
   assert.equal(contextCopies(runtime).length, 0, "and nothing straight from the checkout");
 });
@@ -406,6 +452,18 @@ test("every file the image adds beside the archives finds each file it imports b
     for (const file of await withImports(script)) {
       if (file === script) continue;
       assert.ok(await inImage(file), `${script} imports ${file}, which the image does not hold`);
+    }
+  }
+  // Serve's archive holds its dist bundled (scripts/pack-stage.mjs): of its JavaScript only the entries keep their paths, so
+  // each serve dist file a helper imports by path is one of them.
+  const { ENTRIES } = await import(pathToFileURL(join(ROOT, "packages/serve/scripts/pack-stage.mjs")).href);
+  // A helper reaches one by a path relative to itself, or by its absolute path in the image (/opt/agentrun/...).
+  const byImagePath = /["'`]\/opt\/agentrun\/(packages\/serve\/dist\/[^"'`]+)["'`]/g;
+  for (const script of scripts) {
+    const text = await readFile(join(ROOT, script), "utf8");
+    const files = [...[...text.matchAll(RELATIVE_IMPORT)].map(([, spec]) => relative(ROOT, resolve(ROOT, dirname(script), spec))), ...[...text.matchAll(byImagePath)].map(([, file]) => file)];
+    for (const file of files.filter((each) => each.startsWith("packages/serve/dist/") && each.endsWith(".js"))) {
+      assert.ok(Object.hasOwn(ENTRIES, file.slice("packages/serve/dist/".length).replace(/\.js$/, "")), `${script} imports ${file}, which serve's bundle keeps only if pack-stage.mjs names it an entry`);
     }
   }
 });

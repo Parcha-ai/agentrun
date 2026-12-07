@@ -15,6 +15,7 @@ import { Worker } from "node:worker_threads";
 import { type CodeNode, type TransformOutcome, transformScript, WorkflowCodeError } from "@parcha/agentrun-dsl";
 import { CODE_NODE_FAILED_CODE } from "./code-nodes-off.js";
 import type { CodeJob, CodeJobAnswer } from "./code-wasm-worker.js";
+import { serveFile } from "../serve-file.js";
 
 /** How long one code node may run in its engine. */
 export const CODE_NODE_TIMEOUT_MS = 30_000;
@@ -48,7 +49,7 @@ export type CodeReceipt = { readonly engine: typeof CODE_NODE_ENGINE; readonly v
 /** A code node's run as the node log's lines (pause.ts NodeLine): its start, then its end with its receipt. */
 export type CodeLine =
   | { readonly t: "effect.start"; readonly path: string; readonly item: number | null; readonly tool: "code"; readonly label: string; readonly input: { readonly engine: typeof CODE_NODE_ENGINE; readonly in_bytes: number }; readonly at: string }
-  | { readonly t: "effect.end"; readonly path: string; readonly item: number | null; readonly tool: "code"; readonly label: string; readonly status: "done" | "failed"; readonly output: CodeReceipt; readonly error?: string; readonly at: string };
+  | { readonly t: "effect.end"; readonly path: string; readonly item: number | null; readonly tool: "code"; readonly label: string; readonly status: "done" | "failed" | "stopped"; readonly output: CodeReceipt; readonly error?: string; readonly at: string };
 
 export interface CodeRunnerOptions {
   /** What seeds each node's randomness, with its execution path and map item: the run's id. */
@@ -96,15 +97,17 @@ export function codeRunner(options: CodeRunnerOptions): RunCode {
     const inBytes = Buffer.byteLength(input, "utf8");
     if (inBytes > maxBytes) throw fail(`code node "${label}" did not run: its state is ${inBytes} bytes, over the ${maxBytes} a code node is given.`);
     await options.log?.({ t: "effect.start", path: ctx.executionPath, item, tool: "code", label, input: { engine: CODE_NODE_ENGINE, in_bytes: inBytes }, at: at() });
-    const ended = async (status: "done" | "failed", answer: { vmMs: number; runMs: number } | undefined, outBytes: number, error?: string): Promise<void> =>
+    const ended = async (status: "done" | "failed" | "stopped", answer: { vmMs: number; runMs: number } | undefined, outBytes: number, error?: string): Promise<void> =>
       await options.log?.({ t: "effect.end", path: ctx.executionPath, item, tool: "code", label, status, output: { engine: CODE_NODE_ENGINE, vm_ms: round(answer?.vmMs ?? 0), run_ms: round(answer?.runMs ?? 0), in_bytes: inBytes, out_bytes: outBytes }, ...(error ? { error } : {}), at: at() });
     let answer: CodeJobAnswer;
     try {
       answer = await engines.run({ script, input, seed: codeSeed(options.seed, ctx.executionPath, item), timeoutMs, memoryBytes, stackBytes: CODE_NODE_STACK_BYTES, maxBytes }, timeoutMs + KILL_GRACE_MS, ctx.signal);
     } catch (error) {
       if (ctx.signal?.aborted) {
-        // Stopped: the abort is what the run sees, even if its receipt can no longer be written.
-        await ended("failed", undefined, 0, "stopped").catch(() => {});
+        // Stopped: the abort is what the run sees, even if its receipt can no longer be written. Its end says stopped, never
+        // failed: the run or a sibling's failure cut it (a code node's own time is the engine's, below), so its map item
+        // reads stopped (graph-view.ts).
+        await ended("stopped", undefined, 0, "stopped").catch(() => {});
         throw error;
       }
       const words = error instanceof EngineLost && error.late
@@ -282,7 +285,7 @@ class Engines {
 
   #make(): Thread {
     // No process flags: the thread needs none, and some it would inherit refuse a worker started from a file.
-    const worker = new Worker(new URL("./code-wasm-worker.js", import.meta.url), { execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 512 } });
+    const worker = new Worker(serveFile("dist/runner/code-wasm-worker.js"), { execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 512 } });
     const thread: Thread = { worker };
     worker.on("message", (answer: CodeJobAnswer) => this.#settle(thread, answer));
     // Named by its code (ERR_WORKER_OUT_OF_MEMORY past its heap), else its name: never its message.

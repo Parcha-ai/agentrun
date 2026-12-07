@@ -20,6 +20,7 @@ import { type RunLaunch, readLaunchBody } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { unknownFields } from "./validate.js";
 import { readKept } from "./workspace/computer-kept.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 export { holdIssues };
 
@@ -38,15 +39,17 @@ async function holdOfRun(store: Pick<Store, "runs">, runId: string): Promise<Run
 }
 
 /** The run read's `computer.held`: where the run's hold is ("starting" until its computer first comes up held), its
- *  minutes, when it lapses with no call, and why it ended when no release did. Undefined for a run that holds none. */
-export async function heldField(store: HeldStore, runId: string, options: HeldOptions = {}): Promise<{ state: HeldState | "starting"; minutes: number; until?: string; why?: string } | undefined> {
+ *  minutes, when it lapses with no call, and why it ended when no release did; `agent: false` for a computer held with no
+ *  agent (POST /v2/computers/held). Undefined for a run that holds none. */
+export async function heldField(store: HeldStore, runId: string, options: HeldOptions = {}): Promise<{ state: HeldState | "starting"; minutes: number; until?: string; why?: string; agent?: false } | undefined> {
   const hold = await holdOfRun(store, runId);
   if (!hold) return undefined;
+  const agent = hold.agent === false ? { agent: false as const } : {};
   const read = heldIn(await entriesOf(store, runId, options));
-  if (!read) return (await runOver(store, runId)) ? { state: "released", minutes: hold.minutes } : { state: "starting", minutes: hold.minutes };
+  if (!read) return (await runOver(store, runId)) ? { state: "released", minutes: hold.minutes, ...agent } : { state: "starting", minutes: hold.minutes, ...agent };
   // A run that ended while it held its computer (a stop, a failure) let it go with its end.
   const state = read.state !== "released" && (await runOver(store, runId)) ? "released" : read.state;
-  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(read.why ? { why: read.why } : {}) };
+  return { state, minutes: read.minutes, ...(state === "released" ? {} : { until: new Date(read.until).toISOString() }), ...(read.why ? { why: read.why } : {}), ...agent };
 }
 
 /** Whether parked run `runId`'s computer of `kind` was let go: a park's claim releases it but for a desktop, a phone or a
@@ -112,7 +115,7 @@ export async function heldRoute(name: string, runId: string, body: unknown, stor
     if (issues.length) throw invalid(issues);
     return callComputer(store, runId, { method: fields.method as string, params: (fields.params ?? {}) as Record<string, unknown> }, options);
   }
-  const issues = unknownFields(fields, []);
+  const issues = unknownFields(fields, name === "startRun" ? BODY_FIELDS.startRun : BODY_FIELDS.releaseRunComputer);
   if (issues.length) throw invalid(issues);
   const hold = await holdOfRun(store, runId);
   if (!hold) throw new ApiError("not_found", `run ${runId} holds no computer: a run started with hold: true holds one`);

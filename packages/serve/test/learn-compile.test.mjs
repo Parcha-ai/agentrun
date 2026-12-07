@@ -1010,3 +1010,12 @@ test("a held revision answered `No change.` is refused, asked again and recorded
   assert.ok(result.record.attempts.every((one) => !one.ok && /held until a new revision/.test(one.errors[0])), JSON.stringify(result.record));
   assert.match(result.draftErrors[0], /held until a new revision/);
 });
+
+test("a run whose end was cut at the model's output limit is not a completed run: it counts toward no compile and is no trace", () => {
+  const ended = { id: "run-1", state: "ended", outcome: null };
+  assert.equal(compile.completedRun({ ...ended, metrics: { turns: 1 } }), true, "an uncut end is a completed run");
+  assert.equal(compile.completedRun({ ...ended, metrics: { turns: 1, stop: "output_limit" } }), false, "a cut end is not");
+  assert.equal(compile.agentRun({ ...ended, metrics: { path: "agent", stop: "output_limit" } }), false, "nor is it an agent run compile_after counts");
+  assert.equal(compile.completedRun({ ...ended, metrics: null }), true, "metrics unknown say nothing of a cut");
+  assert.equal(compile.completedRun({ ...ended, metrics: { stop: "other" } }), true, "only the output limit's stop is a cut");
+});

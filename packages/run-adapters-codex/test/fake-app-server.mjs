@@ -85,8 +85,16 @@
  * - `turn/interrupt` kills the running command and ends the turn interrupted;
  * - `recall` answers with the code word an earlier message of the thread
  *   ("the code word is …") named, from the rollout it resumed;
+ * - `FAKE_CODEX_INSTRUCTIONS=history`: a thread's `developerInstructions` are
+ *   its first `response_item` (a developer message), as Codex keeps them, and
+ *   `thread/resume` ignores the ones it is given: the thread keeps the ones it
+ *   started with (Codex 0.164, README's "ignores new developer instructions on
+ *   resume");
  * - `thread/start` refuses a dynamic tool named `mcp` or `mcp__…`, as Codex
- *   0.164 does (its own MCP client's names are reserved).
+ *   0.164 does (its own MCP client's names are reserved);
+ * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
+ *   one JSON line with when it came and this process's pid
+ *   (`{ at, pid, frame }`).
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -115,6 +123,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 const notify = (method, params) => send({ method, params });
 const methodLog = process.env.FAKE_CODEX_LOG;
+const frameLog = process.env.FAKE_CODEX_FRAMES;
 
 let thread; // { id, path, dynamicTools, lines: [] }
 let active; // { id, steers: [] }
@@ -131,6 +140,7 @@ const write = (type, payload) => {
 const ensureMeta = () => {
   if (thread.lines.length > 0 || existsSync(thread.path)) return;
   write('session_meta', { id: thread.id, session_id: thread.id, cwd: thread.cwd, cli_version: 'fake', model_provider: 'gateway', dynamic_tools: thread.dynamicTools });
+  if (thread.developer) write('response_item', { type: 'message', role: 'developer', content: [{ type: 'input_text', text: thread.developer }] });
 };
 const request = (method, params) =>
   new Promise((resolve, reject) => {
@@ -538,6 +548,7 @@ async function runTurn(turnId, clientId, text) {
 
 async function handle(m) {
   if (methodLog) appendFileSync(methodLog, `${m.method ?? 'response'}\n`);
+  if (frameLog) appendFileSync(frameLog, `${JSON.stringify({ at: Date.now(), pid: process.pid, frame: m })}\n`);
   if (m.id != null && m.method == null) {
     const w = waiting.get(m.id);
     waiting.delete(m.id);
@@ -553,13 +564,15 @@ async function handle(m) {
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).
       return void setTimeout(() => reply({ userAgent: 'fake-app-server/0', codexHome: home }), Number(process.env.FAKE_CODEX_START_MS ?? 0));
     case 'initialized':
+      // FAKE_CODEX_SAY_AT_START: a line app-server writes once initialized, before any thread (as Codex's start notes).
+      if (process.env.FAKE_CODEX_SAY_AT_START) process.stdout.write(`${process.env.FAKE_CODEX_SAY_AT_START}\n`);
       return;
     case 'thread/start': {
       const id = randomUUID();
       const path = join(home, 'sessions', '2026', '10', '06', `rollout-2026-10-06T00-00-00-${id}.jsonl`);
       const reserved = (p.dynamicTools ?? []).find((t) => t?.name === 'mcp' || String(t?.name ?? '').startsWith('mcp__'));
       if (reserved) return fail(-32600, `dynamic tool name is reserved: ${reserved.name}`);
-      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd) };
+      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd), ...(process.env.FAKE_CODEX_INSTRUCTIONS === 'history' && p.developerInstructions ? { developer: p.developerInstructions } : {}) };
       // `FAKE_CODEX_OFFERED`: the dynamic tools the thread was given, one JSON line of their names at each start and resume,
       // for a test to read.
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);

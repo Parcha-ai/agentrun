@@ -4,11 +4,12 @@
 // the command's log stream and its stdin sent as the command's input. With connect dial, create starts agentrun-dial
 // itself in a toolbox session (README, Daytona on dial). The rest of the computer is the shared machine-host adapter's
 // (./hosted/provider.ts). Every Daytona fact used here is cited in the README's Daytona section.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { daytonaBake } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
-import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuSnapshot } from "./descriptors/daytona.js";
+import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuImages, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
-import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
 import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
@@ -72,12 +73,22 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	 */
 	publicEgress?: string;
 	/**
-	 * How long create waits for Daytona's label listing to show a new sandbox, in ms (timeouts.listedMs; serve's
-	 * DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Daytona's `GET /sandbox` is eventually
-	 * consistent (an index, not the database), so a sandbox still unlisted then is read by its id and kept when it reads
-	 * started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
+	 * How long the check after a create looks for a new sandbox in Daytona's label listing, in ms (timeouts.listedMs;
+	 * serve's DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Create never waits for it. Daytona's
+	 * `GET /sandbox` is eventually consistent (an index, not the database), so a sandbox still unlisted then is read by
+	 * its id and kept when it reads started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
 	 */
 	listedMs?: number | string;
+	/**
+	 * The warm pool kept on the current baked image (serve's DAYTONA_WARM_POOL): that many sandboxes of the bake's
+	 * snapshot Daytona keeps started in the target, so a create of it is handed one at once (POST /sandbox 62-118 ms on
+	 * our account, 12-03, against about 1 s cold). A whole number, 0 or more, as a number or its digits; 0 or unset
+	 * (default) is no pool and no pool call. Above 0 it needs the target: Daytona serves only a create that names the
+	 * pool's target. Only ever a pool on the bake's own snapshot, made once the bake is active and deleted before it
+	 * (./daytona-bake.ts); a pool left when the option goes back to 0 is the operator's to delete. Each pooled sandbox
+	 * is billed as a running one.
+	 */
+	warmPool?: number | string;
 	/**
 	 * The snapshot GPU computers are made from: one of ours, box/Dockerfile built with a GPU (box/build-daytona.py --gpu
 	 * H100 prints its name, agentrun-archil-gpu-h100-<hash>), whose user is root; its GPU is the one its name says.
@@ -140,6 +151,15 @@ function listedMsOf(value: unknown): number | undefined {
 	const ms = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
 	if (!isWhole(ms) || ms <= 0) throw new Error(`listedMs (DAYTONA_LISTED_MS) is a whole number of ms above 0, not ${JSON.stringify(value)}`);
 	return ms;
+}
+
+/** options.warmPool as a whole number, 0 or more (a number, or its digits as DAYTONA_WARM_POOL gives them); unset or "" is 0. */
+function warmPoolOf(value: unknown, target: string | undefined): number {
+	if (value === undefined || value === "") return 0;
+	const size = typeof value === "string" && /^\s*\d+\s*$/.test(value) ? Number(value) : value;
+	if (!isWhole(size) || size < 0) throw new Error(`warmPool (DAYTONA_WARM_POOL) is a whole number, 0 or more, not ${JSON.stringify(value)}`);
+	if (size > 0 && (target === undefined || target === "")) throw new Error(`warmPool (DAYTONA_WARM_POOL) needs a target (DAYTONA_TARGET): Daytona hands a pool's sandbox only to a create that names the pool's target`);
+	return size;
 }
 
 /** A positive finite figure of Daytona's answer, else undefined (absent, zero or not a number: never guessed). */
@@ -262,10 +282,14 @@ class DaytonaHost implements MachineHost {
 	readonly exec?: MachineHost["exec"];
 	readonly upload?: MachineHost["upload"];
 	readonly download?: MachineHost["download"];
+	/** connect exec alone: a whole command with no input, one process/execute (#run). */
+	readonly run?: MachineHost["run"];
 	/** connect dial alone: agentrun-dial's session command's log, its exit, and its second start. */
 	readonly dialLog?: MachineHost["dialLog"];
 	readonly dialExit?: MachineHost["dialExit"];
 	readonly redial?: MachineHost["redial"];
+	/** connect exec alone: Daytona builds the image a computer starts from, the daemon in it, and keeps its warm pool. */
+	readonly bake?: MachineBake;
 	/**
 	 * The session and command that run agentrun-dial, by sandbox id, from its create or its second start, and the attach
 	 * URL its line sets: what dialLog and dialExit read, and redial starts again. Let go of at its delete.
@@ -293,7 +317,7 @@ class DaytonaHost implements MachineHost {
 	/** Told a session's removal that failed (HostedOptions.onNote): no failure of the command, never dropped. */
 	readonly #onNote: ProviderNote | undefined;
 
-	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial"; onNote: ProviderNote | undefined }) {
+	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial"; onNote: ProviderNote | undefined; warmPool: number; scope: string; fetch: typeof globalThis.fetch }) {
 		this.descriptor = options.descriptor;
 		this.#rest = options.rest;
 		this.#headers = options.headers;
@@ -322,12 +346,21 @@ class DaytonaHost implements MachineHost {
 			// computerd starts it as root makes its network namespace: the tool user can make none here (Sysbox, with
 			// kernel.apparmor_restrict_unprivileged_userns=1, measured 11-19).
 			windowManager: true,
-			...(options.connect === "dial" ? { connect: options.connect } : {}),
+			// A sandbox name Daytona holds is refused 409 (create's named call: exists), so on exec no create lists first and
+			// the convergence reads run beside the start. A dial machine's token and socket go by the name: it lists first.
+			...(options.connect === "dial" ? { connect: options.connect } : { uniqueNames: true as const }),
+			// A session command is a session, a command and a log stream: ready runs in the bridge's own, so a built image's
+			// start is one command (ready && stdio), not a process/execute and then the bridge.
+			...(options.connect === "exec" ? { readyInBridge: true as const } : {}),
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
 			this.download = (id, path, ctx, maxBytes) => this.#download(id, path, ctx, maxBytes);
+			this.run = (id, argv, ctx) => this.#run(id, argv, ctx);
+			// An image Daytona builds with the daemon in it (./daytona-bake.ts), and the warm pool on it: exec alone, as a dial
+			// machine's start is agentrun-dial's session command.
+			this.bake = daytonaBake({ rest: this.#rest, fetch: options.fetch, scope: options.scope, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause, warmPool: options.warmPool, onNote: options.onNote });
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);
@@ -347,8 +380,9 @@ class DaytonaHost implements MachineHost {
 		if (given.gpu !== undefined && this.facts.connect === "dial") return [...refusals, { field: "gpu", message: DIAL_NO_GPU }];
 		if (image === DAYTONA_DEFAULT_SNAPSHOT && this.facts.connect === "dial") refusals.push({ field: "image", message: DIAL_NO_DEFAULT });
 		const gpuSnapshot = this.#gpu.snapshot;
-		const offered = { gpu: { ...DAYTONA_GPU, types: [this.#gpu.type], max: this.#gpu.count } };
-		if (given.gpu !== undefined && checkGpu(given.gpu, offered, given.mount).length === 0 && typeof image === "string" && image !== DAYTONA_DEFAULT_SNAPSHOT && image !== gpuSnapshot) {
+		// The images a GPU computer starts from: the ones the descriptor declares for it (daytonaGpuImages), the router's too.
+		const offered = { gpu: { ...DAYTONA_GPU, types: [this.#gpu.type], max: this.#gpu.count, images: daytonaGpuImages(gpuSnapshot) } };
+		if (given.gpu !== undefined && checkGpu(given.gpu, offered, given.mount).length === 0 && typeof image === "string" && !offered.gpu.images.includes(image)) {
 			refusals.push({
 				field: "image",
 				message: `a Daytona GPU computer here is made from the GPU snapshot ${gpuSnapshot} alone, not ${JSON.stringify(image)}: give "${gpuSnapshot}" or "${DAYTONA_DEFAULT_SNAPSHOT}"; no other snapshot is proven to give a GPU computer`,
@@ -383,16 +417,18 @@ class DaytonaHost implements MachineHost {
 	 * machine's boot env but AGENTRUN_ATTACH_URL is the sandbox's env, which every session command inherits, and create
 	 * then starts agentrun-dial within ctx.timeoutMs (#startDial; README, Daytona on dial).
 	 */
-	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
+	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string; machine: Machine }> {
 		const until = Date.now() + ctx.timeoutMs;
 		const gpu = req.gpu !== undefined;
-		const { AGENTRUN_ATTACH_URL: attach, ...env } = req.boot?.env ?? {};
+		const { AGENTRUN_ATTACH_URL: attach, ...boot } = req.boot?.env ?? {};
 		const body = {
 			name: req.name,
 			// "default" sends no snapshot, and Daytona makes the sandbox from its default snapshot.
 			...(gpu ? { snapshot: this.#gpu.snapshot } : req.image === DAYTONA_DEFAULT_SNAPSHOT ? {} : { snapshot: req.image }),
 			labels: { ...req.labels },
-			env,
+			// A dial machine's agentrun-dial reads its boot env; on exec it is empty, so a warm pool may serve the create
+			// (Daytona hands a pool's sandbox only to a create with no env).
+			env: { ...boot },
 			public: false,
 			// A GPU sandbox runs in region earth alone, whatever the provider's target.
 			...(gpu ? { target: DAYTONA_GPU_REGION } : this.#target === undefined ? {} : { target: this.#target }),
@@ -410,8 +446,12 @@ class DaytonaHost implements MachineHost {
 		const sb = orThrow(posted) as Sandbox | null;
 		const id = sb?.id;
 		if (typeof id !== "string" || id === "") throw new Error("POST /sandbox: no sandbox id in the answer");
+		// The answer is the sandbox whole: its toolbox's URL is kept, so the first command reads no sandbox first.
+		// One that is not https is left for #toolbox to refuse, on the first command.
+		const proxy = (sb as Sandbox).toolboxProxyUrl;
+		if (typeof proxy === "string" && proxy.startsWith("https://")) this.#toolboxes.set(id, `${httpsBase(proxy, `the toolbox URL Daytona gave for ${id}`)}/${encodeURIComponent(id)}`);
 		if (req.boot !== undefined) await this.#startDial(sb as Sandbox, attach ?? "", until, ctx.timeoutMs);
-		return { id };
+		return { id, machine: this.#machineOf(sb as Sandbox) };
 	}
 
 	/**
@@ -600,6 +640,23 @@ class DaytonaHost implements MachineHost {
 	}
 
 	/**
+	 * argv run to its end in one request (MachineHost.run): the toolbox's POST process/execute, which pipes the command
+	 * into the shell's stdin as the toolbox's user (root on our snapshots), kills its process group at timeout seconds
+	 * (408), and answers its exit code and its output whole, stdout and stderr in one (daytonaio/daytona@b5a5d9e7
+	 * apps/daemon/pkg/toolbox/process/execute.go). The line's own input is none (</dev/null), so a child that reads stdin
+	 * never reads the rest of the line. Never retried: a command may start init, and a second start is not the first's.
+	 * Connect exec alone.
+	 */
+	async #run(id: string, argv: readonly string[], ctx: HostCall): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+		const toolbox = await this.#toolbox(id, ctx.signal);
+		const json = { command: `${shellLine(argv)} </dev/null`, timeout: Math.max(1, Math.ceil(ctx.timeoutMs / 1000)) };
+		const answer = orThrow(await this.#rest.json("POST", `${toolbox}/process/execute`, { json, timeoutMs: ctx.timeoutMs }, ctx.signal)) as { exitCode?: unknown; result?: unknown } | null;
+		const exitCode = answer?.exitCode;
+		if (!isWhole(exitCode)) throw new HostError("vendor", `process/execute in ${id} answered no exit code`);
+		return { exitCode, stdout: typeof answer?.result === "string" ? answer.result : "", stderr: "" };
+	}
+
+	/**
 	 * Daytona's session commands in the toolbox as exec's pieces (./hosted/framed-exec.ts). start makes a session, runs
 	 * the command in it and opens its log stream, where Daytona prefixes each stdout line with 01 01 01 and each stderr
 	 * line with 02 02 02; an echo of a request the client wrote is dropped. The stream ends once the command's exit code
@@ -703,17 +760,23 @@ class DaytonaHost implements MachineHost {
 			lines(Buffer.alloc(0), true);
 			ended();
 		});
-		// The stream opens within the call's bound, or the command is let go of: its output would be lost.
+		// The command is the caller's once it runs, its stream asked for: what it writes before the stream opens is not
+		// lost, since the stream reads the command's log, a file, from its start (session/execute.go:51 creates it before
+		// the command runs, session/log.go:43 opens it on each upgrade, internal/util/log_reader.go:15-26 reads it from
+		// offset 0; daytonaio/daytona@b5a5d9e7). So a write goes out at once (a bridge's hello), and the stream opens
+		// within the call's bound beside it, or the command ends in that failure and is let go of.
 		const bound = boundOf(ctx.timeoutMs, ctx.signal, "opening the log stream");
-		try {
-			const failed = await Promise.race([open, bound.promise]);
-			if (failed !== undefined) throw new Error(failed);
-		} catch (error) {
-			await this.#letGo(command);
-			throw error;
-		} finally {
-			bound.clear();
-		}
+		void Promise.race([open, bound.promise])
+			.then(
+				(failed) => (failed === undefined ? undefined : new Error(failed)),
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			)
+			.then(async (failure) => {
+				bound.clear();
+				if (failure === undefined) return;
+				ended(failure);
+				await this.#letGo(command);
+			});
 		return command;
 	}
 
@@ -838,6 +901,7 @@ export class DaytonaProvider extends HostedProvider {
 			pause,
 			timeouts = {},
 			listedMs,
+			warmPool,
 			...hosted
 		} = options ?? ({} as DaytonaProviderOptions);
 		const via = connectOf(DAYTONA, { connect });
@@ -853,6 +917,7 @@ export class DaytonaProvider extends HostedProvider {
 		minutes("autoStopMinutes", autoStopMinutes);
 		if (autoDeleteMinutes !== undefined) minutes("autoDeleteMinutes", autoDeleteMinutes);
 		const listed = listedMsOf(listedMs);
+		const pool = warmPoolOf(warmPool, target);
 		const { retryMs = DEFAULT_RETRY_MS, ...asked } = timeouts;
 		const hostedTimeouts = { ...(listed === undefined ? {} : { listedMs: listed }), ...asked };
 		if (!isWhole(retryMs) || retryMs <= 0) throw new Error(`timeouts.retryMs must be a whole number of ms above 0, not ${retryMs}`);
@@ -880,6 +945,11 @@ export class DaytonaProvider extends HostedProvider {
 			pause: pause ?? ((ms) => sleep(ms)),
 			connect: via,
 			onNote: hosted.onNote,
+			warmPool: pool,
+			// The account its baked images are of: the API, the target and the key, hashed (MachineBake.scope).
+			scope: createHash("sha256").update(`daytona\n${base}\n${target ?? ""}\n${apiKey}`).digest("hex"),
+			// The storage put of a build's context goes through it bare: none of Daytona's headers reach the storage.
+			fetch: fetcher ?? fetch,
 		});
 		super(host, { ...hosted, timeouts: hostedTimeouts });
 	}

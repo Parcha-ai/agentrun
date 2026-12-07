@@ -8,6 +8,7 @@
 import { API_ONLY_ENV } from "./env-switch.js";
 import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
+import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
 import type { Route } from "./server.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
@@ -22,7 +23,7 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *  - a run's computer, take-over, hand-back and viewer link go to the backend, which has no owner's session here;
  *  - a backend reads what its agents learned (loop, promotions, audits, cost per run, a run's learning), cut as the
  *    console's, and resets it (deleteAgentLearning: the agent and its runs kept) when it erases what an agent learned;
- *  - a run's usage lines (what its cost.usd joins, by meter) are a read of that run alone, cut as the run's read is;
+ *  - a run's usage lines (what its cost.usd joins, by meter) and trace spans are reads of that run alone, cut as its timeline is;
  *  - a backend shares a run it ran (getRunExport, run-export.ts): an ended run's agentrun.share/1 bundle, every string
  *    cut by the scrubber as on the full server, its ?restore= a stateless re-export of cuts a preview may restore. A
  *    workflow run's bundle carries its graph, cut, though getRunGraph stays refused here; the share page (/share/{run})
@@ -66,18 +67,18 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "createRun", "createInlineRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
-  "listComputers", "listRunningComputers", "getWorkspaceArchil",
+  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "listRuns", "listAllRuns", "getTimeline",
+  "getRun", "getRunUsage", "getRunTrace", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
-  "getCapabilities", "getCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
+  "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools",
-  "listTriggers", "getTrigger", "listTriggerFirings", "updateTrigger",
+  "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",
 ]);
@@ -212,12 +213,13 @@ const API_ONLY_MCP_ORIGIN_ROUTES: ReadonlySet<string> = new Set(["saveMcpServer"
 /** Whether an API-only server serves `method` on `raw` (the path as sent, its query cut): a /v2 path one of
  *  API_ONLY_ROUTES matches for that method (HEAD as GET), the generic MCP save and the preview when the operator names
  *  MCP origins (`mcpSave`, their bodies checked at the route: apiOnlyMcpSave), a POST to a trigger's own hook when the
- *  server has the launch hook (`hooks`: each firing goes to the backend), or a GET of a run's computer live view. */
+ *  server has the launch hook (`hooks`: each firing goes to the backend), a GET of a run's computer live view, or a GET of
+ *  a ready upload's bytes (file-content.ts: the backend's read, a server token's alone). */
 export function servedApiOnly(routes: readonly Route[], method: string | undefined, raw: string, mcpSave = false, hooks = false): boolean {
   if (!raw.startsWith("/v2/")) return false;
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
-  if (asked === "GET" && COMPUTER_LIVE.test(raw)) return true;
+  if (asked === "GET" && (COMPUTER_LIVE.test(raw) || FILE_CONTENT.test(raw))) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
   const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
@@ -232,8 +234,8 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
  *  server offers (never the operator's paired ones), the marketplace's list (its `here` naming only a package the workspace sees), its own suggested agents (with
  *  GitHub read as not connected: the server's App is the operator's), and the server's description. Every other is
  *  refused with 403 not_scoped, whatever API_ONLY_ROUTES serves an unscoped request. listAgents, createAgent,
- *  updateDefinition, getTemplate, listTemplates, deleteTemplate, listMarketplaceTemplates, getOpenapi, getRunGraph,
- *  getRunTrace, pauseRun, resumeRun, archiveRun, unarchiveRun, startRun, createTrigger, deleteTrigger, fireTrigger,
+ *  updateDefinition, getTemplate, getTemplateSample, listTemplates, deleteTemplate, listMarketplaceTemplates, getOpenapi, getRunGraph,
+ *  pauseRun, resumeRun, archiveRun, unarchiveRun, startRun, createTrigger, deleteTrigger, fireTrigger,
  *  rotateTriggerSecret, listMcpServers, getMcpServer, previewMcpServer, refreshMcpServer and the suggestion and GitHub
  *  reads are not in API_ONLY_ROUTES: an API-only server serves them to a scoped request alone (a new trigger under
  *  apiOnlyTriggerMade, a firing under apiOnlyTurnsOn, a webhook's new secret shown once to the backend, which decides who
@@ -267,15 +269,15 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
-  "getAgentArchil", "deleteAgentArchil", "listComputers", "listRunningComputers",
+  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
-  "importTemplate", "applyTemplate", "getTemplate", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
+  "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
   "createRun", "sendMessage", "stopRun", "cancelRun",
   "deleteRun", "raiseRunCap", "getRunGraph", "getRunTrace", "getRunUsage", "pauseRun", "resumeRun", "archiveRun", "unarchiveRun", "gradeRun", "startRun",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
   "listMcpServerNames", "listMcpServers", "getMcpServer", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer",
-  "listTriggers", "getTrigger", "listTriggerFirings", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",
+  "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "createTrigger", "updateTrigger", "deleteTrigger", "fireTrigger",
   "rotateTriggerSecret",
   "listSuggestions", "scanForSuggestions", "getSuggestion", "discardSuggestion", "restoreSuggestion", "createSuggestedAgent",
   "getGitHubConnection", "listGitHubRepositories",
@@ -285,12 +287,14 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "listComposioToolkits", "listComposioTools",
 ]);
 
-/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches,
- *  "not_scoped" for one only another operation matches, "none" for a path no operation has. */
+/** How a scoped request for `method` on `raw` is served: "served" for a /v2 path one of WORKSPACE_ROUTES matches, and
+ *  for a GET of a ready upload's bytes (file-content.ts: the workspace's own file alone, as GET /files/{file_id} reads
+ *  it), "not_scoped" for one only another operation matches, "none" for a path no operation has. */
 export function servedScoped(routes: readonly Route[], method: string | undefined, raw: string): "served" | "not_scoped" | "none" {
   if (!raw.startsWith("/v2/")) return "none";
   const path = raw.slice(3);
   const asked = method === "HEAD" ? "GET" : method;
+  if (asked === "GET" && FILE_CONTENT.test(raw)) return "served";
   const matched = routes.filter((route) => route.method === asked && route.pattern.test(path));
   if (matched.some((route) => WORKSPACE_ROUTES.has(route.name))) return "served";
   return matched.length || COMPUTER_LIVE.test(raw) ? "not_scoped" : "none";

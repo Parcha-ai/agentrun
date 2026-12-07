@@ -5,10 +5,10 @@
 // a trigger the server refuses deletes the triggers made before it and archives the agent.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { applyBodyOf, compiled, filledPins, PackageError, packageModel, pickComputer, readPackage, readPackages } from "../dist/templates.js";
+import { applyBodyOf, checkWorkflowPackage, compiled, filledPins, memoryFiles, PackageError, packageModel, pickComputer, readPackage, readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { FINDINGS } from "./fixtures/faux-review.mjs";
 
 /** An apply's warnings that a granted tool needs a key this server lacks (runnable.ts: "The tool <t> needs <key>"). */
@@ -18,6 +18,10 @@ import { schemaProblems } from "./schema-support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { twoToolPackage } from "./fixtures/two-tool-template.mjs";
 import { asOwner, follow, scratch, SECRET_WRITE_PATHS, serve, withEnv } from "./support.mjs";
+
+/** Each package folder this server ships (a folder of the templates directory with an agent.md), by name: the list a
+ *  test of every bundled package reads, so a new package is in each with no list to edit. */
+const BUNDLED = readdirSync(TEMPLATES_DIR, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(TEMPLATES_DIR, d.name, "agent.md"))).map((d) => d.name).sort();
 
 const REVIEW = new URL("../templates/code-review/", import.meta.url).pathname;
 const FIXTURES = new URL("./fixtures/templates/", import.meta.url).pathname;
@@ -122,7 +126,6 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ edit }) => edit("version: 0.4.0", "version: 2"), /version is 2, a number: .*never as definition\.version, which is the agent's revision number/);
   await refused(({ edit }) => edit("learning: false", "learning: false\ndefinition: { version: 2 }"), /no field definition/);
   await refused(({ edit }) => edit("name: code-review", "name: review-code"), /name is the folder's name/);
-  await refused(({ edit }) => edit(/^budget: .*\n/m, ""), /triggers\[0\] \(pull-requests\) has no max_cost_usd of its own, and the package has no budget/);
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run }"), /triggers\[0\] has no name/);
   await refused(({ edit }) => edit(OWN_TRIGGERS, "triggers:\n  - name: mine\n    source: { kind: schedule, cron: \"0 9 * * *\" }\n    target: { kind: start_run, agent_id: other }"), /target is a start_run with no agent_id/);
   await refused(({ edit }) => edit("${parameters.repo} with", "${parameters.repository} with"), /\$\{parameters\.repository\} names no parameter/);
@@ -137,7 +140,7 @@ test("the validator refuses a malformed package, naming each problem", async (t)
   await refused(({ dir }) => rmSync(join(dir, "evals", "null-name", "prompt.md")), /evals\/null-name: has no prompt\.md/);
   await refused(({ dir }) => symlinkSync("/etc/hostname", join(dir, "skills", "review", "host.md")), /skills\/review\/host\.md: is not a regular file or a folder \(links are refused\)/);
   await refused(({ dir }) => writeFileSync(join(dir, "skills", "review", "CODEREVIEW.md"), "mine"), /rules\/CODEREVIEW\.md: skills\/review\/CODEREVIEW\.md has the same name/);
-  await refused(({ dir }) => mkdirSync(join(dir, "scripts")), /scripts\/: a package's folders are skills\/, rules\/ and evals\//);
+  await refused(({ dir }) => mkdirSync(join(dir, "scripts")), /scripts\/: a package's folders are skills\/, rules\/, evals\/ and samples\//);
   await refused(({ edit }) => edit("learning: false", "learning: false\nlearning: true"), /front matter is not YAML/);
   await refused(({ edit }) => edit("toolkit: github", "toolkit: GitHub_Server"), /mcp\[0\]\.toolkit "GitHub_Server" is not a toolkit name: .*the MCP server name rule/);
   await refused(({ edit }) => edit("source: github", "source: gitlab"), /mcp\[0\] is \{source: composio \| github \| url, toolkit/);
@@ -243,9 +246,13 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // A tier-only package: the tier's model is the gateway's own id, which a definition can't name ("provider/model-id").
   const tierOnly = await packageModel(gateway, { tier: "balanced" }, "pi");
   assert.equal(tierOnly.model, undefined, "left out: the agent runs on the server's default, the gateway's model");
-  const fast = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
+  // A harness with a default of its own (AGENT_MODEL_PI) runs an agent that names no model on that default: where the
+  // tier's model is that same id, the agent runs on the model the package asked for, and nothing warns otherwise.
+  const piOwn = await packageModel({ ...gateway, AGENT_MODEL_PI: "particle-1" }, { tier: "balanced" }, "pi");
+  assert.deepEqual(piOwn, {}, "the balanced tier's model on pi is pi's own default: no model named, and no warning");
+  const fast =await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
   assert.equal(fast.model, undefined);
-  assert.match(fast.warning ?? "", /fast tier's model gpt-6-mini .* server's default/);
+  assert.equal(fast.warning, "The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna.", "names the model it runs on, in words an owner reads");
   // A preferred model the gateway never confirmed is not used, even where a key for its provider is also here.
   const preferred = await packageModel({ ...gateway, OPENROUTER_API_KEY: "fake-test-key" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.notEqual(preferred.model, "openrouter/particle-ai/particle-1");
@@ -254,7 +261,7 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // default, never the tier's model it can't name.
   const both = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.equal(both.model, undefined);
-  assert.match(both.warning ?? "", /is not used: .* The fast tier's model gpt-6-mini is this gateway's own id, .* runs on this server's default model\. overrides\.model/);
+  assert.match(both.warning ?? "", /is not used: .* The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna\. overrides\.model/);
   assert.doesNotMatch(both.warning ?? "", /model for the fast tier/);
 });
 
@@ -265,13 +272,19 @@ test("code-review through the API: listed, applied with a repo it makes the agen
   const listed = await api("GET", "/templates");
   assert.equal(listed.status, 200);
   meets("/templates", "get", "200", listed.body);
-  assert.deepEqual(listed.body.templates.map((x) => x.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "kyb", "market-monitor", "release-notes"]);
+  assert.deepEqual(listed.body.templates.map((x) => x.name), BUNDLED, "every package folder, by name");
   for (const view of listed.body.templates) {
     assert.deepEqual(view.author, { name: "Parcha Labs" }, `${view.name} names its author`);
+    // A workflow package's answer is its workflow's output (the read answers the workflow whole): it names that file.
+    if (view.workflow !== null) {
+      assert.deepEqual([typeof view.workflow, view.output], ["string", null], `${view.name} names its workflow's file, and no answer schema of its own`);
+      continue;
+    }
     assert.equal(typeof view.output?.schema, "string", `${view.name} names its answer's schema file`);
     assert.equal(view.output.json_schema.type, "object", `${view.name} shows the schema itself, for the console`);
   }
-  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), { "agent-scout": "never", "code-review": "never", "code-review-composio": "never", "inbound-lead": "never", kyb: "ask", "market-monitor": "never", "release-notes": "never" }, "a template whose job runs on triggers runs unattended by default, and so does agent-scout, which the server starts for a scan and which writes nothing");
+  // Each default is its manifest's, ask where it sets none; which packages run unattended is held in the policy test below.
+  assert.deepEqual(Object.fromEntries(listed.body.templates.map((x) => [x.name, x.approvals_default])), Object.fromEntries(readPackages().map((p) => [p.name, p.approvals ?? "ask"])), "each template's approvals default is its manifest's");
   const review = listed.body.templates.find((x) => x.name === "code-review");
   assert.deepEqual([review.version, review.secrets, review.skills, review.evals, review.parameters.required],["0.4.0", [], ["review"], ["clean-refactor", "diff-no-head", "injection", "mentions-defused", "never-flag", "null-name", "off-by-one", "other-repo", "pasted-by-reference", "re-review", "re-review-force-push", "re-review-near-dismissed", "re-review-open", "repo-rule", "two-defects"], ["owner", "repo"]]);
 
@@ -677,11 +690,11 @@ test("market-monitor's schedule is a cron line and a time zone, shown in the lis
   assert.match(help, /equal to the gap between runs/);
 });
 
-test("every package this server ships applies on a server with nothing saved: no key, no MCP server, no box; what it lacks is a warning, and no tool it grants needs a key; one with a shell is refused in words, nothing made", { timeout: 120_000 }, async (t) => {
+test("every package this server ships applies on a server with nothing saved: no key, no MCP server, no box; what it lacks is a warning, and no tool it grants needs a key; one with a shell is refused in words, nothing made, and so is one naming a key in its secrets that the server lacks", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["PARALLEL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "KERNEL_API_KEY", "TYPESAFE_API_KEY"]);
   const { api } = await serve(t);
+  // The parameters an owner gives the packages that require some; every other package applies with none.
   const parameters = {
-    "agent-scout": {},
     "code-review": AGENTRUN,
     "code-review-composio": AGENTRUN,
     "inbound-lead": { icp: "B2B fintech, 50-2000 people, US or EU; never gambling operators", post_to: "none" },
@@ -690,11 +703,16 @@ test("every package this server ships applies on a server with nothing saved: no
     "release-notes": AGENTRUN,
   };
   const listed = (await api("GET", "/templates")).body.templates;
-  assert.deepEqual(listed.map((x) => x.name), Object.keys(parameters), "a new package gets its parameters here");
+  assert.deepEqual(listed.map((x) => x.name), BUNDLED, "every package folder is applied here");
   assert.deepEqual(listed.filter((x) => x.tools?.includes("bash")).map((x) => x.name), ["agent-scout", "code-review", "kyb"], "the packages with a shell");
-  for (const { name, mcp, tools } of listed) {
+  for (const { name, mcp, tools, secrets } of listed) {
     const before = (await api("GET", "/agents")).body.agents.length;
-    const applied = await api("POST", `/templates/${name}/apply`, { parameters: parameters[name] });
+    const applied = await api("POST", `/templates/${name}/apply`, { parameters: parameters[name] ?? {} });
+    // A key the package names in `secrets` and this server lacks is refused too: 409, nothing made.
+    if (secrets.length) {
+      assert.deepEqual([applied.status, applied.body.error?.code, (await api("GET", "/agents")).body.agents.length], [409, "agent_not_runnable", before], `${name}: ${JSON.stringify(applied.body)}`);
+      continue;
+    }
     // An MCP server a package cannot work without is the one refusal: 409 naming it, nothing made.
     const required = mcp.filter((need) => need.required).map((need) => `mcp.${need.toolkit}`);
     if (required.length) {
@@ -757,7 +775,7 @@ test("a package's writes are bounded: each MCP tool it lists is a known read or 
   // URL it fetches. A package that fetches reads nothing through MCP.
   const fetches = new Set(packages.filter((p) => p.tools?.includes("web_fetch")).map((p) => p.name));
   assert.deepEqual(listed.filter((x) => fetches.has(x.p) && !WRITES.has(x.id)).map((x) => `${x.p}: ${x.id}`), [], "a package that holds web_fetch and reads through MCP");
-  assert.deepEqual(packages.filter((p) => p.approvals === "never").map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "market-monitor", "release-notes"], "the packages whose job runs on triggers run unattended, and agent-scout, which the server starts for a scan and which writes nothing");
+  assert.deepEqual(packages.filter((p) => p.approvals === "never").map((p) => p.name), ["agent-scout", "code-review", "code-review-composio", "inbound-lead", "market-monitor", "release-notes", "stream-router"], "the packages whose job runs on triggers run unattended, and agent-scout, which the server starts for a scan and which writes nothing");
   assert.ok(listed.some((x) => WRITES.has(x.id) && x.pinned) && listed.some((x) => x.allowed), "the check sees pinned writes and allowed tools");
 });
 
@@ -1144,4 +1162,89 @@ test("Docker stopped since the server's start is no shell: a [shell, none] packa
   const refused = await api("POST", "/templates/shell-only/apply", {});
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.deepEqual(refused.body.error.fields.map((f) => f.field), ["computer"]);
+});
+
+/** A package whose agent makes images on fal: its tools and its tool_policy lines as given. */
+function falPackage(dir, { tools = "[read, fal]", policy = '{ fal: { models: { "fal-ai/flux/schnell": 0.003 } } }' } = {}) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `---\nname: fal-images\nversion: 1.0.0\ndescription: Makes an image on fal.\ntools: ${tools}\n${policy === undefined ? "" : `tool_policy: ${policy}\n`}---\nMake it.\n`);
+  return dir;
+}
+
+test("a package names its fal models in tool_policy.fal: apply writes them as fal's models in the agent's tool settings, the only models its fal tool makes jobs on", async (t) => {
+  const dir = falPackage(join(await scratch(t), "fal-images"), { policy: '{ bash: read-only, fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } }', tools: "[read, bash, fal]" });
+  const p = readPackage(dir);
+  assert.deepEqual(p.toolPolicy, { bash: "read-only", fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } });
+  const made = compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition;
+  assert.deepEqual(made.tool_settings.fal, { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } });
+  assert.equal(made.tool_settings.bash.policy, "read-only", "bash's policy beside it, as before");
+});
+
+test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a price that is not one, or another key", async (t) => {
+  const problems = async (options) => {
+    try {
+      readPackage(falPackage(join(await scratch(t), "fal-images"), options));
+    } catch (error) {
+      assert.ok(error instanceof PackageError, error.stack);
+      return error.problems.join("\n");
+    }
+    return "";
+  };
+  assert.match(await problems({ tools: "[read]" }), /tool_policy\.fal: the package's tools grant no fal/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/../schnell": 0.003 } } }' }), /fal-ai\/flux\/\.\.\/schnell/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /the price of one fal-ai\/flux\/schnell job is a number/);
+  assert.match(await problems({ policy: "{ fal: { models: {} } }" }), /lists at least one model/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": 0.003 }, key: x } }' }), /tool_policy\.fal is \{models/);
+  assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
+  assert.equal(await problems({}), "", "a well-formed one reads");
+});
+
+// A package's samples: files under samples/, each named by a sample in agent.md's `samples` with its run's input, a file
+// attached landing at inputs/<file>. Outside the agent's bytes, as evals/ is; named, never inferred.
+const NOTES_WORKFLOW = {
+  v: 2, name: "notes-check", input: { schemaId: "Input" }, output: { schemaId: "Count", path: "count" },
+  schemas: { Input: { type: "object", required: ["documents"], properties: { documents: { type: "array", minItems: 1, items: { type: "string" } } } }, Count: { type: "object", required: ["documents"], properties: { documents: { type: "integer" } } } },
+  root: { node: "code", label: "count", as: "count", code: "(s) => ({ documents: s.documents.length })" },
+};
+const TWO_NOTES = { name: "two-notes", title: "Two short notes", files: ["samples/a.txt", "samples/b.txt"], input: { documents: ["inputs/a.txt", "inputs/b.txt"] } };
+
+/** A package `name` in `root` (a workflow one unless `agentic`) with `samples` (as JSON, which YAML reads) and `files`. */
+function notesPackage(root, { name, samples, agentic = false, files = { "samples/a.txt": "Buy milk.\n", "samples/b.txt": "Call the bank.\n" } }) {
+  const dir = join(root, name);
+  mkdirSync(join(dir, "samples"), { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `---\nname: ${name}\nversion: 0.1.0\ndescription: Counts the notes it is given.\n${agentic ? "" : "workflow: notes.workflow.json\n"}samples: ${JSON.stringify(samples)}\n---\n${agentic ? "Count the notes you are given.\n" : ""}`);
+  if (!agentic) writeFileSync(join(dir, "notes.workflow.json"), JSON.stringify({ ...NOTES_WORKFLOW, name }));
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(join(dir, path, ".."), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  }
+  return dir;
+}
+
+test("a package's samples are read with each file's size; a missing, unnamed, nested, oversize, message.md or unuploadable file, too many files, and an input the agent does not take are refused", async (t) => {
+  const root = await scratch(t);
+  const refusal = async (dir) => {
+    try {
+      await checkWorkflowPackage(readPackage(dir), dir);
+    } catch (error) {
+      return error.message;
+    }
+    assert.fail(`${dir} checked`);
+  };
+  assert.deepEqual(readPackage(notesPackage(root, { name: "notes-check", samples: [TWO_NOTES] })).samples, [{ name: "two-notes", title: "Two short notes", files: [{ path: "samples/a.txt", size: 10 }, { path: "samples/b.txt", size: 15 }], input: TWO_NOTES.input }]);
+  assert.deepEqual(readPackage(notesPackage(root, { name: "agentic-notes", agentic: true, samples: [{ ...TWO_NOTES, input: { content: "Count these." } }] })).samples[0].input, { content: "Count these." });
+  assert.match(await refusal(notesPackage(root, { name: "missing", samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/c.txt"] }] })), /agent\.md: samples\[0\]\.files: samples\/c\.txt is not a file under samples\//);
+  assert.match(await refusal(notesPackage(root, { name: "unnamed", samples: [{ ...TWO_NOTES, files: ["samples/a.txt"], input: { documents: ["inputs/a.txt"] } }] })), /samples\/b\.txt: no sample names it/);
+  assert.match(await refusal(notesPackage(root, { name: "nested", samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/x/b.txt"] }], files: { "samples/a.txt": "a", "samples/x/b.txt": "b" } })), /samples\/x\/b\.txt: samples\/ holds files alone, no folders/);
+  const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`samples/n${i}.txt`, `${i}`]));
+  assert.match(await refusal(notesPackage(root, { name: "many", files: many, samples: [{ ...TWO_NOTES, files: Object.keys(many), input: { documents: ["inputs/n0.txt"] } }] })), /samples\[0\]\.files is a list of 1 to 20 files/);
+  assert.match(await refusal(notesPackage(root, { name: "oversize", files: { "samples/a.txt": "a", "samples/b.txt": Buffer.alloc((8 << 20) + 1) }, samples: [TWO_NOTES] })), /samples\/b\.txt: is over 8388608 bytes, a sample file's limit/);
+  assert.match(await refusal(notesPackage(root, { name: "message", files: { "samples/a.txt": "a", "samples/message.md": "b" }, samples: [{ ...TWO_NOTES, files: ["samples/a.txt", "samples/message.md"] }] })), /samples\/message\.md: inputs\/message\.md is a run's opening message, so a sample file takes another name/);
+  // An import is read from memory, where a name no disk or upload takes (past 255 bytes) can arrive.
+  const long = `samples/${"n".repeat(252)}.txt`;
+  const dir = notesPackage(root, { name: "long-name", samples: [{ ...TWO_NOTES, files: [long], input: { documents: [`inputs/${long.slice(8)}`] } }], files: {} });
+  const inMemory = new Map([["agent.md", readFileSync(join(dir, "agent.md"))], ["notes.workflow.json", readFileSync(join(dir, "notes.workflow.json"))], [long, Buffer.from("a")]]);
+  assert.throws(() => readPackage(memoryFiles("long-name", "an upload", inMemory)), /samples\/n{252}\.txt: a run takes it as inputs\/n{252}\.txt, and the upload refuses that: path has a segment longer than 255 bytes/);
+  assert.match(await refusal(notesPackage(root, { name: "not-taken", samples: [{ ...TWO_NOTES, input: { documents: [] } }] })), /samples\[0\]\.input: the workflow does not take it/);
+  assert.match(await refusal(notesPackage(root, { name: "agentic-not-taken", agentic: true, samples: [TWO_NOTES] })), /samples\[0\]\.input/);
 });

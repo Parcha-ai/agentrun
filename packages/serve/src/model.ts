@@ -57,7 +57,7 @@ export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as cons
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const TIERS = ["fast", "default", "strong"] as const;
 export type Tier = (typeof TIERS)[number];
-const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGENT_MODEL", strong: "AGENT_MODEL_STRONG" };
+export const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGENT_MODEL", strong: "AGENT_MODEL_STRONG" };
 /** The model `env` names for `tier` of its own (AGENT_MODEL_FAST, AGENT_MODEL_STRONG; AGENT_MODEL for the default), or
  *  undefined when it names none: a tier the host has no model of, whose request runs on the run's own model. */
 export const tierModelOf = (env: NodeJS.ProcessEnv, tier: Tier): string | undefined => env[TIER_ENV[tier]] || undefined;
@@ -306,8 +306,16 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     const configured = configuredModels(env).includes(named);
     const id = ref ?? (configured ? undefined : named);
     const slash = id?.indexOf("/") ?? -1;
-    const sent = id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
-    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(id && slash > 0 ? { namedProvider: id.slice(0, slash) } : {}) };
+    // The gateway's route prefix (`agent-model/<id>`, MODEL_PROVIDER, as capabilities and the picker name its models) is
+    // AgentRun's, never part of the gateway's id: the id after it goes as the gateway names it, a namespaced one
+    // (fireworks/kimi-k3) whole, whether the gateway takes ids bare or whole. Sent with the prefix, a gateway that takes
+    // ids whole refuses every such model ("Invalid model name passed in model=agent-model/…").
+    const routed = !configured && id !== undefined && id.startsWith(`${MODEL_PROVIDER}/`) && id.length > MODEL_PROVIDER.length + 1;
+    const sent = routed ? id.slice(MODEL_PROVIDER.length + 1) : id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
+    // The route prefix names no vendor either: the model's wire and price are read from its id (gatewayWire,
+    // catalogPrice), as AGENT_MODEL's, so a Claude model behind it goes on Messages.
+    const vendor = id && slash > 0 ? id.slice(0, slash) : undefined;
+    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(vendor && vendor !== MODEL_PROVIDER ? { namedProvider: vendor } : {}) };
   }
   if (!named) return { why: withPlanWords(env, harness, `${none}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}${ADD_A_KEY}`), host: true, needs: "key" };
   const slash = named.indexOf("/");
@@ -483,7 +491,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   if (!ids.length) return { models, model, byTier, unpriced };
   if (faux) {
     type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
-    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
+    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; tokenSize?: { min: number; max: number }; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
     const price = typeof mod.cost === "object" ? mod.cost : undefined;
     if (typeof mod.default !== "function") throw new Error(`the faux module ${faux} has no default export function`);
     // A faux model with no price ("unknown"), as a provider that does not price it: unpriced, so the runner's route books
@@ -493,8 +501,9 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     const helpers: FauxHelpers = { message: ai.fauxAssistantMessage, text: ai.fauxText, thinking: ai.fauxThinking, toolCall: ai.fauxToolCall };
     // `contextWindow` sizes the faux model's window, so a test can make a run long enough to compact; `maxTokens` its
     // output ceiling, so a test can price a request's whole output allowance as a real model's (64,000 on Sonnet 4.5),
-    // or run one whose ceiling bounds nothing (cap.ts noCeiling).
-    const core = ai.createFauxCore({ models: ids.map((id) => ({ id, ...(price ? { cost: price } : {}), ...(typeof mod.contextWindow === "number" ? { contextWindow: mod.contextWindow } : {}), ...(typeof mod.maxTokens === "number" ? { maxTokens: mod.maxTokens } : {}) })) as [{ id: string }, ...{ id: string }[]] });
+    // or run one whose ceiling bounds nothing (cap.ts noCeiling). `tokenSize` the tokens of each piece its replies stream in,
+    // so a test can stream a reply of many megabytes in a few pieces.
+    const core = ai.createFauxCore({ ...(mod.tokenSize ? { tokenSize: mod.tokenSize } : {}), models: ids.map((id) => ({ id, ...(price ? { cost: price } : {}), ...(typeof mod.contextWindow === "number" ? { contextWindow: mod.contextWindow } : {}), ...(typeof mod.maxTokens === "number" ? { maxTokens: mod.maxTokens } : {}) })) as [{ id: string }, ...{ id: string }[]] });
     const step = (async (context: unknown, options?: { signal?: AbortSignal }, _state?: unknown, model?: { id?: string }) => reply(context, { ...helpers, ...(options?.signal ? { signal: options.signal } : {}), ...(model?.id ? { model: model.id } : {}) })) as unknown as Parameters<typeof core.setResponses>[0][number];
     core.setResponses(Array.from({ length: 10_000 }, () => step));
     // `cost` (USD per million tokens) prices the faux model's usage, which the faux core leaves at $0, so a run's
@@ -565,7 +574,10 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // The effort each thinking level asks for, as the catalog says of the model (catalogThinking): sol's off sends none,
     // and so does a model the catalog does not list.
     const thinking = catalogThinking(catalog, id, namedOf.get(id));
-    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: 128_000, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
+    // Its window (catalogWindow): pi sizes each request's output from it, so a stand-in smaller than the model's own leaves
+    // a long input almost nothing to answer in. gpt-6.1's and gpt-6.2's from the catalog, under their price tier; 128k else.
+    const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
+    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
     return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false } };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
@@ -847,7 +859,7 @@ function unpricedApi<A extends ProviderStreams>(api: A, unpriced: ReadonlySet<st
   return { ...api, stream: unpricedOf(api.stream.bind(api)), streamSimple: unpricedOf(api.streamSimple.bind(api)) };
 }
 
-export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap };
+export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number };
 
 /** pi-ai's catalog list prices by model id: every provider's entry for it, in the catalog's order, with the effort each
  *  thinking level asks for where the entry says. */
@@ -857,7 +869,8 @@ export async function catalogPrices(): Promise<Map<string, Listed[]>> {
   for (const model of withLocalModels(builtinModels()).getModels()) {
     const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, tiers } = (model as { cost?: Partial<ModelCost> }).cost ?? {};
     const listed = out.get(model.id) ?? out.set(model.id, []).get(model.id)!;
-    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}) });
+    const window = (model as { contextWindow?: unknown }).contextWindow;
+    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? { contextWindow: window } : {}) });
   }
   return out;
 }
@@ -901,6 +914,39 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
     message: `${label}'s own model catalog has no metadata for ${id}, a model pi-ai lists under other vendors than ${vendor}: ${label} runs it on fallback metadata, which can degrade performance and cause issues.`,
     fix,
   };
+}
+
+/** The context window of a gateway model whose window is not raised (catalogWindow). */
+const GATEWAY_WINDOW = 128_000;
+
+/** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1 and gpt-6.2 models,
+ *  whose gateway routes go to OpenAI and take more input than the catalog's window. Every other model keeps
+ *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
+ *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
+ *  routes state no window. Raising any of those is a decision of its own. */
+const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][12]-/]]);
+
+/** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
+ *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */
+export function windowRaised(vendor: string | undefined, own: string): boolean {
+  return vendor !== undefined && RAISED_WINDOWS.get(vendor)?.test(own) === true;
+}
+
+/** A gateway model's context window in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
+ *  version form, from its vendor's entry, for a model RAISED_WINDOWS names: its vendor the id's segment before it, else
+ *  `named`, else the one there. Never past the input where the entry's price first rises: gpt-6.1-sol's 272k is that
+ *  threshold (OpenAI bills 2x input and 1.5x output above it, and serves more), not the model's whole window. Undefined
+ *  for any other model: GATEWAY_WINDOW. */
+export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  const said = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
+  const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
+  if (!windowRaised(vendor, own)) return undefined;
+  const entry = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
+  if (!entry?.contextWindow) return undefined;
+  const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  return Math.min(entry.contextWindow, ...tiers);
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either

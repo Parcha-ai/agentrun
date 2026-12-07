@@ -5,7 +5,9 @@
 // files/download is not. The daemon's read is the check: a file it refuses is never copied, and the copy, opened as its
 // user, holds what that user can read and nothing more, whatever the path names by the time it is copied. A tar.pull
 // takes the same way out: once the daemon has begun it (its check), the tar is made as the daemon's user (tree-stage)
-// and downloaded whole, and its reads are answered from that copy.
+// and downloaded whole, and its reads are answered from that copy. The copy is the calling user's alone (read-stage's
+// comment, ./scripts.ts), the user the vendor's download opens it as. A copy that fails leaves the read the daemon's,
+// and says why once per connection (note).
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import type { MachineHost } from "../host.js";
@@ -91,6 +93,10 @@ interface Copy {
  * fails at any step (the daemon's user unread, tree-stage refused or cut off, the download) leaves the pull the
  * daemon's, from its first byte, since nothing of the copy was answered yet. A call of another method does not let a
  * pull's copy go: once read from, the daemon's pull is ended, and the copy is the one tar of the pull there is.
+ *
+ * note: the first copy of the connection that fails, of a file's or a pull's, is said there once, in the step's words and
+ * the vendor's or the script's (its last line of stderr), never a byte of a file: the reads still answer, through the
+ * daemon, only slower. A copy let go (stopped, or the connection closed) did not fail and says nothing.
  */
 export function downloadingConnection(
 	host: MachineHost,
@@ -98,6 +104,7 @@ export function downloadingConnection(
 	id: string,
 	connection: ComputerConnection,
 	bounds: DownloadBounds,
+	note?: (words: string) => void,
 ): ComputerConnection {
 	const { client } = connection;
 	const copies = new Map<string, Copy>();
@@ -107,6 +114,20 @@ export function downloadingConnection(
 	let treeTurn: Promise<unknown> = Promise.resolve();
 	let closed = false;
 	let user: Promise<[string, string] | undefined> | undefined;
+	let said = false;
+
+	/** Why a copy failed, said on note once per connection; nothing where signal aborted (the copy was let go). */
+	const failed = (signal: AbortSignal, why: string): undefined => {
+		if (said || closed || signal.aborted || note === undefined) return undefined;
+		said = true;
+		note(`reads past one chunk on this connection come through the daemon, not a downloaded copy: ${why}`);
+		return undefined;
+	};
+	/** A stage's exit, in its code and the last line of what it printed on stderr (an error's words, never the file's). */
+	const exited = (what: string, { exitCode, stderr }: { exitCode: number; stderr: string }) => {
+		const last = stderr.trim().split("\n").pop()?.trim().slice(0, 300);
+		return `${what} exited ${exitCode}${last ? `: ${last}` : ""}`;
+	};
 
 	/** The daemon's uid and gid, from its own /proc/self/status: each of its four ids the same, else none. */
 	const userOf = () =>
@@ -129,35 +150,39 @@ export function downloadingConnection(
 	 */
 	const copyOf = async (path: string, size: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
 		const who = await userOf();
-		if (who === undefined) return undefined;
+		if (who === undefined) return failed(signal, "the daemon's user could not be read from its /proc/self/status");
 		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
 		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the copy of ${path}` });
-		const staged = await runToExit(host, id, readStage(who[0], who[1], path, copy, size + 1), { ms: bounds.execMs, signal, what: `copying ${path} as the daemon's user` });
+		const what = `copying ${path} as the daemon's user`;
+		const staged = await runToExit(host, id, readStage(who[0], who[1], path, copy, size + 1), { ms: bounds.execMs, signal, what });
 		if (!staged.ok || staged.value.exitCode !== 0) {
 			// One that never answered may yet write its copy.
 			if (!staged.ok) unstage();
-			return undefined;
+			return failed(signal, staged.ok ? exited(what, staged.value) : staged.error.message);
 		}
 		const got = await hostCall(host, `downloading the copy of ${path}`, (ctx) => download(id, copy, ctx, size), bounds.downloadMs, signal);
 		unstage();
-		return got.ok && got.value.length === size ? got.value : undefined;
+		if (!got.ok) return failed(signal, got.error.message);
+		return got.value.length === size ? got.value : failed(signal, `the copy of ${path} came ${got.value.length} bytes long, where the daemon read ${size}`);
 	};
 
 	/** The tar of path's pull, made as the daemon's user within `blocks` 512-byte blocks and downloaded until signal
 	 *  aborts: its bytes, else undefined. */
 	const treeCopyOf = async (path: string, blocks: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
 		const who = await userOf();
-		if (who === undefined || signal.aborted) return undefined;
+		if (signal.aborted) return undefined;
+		if (who === undefined) return failed(signal, "the daemon's user could not be read from its /proc/self/status");
 		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
 		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the tar of ${path}` });
-		const staged = await runToExit(host, id, treeStage(who[0], who[1], path, copy, blocks), { ms: bounds.execMs, signal, what: `making the tar of ${path} as the daemon's user` });
+		const what = `making the tar of ${path} as the daemon's user`;
+		const staged = await runToExit(host, id, treeStage(who[0], who[1], path, copy, blocks), { ms: bounds.execMs, signal, what });
 		if (!staged.ok || staged.value.exitCode !== 0) {
 			if (!staged.ok) unstage();
-			return undefined;
+			return failed(signal, staged.ok ? exited(what, staged.value) : staged.error.message);
 		}
 		const got = await hostCall(host, `downloading the tar of ${path}`, (ctx) => download(id, copy, ctx, blocks * 512), bounds.downloadMs, signal);
 		unstage();
-		return got.ok ? got.value : undefined;
+		return got.ok ? got.value : failed(signal, got.error.message);
 	};
 
 	/** The 512-byte blocks the copies still held leave of TREE_COPY_BYTES. */

@@ -179,6 +179,105 @@ test("a working run reads working/working and live, its updated_at and last_prog
   assert.equal(moment.terminal, false);
 });
 
+test("a working CLI run's last_progress_at holds at its newest call, not its tick, after an entry that says no time", async (t) => {
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const { COMPUTER_CALLS } = await import("../dist/computer-calls.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "CLI run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 3_600_000 });
+  const journal = store.journal(claim);
+  const entry = async (kind, fields) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, ...fields } });
+  // The loop's record of a CLI run (record: "loop"): the message and its turn's start, in one commit.
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "Do it.", timestamp: T0 }] }),
+    await entry(KINDS.turnStart, { data: { at: T0 + 1_000 } }),
+  ], context);
+  // The runner's live tick, taken as it claimed: a CLI run's moves only with the tool it holds, not with each entry.
+  clock.now = T0 + 1_000;
+  await store.live.put([{ claim, state: {} }]);
+  // A tool call on the run's computer: its start and end on the record, each with when it was written, then its
+  // computer calls kept beside it, which say no time of their own.
+  const call = { callId: "toolu_1", tool: "codemode", input: {}, replaySafe: false };
+  await commitWrites(journal, [await entry(KINDS.callStart, { data: { ...call, at: T0 + 600_000 } })], context);
+  await commitWrites(journal, [await entry(KINDS.callEnd, { data: { callId: "toolu_1", status: "completed", output: "ok", at: T0 + 1_200_000 } })], context);
+  const ran = { method: "exec", started_at: iso(T0 + 1_100_000), ok: true, ms: 40 };
+  await commitWrites(journal, [await entry(COMPUTER_CALLS, { data: { call: "toolu_1", calls: [ran] } })], context);
+  clock.now = T0 + 1_800_000;
+  const liveDeps = { ...deps, now: () => clock.now };
+
+  const view = await viewOverStore(store, "run-1", liveDeps);
+  assert.equal(view.status, "working");
+  assert.equal(view.last_progress_at, iso(T0 + 1_200_000), "its newest call's end, not the tick it claimed at");
+  assert.equal((await summaryOverStore(store, "run-1", liveDeps)).status, "working");
+});
+
+test("a working CLI run's last_progress_at moves with the model requests its turn makes inside a long call (its session's records)", async (t) => {
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "CLI run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 3_600_000 });
+  const journal = store.journal(claim);
+  const entry = async (conversationId, kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, data } });
+  // The CLI's session (sessions.ts create): an ownerless conversation, named by its key's entry on the root.
+  const session = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "conversation", value: { id: session } },
+    await entry(ROOT, KINDS.sessionKey, { key: "claude-agent", conversation: session }),
+    await entry(ROOT, KINDS.message, { role: "person", text: "Do it.", at: T0 }),
+    await entry(ROOT, KINDS.turnStart, { at: T0 + 1_000 }),
+  ], context);
+  clock.now = T0 + 1_000;
+  await store.live.put([{ claim, state: {} }]);
+  // One long call starts (the CLI's subagent, a script): the record says nothing more until it ends.
+  await commitWrites(journal, [await entry(ROOT, KINDS.callStart, { callId: "toolu_1", tool: "Task", input: {}, replaySafe: false, at: T0 + 60_000 })], context);
+  // Meanwhile the turn's model requests leave and are booked, on the session (run-adapters runner.ts): each says when, as
+  // an ISO time.
+  for (const [turn, at] of [[2, T0 + 600_000], [3, T0 + 1_200_000]]) {
+    await commitWrites(journal, [
+      await entry(session, RUNNER_RECORDS.request, { turn, model: "claude-sonnet-5-5", at: iso(at - 30_000) }),
+      await entry(session, RUNNER_RECORDS.turn, { turn, usd: 0.01, at: iso(at) }),
+    ], context);
+  }
+  clock.now = T0 + 1_800_000;
+  const liveDeps = { ...deps, now: () => clock.now };
+
+  const view = await viewOverStore(store, "run-1", liveDeps);
+  assert.equal(view.status, "working");
+  assert.equal(view.last_progress_at, iso(T0 + 1_200_000), "its newest booked request, not the long call's start");
+});
+
+test("a working CLI run's last_progress_at takes an entry's message time when it says no `at`, and an entry that says neither never takes it back", async (t) => {
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "CLI run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 3_600_000 });
+  const journal = store.journal(claim);
+  const entry = async (kind, fields) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, ...fields } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "Do it.", timestamp: T0 }] }),
+    await entry(KINDS.turnStart, { data: { at: T0 + 1_000 } }),
+  ], context);
+  clock.now = T0 + 1_000;
+  await store.live.put([{ claim, state: {} }]);
+  // An input written into the open turn (adapter-loop.ts CliRecord input, opens=false): its time is its message's.
+  await commitWrites(journal, [await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "And this.", timestamp: T0 + 900_000 }] })], context);
+  // A call's sent mark (CliRecord sent): no `at`, no message.
+  await commitWrites(journal, [await entry(KINDS.callSent, { data: { callId: "toolu_1" } })], context);
+  clock.now = T0 + 1_800_000;
+  const liveDeps = { ...deps, now: () => clock.now };
+
+  const view = await viewOverStore(store, "run-1", liveDeps);
+  assert.equal(view.status, "working");
+  assert.equal(view.last_progress_at, iso(T0 + 900_000), "the input's own time, not the tick it claimed at");
+});
+
 test("a run that asked the person a question reads input_required with a question pending", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);

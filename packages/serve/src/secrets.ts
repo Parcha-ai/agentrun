@@ -12,16 +12,17 @@ import { homedir } from "node:os";
 import { keyShaped } from "./secret-cut.js";
 import { MIN_SECRET } from "./learn/secrets.js";
 import { secretValues } from "./api-token.js";
+import { serveFile } from "./serve-file.js";
 
 /** The pipe and how many bytes of it are the secrets: the launcher's, or serve's to a run's process. */
 export const SECRETS_FD_ENV = "AGENTRUN_SECRETS_FD";
 export const SECRETS_LEN_ENV = "AGENTRUN_SECRETS_LEN";
 
-/** The names of the secrets: the launcher's one list, which its `env -u`, serve's handover and the tests all read. Every
+/** The names of the secrets: the launcher's one list, which its unset, serve's handover and the tests all read. Every
  *  key pi-ai's providers read is on it (model.ts' PROVIDER_KEYS, which the custody test checks against pi-ai's own
  *  table), so a key set for any provider's model is held here, never left in an environment. */
 export const SECRET_NAMES: readonly string[] = (() => {
-  const launcher = readFileSync(new URL("../launcher/agentrun-serve", import.meta.url), "utf8");
+  const launcher = readFileSync(serveFile("launcher/agentrun-serve"), "utf8");
   const list = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(launcher)?.[1];
   if (!list) throw new Error("agentrun-serve's launcher names no SECRETS");
   return list.split(" ").filter(Boolean);

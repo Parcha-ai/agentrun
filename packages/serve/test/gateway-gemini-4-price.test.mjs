@@ -1,7 +1,7 @@
 // The model gateway serves gemini-4-neon, gemini-4-carbon and gemini-4-hydrogen, which pi-ai 1.5.2's catalog does not
 // list (it lists gemini-4-argon alone, at the promotional price that ended 2026-11-30), and serve prices a gateway model
 // from its catalog (model.ts gatewayPrices, local-models.ts ADDED_MODELS and PRICE_OVERRIDES). So each Gemini 4 model
-// has Google's price: the list price on google (and OpenRouter, for Argon), Vertex's non-global price on google-vertex,
+// has Google's price: the list price on google (and OpenRouter), Vertex's non-global price on google-vertex,
 // and, named bare or under the gateway's prefix (agent-model/), the higher of the two, as a gateway's id names no
 // provider. A capped run on one is let through the launch check (unpricedModels, blockersOf) instead of refused with
 // "has no price here". No network: the gateway is a stand-in on loopback (fixtures/faux-gateway.mjs), the keys dummies.
@@ -38,14 +38,14 @@ test("every Gemini 4 model through the gateway, bare and under agent-model/, is 
     const what = ref ?? id;
     const { models, model, unpriced } = await runModels({ ...GATEWAY, ...env }, ref);
     const cost = models.getModel(model.provider, model.modelId)?.cost;
-    assert.equal(model.modelId, what);
+    assert.equal(model.modelId, id, `${what}: the gateway's id, never the route prefix`);
     assert.deepEqual(cost, PRICES[id].vertex, what);
     assert.deepEqual([...unpriced], [], `${what}: priced`);
     assert.deepEqual(await unpricedModels({ ...GATEWAY, ...env }, ref), [], `${what}: the launch check has its price`);
   }
 });
 
-test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one), OpenRouter's Argon the list price, and the added three take gemini-4-argon's wire and thinking levels with Google's 1M context and 64K output", () => {
+test("on Google's providers each Gemini 4 model has Google's price (google the list price, google-vertex the non-global one), OpenRouter's the list price, and the added three take gemini-4-argon's wire and thinking levels with Google's 1M context and 64K output", () => {
   const models = withLocalModels(builtinModels());
   const shape = (m) => [m?.api, m?.baseUrl, m?.reasoning, m?.input, m?.thinkingLevelMap, m?.compat];
   for (const [provider, price] of [["google", "list"], ["google-vertex", "vertex"]]) {
@@ -60,7 +60,13 @@ test("on Google's providers each Gemini 4 model has Google's price (google the l
       assert.deepEqual([entry.contextWindow, entry.maxTokens], [1_048_576, 65_536], `${provider}/${id}: Google's limits`);
     }
   }
-  assert.deepEqual(models.getModel("openrouter", "google/gemini-4-argon")?.cost, PRICES["gemini-4-argon"].list, "openrouter/google/gemini-4-argon: Google's list price");
+  // OpenRouter bills Google's list price for each, and agy runs them there where no gateway is set.
+  const orArgon = models.getModel("openrouter", "google/gemini-4-argon");
+  for (const id of Object.keys(PRICES)) {
+    const entry = models.getModel("openrouter", `google/${id}`);
+    assert.deepEqual(entry?.cost, PRICES[id].list, `openrouter/google/${id}: Google's list price`);
+    if (ADDED.includes(id)) assert.deepEqual(shape(entry), shape(orArgon), `openrouter/google/${id}: argon's wire`);
+  }
 });
 
 test("a capped pi run on a Gemini 4 model through the gateway is accepted and completes with a known cost, bare and under agent-model/", { timeout: 180_000 }, async (t) => {
@@ -78,7 +84,7 @@ test("a capped pi run on a Gemini 4 model through the gateway is accepted and co
       const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
       assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
       const posts = gw.requests.filter((r) => r.method === "POST");
-      assert.deepEqual([...new Set(posts.map((r) => r.body?.model))], [what], `${what}: the gateway was asked for ${what}`);
+      assert.deepEqual([...new Set(posts.map((r) => r.body?.model))], [id], `${what}: the gateway was asked for ${id}`);
       assert.ok(run.cost.usd > 0, `${what}: its cost is known: ${JSON.stringify(run.cost)}`);
     });
   }

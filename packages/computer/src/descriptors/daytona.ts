@@ -45,17 +45,24 @@ export interface DaytonaSnapshotGpu {
 }
 /** daytona-gpu's GPU, as GET /snapshots/daytona-gpu declares it (gpu 1, gpuType H100; 11-11). */
 export const DAYTONA_GPU_SNAPSHOT_GPU: Readonly<DaytonaSnapshotGpu> = Object.freeze({ type: "H100", count: 1 });
+/** The images a GPU computer made from GPU snapshot `snapshot` may be asked from: that snapshot, or "default", which
+ *  stands for it; check() refuses any other with GPUs, and the descriptor declares the same (GpuCapability.images). */
+export function daytonaGpuImages(snapshot: string): string[] {
+	return [snapshot, DAYTONA_DEFAULT_SNAPSHOT];
+}
 /**
  * The GPUs Daytona offers, as capabilities().gpu and its configuration declare them: the GPU of its GPU snapshot,
  * daytona-gpu, alone (another type needs a snapshot of its own), with its limits on a GPU sandbox: its stop deletes it
  * (no pause, no snapshot: nothing is kept), it runs in region earth, it has the snapshot's 16 vCPUs, 100 GiB of memory
  * and 400 GiB of disk, it may be preempted (daytona.io/pricing lists its GPUs as "Preemptible GPU prices", 11-10), and
  * it takes a synced folder alone: Daytona's GPU host gives no /dev/fuse, even to root (live 11-11), and the archil client
- * mounts through FUSE, so an Archil mount is refused in words.
+ * mounts through FUSE, so an Archil mount is refused in words. A GPU computer starts from daytona-gpu, asked as its
+ * name or "default", alone (daytonaGpuImages): a snapshot the operator names (AGENTRUN_DAYTONA_SNAPSHOT) gives none.
  */
 export const DAYTONA_GPU: Readonly<GpuCapability> = Object.freeze({
 	types: [DAYTONA_GPU_SNAPSHOT_GPU.type],
 	max: DAYTONA_GPU_SNAPSHOT_GPU.count,
+	images: daytonaGpuImages(DAYTONA_GPU_SNAPSHOT),
 	preemptible: true,
 	stopDeletes: true,
 	region: DAYTONA_GPU_REGION,
@@ -91,10 +98,11 @@ export function daytonaGpuSnapshot(gpuSnapshot?: string): DaytonaGpuSnapshot {
 	return { snapshot: gpuSnapshot, type, count: 1 };
 }
 
-/** The GPUs a provider declares for its GPU snapshot (DAYTONA_GPU's limits and synced folder, the snapshot's GPU): a copy. */
+/** The GPUs a provider declares for its GPU snapshot (DAYTONA_GPU's limits and synced folder, the snapshot's GPU and
+ *  images): a copy. */
 export function daytonaGpu(gpuSnapshot?: string): GpuCapability {
-	const { type, count } = daytonaGpuSnapshot(gpuSnapshot);
-	return { ...DAYTONA_GPU, types: [type], max: count, perGpu: { ...(DAYTONA_GPU.perGpu as NonNullable<GpuCapability["perGpu"]>) }, mounts: ["sync"] };
+	const { snapshot, type, count } = daytonaGpuSnapshot(gpuSnapshot);
+	return { ...DAYTONA_GPU, types: [type], max: count, images: daytonaGpuImages(snapshot), perGpu: { ...(DAYTONA_GPU.perGpu as NonNullable<GpuCapability["perGpu"]>) }, mounts: ["sync"] };
 }
 
 export const DAYTONA = defineProvider({
@@ -107,8 +115,11 @@ export const DAYTONA = defineProvider({
 		{ name: DAYTONA_ARCHIL_EGRESS, option: "archilEgress", required: false },
 		{ name: DAYTONA_ATTACH_EGRESS, option: "attachEgress", required: false },
 		{ name: DAYTONA_PUBLIC_EGRESS, option: "publicEgress", required: false },
-		// How long create waits for the label listing, in ms (DaytonaProviderOptions.listedMs): no secret, a tuning.
+		// How long the check after a create looks for the sandbox in the label listing, in ms (DaytonaProviderOptions.listedMs): no secret, a tuning.
 		{ name: "DAYTONA_LISTED_MS", option: "listedMs", required: false },
+		// The warm pool kept on the current baked image, a whole number (DaytonaProviderOptions.warmPool): no secret, a
+		// tuning; unset or 0, no pool and no pool call. Above 0 it needs DAYTONA_TARGET.
+		{ name: "DAYTONA_WARM_POOL", option: "warmPool", required: false },
 	],
 	// How the server reaches its machines: exec (the provider's default, when the server's settings name none), a session
 	// command through the toolbox per connection, or dial, the machine dials the server (a snapshot of box/Dockerfile).
@@ -134,8 +145,11 @@ export const DAYTONA = defineProvider({
 	// X server, started through computerd over the socket the sandbox dialed, and xfwm4, which computerd starts itself
 	// (init --window-manager), at the snapshot's 2 CPUs and 4 GiB (box/build-daytona.py). The desktop's configuration
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
-	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet).
-	capabilities: [{ ...SANDBOX, gpu: DAYTONA_GPU }, { ...LINUX_DESKTOP, options: { kind: "desktop", connect: "dial" } }],
+	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
+	capabilities: [
+		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
+		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
+	],
 	defaultImage: { sandbox: DAYTONA_DEFAULT_SNAPSHOT },
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).

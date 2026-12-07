@@ -6,9 +6,11 @@
 // through the adapter, offers none. A binary that gives no catalog is never silent: the machine's notes say why.
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { processAlive } from '@parcha/agentrun-kernel/host';
 import { MODEL_CATALOG_FILE, patchlessCatalog, withoutApplyPatch } from '../dist/catalog.js';
 import { checkConfig } from '../dist/config.js';
 import { localMachine } from '../dist/host/machine.js';
@@ -117,6 +119,56 @@ test("on the machine: a binary that gives its catalog has no note, and Codex's c
   }
 });
 
+test("on the machine: the session's model proxy starts while the catalog is read, not after it", async () => {
+  const dir = scratch();
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  const reading = join(dir, 'reading');
+  const go = join(dir, 'go');
+  // The dump says it started, then holds until the test lets it go (at most 20 s): on a loaded host the proxy may take
+  // seconds to listen, and it is given all of them.
+  const command = binaryIn(dir, `touch '${reading}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  // An earlier test's proxy may still be closing: a count taken beside it would see that one go as this one comes.
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
+  const before = listening();
+  const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r3' }, model: gatewayHandler(route) });
+  let started = false;
+  try {
+    for (const end = Date.now() + 10_000; !existsSync(reading); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the catalog read starts');
+    for (const end = Date.now() + 15_000; !started && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) started = listening() > before;
+  } finally {
+    writeFileSync(go, '');
+  }
+  const machine = await acquired;
+  try {
+    assert.ok(started, 'the model proxy listened while the catalog was read');
+    assert.deepEqual(machine.notes, []);
+    assert.deepEqual(JSON.parse(readFileSync(join(machine.dirs['codex-home'], MODEL_CATALOG_FILE), 'utf8')).models.map((m) => m.apply_patch_tool_type), [null]);
+  } finally {
+    await machine.close();
+  }
+});
+
+test("on the machine: a catalog that can't be written into codex-home fails the acquire with the model proxy closed", async () => {
+  const dir = scratch();
+  const session = join(dir, 'session');
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  // The dump makes a directory where the machine writes the catalog, so the write fails after the proxy started.
+  const command = binaryIn(dir, `mkdir -p '${join(session, 'codex-home', MODEL_CATALOG_FILE)}'; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
+  const acquired = localMachine({ dir: session, env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r4' }, model: gatewayHandler(route) });
+  const machine = await acquired.then((m) => m, (err) => err);
+  if (!(machine instanceof Error)) await machine.close();
+  assert.ok(machine instanceof Error, 'the acquire fails');
+  assert.match(machine.message, /EISDIR|illegal operation on a directory/);
+  // The server's handle goes a moment after its close returns: a proxy left open never goes.
+  for (const end = Date.now() + 5_000; listening() > 0 && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20)));
+  assert.equal(listening(), 0, 'the model proxy is closed when the acquire fails');
+});
+
 test("a catalog that can't be read is said with the binary's name only: no host path, and no CODEX_HOME of its own", async () => {
   const bin = { command: '/opt/secret-place/bin/codex-b' };
   // It doesn't start: the spawn's error names the binary by its full path.
@@ -128,4 +180,43 @@ test("a catalog that can't be read is said with the binary's name only: no host 
   const failed = await patchlessCatalog(spawn, { command: '/opt/secret-place/bin/codex-c' }, dirs, new AbortController().signal);
   assert.match(failed.why ?? '', /exit code 2/, `it says how it failed: ${failed.why}`);
   for (const path of [dirs.own, dirs.home, '/opt/secret-place']) assert.ok(!(failed.why ?? '').includes(path), `no ${path} in: ${failed.why}`);
+});
+
+test("on the machine: a drive stopped while the catalog is read fails the acquire in the stop's words, and leaves no rejection unhandled while the proxy starts", async () => {
+  const dir = scratch();
+  const pidFile = join(dir, 'catalog.pid');
+  const command = binaryIn(dir, `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 5`);
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  // The model proxy's listen held until the read has failed: the read's failure comes before acquire awaits it, in
+  // that order every time.
+  const listen = Server.prototype.listen;
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  Server.prototype.listen = function (...args) {
+    void gate.then(() => listen.apply(this, args));
+    return this;
+  };
+  try {
+    const stop = new AbortController();
+    const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r5', signal: stop.signal }, model: gatewayHandler(route) });
+    void acquired.catch(() => {});
+    let pid;
+    for (let i = 0; i < 1_000 && !(pid = existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8'))); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(pid, 'the catalog read never started');
+    stop.abort(new Error('the drive stopped'));
+    for (let i = 0; i < 1_000 && processAlive(pid); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(processAlive(pid), false, "the read's process outlived the stop");
+    // The read has failed by now; a rejection with no handler is reported once the turn it was made in has passed.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled.map((reason) => String(reason?.message ?? reason)), [], "the catalog read's failure was left unhandled while the proxy started: a host that runs with --unhandled-rejections=throw (node's default) dies of it");
+    open();
+    await assert.rejects(acquired, /the drive stopped/);
+  } finally {
+    open();
+    Server.prototype.listen = listen;
+    process.off('unhandledRejection', onUnhandled);
+  }
 });

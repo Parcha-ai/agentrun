@@ -12,7 +12,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ARCHIL_HELPER, ARCHIL_SYNC_SOCKET, ARCHIL_TOOL_USER, ARCHIL_TOOL_UID, DAEMON_IN_COMPUTER } from "../dist/index.js";
+import { ARCHIL_HELPER, ARCHIL_SYNC_SOCKET, ARCHIL_TOOL_USER, ARCHIL_TOOL_UID, DAEMON_IN_COMPUTER, DOCKER_NODE_VERSION } from "../dist/index.js";
 
 const box = (name) => new URL(`../box/${name}`, import.meta.url);
 const read = (name) => readFileSync(box(name), "utf8");
@@ -79,11 +79,10 @@ test("install.sh is POSIX shell that stops at the first failure, runs its steps 
   ]);
 });
 
-test("the image's Node is the server image's release from nodejs.org, pinned by sha256 for each architecture, not Debian's nodejs and npm", () => {
-  const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
-  const version = serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1];
-  assert.ok(version, "the server image pins a Node version");
-  assert.match(INSTALL, new RegExp(`^NODE_VERSION=${version.replace(/\./g, "\\.")}$`, "m"), "the same Node as the server's image");
+test("the image's Node is a release from nodejs.org, the one the default Docker recipe pins, by sha256 for each architecture, not Debian's nodejs and npm", () => {
+  // The server image runs Node 26 for the runner (see its Dockerfile); the computers' boxes keep the Node 24 LTS the default Docker recipe pins.
+  const version = /^NODE_VERSION=(\S+)$/m.exec(INSTALL)?.[1];
+  assert.equal(version, DOCKER_NODE_VERSION, "the same Node as the default Docker recipe");
   for (const arch of ["AMD64", "ARM64"]) assert.match(INSTALL, new RegExp(`^NODE_SHA256_${arch}=[0-9a-f]{64}$`, "m"), arch);
   const packages = step("packages");
   assert.ok(packages.includes('amd64) sum="$ARCHIL_SHA256_AMD64"; node_arch=x64; node_sum="$NODE_SHA256_AMD64" ;;'), "x64's tarball on amd64");
@@ -111,6 +110,23 @@ test("the image pins the archil client the live checks ran, by version and sha25
     INSTALL.includes(`case "$sum" in ${UNPINNED}) echo "archil \${ARCHIL_VERSION} for $arch has no pinned sha256 yet: set ARCHIL_SHA256_`),
     "an unpinned sum stops the build, saying which",
   );
+});
+
+test("the helper's mount is exclusive on the pinned client: no mode flag before archil 0.10.7, --exclusive from it on", () => {
+  // archil 0.10.7 changed the default: a mount with no mode flag is conditional, where every create, rename and delete
+  // waits for the server. The helper names no mode, so it is exclusive only while the pin is older; a bump to 0.10.7 or
+  // later must make it pass --exclusive, or the run's folder turns conditional.
+  const pinned = /^ARCHIL_VERSION=(\d+)\.(\d+)\.(\d+)-\d+$/m.exec(INSTALL);
+  assert.ok(pinned, "install.sh pins ARCHIL_VERSION as <major>.<minor>.<patch>-<build>");
+  const [major, minor, patch] = pinned.slice(1).map(Number);
+  const conditionalByDefault = major > 0 || minor > 10 || (minor === 10 && patch >= 7);
+  const mounts = HELPER.split("\n").filter((line) => /"\$ARCHIL" mount /.test(line));
+  assert.equal(mounts.length, 1, "the helper runs archil mount once");
+  const [mount] = mounts;
+  assert.ok(!/--(shared|read-only|conditional)\b/.test(mount), "the helper never mounts shared, read-only or conditional");
+  const version = pinned.slice(1, 4).join(".");
+  if (conditionalByDefault) assert.match(mount, /\s--exclusive\s/, `archil ${version} mounts conditional by default: the helper must pass --exclusive`);
+  else assert.ok(!/--exclusive\b/.test(mount), `archil ${version} mounts exclusive by default and may not know --exclusive`);
 });
 
 test("the helper is installed root:root 0755 at the path the provider runs it from", () => {
@@ -458,10 +474,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 91bc4d1eed97: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is b9cd4d21a445: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "91bc4d1eed97");
+  assert.equal(recipeHash(), "b9cd4d21a445");
 });

@@ -59,12 +59,19 @@ function recorder(answers = {}) {
 		return typeof answer === "function" ? answer(...args) : answer;
 	};
 	const machines = {
-		...Object.fromEntries(["create", "get", "list", "delete", "waitUntilReady", "setEgressAllow", "setAutoHibernateTimeout", "updateLabels"].map((name) => [name, call(name)])),
+		...Object.fromEntries(["create", "get", "list", "delete", "waitUntilReady", "setEgressAllow", "setAutoHibernateTimeout", "setDeleteAfter", "updateLabels"].map((name) => [name, call(name)])),
 		streamExec: (...args) => {
 			calls.push(["streamExec", ...args]);
 			return answers.streamExec();
 		},
 		files: { upload: call("files.upload") },
+		fs: {
+			stat: call("fs.stat"),
+			readStream: (...args) => {
+				calls.push(["fs.readStream", ...args]);
+				return answers["fs.readStream"](...args);
+			},
+		},
 	};
 	const snapshots = { create: call("snapshots.create"), get: call("snapshots.get") };
 	const Boxd = class {
@@ -270,6 +277,140 @@ test("a machine boxd reads not found for the whole of its create's bound is a ti
 	assert.deepEqual(rec.calls.filter(([name]) => name === "delete"), [], "no delete by its id");
 });
 
+// The SDK's create (0.3.1, Machines.#complete) sets the delete timer itself, by the new machine's id, when boxd's answer
+// to createVm doesn't show it applied, and that call can read the machine not found too: a live create (conformance,
+// region fra, 12-05) threw "NotFoundError: vm not found: <id> (region fra)" out of create with the machine made and no
+// timer on it.
+const MADE_THEN_NOT_FOUND = () => named("NotFoundError", { message: "vm not found: m-1 (region fra)" });
+
+test("a create that throws not found after boxd made the machine finds it by its name, waits for it, and sets its delete timer before egress and hibernation", async () => {
+	let mine;
+	let lists = 0;
+	const { rec, host } = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			// The first listing comes before boxd lists the machine.
+			list: () => (++lists === 1 ? [] : [mine]),
+			waitUntilReady: () => mine,
+		},
+	);
+	const req = request();
+	assert.deepEqual(await host.create(req, { timeoutMs: 5_000 }), { id: "m-1" });
+	assert.deepEqual(
+		rec.calls.map(([name]) => name),
+		["create", "list", "list", "waitUntilReady", "setDeleteAfter", "setEgressAllow", "setAutoHibernateTimeout"],
+		"no delete: the machine is the create's, and no second create",
+	);
+	for (const [, params] of rec.calls.filter(([name]) => name === "list")) assert.deepEqual(params, { org: "acme", labels: req.labels }, "listed by the request's labels, in the org");
+	const [, id, seconds] = rec.calls.find(([name]) => name === "setDeleteAfter");
+	assert.equal(id, "m-1");
+	assert.ok(Math.abs(seconds - (Date.parse(req.backstopAt) - Date.now()) / 1000) <= 2, `the timer create asked for, at the request's backstop: ${seconds}`);
+});
+
+test("a found machine refused before its timer is set gets its timer by its id first, through boxd's not found, then the delete; only a machine whose timer boxd refuses is left to the sweep by name", async () => {
+	const found = (answers) => {
+		let mine;
+		return setup(
+			{},
+			{
+				create: (params) => {
+					mine = machine({ name: params.name, labels: params.labels });
+					return Promise.reject(MADE_THEN_NOT_FOUND());
+				},
+				list: () => [mine],
+				waitUntilReady: () => Promise.reject(named("RateLimitError")),
+				delete: () => Promise.reject(named("APIConnectionError")),
+				...answers,
+			},
+		);
+	};
+	const cleanup = (rec) => rec.calls.map(([name]) => name).filter((name) => name === "setDeleteAfter" || name === "delete");
+	// The timer first, by this machine's id: a sweep by name could delete another create's replacement, and a delete
+	// whose reply was lost, or that reads not found, proves nothing about a machine boxd reads not found for a moment.
+	const timed = found({});
+	await assert.rejects(timed.host.create(request(), { timeoutMs: 5_000 }), (error) => {
+		assert.equal(timed.host.errorCode(error), "limit", `${error.name}: ${error.message}`);
+		assert.match(error.message, /its delete timer was set at the backstop by its id; the machine m-1 it made could not be deleted \(APIConnectionError\)$/);
+		return true;
+	});
+	assert.deepEqual(cleanup(timed.rec), ["setDeleteAfter", "delete"]);
+	assert.equal(timed.rec.calls.find(([name]) => name === "setDeleteAfter")[1], "m-1");
+	// boxd reads the new machine not found for a moment: the timer is asked again until it takes.
+	let reads = 0;
+	const late = found({ setDeleteAfter: () => (++reads <= 2 ? Promise.reject(named("NotFoundError")) : null) });
+	await assert.rejects(late.host.create(request(), { timeoutMs: 5_000 }), (error) => late.host.errorCode(error) === "limit" && /delete timer was set/.test(error.message));
+	assert.deepEqual(cleanup(late.rec), ["setDeleteAfter", "setDeleteAfter", "setDeleteAfter", "delete"]);
+	// Not found by its id for the whole wait (the create's bound, at least 2 s): gone, the step's code stands.
+	const gone = found({ setDeleteAfter: () => Promise.reject(named("NotFoundError")) });
+	const started = Date.now();
+	await assert.rejects(gone.host.create(request(), { timeoutMs: 1_200 }), (error) => gone.host.errorCode(error) === "limit" && /boxd read it not found by its id until the wait ended/.test(error.message));
+	assert.ok(Date.now() - started >= 1_900, "waited past boxd's not found");
+	assert.ok(cleanup(gone.rec).filter((name) => name === "setDeleteAfter").length > 1, "asked again");
+	// boxd refuses the timer: nothing ends it, so the adapter's sweep by name is the last resort.
+	const refused = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")) });
+	await assert.rejects(refused.host.create(request(), { timeoutMs: 5_000 }), (error) => {
+		assert.equal(refused.host.errorCode(error), "vendor", `${error.name}: ${error.message}`);
+		assert.match(error.message, /RateLimitError/);
+		assert.match(error.message, /no delete timer/);
+		return true;
+	});
+	assert.deepEqual(cleanup(refused.rec), ["setDeleteAfter", "delete"]);
+	// The timer refused but the delete answered: gone, so nothing is swept and the step's code stands.
+	const deleted = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")), delete: () => undefined });
+	await assert.rejects(deleted.host.create(request(), { timeoutMs: 5_000 }), (error) => {
+		assert.equal(deleted.host.errorCode(error), "limit", `${error.name}: ${error.message}`);
+		assert.match(error.message, /its delete timer was refused by its id \(RateLimitError\); the machine m-1 it made was deleted$/);
+		return true;
+	});
+	// The timer refused and the delete reads not found: boxd's word on a new machine proves nothing, so the sweep.
+	const unsure = found({ setDeleteAfter: () => Promise.reject(named("RateLimitError")), delete: () => Promise.reject(named("NotFoundError")) });
+	await assert.rejects(unsure.host.create(request(), { timeoutMs: 5_000 }), (error) => unsure.host.errorCode(error) === "vendor" && /no delete timer/.test(error.message));
+	// The timer set by the create's own step: a later refused step keeps its code, and asks no timer again.
+	const later = found({ waitUntilReady: () => undefined, setEgressAllow: () => Promise.reject(named("RateLimitError")) });
+	await assert.rejects(later.host.create(request(), { timeoutMs: 5_000 }), (error) => later.host.errorCode(error) === "limit" && /could not be deleted \(APIConnectionError\)$/.test(error.message));
+	assert.deepEqual(cleanup(later.rec), ["setDeleteAfter", "delete"]);
+});
+
+test("a create that throws not found and lists no machine of its name for its whole bound is a timeout, left to the adapter's sweep by name", async () => {
+	const { rec, host } = setup({}, { create: () => Promise.reject(MADE_THEN_NOT_FOUND()), list: [] });
+	await assert.rejects(host.create(request(), { timeoutMs: 1_200 }), (error) => {
+		assert.equal(error.code, "timeout", `${error.name}: ${error.message}`);
+		assert.match(error.message, /computer-0123456789ab/);
+		assert.match(error.message, /vm not found: m-1 \(region fra\)/);
+		return true;
+	});
+	assert.ok(rec.calls.filter(([name]) => name === "list").length > 1, "listed again");
+	assert.deepEqual(rec.calls.filter(([name]) => ["delete", "create"].includes(name)).length, 1, "the one create; no delete by an id it never had");
+});
+
+test("a create from a snapshot boxd no longer has is the create's not found, which made nothing: no machine is looked for", async () => {
+	const gone = named("NotFoundError", { message: "snapshot not found: my-snapshot" });
+	const { rec, host } = setup({}, { create: () => Promise.reject(gone), "snapshots.get": () => Promise.reject(named("NotFoundError")) });
+	await assert.rejects(host.create({ ...request(), image: "my-snapshot" }, ctx), (error) => error === gone && host.errorCode(error) === "not_found");
+	assert.deepEqual(rec.calls.map(([name]) => name), ["create", "snapshots.get"]);
+	assert.deepEqual(rec.calls[1].slice(1), ["my-snapshot", { org: "acme" }]);
+	// The snapshot is there: the not found was the new machine's, so it is looked for.
+	let mine;
+	const there = setup(
+		{},
+		{
+			create: (params) => {
+				mine = machine({ name: params.name, labels: params.labels });
+				return Promise.reject(MADE_THEN_NOT_FOUND());
+			},
+			"snapshots.get": { name: "my-snapshot", status: "ready", archived: false, storage: "local" },
+			list: () => [mine],
+			waitUntilReady: () => mine,
+		},
+	);
+	assert.deepEqual(await there.host.create({ ...request(), image: "my-snapshot" }, { timeoutMs: 5_000 }), { id: "m-1" });
+	assert.ok(there.rec.calls.some(([name]) => name === "setDeleteAfter"));
+});
+
 // The first wait reads not found; any after it stays in flight, as boxd's own wait does, so a wait started after a
 // cancel shows in the count and is never answered.
 const notYetThenWaiting = () => {
@@ -384,6 +525,110 @@ test("exec is one streamExec of the quoted argv, stdin open; wait reads a lost s
 	assert.deepEqual(events, [["write", "hi"], ["end"], ["close"]]);
 	const lost = setup({}, { streamExec: () => stream(undefined) });
 	assert.equal(await (await lost.host.exec("m-1", ["true"], ctx)).wait(), -1);
+});
+
+/** A file as boxd's fs.readStream gives it: its chunks in order, then an error if one is given; pulled and stopped counted. */
+function chunked(chunks, error) {
+	const seen = { pulled: 0, stopped: false };
+	const stream = (async function* () {
+		try {
+			for (const chunk of chunks) {
+				seen.pulled++;
+				yield chunk;
+			}
+			if (error) throw error;
+		} finally {
+			seen.stopped = true;
+		}
+	})();
+	return { seen, stream };
+}
+
+/** A stream that gives one byte, then waits for release() before its second: a connection that stalls between chunks. */
+function stalled() {
+	const seen = { stopped: false };
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const stream = (async function* () {
+		try {
+			yield new Uint8Array(1);
+			await gate;
+			yield new Uint8Array(1);
+		} finally {
+			seen.stopped = true;
+		}
+	})();
+	return { seen, stream, release };
+}
+
+const COPY = "/run/agentrun-read/0f";
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("download reads the file whole through boxd's fs.readStream, as the machine's user that exec runs as, into one buffer of its stat size", async () => {
+	const { seen, stream } = chunked([new Uint8Array([1, 2]), new Uint8Array([3]), new Uint8Array([4, 5, 6])]);
+	const { rec, host } = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => stream });
+	assert.equal(typeof host.download, "function", "boxd has a download, so a big files.read leaves exec's slow stdout");
+	assert.deepEqual([...(await host.download("m-1", COPY, ctx, 10))], [1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(rec.calls, [
+		["fs.stat", "m-1", COPY],
+		["fs.readStream", "m-1", COPY],
+	]);
+	assert.equal(seen.stopped, true);
+});
+
+test("a download past maxBytes throws limit: at once by its stat, else at the chunk that crossed it, which stops boxd's stream there", async () => {
+	const big = setup({}, { "fs.stat": { size: 7 }, "fs.readStream": () => assert.fail("no read of a file stat says is past maxBytes") });
+	await assert.rejects(big.host.download("m-1", COPY, ctx, 6), (error) => error.code === "limit" && /7 bytes/.test(error.message) && /6/.test(error.message));
+	const { seen, stream } = chunked([new Uint8Array(4), new Uint8Array(4), new Uint8Array(4), new Uint8Array(4)]);
+	const grew = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => stream });
+	await assert.rejects(grew.host.download("m-1", COPY, ctx, 6), (error) => {
+		assert.equal(error.code, "limit", `${error.name}: ${error.message}`);
+		assert.match(error.message, /\/run\/agentrun-read\/0f/);
+		assert.match(error.message, /more than 6 bytes/);
+		return true;
+	});
+	assert.equal(seen.pulled, 2, "no chunk is asked for after the one that crossed maxBytes");
+	assert.equal(seen.stopped, true, "the stream is stopped, which cancels boxd's transfer");
+	const short = chunked([new Uint8Array(4)]);
+	const cut = setup({}, { "fs.stat": { size: 6 }, "fs.readStream": () => short.stream });
+	await assert.rejects(cut.host.download("m-1", COPY, ctx, 10), (error) => error.code === "vendor" && /4 bytes/.test(error.message) && /6/.test(error.message));
+});
+
+test("a download stalled between chunks ends at the caller's abort or its bound, not at the next chunk, and boxd's stream is stopped once it moves", async () => {
+	const stop = new AbortController();
+	const aborted = stalled();
+	const first = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => aborted.stream });
+	const reading = first.host.download("m-1", COPY, { timeoutMs: 60_000, signal: stop.signal }, 10);
+	for (let i = 0; i < 5; i++) await tick();
+	stop.abort();
+	await assert.rejects(reading, (error) => error.code === "aborted");
+	assert.equal(aborted.seen.stopped, false, "the SDK's stream is still waiting on boxd");
+	aborted.release();
+	for (let i = 0; i < 5; i++) await tick();
+	assert.equal(aborted.seen.stopped, true, "stopped once it moves, which cancels boxd's call");
+	const late = stalled();
+	const second = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => late.stream });
+	const started = Date.now();
+	await assert.rejects(second.host.download("m-1", COPY, { timeoutMs: 30 }, 10), (error) => error.code === "timeout" && /30 ms/.test(error.message));
+	assert.ok(Date.now() - started < 1_000, "ended at its bound");
+	late.release();
+	for (let i = 0; i < 5; i++) await tick();
+	assert.equal(late.seen.stopped, true);
+	const already = new AbortController();
+	already.abort();
+	const never = setup({}, { "fs.stat": () => new Promise(() => {}), "fs.readStream": () => assert.fail("no read after an abort") });
+	await assert.rejects(never.host.download("m-1", COPY, { timeoutMs: 60_000, signal: already.signal }, 10), (error) => error.code === "aborted");
+});
+
+test("a download's stat or stream that fails throws boxd's own error as it came", async () => {
+	const missing = Object.assign(new Error("ENOENT: /run/agentrun-read/0f"), { name: "FilesystemError", code: "ENOENT" });
+	const nothing = setup({}, { "fs.stat": () => Promise.reject(missing), "fs.readStream": () => assert.fail("no read of a file stat can't find") });
+	await assert.rejects(nothing.host.download("m-1", COPY, ctx, 10), (error) => error === missing);
+	const broken = chunked([new Uint8Array(1)], missing);
+	const gone = setup({}, { "fs.stat": { size: 2 }, "fs.readStream": () => broken.stream });
+	await assert.rejects(gone.host.download("m-1", COPY, ctx, 10), (error) => error === missing);
 });
 
 test("upload is files.upload, and extend sets the janitor's deadline label with updateLabels", async () => {

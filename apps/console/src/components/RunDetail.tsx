@@ -1,4 +1,4 @@
-import { InFlight, type InFlightItem } from "@/components/InFlight";
+import { type DecisionAt, InFlight, type InFlightItem } from "@/components/InFlight";
 import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -28,7 +28,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
+import { heldStart, isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/viewing";
@@ -37,6 +37,8 @@ import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOut
 export type RunDetailProps = {
   /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live. */
   inFlight?: readonly InFlightItem[];
+  /** A workflow run's decisions in flight by where it asks them, as its graph names them (InFlight's decisionIn). */
+  decisionAt?: DecisionAt;
   run: Run;
   agentName: string;
   /** The server's `features.messages` from GET /v2/capabilities: the composer offers only the modes it takes. */
@@ -49,8 +51,9 @@ export type RunDetailProps = {
   outputSchema?: Record<string, unknown>;
   /** Reads a file's text (the authenticated bytes from /v2/runs/{id}/files/{path}). */
   readFile?: (file: RunFile) => Promise<string>;
-  /** A run file's URL on this origin (/v2/runs/{id}/files/{path}): the Screen tab's Export of a recording. */
-  fileUrl?: (path: string) => string;
+  /** A run file's URL on this origin (/v2/runs/{id}/files/{path}): the Screen tab's Export of a recording. None for a
+   *  path the host refuses to address (client.ts fileUrl: a "." or ".." segment): that file has no link and no player. */
+  fileUrl?: (path: string) => string | undefined;
   openFile?: RunFile | null;
   actions?: RunActions;
   /** The run beside another page, which has its own way back: the header has no breadcrumb and its title is a section's. */
@@ -112,7 +115,10 @@ const NOT_THE_ASK = {
  *  that asked a question (named so, or with no `pending` served) waits for the answer, in the box below where the server
  *  takes one from here; a stopped one (input required, idle) stopped before it wrote one, and a message continues it; a
  *  paused workflow run starts no step until it is resumed. */
-function beforeAnswer(run: Pick<Run, "status" | "state" | "pending">, view: RunView): { title: string; note: string; spin: boolean } {
+function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "queued_for">, view: RunView): { title: string; note: string; spin: boolean } {
+  // A start the backend's usage limit holds: when it starts on its own.
+  const held = heldStart(run);
+  if (held) return { title: held.title, note: held.note, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
@@ -135,7 +141,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending">, view: RunV
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -174,7 +180,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
   const show = async (file: RunFile) => {
     const token = reads.begin();
     // An image, a video or a sound shows from its file URL: it is never read as text.
-    if (fileUrl && isMedia(viewKind(file))) return setOpen({ file, text: "" });
+    if (isMedia(viewKind(file)) && fileUrl?.(file.path) !== undefined) return setOpen({ file, text: "" });
     setOpen({ file, text: null });
     if (!readFile) return;
     // The read is the run's cut read (client.ts readFile): a file it refuses says why, in the viewer's words (unshownFile).
@@ -265,7 +271,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
     const places = new Map<string, { path: string; at: number }>();
     if (!view.final || !fileUrl) return places;
     for (const recording of run.recordings ?? []) {
-      if (!recording.finished) continue;
+      if (!recording.finished || fileUrl(recording.path) === undefined) continue;
       for (const { step, at } of videoSteps(rows, recording)) { const span = stepCall(step) ? spanOf.get(step.row.id) : undefined; if (span && !places.has(span)) places.set(span, { path: recording.path, at }); }
     }
     return places;
@@ -300,7 +306,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       <RunHeader run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
       {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
-      <InFlight items={inFlight} />
+      <InFlight items={inFlight} decisionAt={decisionAt} />
       <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
       {tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
         // The Dev tools tab is a page of data: it fills the width and scrolls in its own panes.
@@ -335,7 +341,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
           {tab === "report" && view.final && !run.result?.final_answer?.trim() && !run.result?.output && !rows.some((r) => r.kind === "final_answer" && r.text?.trim()) && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} held={heldStart(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}

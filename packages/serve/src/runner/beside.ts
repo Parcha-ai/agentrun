@@ -1,9 +1,11 @@
 // A runner beside a server on the same data directory: the CLI start's server-and-runner, the `runner` subcommand and
 // the template eval's in-process server (template-eval.ts), which would otherwise leave every run it starts queued.
+import { tmpdir } from "node:os";
 import { maxRunsOf } from "../host.js";
 import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
+import { paneSectionSources } from "./pane-instructions.js";
 
 /** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). */
 const runnerLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
@@ -47,7 +49,7 @@ export function besideStopping(server: { runs: number; boundMs: number }, held: 
  *  a remote provider's create takes, so a machine that dials the server lands in this process's hub. Returns the runner
  *  and a close() that stops both and closes its store. `loopsTold`: `loops` was given (besideRunnerOptions), so on uid
  *  isolation a number past the helper's slots is refused rather than cut. */
-export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
+export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
   // A paired box in the server's hub is held under a route naming this runner, which the server must know: never one
   // without the other.
   if (hub !== undefined && beside === undefined) throw new Error("a runner beside a server takes the server's hub with the name and incarnation the server gave it (Serve.beside)");
@@ -100,7 +102,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // given counts as serving others (harness-allow.ts, harness-loops.ts refuseHarnessOff). Where they say it serves
   // others, and where none were given, claude-agent's skills are handed no Skill arguments (claude-skill-args.ts).
   const { installForClaim } = await import("../harness-install.js");
-  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
+  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, instructionSections: paneSectionSources(store.settings), ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
     keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, runnerLog) };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can
@@ -126,10 +128,19 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : dispatchRunner(deps);
   // It claims by the host's memory as well as by --max-runs (memory-claim.ts): a heavy harness's run waits queued for room,
   // each run's own process weighed with it.
-  const { runnerMemory, RUN_PROCESS_MIB } = await import("./memory-claim.js");
+  const { runnerMemory, runProcessMib } = await import("./memory-claim.js");
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
+  // And the folders under this machine's temporary folder that workflow runs which ended left (runner/workflow-temp.ts).
+  const { sweepEndedWorkflowTemp } = await import("./workflow-temp.js");
+  await sweepEndedWorkflowTemp(store, tmpdir(), { log: runnerLog });
+  // The seed of Codex's state databases, made once for the binary its Codex runs load (adapters.ts startCodexStateSeed).
+  // For runs of a uid of their own, on disk beside its claims: a Codex run claimed before it is made starts without it. For
+  // runs in processes of this runner's own user, held in memory and made before its first claim (waited for at most
+  // CODEX_SEED_WAIT_MS), as a run of that user could write any seed on disk. None for runs in this process.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, isolation ? { runsAs: isolation.kind } : {});
+  if (isolation?.kind === "process") await seeding.ready();
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
@@ -156,8 +167,14 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { runEndComputers } = await import("../workspace/run-end-computers.js");
   const { projectRunEnded } = await import("../source-sync/checkpoints.js");
   const { runCensus } = await import("../run-census.js");
-  const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  // And a workflow run's own folder under this machine's temporary folder (runner/workflow-temp.ts).
+  const { removingWorkflowTemp } = await import("./workflow-temp.js");
+  const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
+  // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
+  // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
+  const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");
+  const memoryOf = readMemory ?? (() => containerMemory());
+  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -170,7 +187,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)) });
+  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder).
+  const ender = startMemoryEnder({ read: memoryOf, runs: () => runner.endable(), write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), runner: name });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its
@@ -179,12 +198,14 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   return {
     runner,
     close: async () => {
+      ender.stop();
       gauge.stop();
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
       await closeStoreAfter(async () => {
-        await Promise.all([swept?.close(), runner.close(stopRenewing)]);
+        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+        await Promise.all([swept?.close(), runner.close(stopRenewing), seeding.stop()]);
         paired?.stop();
         await claimInstallsStopped();
       }, () => stopRenewing(), store);

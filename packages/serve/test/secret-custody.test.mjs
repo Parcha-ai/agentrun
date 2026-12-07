@@ -58,7 +58,7 @@ const DECISION_KEYS = ["TYPESAFE_API_KEY", "PARALLEL_API_KEY"];
  *  too, the run's plane picking the vendor. */
 const BROWSERBASE = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"];
 const BROWSER = [...BROWSERBASE, "KERNEL_API_KEY"];
-const TOOL_KEYS = ["FIRECRAWL_API_KEY", "MONID_API_KEY", ...BROWSER];
+const TOOL_KEYS = ["FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY", ...BROWSER];
 /** A harness's own key (harness-table.ts ownKeys): handed to that harness's runs alone, never another's. */
 const OWN_KEYS = ["CURSOR_API_KEY"];
 /** The model keys: every key of pi-ai's providers and the gateway's. A run's process gets those its model needs and no
@@ -168,7 +168,7 @@ function canaries() {
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
  *  `args` are the server's, or, as a function of its data directory, the launcher's own (`-- COMMAND ...`). `ready`: the
  *  line its output says it is up with (a server's address; a command that serves none, its own line, and no `api`). */
-async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m } = {}) {
+async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN_BASE_URL=\S+$/m, into } = {}) {
   // Its own directory, gone only once every process under the launcher is (below): a harness's CLI starts a session
   // of its own, which a kill of the launcher's group does not reach, and it may still be writing there.
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
@@ -189,7 +189,16 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
   child.once("exit", () => {
     alive = false;
   });
-  t.after(async () => {
+  // Launches that write into this one's data (`into` it): each stopped before this one's directory goes. A test's after
+  // hooks run in the order they were made, so this one's would otherwise remove its data under a launch made later
+  // that is still writing there.
+  const writers = [];
+  let stopped;
+  const stop = () => (stopped ??= (async () => {
+    // Each writer's end awaited, never let stop this one's: what a writer's teardown threw is thrown after this one's
+    // kill, and its directory is kept then, for a writer that could not be stopped may still write there.
+    const ended = await Promise.allSettled(writers.map((writer) => writer()));
+    const failed = ended.find((one) => one.status === "rejected");
     // Every process under the launcher, found before it goes (its children then belong to init), killed, and waited for.
     // Read and signalled in one turn of the event loop, so the launcher is not reaped between the check and the kill.
     const tree = new Set(alive ? treeOf(child.pid) : []);
@@ -210,12 +219,15 @@ async function launched(t, env, args = ["--faux", CUSTODY], { ready = /^AGENTRUN
     for (const end = Date.now() + 10_000; [...tree].some((pid) => (pid === child.pid ? alive : processAlive(pid))); await sleep(50)) {
       if (Date.now() > end) throw new Error(`still running after the test: ${[...tree].filter((pid) => processAlive(pid)).map((pid) => `${pid} ${read(`/proc/${pid}/cmdline`)?.toString().replaceAll("\0", " ").slice(0, 80)}`).join("; ")}`);
     }
+    if (failed) throw failed.reason;
     await rm(dir, { recursive: true, force: true });
-  });
+  })());
+  t.after(stop);
+  into?.writers.push(stop);
   const out = await printed(child, ready);
   assert.deepEqual(readdirSync(tmp), [], "the launcher's FIFO and its directory are gone");
   const base = /AGENTRUN_BASE_URL=(\S+)/.exec(out)?.[1];
-  return { root: child.pid, child, data, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
+  return { root: child.pid, child, data, writers, api: base === undefined ? undefined : client(base, env.AGENTRUN_TOKEN), output: () => out };
 }
 
 /** `root` and every process under it (a harness's CLI may start a session of its own, so not by session). */
@@ -430,7 +442,7 @@ test(`started by their launchers, ${keyEnv} reaches Composio but no server, runn
     const tmp = join(mine, "..", "runs-tmp");
     mkdirSync(tmp);
     return ["--", process.execPath, "--input-type=module", "-e", COMPOSIO_RUNNER, server.data, composio.mcpOrigin, own, tmp];
-  }, { ready: /^AGENTRUN_RUNNER_READY$/m });
+  }, { ready: /^AGENTRUN_RUNNER_READY$/m, into: server });
   /** The API token's request, never an owner's session (an API-only server has no owner). */
   const token = (method, path, body) => server.api(method, path, body, { authorization: `Bearer ${env.AGENTRUN_TOKEN}` });
 
@@ -544,18 +556,23 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   for (const name of BROWSER) assert.ok(!RUN_SECRETS.includes(name), `${name} is no run's secret`);
 
   // A monid endpoint, or a provider's every endpoint, is unlocked by monid's key (its row's monid:*).
-  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", ...BROWSER));
-  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY"));
-  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without("FIRECRAWL_API_KEY"));
+  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", "FAL_KEY", ...BROWSER));
+  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY"));
+  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without("FIRECRAWL_API_KEY", "FAL_KEY"));
+  // fal's own key (FAL_KEY: a server with no model gateway runs fal on it) only for a revision naming fal.
+  assert.deepEqual(await secretsOf(agentic(["read", "fal"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", ...BROWSER));
   assert.deepEqual(await secretsOf(agentic(["monid.run", "monidx:faux/x"])), without(...TOOL_KEYS), "a name only like monid's unlocks nothing");
   assert.deepEqual(await secretsOf(agentic(["read", "web_fetch", "ask_person"])), without(...TOOL_KEYS.filter((name) => name !== "FIRECRAWL_API_KEY")), "Firecrawl's key for a web tool (its run's Web reads it where its plane picks Firecrawl)");
   assert.deepEqual(await secretsOf(agentic(["web_search"])), without(...TOOL_KEYS.filter((name) => name !== "FIRECRAWL_API_KEY")));
   assert.deepEqual(await secretsOf(agentic([])), without(...TOOL_KEYS));
   // Only a `tool` row's fields are scoped by the tools: a row of another kind (a model's) leaves its field to the model,
   // so a run on OpenAI's model gets OpenAI's key, unless the same row is a tool key's that unlocks none of its tools.
+  const onOpenaiOf = () => revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
   const { TOOL_KEYS: ROWS } = await import("../dist/tool-keys.js");
-  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"]]);
-  const onOpenai = revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
+  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["firecrawl", "tool"], ["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["fal", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"], ["onepassword", "vault"]]);
+  // The vault row's field (1Password's token) is the server's alone: no run of any revision is handed it.
+  assert.ok(!(await secretsOf(onOpenaiOf(), ROWS)).includes("OP_SERVICE_ACCOUNT_TOKEN"));
+  const onOpenai = onOpenaiOf();
   assert.deepEqual(await secretsOf(onOpenai, ROWS), [...without(...TOOL_KEYS), "OPENAI_API_KEY"].sort((a, b) => RUN_SECRETS.indexOf(a) - RUN_SECRETS.indexOf(b)), "OPENAI_API_KEY with them, the tool keys still not");
   assert.deepEqual(await secretsOf(onOpenai, ROWS.map((row) => (row.id === "openai" ? { ...row, kind: "tool" } : row))), without(...TOOL_KEYS), "the same row as a tool key is scoped");
 
@@ -563,10 +580,10 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   // definition lists, nor data shaped like a node.
   const browsing = answerFlow();
   browsing.root.steps[0].tools = ["browser"];
-  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY"));
+  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", "MONID_API_KEY", "FAL_KEY"));
   const calling = answerFlow();
   calling.root.steps.unshift({ node: "map", label: "each", itemsPath: "question", as: "found", resultPath: "found", maxConcurrency: 1, body: { node: "call", label: "find", via: "tool", tool: "monid:faux/person/enrich", args: { body: { name: "{item}" } }, out: "Answer", as: "answer", deadline_s: 20 } });
-  assert.deepEqual(await secretsOf(workflow(calling)), without("FIRECRAWL_API_KEY", ...BROWSER));
+  assert.deepEqual(await secretsOf(workflow(calling)), without("FIRECRAWL_API_KEY", "FAL_KEY", ...BROWSER));
   const shaped = answerFlow();
   shaped.root.steps[0].state = { example: { node: "extract", tools: ["browser"] } };
   assert.deepEqual(await secretsOf(workflow(shaped, ["browser"])), without(...TOOL_KEYS));

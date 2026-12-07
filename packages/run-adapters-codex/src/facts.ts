@@ -5,6 +5,9 @@ import { codexPolicy } from "./host/policy.js";
 import { codexSchemaProblems } from "./schema.js";
 import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./versions.js";
 
+/** The Codex version this adapter pins: what a host names its state seed's folder by, read without loading the adapter. */
+export { CODEX_VERSION };
+
 export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "codex",
   label: "Codex",
@@ -25,7 +28,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   ownModel: false,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.
   forwardsRoute: true,
-  // Its own code mode runs the model's scripts, each nested call one of the host's tools through its bridge.
+  // Its own code mode runs the model's scripts, each nested call one of the host's tools through its bridge: on a model
+  // its catalog marks code-mode only (its adapter's ownCodemode). On any other model the host's codemode runs them.
   ownCodemode: true,
   // Its dynamic tools are given at thread/start alone: thread/resume and thread/settings/update take none (the pinned
   // binary's own app-server schema, ThreadResumeParams and ThreadSettingsUpdateParams).

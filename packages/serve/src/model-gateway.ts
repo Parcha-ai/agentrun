@@ -38,6 +38,7 @@ import { registerSecretPage, registerSecretWrite, type SecretMeta, secretMeta, s
 import { getSealedKey, putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { SealedKeys, Settings } from "./store/index.js";
 import { isObject, unknownFields } from "./validate.js";
+import { BODY_FIELDS } from "./body-fields.js";
 
 // Saving, removing and testing the gateway are the owner's session's alone (secret-writes.ts): each may carry its key, and
 // its address says where every model request, and the key, goes. Reading it is not: no answer holds the key.
@@ -277,7 +278,7 @@ export async function saveGateway(deps: ModelGatewayDeps, body: unknown): Promis
   const { store, sealKey, env } = deps;
   refuseWhileEnv(env);
   if (!isObject(body)) throw new ApiError("input_invalid", "the body is a JSON object: { base_url, api_key?, ids?, models: { default, fast?, strong? } }");
-  const issues: InputIssue[] = unknownFields(body, ["base_url", "api_key", "ids", "models"]);
+  const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.saveModelGateway);
   const base = typeof body.base_url === "string" ? body.base_url.trim() : undefined;
   if (base === undefined || !base) issues.push({ field: "base_url", reason: body.base_url === undefined ? "missing" : "wrong_type", message: "base_url is the gateway's address, such as https://gateway.example/v1" });
   else {
@@ -344,7 +345,7 @@ export async function testGateway(deps: ModelGatewayDeps, body: unknown, signal?
   const { store, sealKey, env } = deps;
   const given = body === undefined || body === null ? {} : body;
   if (!isObject(given)) throw new ApiError("input_invalid", "the body is a JSON object: { base_url?, api_key? } (api_key null: test with no key)");
-  const issues: InputIssue[] = unknownFields(given, ["base_url", "api_key"]);
+  const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.testModelGateway);
   if (given.base_url !== undefined && (typeof given.base_url !== "string" || !given.base_url.trim())) issues.push({ field: "base_url", reason: "wrong_type", message: "base_url is the gateway's address as text" });
   else if (typeof given.base_url === "string") {
     const problem = runProblem("base_url", given.base_url.trim());

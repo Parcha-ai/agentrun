@@ -151,8 +151,19 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    hosted?: boolean;
+    deployments?: boolean;
+    sign_in?: {
+      device: {
+        metadata: string;
+        scope: string;
+      };
+    };
     budgets: {
       limits: boolean;
+      ceiling?: boolean;
+      rates?: boolean;
+      cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
@@ -180,7 +191,7 @@ export interface components {
     places: {
       modes: ("runner" | "sandbox")[];
       boxes: {
-        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+        id: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
         available: boolean;
         state: "ready" | "unavailable";
         reason?: string;
@@ -192,7 +203,7 @@ export interface components {
         mode: "runner";
       } | {
         mode: "sandbox";
-        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+        box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
       } | null;
       default_reason?: string;
       allow: string[];
@@ -227,6 +238,8 @@ export interface components {
       blurb?: string;
       nodes: boolean;
       calls: boolean;
+      output_schema?: Record<string, unknown>;
+      input_schema?: Record<string, unknown>;
       call_only?: boolean;
       meta?: boolean;
       sandbox_only?: boolean;
@@ -261,7 +274,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
     }[];
     workflows?: {
       nodes: string[];
@@ -274,6 +287,7 @@ export interface components {
           reason?: string;
           note?: string;
           route?: "parallel" | "openrouter";
+          models?: string[];
         }[];
       };
     };
@@ -323,6 +337,7 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
     tokens?: {
@@ -361,6 +376,7 @@ export interface components {
     output_schema?: components["JsonObject"];
     workflow?: components["JsonObject"];
     max_cost_usd?: number;
+    repo?: string | null;
     cli_learning?: {
       runtime: "codex" | "claude-code";
       connection_id: string;
@@ -416,7 +432,7 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     };
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
@@ -590,7 +606,7 @@ export interface components {
       detail: string;
     }[];
   };
-  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed";
+  ErrorCode: "bad_request" | "invalid_file_path" | "unauthenticated" | "insufficient_credits" | "spend_cap_reached" | "forbidden" | "system_file_forbidden" | "not_found" | "method_not_allowed" | "agent_exists" | "agent_not_runnable" | "home_busy" | "idempotency_mismatch" | "idempotency_in_progress" | "not_continuable" | "quote_invalid" | "precondition_failed" | "payload_too_large" | "unsupported_media_type" | "range_not_satisfiable" | "input_invalid" | "home_check_failed" | "rate_limited" | "internal" | "unsupported_here" | "unavailable" | "name_taken" | "agent_archived" | "request_timeout" | "key_set_by_server" | "budget_reached" | "webhook_off" | "slack_off" | "precondition_required" | "auth_required" | "not_mcp" | "upstream_failed" | "wrong_origin" | "sign_in_held" | "handoff_answered" | "computer_not_live" | "scope_taken" | "github_not_connected" | "github_already_connected" | "github_no_public_url" | "github_wrong_origin" | "github_failed" | "github_not_installed" | "github_permission_missing" | "github_file_exists" | "suggestion_decided" | "composio_no_public_url" | "composio_subscription_elsewhere" | "composio_not_connected" | "composio_account_ambiguous" | "composio_in_use" | "external_body_conflict" | "replay_conflict" | "runs_in_flight" | "learning_busy" | "agent_not_archived" | "run_not_final" | "run_learning" | "not_exportable" | "export_too_large" | "purged" | "model_key_required" | "learning_needs_cap" | "learning_off" | "runner_refused" | "api_keys_full" | "local_model_pulling" | "run_exists" | "harness_not_allowed" | "computer_unavailable" | "computer_cleanup_unconfirmed" | "computer_not_released";
   ExternalRef: {
     source: string;
     kind: string;
@@ -637,6 +653,7 @@ export interface components {
       read: boolean;
       range: boolean;
       during_run: boolean;
+      content?: boolean;
     };
     quotes: boolean;
     usage: {
@@ -657,8 +674,10 @@ export interface components {
     thinking?: string[];
     learning?: "on" | "off";
     caller?: boolean;
+    caller_revoke?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
+    tool_quota_check?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -685,6 +704,7 @@ export interface components {
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
+      composio_max_tools?: number;
       composio_per_run: boolean;
     };
     tool_permissions?: boolean;
@@ -700,6 +720,10 @@ export interface components {
       required_for_tokens: boolean;
       echoed: boolean;
       routes: string[];
+    };
+    fetch_budget?: {
+      header: "AgentRun-Fetch-Group";
+      groups: true;
     };
     api_keys?: {
       routes: boolean;
@@ -721,7 +745,7 @@ export interface components {
       failures_to_pause: number;
       webhook: {
         signing: "standard-webhooks/v1";
-        signatures: ("standard" | "github")[];
+        signatures: ("standard" | "github" | "stream")[];
         tolerance_s: number;
         max_body_bytes: number;
         payload_kept_bytes: number;
@@ -807,7 +831,7 @@ export interface components {
   Id: string;
   InputIssue: {
     field: string;
-    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "not_granted" | "fallback_metadata";
+    reason: "missing" | "wrong_type" | "not_allowed" | "not_an_option" | "too_short" | "too_long" | "too_few" | "too_many" | "bad_format" | "duplicate" | "invalid" | "not_set_up_here" | "redirect" | "not_https" | "too_many_tools" | "tools_too_large" | "reserved" | "expired" | "registration_unavailable" | "priced_by_usage" | "unread" | "refused" | "built_in_web" | "not_granted" | "fallback_metadata";
     expected?: string;
     message: string;
     fix?: string;
@@ -842,12 +866,17 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    question_asked_at?: string;
     said?: string;
     learn?: boolean;
     model_key?: string;
     mcp_auth?: Record<string, {
       headers: Record<string, string>;
     } | components["ComposioRunBinding"]>;
+    trigger_firing?: {
+      trigger_id: string;
+      firing_id: string;
+    };
     keys?: Record<string, string>;
   };
   MessageResult: {
@@ -932,6 +961,7 @@ export interface components {
     error: components["RunError"] | null;
     cost: components["Cost"];
     poll_after_ms: number;
+    existing?: true;
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1043,14 +1073,21 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    queued_for?: {
+      kind: "usage_limit";
+      since: string;
+      retry_at: string;
+    } | null;
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
       used: number;
     }[];
+    cap_pricing?: "expected";
     raises?: "never";
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
@@ -1073,18 +1110,24 @@ export interface components {
       mode: "runner";
     } | {
       mode: "sandbox";
-      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle";
+      box: "docker" | "daytona" | "modal" | "e2b" | "agent37" | "morph" | "cloudflare" | "fly" | "render" | "boxd" | "groundbox" | "vercel" | "sprites" | "instabox" | "northflank" | "maritime" | "freestyle" | "archil";
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     learning?: {
@@ -1128,6 +1171,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1181,7 +1229,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   RunCreate: {
     input: Record<string, unknown>;
@@ -1189,6 +1237,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    revision?: string;
     limits?: {
       time_usd: number;
       other_usd: number;
@@ -1196,7 +1245,10 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
+    cap_pricing?: "expected";
+    ceiling_usd?: number;
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1233,8 +1285,10 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi" | "claude" | "agy";
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1257,7 +1311,10 @@ export interface components {
         provider: string;
         usd: number;
       }[];
+      rates?: Record<string, number>;
     };
+    cap_pricing?: "expected";
+    ceiling_usd?: number;
     raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
@@ -1279,8 +1336,10 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
+    pane?: "codex" | "pi" | "claude" | "agy";
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -1288,7 +1347,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
     };
     limit?: "usd" | "requests";
   };
@@ -1317,6 +1376,11 @@ export interface components {
     output: unknown;
     final_answer: string | null;
     output_error?: string;
+    cut?: {
+      reason: "output_limit";
+      output_tokens: number | null;
+      message: string;
+    };
   };
   RunState: "working" | "waiting" | "idle";
   RunStatus: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
@@ -1335,12 +1399,18 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     sdk?: {
@@ -1454,6 +1524,11 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    queued_for?: {
+      kind: "usage_limit";
+      since: string;
+      retry_at: string;
+    } | null;
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {
@@ -1496,6 +1571,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1536,7 +1616,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   SecretMeta: {
     name: string;
@@ -1591,6 +1671,7 @@ export interface components {
       started_at: string | null;
       tool_use_id?: string;
       for_tool?: string;
+      execution_path?: string;
       input_tokens_max?: number;
     }[];
   };
@@ -1862,6 +1943,22 @@ export interface operations {
           auth: string;
         }[];
       }[];
+    };
+  };
+  callHeldComputer: {
+    body: {
+      method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
+      params?: Record<string, unknown>;
+    };
+    answer: {
+      ok: true;
+      value: unknown;
+    } | {
+      ok: false;
+      error: {
+        code: string;
+        message: string;
+      };
     };
   };
   callMcp: {
@@ -2190,7 +2287,7 @@ export interface operations {
         start_at?: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -2205,6 +2302,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2297,6 +2395,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -2327,7 +2426,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -2342,6 +2441,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -2434,6 +2534,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -2483,6 +2584,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -2813,6 +2915,37 @@ export interface operations {
       workspace_id: "local";
     };
   };
+  ensureWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
+      } | null;
+      made: boolean;
+      created: string[];
+    };
+  };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
+    };
+  };
   finishChatGPTSignIn: {
     body: {
       redirect_url: string;
@@ -2842,6 +2975,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -3144,6 +3278,47 @@ export interface operations {
         runner?: "refused";
       };
       runner_refused?: string;
+      read_ahead?: {
+        missed: number;
+        failed: number;
+      };
+    };
+  };
+  getHeldComputer: {
+    body: never;
+    answer: {
+      id: components["Id"];
+      provider: string | null;
+      kind: string | null;
+      state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+      until: string | null;
+      image: string | null;
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      run_status: components["RunStatus"];
+      tried?: {
+        provider: string;
+        run_id: components["Id"];
+        outcome: string;
+        code?: string;
+        reason?: string;
+        left?: string;
+      }[];
+    } | {
+      id: components["Id"];
+      kind: "sandbox" | "desktop" | "phone";
+      state: "starting";
+      provider: string;
+      tried: {
+        provider: string;
+        run_id: components["Id"];
+        outcome: string;
+        code?: string;
+        reason?: string;
+        left?: string;
+      }[];
     };
   };
   getLearnedWorkflowReplay: {
@@ -3779,6 +3954,10 @@ export interface operations {
       seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
       seed_waited: "ended" | "timed_out" | null;
       learned_chars: number;
+      withheld: {
+        item: string;
+        why: "refused" | "unjudged";
+      }[];
       merged: string | null;
       workflows: {
         file: string;
@@ -3907,6 +4086,8 @@ export interface operations {
           cache_write: number;
         };
         unmetered_requests?: number;
+        stopped_requests?: number;
+        stopped_usd?: number;
         not_metered_calls?: number;
         resource?: "vcpu" | "memory" | "gpu" | "disk";
         gpu_type?: string | null;
@@ -3965,6 +4146,16 @@ export interface operations {
       state: "running" | "processing" | "completed" | "failed" | "cancelled";
       learning_run_id?: string;
       learning: unknown;
+    };
+  };
+  getSecretGrants: {
+    body: never;
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
     };
   };
   getSlack: {
@@ -4268,6 +4459,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -4288,7 +4480,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -4341,11 +4536,25 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
+      workflow: Record<string, unknown> | null;
       console_url: string;
     };
+  };
+  getTemplateSample: {
+    body: never;
+    answer: never;
   };
   getTimeline: {
     body: never;
@@ -4404,7 +4613,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -4419,6 +4628,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -4511,6 +4721,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -4560,6 +4771,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -4574,6 +4786,37 @@ export interface operations {
       hook_url?: string;
       secret?: components["SecretMeta"];
       note?: string;
+    };
+  };
+  getTriggerConversation: {
+    body: never;
+    answer: {
+      key: string;
+      state: "none" | "opening" | "open";
+      run_id: string | null;
+      last_at: string | null;
+    };
+  };
+  getTriggerFiring: {
+    body: never;
+    answer: {
+      key: string;
+      by: "schedule" | "email" | "feed" | "manual" | "webhook" | "github" | "composio";
+      nominal_at: string;
+      status: "due" | "started" | "sent" | "skipped" | "failed" | "missed";
+      at: string;
+      run_id: string | null;
+      reason: string | null;
+      error: {
+        code: string;
+        message: string;
+      } | null;
+      conversation?: string;
+      count?: number;
+      attempts?: number;
+      retry_at?: string;
+      start_by?: string;
+      catch_up?: true;
     };
   };
   getUsage: {
@@ -4613,6 +4856,23 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  getWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
+      } | null;
     };
   };
   getWrapped: {
@@ -4871,6 +5131,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -4891,7 +5152,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -4944,9 +5208,19 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       };
       instructions: string;
       skill_files: Record<string, string>;
+      workflow: Record<string, unknown> | null;
       publisher_trusted: boolean;
       stored: boolean;
       replaced: string | null;
@@ -5016,6 +5290,13 @@ export interface operations {
         slug: string;
         name: string;
       }[];
+      connected?: {
+        toolkit: string;
+        user_id: string;
+        auth_config_id: string;
+        account_id: string;
+        label?: string;
+      }[];
     };
   };
   listComposioTools: {
@@ -5066,6 +5347,66 @@ export interface operations {
         key: string;
         why: string;
       })[];
+    };
+  };
+  listComputerProviders: {
+    body: never;
+    answer: {
+      kind: "sandbox" | "desktop" | "phone";
+      picks: {
+        provider: string;
+        unmeasured: boolean;
+        in_region: boolean;
+        boot_ms: number | null;
+        rtt_ms: number | null;
+        usd_per_hour: number | null;
+        measured_from: string | null;
+        measured_at: string | null;
+        age_days: number | null;
+        conformance_passed_at: string | null;
+        demoted: string | null;
+        isolation: string | null;
+        gpu: {
+          types: string[];
+          max: number;
+          isolation?: string;
+          images?: string[];
+        } | null;
+        images: string[];
+      }[];
+      skipped: {
+        provider: string;
+        reason: string;
+      }[];
+    } | {
+      kinds: {
+        kind: "sandbox" | "desktop" | "phone";
+        picks: {
+          provider: string;
+          unmeasured: boolean;
+          in_region: boolean;
+          boot_ms: number | null;
+          rtt_ms: number | null;
+          usd_per_hour: number | null;
+          measured_from: string | null;
+          measured_at: string | null;
+          age_days: number | null;
+          conformance_passed_at: string | null;
+          demoted: string | null;
+          isolation: string | null;
+          gpu: {
+            types: string[];
+            max: number;
+            isolation?: string;
+            images?: string[];
+          } | null;
+          images: string[];
+        }[];
+        skipped: {
+          provider: string;
+          reason: string;
+        }[];
+      }[];
     };
   };
   listComputers: {
@@ -5148,6 +5489,7 @@ export interface operations {
               diskMb: number;
             };
             mounts?: string[];
+            images?: string[];
             fence?: "netns" | "userns-netns";
             why?: string;
           };
@@ -5203,6 +5545,18 @@ export interface operations {
           name: string;
           why: "recipe_changed" | "not_bound" | "seal_key_changed" | "file_unreadable";
         }[];
+      }[];
+    };
+  };
+  listHeldComputers: {
+    body: never;
+    answer: {
+      computers: {
+        id: components["Id"];
+        provider: string | null;
+        kind: string | null;
+        state: string;
+        until: string | null;
       }[];
     };
   };
@@ -5855,6 +6209,7 @@ export interface operations {
           schema: string;
           json_schema: Record<string, unknown> | null;
         } | null;
+        workflow: string | null;
         harness: string[] | null;
         model: {
           tier: "fast" | "balanced" | "strong";
@@ -5875,7 +6230,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5928,6 +6286,15 @@ export interface operations {
         triggers: Record<string, unknown>[];
         skills: string[];
         evals: string[];
+        samples?: {
+          name: string;
+          title: string;
+          files: {
+            path: string;
+            size: number;
+          }[];
+          input: Record<string, unknown>;
+        }[];
       }[];
     };
   };
@@ -5935,8 +6302,8 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
-        kind: "tool" | "model";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+        kind: "tool" | "model" | "vault";
         label: string;
         unlocks: string[];
         harnesses: string[];
@@ -5988,6 +6355,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6016,7 +6384,7 @@ export interface operations {
           start_at: string;
         } | {
           kind: "webhook";
-          signature?: "standard" | "github";
+          signature?: "standard" | "github" | "stream";
           accept?: {
             event: string;
             actions?: string[];
@@ -6031,6 +6399,7 @@ export interface operations {
               prefix: string;
             })[];
           }[];
+          conversation?: boolean;
         } | {
           kind: "github";
           accept: {
@@ -6123,6 +6492,7 @@ export interface operations {
               provider: string;
               usd: number;
             }[];
+            rates?: Record<string, number>;
           };
           effort?: components["Effort"];
           max_cost_usd?: number;
@@ -6172,6 +6542,7 @@ export interface operations {
             code: string;
             message: string;
           } | null;
+          conversation?: string;
           count?: number;
           attempts?: number;
           retry_at?: string;
@@ -6202,6 +6573,20 @@ export interface operations {
         retry_at: string | null;
         redelivery: boolean;
       }[];
+    };
+  };
+  listWorkspaceDiskFiles: {
+    body: never;
+    answer: {
+      files: {
+        path: string;
+        size_bytes: number;
+        modified_at: components["Timestamp"];
+        content_type?: string | null;
+        unreadable?: true;
+      }[];
+      complete: boolean;
+      truncated: boolean;
     };
   };
   mcpOAuthCallback: {
@@ -6405,6 +6790,22 @@ export interface operations {
       hosts: string[];
     };
   };
+  putSecretGrants: {
+    body: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+  };
   putToolSettings: {
     body: {
       read?: {
@@ -6563,6 +6964,7 @@ export interface operations {
   };
   raiseRunCap: {
     body: {
+      ceiling_usd?: number;
       max_cost_usd?: number;
       limits?: {
         time_usd?: number;
@@ -6583,6 +6985,7 @@ export interface operations {
           provider: string;
           usd: number;
         }[];
+        rates?: Record<string, number>;
       };
       resumed: boolean;
       message_id?: string;
@@ -6603,6 +7006,10 @@ export interface operations {
     body: never;
     answer: never;
   };
+  readWorkspaceDiskFile: {
+    body: never;
+    answer: never;
+  };
   receiveHook: {
     body: never;
     answer: {
@@ -6617,6 +7024,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6638,6 +7046,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -6660,6 +7069,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6683,6 +7093,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6708,6 +7119,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6731,6 +7143,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -6855,6 +7268,14 @@ export interface operations {
       credential_expires_at: string;
     };
   };
+  releaseHeldComputer: {
+    body: never;
+    answer: {
+      id: components["Id"];
+      released: true;
+      run_status: components["RunStatus"];
+    };
+  };
   releaseRunComputer: {
     body: Record<string, never>;
     answer: {
@@ -6879,6 +7300,7 @@ export interface operations {
         code: string;
         message: string;
       } | null;
+      conversation?: string;
       count?: number;
       attempts?: number;
       retry_at?: string;
@@ -7083,6 +7505,10 @@ export interface operations {
     body: never;
     answer: never;
   };
+  revokeCaller: {
+    body: never;
+    answer: never;
+  };
   revokeCliLearning: {
     body: never;
     answer: {
@@ -7256,6 +7682,7 @@ export interface operations {
           diskMb: number;
         };
         mounts?: string[];
+        images?: string[];
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -7591,6 +8018,14 @@ export interface operations {
       }[];
     };
   };
+  setTriggerSecret: {
+    body: {
+      secret: string;
+    };
+    answer: {
+      secret: components["SecretMeta"];
+    };
+  };
   signOutChatGPT: {
     body: never;
     answer: {
@@ -7715,6 +8150,78 @@ export interface operations {
           };
         };
       };
+    };
+  };
+  startHeldComputer: {
+    body: {
+      kind: "sandbox" | "desktop" | "phone";
+      provider?: string;
+      needs?: {
+        gpu?: {
+          type: string;
+          count: number;
+        };
+        image?: string;
+        isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+      };
+      prefer?: "fast" | "cheap";
+      region?: string;
+      hold_minutes?: number;
+      max_cost_usd?: number;
+      wait?: boolean;
+    };
+    answer: {
+      id: components["Id"];
+      provider: string;
+      kind: "sandbox" | "desktop" | "phone";
+      until: string | null;
+      image: string | null;
+      gpu: {
+        type: string;
+        count: number;
+      } | null;
+      why: {
+        provider: string;
+        unmeasured: boolean;
+        in_region: boolean;
+        boot_ms: number | null;
+        rtt_ms: number | null;
+        usd_per_hour: number | null;
+        measured_from: string | null;
+        measured_at: string | null;
+        age_days: number | null;
+        conformance_passed_at: string | null;
+        demoted: string | null;
+        isolation: string | null;
+        gpu: {
+          types: string[];
+          max: number;
+          isolation?: string;
+          images?: string[];
+        } | null;
+        images: string[];
+      } | "named" | "replayed";
+      tried: {
+        provider: string;
+        run_id: components["Id"];
+        outcome: string;
+        code?: string;
+        reason?: string;
+        left?: string;
+      }[];
+    } | {
+      id: components["Id"];
+      kind: "sandbox" | "desktop" | "phone";
+      state: "starting";
+      provider: string;
+      tried: {
+        provider: string;
+        run_id: components["Id"];
+        outcome: string;
+        code?: string;
+        reason?: string;
+        left?: string;
+      }[];
     };
   };
   startLearnedWorkflowReplay: {
@@ -8003,7 +8510,7 @@ export interface operations {
         start_at?: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -8018,6 +8525,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8110,6 +8618,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -8140,7 +8649,7 @@ export interface operations {
         start_at: string;
       } | {
         kind: "webhook";
-        signature?: "standard" | "github";
+        signature?: "standard" | "github" | "stream";
         accept?: {
           event: string;
           actions?: string[];
@@ -8155,6 +8664,7 @@ export interface operations {
             prefix: string;
           })[];
         }[];
+        conversation?: boolean;
       } | {
         kind: "github";
         accept: {
@@ -8247,6 +8757,7 @@ export interface operations {
             provider: string;
             usd: number;
           }[];
+          rates?: Record<string, number>;
         };
         effort?: components["Effort"];
         max_cost_usd?: number;
@@ -8296,6 +8807,7 @@ export interface operations {
           code: string;
           message: string;
         } | null;
+        conversation?: string;
         count?: number;
         attempts?: number;
         retry_at?: string;
@@ -8375,6 +8887,18 @@ export interface operations {
   };
   writeHomeFile: {
     body: never;
+    answer: {
+      path: string;
+      size_bytes: number;
+      modified_at: components["Timestamp"];
+      content_type?: string | null;
+      unreadable?: true;
+    };
+  };
+  writeWorkspaceDiskFile: {
+    body: {
+      content: string;
+    };
     answer: {
       path: string;
       size_bytes: number;

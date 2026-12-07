@@ -9,13 +9,14 @@ import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
-import { runEnv } from "./main.js";
+import { runEnv } from "./run-env.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import type { HostVerdict } from "../learning-judge.js";
 
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
  *  abort and the options of the runner's own deps. */
@@ -177,6 +178,14 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],
     // web_save's download slots are the runner's, shared by all its runs (save-slots.ts).
     saveSlots: remoteSaveSlots(channel),
+    // A checked tool call is put to the host by the runner (run-child-host.ts checkedCallOf): the rows its ask reads and
+    // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
+    toolCheck: (question) =>
+      (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+    // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
+    // withholds it all.
+    servedCheck: (question) =>
+      (channel.call("runner", "servedCheck", [{ items: question.items }]) as Promise<HostVerdict | undefined>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
     ...(init.read ? { claimRead: { run: init.read.run, revision: init.read.revision } } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),

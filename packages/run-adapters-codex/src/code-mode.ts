@@ -28,8 +28,10 @@ export const RECOVERY_NOTE_STREAM = "codex.recovery-note";
 /** A yielded exec's nested call run on a resume (recoverItems), written before it runs: a later recovery of the same turn tells
  *  the model's `wait` its outcome from the session's record, never running it again. */
 export const RESUMED_STREAM = "codex.nested-resumed";
-/** The nested calls whose outcome a resume's recovered script output tells (recoverItems): `{ since, callIds }`, written before
- *  that output is injected, so the turn's recovery note says the outcome is there, after a crash between the two as well. */
+/** The nested calls whose outcome a resume's recovered script output tells (recoverItems): `{ since, callIds, threadId }`, written
+ *  before that output is injected into thread `threadId`, so the turn's recovery note on that thread says the outcome is there,
+ *  after a crash between the two as well. A thread started in place of it holds none of that output; a record that names no
+ *  thread counts for none. */
 export const SHOWN_STREAM = "codex.nested-shown";
 /** Each `exec` a recovery answered (recoverItems), directly or through the `wait` on its cell, and whether that answer tells a
  *  script that failed (recoveredFailed): `{ exec, failed }`, written before the answer is injected. That answer carries no status
@@ -65,6 +67,8 @@ export interface CodeModeDeps {
   rpc(): { request(method: string, params: Record<string, unknown>): Promise<unknown> };
   guard<T>(promise: Promise<T>): Promise<T>;
   threadId(): string;
+  /** The host's gate is on (CodexHarnessOptions.gate): every fresh nested call is tied to its script's line before it runs. */
+  gated?: boolean;
   /** How often the barrier looks again for a script's line, and what a declined call is told. */
   tries: number;
   declined: string;
@@ -287,13 +291,14 @@ export function codeMode(deps: CodeModeDeps) {
   /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
   const tieNow = () => scripts.tie(machine.announcedExec?.(), (id) => logged.has(id));
 
-  /** A `never` nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. */
-  const admit = async (callId: string): Promise<boolean> => {
+  /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. False: a
+   *  `never` call is declined, a replay-safe one runs untied. */
+  const admit = async (callId: string, never: boolean): Promise<boolean> => {
     for (let i = 0; ; i++) {
       await synced();
       const tie = tieNow();
       if (tie.kind === "ambiguous") {
-        deps.log("codex: declined a nested call while two scripts are live", { callId, live: tie.live });
+        deps.log(never ? "codex: declined a nested call while two scripts are live" : "codex: a nested call runs untied: two scripts are live", { callId, live: tie.live });
         return false;
       }
       if (tie.kind === "tied") {
@@ -305,7 +310,7 @@ export function codeMode(deps: CodeModeDeps) {
       if (i + 1 >= deps.tries) break;
       await sleep(50 * 2 ** i);
     }
-    deps.log("codex: declined a call whose function_call line is not in the log", { callId });
+    deps.log(never ? "codex: declined a call whose function_call line is not in the log" : "codex: a nested call runs untied: its script's line is not in the log", { callId });
     return false;
   };
 
@@ -368,7 +373,11 @@ export function codeMode(deps: CodeModeDeps) {
           const again = tool?.replay === "never" ? answeredAgain(tool.name, p.arguments, callId) : undefined;
           if (again !== undefined) return { contentItems: [{ type: "inputText", text: again }], success: true };
           if (NESTED_CALL.test(callId)) {
-            if (tool?.replay === "never" && !ctx.isMemoized(toolKey(callId)) && !(await admit(callId))) return declined;
+            // A fresh call is tied to its script's line first when it may run at most once and, with the host's gate, always:
+            // a park seals the log, and a resume settles a parked call from its script's tie. A `never` call left untied is
+            // declined; a replay-safe one runs, as a replay-safe call of the model's own whose line lags does.
+            const never = tool?.replay === "never";
+            if ((never || deps.gated) && !ctx.isMemoized(toolKey(callId)) && !(await admit(callId, never)) && never) return declined;
             const tie = tieNow();
             const exec = execOf.get(callId) ?? (tie.kind === "tied" || tie.kind === "held" ? tie.exec : undefined);
             if (exec) execOf.set(callId, exec);
@@ -381,6 +390,10 @@ export function codeMode(deps: CodeModeDeps) {
             }
             // Never the unwatched-answer marker: a call tied to no known exec is journaled with none.
             journal.append(NESTED_STREAM, { callId, exec: exec === undefined || exec === UNWATCHED ? null : exec, since: openTurn(ctx.state())?.since ?? -1, tool: String(p.tool), args: p.arguments ?? {} } satisfies Tie);
+            // The tie is in the log before the call goes on to the host's gate or runs: a park seals the log, and a resume
+            // finishes a parked call only from its tie (the harness's barrier, which flushes a call of the model's own, is
+            // not run for a nested call).
+            if (never || deps.gated) await journal.flush();
           }
           // The harness answers with the result's text; its images follow as `inputImage` items, which Codex 0.164's
           // dynamic tool output takes (DynamicToolCallResponse.contentItems, its app-server schema), each a data: URL.
@@ -513,7 +526,7 @@ export function codeMode(deps: CodeModeDeps) {
         if (!built.has(i) && typeof item.output === "string") item.output = boundResult(item.output, budgets[i]).text;
         if (typeof item.output === "string") turn?.settle(dangling[i]!.callId, item.output.length);
       });
-      if (resume && shown.length > 0) journal.append(SHOWN_STREAM, { since, callIds: shown });
+      if (resume && shown.length > 0) journal.append(SHOWN_STREAM, { since, callIds: shown, threadId: deps.threadId() });
       // Every record above is in the log before the outputs are injected.
       await journal.flush();
     },
@@ -532,19 +545,23 @@ export function codeMode(deps: CodeModeDeps) {
     },
 
     /** The user's turn that resumes an interrupted one: only the user's own words, or a bare nudge. The harness's note about the turn goes to
-     *  the model as a developer message, injected once for this interrupted turn (every turn opens with `thread/resume`, so injecting on each
-     *  would repeat it). With no statuses-only note to give, nothing is injected: the full note carries tool outputs and goes in no slot of the model's. */
+     *  the model as a developer message, injected once for this interrupted turn on each thread (every turn opens with `thread/resume`, so
+     *  injecting on each would repeat it; a thread started in place of the one told, harness.ts CONVERSATION_RESTARTED, holds none of it and is
+     *  told again). A record that names no thread counts for none. With no statuses-only note to give, nothing is injected: the full note
+     *  carries tool outputs and goes in no slot of the model's. */
     async resumeTurn(note: { turn: { since: number }; pending: { text?: string }[] }, owed: { text?: string }[]): Promise<string> {
       await arm(note.turn.since);
-      // The calls whose outcome a recovered script output of this turn tells: the note says it is there, not that it is not shown.
-      const shown = new Set((await journal.read<{ since: number; callIds: string[] }>(SHOWN_STREAM)).filter((r) => r.data.since === note.turn.since).flatMap((r) => r.data.callIds));
+      const thread = deps.threadId();
+      // The calls whose outcome a recovered script output of this turn tells, on this thread: the note says it is there, not that
+      // it is not shown.
+      const shown = new Set((await journal.read<{ since: number; callIds: string[]; threadId?: string }>(SHOWN_STREAM)).filter((r) => r.data.since === note.turn.since && r.data.threadId === thread).flatMap((r) => r.data.callIds));
       const system = recoverySystemNote(ctx.state(), shown);
-      const noted = (await journal.read<{ since: number }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since);
+      const noted = (await journal.read<{ since: number; threadId?: string }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since && r.data.threadId === thread);
       if (system !== undefined && !noted) {
-        await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
+        await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
         // The injected item is in the log before it is recorded as injected: a record without it would leave the note out of every later resume.
         await deps.guard(synced());
-        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since });
+        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since, threadId: thread });
         await deps.guard(journal.flush());
       }
       return recoveryUserTurn(owed.map((s) => s.text ?? ""), note.pending.map((s) => s.text ?? ""));

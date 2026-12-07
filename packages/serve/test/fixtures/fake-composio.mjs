@@ -213,6 +213,16 @@ export async function startFakeComposio({ apiKey = "fake-test-key", toolkits, au
     const gone = /^\/api\/v3\.1\/mcp\/([^/]+)$/.exec(url.pathname);
     if (req.method === "DELETE" && gone && mcpIds.includes(gone[1])) return (mcpLive.delete(gone[1]), reply(200, { id: gone[1], deleted: true }));
     if (req.method === "POST" && url.pathname === "/api/v3.1/mcp/servers/generate") return reply(200, { user_ids_url: body.user_ids.map((u) => `${mcpOrigin}/v3/mcp/${body.mcp_server_id}?user_id=${u}&include_composio_helper_actions=true`) });
+    // With no toolkit_slugs and no user_ids: the project's accounts, every toolkit's and every user's (the form's list of
+    // what is connected already), the ones `accounts` names alone, each its own user's (agentrun when it names none).
+    if (req.method === "GET" && url.pathname === "/api/v3/connected_accounts" && !url.searchParams.has("toolkit_slugs") && !url.searchParams.has("user_ids")) {
+      const statuses = url.searchParams.get("statuses")?.split(",");
+      const all = Object.entries(accounts).flatMap(([kit, list]) => list.map((a) => ({ kit, a }))).filter(({ a }) => !statuses || statuses.includes(a.status));
+      const from = Number(url.searchParams.get("cursor") ?? 0);
+      const size = Math.min(Number(url.searchParams.get("limit") ?? all.length) || all.length, accountsPage ?? all.length);
+      const items = all.slice(from, from + size).map(({ kit, a }) => ({ id: a.id ?? `ca_fake_${kit}`, ...(a.user === null ? {} : { user_id: a.user ?? "agentrun" }), status: a.status, toolkit: { slug: kit }, auth_config: { id: a.auth_config }, created_at: a.created_at ?? ACCOUNT_MADE, ...(a.shown ?? {}) }));
+      return reply(200, { items, next_cursor: from + size < all.length ? String(from + size) : null });
+    }
     if (req.method === "GET" && url.pathname === "/api/v3/connected_accounts") {
       const kit = url.searchParams.get("toolkit_slugs");
       const under = url.searchParams.get("auth_config_ids");
@@ -305,6 +315,9 @@ export async function startFakeComposio({ apiKey = "fake-test-key", toolkits, au
     mcpOrigin,
     /** Its MCP endpoint's requests, each `{ path, method, tool }` (fake-mcp-server.mjs's log; none for an empty one). */
     mcpLog: mcp.log ?? [],
+    /** The tools its MCP endpoint serves, by name (fake-mcp-server.mjs's; none for an empty one): a test may add, change
+     *  or drop one, and the next list shows it. */
+    mcpTools: mcp.tools ?? {},
     apiKey, calls, strays, mcpKeys, mcpId: id, mcpIds, mcpLive,
     /** The auth configs it made that it still has, by toolkit slug; and the connected accounts its links started that it
      *  still has. */
