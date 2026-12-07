@@ -354,8 +354,8 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
       const options = providerOptions(entry.id, await keysOf(entry.id), providerSettings, computers.keyTable ?? KEY_TABLE);
       if (!options.ok) continue;
       const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
-      const { lifetime, listing } = provider.capabilities();
-      const terminalRecovery = lifetime === "vendor" && listing === "bulk";
+      const { lifetime, listing, persistence } = provider.capabilities();
+      const terminalRecovery = lifetime === "vendor" && listing === "bulk" && persistence === undefined;
       if (lifetime !== "janitor" && !terminalRecovery) continue;
       const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, entry.id) : undefined;
       const keeps = settings ? { settings, entry: entry.id, ...(revokeMount ? { revokeMount } : {}) } : undefined;
