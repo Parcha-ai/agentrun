@@ -119,16 +119,16 @@ async function runOf(labels: ComputerInfo["labels"], byHash: RunsByHash): Promis
   return typeof named === "string" && named !== "" ? named : typeof hash === "string" && hash !== "" ? (await byHash()).get(hash) : undefined;
 }
 
-type SweepIdentity = { readonly serverId: string | undefined; readonly ownerServer: string | undefined };
+type SweepIdentity = { readonly matchesRunServer: (labels: ComputerInfo["labels"]) => Promise<boolean>; readonly ownerServer: string | undefined };
 
 /** Whether a listed computer is this server's and no claim holds it: its run (by its label, or its hash's) is in this
  *  store, and no claim holds the run now (by the store's clock), or one holds it at a later epoch than the computer's.
  *  "over" for one of these whose run is over (final in the store): no claim of the run will use it again. An agent's own
  *  computer (owned, or an owner label, readable or not) is this server's when its owner names `ownerServer`, whatever its
  *  run: the sweep's ownerGone then decides. */
-async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, byHash: RunsByHash, { serverId, ownerServer }: SweepIdentity): Promise<boolean | "over"> {
+async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, byHash: RunsByHash, { matchesRunServer, ownerServer }: SweepIdentity): Promise<boolean | "over"> {
   const { labels } = info;
-  if (!runServerMatches(labels, serverId)) return false;
+  if (!(await matchesRunServer(labels))) return false;
   const label = ownerOf(labels);
   const owner = info.owner ?? (label.ok ? label.value : undefined);
   if (info.owned === true || owner !== undefined || !label.ok) return ownerServer !== undefined && owner?.server === ownerServer;
@@ -161,8 +161,8 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
  *  makes the proxy before the computer. The provider reads the computer after this answer (Docker's sweepLeftovers),
  *  and that read is final: a computer is made only under a held claim, its name is its claim's (runId#epoch), so once
  *  none holds the run, no create at that claim is left, and a later claim's computer has another name. */
-async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, byHash: RunsByHash, { serverId, ownerServer }: SweepIdentity): Promise<boolean> {
-  if (!runServerMatches(labels, serverId)) return false;
+async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, byHash: RunsByHash, { matchesRunServer, ownerServer }: SweepIdentity): Promise<boolean> {
+  if (!(await matchesRunServer(labels))) return false;
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && ownerServer !== undefined && label.value?.server === ownerServer;
   const named = labels[RUN_LABEL];
@@ -287,8 +287,12 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   // its ttl judged on the store's clock, as the kept pass judges it. Without the runs' environment, its row is left
   // ending for the kept pass.
   const revokeMount = settings && deps.env ? keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
-  const serverId = settings?.putIfAbsent ? await serverIdOf({ settings }) : undefined;
-  const ownerServer = agents ? serverId : undefined;
+  let identity: Promise<string> | undefined;
+  const serverId = () => settings?.putIfAbsent ? (identity ??= serverIdOf({ settings })) : undefined;
+  const ownerServer = agents ? await serverId() : undefined;
+  // The legacy path needs no store identity. A failed read cannot authorize a marked computer.
+  const matchesRunServer: SweepIdentity["matchesRunServer"] = async (labels) =>
+    runServerMatches(labels, undefined) || runServerMatches(labels, await serverId()?.catch(() => undefined));
   // Archil's sandboxes in Mode 2's region, as the claim that made them had it.
   const providerSettings = await providerSettingsNow(computers.settings, store, deps.env);
   const out: ProviderSweep[] = [];
@@ -305,7 +309,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
       // A vendor that ends its own computers needs no janitor.
       if (provider.capabilities().lifetime !== "janitor") continue;
       const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, entry.id) : undefined;
-      out.push({ provider: entry.id, swept: await bounded(deps.providerMs ?? JANITOR_PROVIDER_MS, signal, (cut) => sweep(thisServers(provider, store, byHash, { serverId, ownerServer }, at, (id) => writes.ended(entry.id, id), settings ? { settings, entry: entry.id, ...(revokeMount ? { revokeMount } : {}) } : undefined), { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}) })) });
+      out.push({ provider: entry.id, swept: await bounded(deps.providerMs ?? JANITOR_PROVIDER_MS, signal, (cut) => sweep(thisServers(provider, store, byHash, { matchesRunServer, ownerServer }, at, (id) => writes.ended(entry.id, id), settings ? { settings, entry: entry.id, ...(revokeMount ? { revokeMount } : {}) } : undefined), { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}) })) });
     } catch (error) {
       out.push({ provider: entry.id, swept: { ok: false, error: { code: "refused", message: error instanceof Error ? error.message : String(error) } } });
     }
