@@ -4,6 +4,7 @@
 // connection of their own (Store.readiness), so it still answers 200 within its budget while the pool is full, and that
 // connection is closed with the server.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,12 +102,25 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   // The server's own store, through a double that passes every call through until `broken`, then throws on any: a call of
   // the store's own (claim, close) or of one of its parts (agents.get, runs.list).
   let broken = false;
-  const calls = [];
+  const requestCalls = new AsyncLocalStorage();
+  const liveCalls = [];
+  const healthCalls = [];
+  const callsByPath = new Map([["/v2/live", liveCalls], ["/v2/health", healthCalls]]);
+  const { promise: feedCanStart, resolve: allowFeed } = Promise.withResolvers();
+  const { promise: feedReady, resolve: firstFeedReadDone } = Promise.withResolvers();
+  const { promise: feedRead, resolve: feedReadStarted } = Promise.withResolvers();
   const deny = (what) => {
-    calls.push(what);
+    requestCalls.getStore()?.push(what);
+    if (what === "runs.changedSince") feedReadStarted();
     throw new Error(`the store was called: ${what}`);
   };
-  const guarded = (what, fn, self) => (...args) => (broken ? deny(what) : fn.apply(self, args));
+  const guarded = (what, fn, self) => (...args) => {
+    if (broken) return deny(what);
+    const result = fn.apply(self, args);
+    if (what === "runs.changesHead") return result.then(async (head) => { await feedCanStart; return head; });
+    if (what === "runs.changedSince") return result.then((page) => { firstFeedReadDone(); return page; });
+    return result;
+  };
   const throwing = async (options) => {
     const real = await openStore(options);
     // Every part, and every part of a part (the readiness reads' agents and runners on Postgres), its calls guarded.
@@ -126,21 +140,36 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
     });
   };
   if (PG_URL) await onPostgresSchema(4);
-  const server = await serve(t, { runner: false, openStore: throwing });
+  t.after(() => allowFeed());
+  const listener = await listenFirst({ host: "127.0.0.1", port: 0, data: tmpdir(), env: {} });
+  assert.ok(listener);
+  const server = await serve(t, { runner: false, openStore: throwing, listener }).catch((error) => {
+    listener.close();
+    throw error;
+  });
+  const [handle] = listener.listeners("request");
+  listener.off("request", handle);
+  listener.on("request", (req, res) => {
+    const dispatch = () => requestCalls.run(callsByPath.get(req.url), () => handle(req, res));
+    if (req.url !== "/v2/live") return dispatch();
+    // Let startup finish before breaking the store, even when the live request arrived first.
+    allowFeed();
+    void feedReady.then(() => {
+      broken = true;
+      return feedRead;
+    }).then(dispatch);
+  });
   assert.equal((await get(server, "/v2/health")).status, 200, "health reads the store while it works");
-  broken = true;
   try {
-    for (let i = 0; i < 5; i++) {
-      const live = await get(server, "/v2/live");
-      assert.equal(live.status, 200, JSON.stringify(live.body));
-      assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
-    }
-    assert.deepEqual(calls, [], "live called nothing of the store");
+    const live = await get(server, "/v2/live");
+    assert.equal(live.status, 200, JSON.stringify(live.body));
+    assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
+    assert.deepEqual(liveCalls, [], "live called nothing of the store");
     // The same double is the server's store: health, which reads it, fails.
     const health = await get(server, "/v2/health");
     assert.equal(health.status, 503, `health reads the double, and fails: ${JSON.stringify(health.body)}`);
     assert.equal(health.body.checks.store, "does_not_open");
-    assert.ok(calls.length > 0, "the double was called by health");
+    assert.ok(healthCalls.length > 0, "the double was called by health");
   } finally {
     // The server's stop closes the real store.
     broken = false;
