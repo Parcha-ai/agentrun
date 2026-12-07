@@ -82,7 +82,7 @@ function sentenceOf(item: ReceiptItem): string | undefined {
     case "dropped": return `Learning kept nothing from this run: ${DROPPED_WORDS[item.reason]}.`;
     case "corrections_added": return `Learned ${plural(item.count, "correction")}.`;
     case "workflow_compiled":
-      if (item.kept) return `Wrote my workflow ${named(item.workflow ?? "")}; it serves once its check passes.`;
+      if (item.kept) return `Wrote my draft workflow ${named(item.workflow ?? "")}; I can call it from my next run, and it runs first once its check passes.`;
       return item.workflow ? `My draft of workflow ${named(item.workflow)} failed its checks.` : "My workflow draft failed its checks.";
     case "workflow_served": {
       const cost = item.served_usd === null ? "" : item.by_hand_usd === null ? `: ${receiptUsd(item.served_usd)}` : `: ${receiptUsd(item.served_usd)} instead of ${receiptUsd(item.by_hand_usd)} by hand`;
@@ -104,7 +104,7 @@ function sentenceOf(item: ReceiptItem): string | undefined {
       }[item.reason];
       return `My workflow ${named(item.workflow)} is held: ${why}.`;
     }
-    case "runs_until": return `${plural(item.n, "more run", "more runs")} until I ${{ compile: "write my workflow" }[item.what]}.`;
+    case "runs_until": return `${plural(item.n, "more run", "more runs")} until I ${{ compile: "write my draft workflow", check: "check my workflow to run it first" }[item.what]}.`;
     case "learning_cost_usd": return item.usd === null ? "Learning's cost is not known yet." : `Learning cost ${receiptUsd(item.usd)}.`;
   }
 }
@@ -247,7 +247,8 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
       .filter(({ record }) => record === undefined || record.decided === "hold" || (view.first_choice === "not_promoted" && record.decided === "replaying"))
       .sort((a, b) => (a.record === undefined ? 1 : b.record === undefined ? -1 : a.record.at < b.record.at ? 1 : -1))[0];
     if (why?.record?.decided === "hold") items.push(heldOf(name(why.workflow), why.record));
-    else if (why && view.first_choice === "not_promoted") items.push({ kind: "workflow_checking", workflow: name(why.workflow) });
+    // A draft no record names yet is not being checked: its check waits for serve_after runs, said below (runs_until).
+    else if (why?.record && view.first_choice === "not_promoted") items.push({ kind: "workflow_checking", workflow: name(why.workflow) });
   }
   // The money rule's stop, as the run's claim made it: a cost stop's two numbers are kept on the run's journal (its
   // WORKFLOW_FIRST entry, needs_revision), never read again from today's costs, which runs since may have moved. A stop
@@ -266,12 +267,20 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     }
   }
 
-  // Counting toward the next threshold: an agent with no learned workflow yet and nothing drafted on this run, its own
-  // caller's completed runs up to this one (a run no caller started counts toward nothing: run-caller.ts).
-  if (!laid.length && !drafted && !started.noWorkflows && launch?.caller !== undefined) {
-    const threshold = thresholdOf(setting);
-    const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
-    if (counted !== undefined && counted < threshold.after) items.push({ kind: "runs_until", what: threshold.what, n: threshold.after - counted });
+  // Counting toward the next threshold, over its own caller's completed runs up to this one (a run no caller started
+  // counts toward nothing: run-caller.ts). With no learned workflow yet and nothing drafted on this run: its first draft
+  // (`compile`, draft_after). With a draft this run wrote, or one it was offered that served none for want of a
+  // promotion (first choice `not_promoted`) and no promotion record names yet (its check has not started): that check,
+  // which lets it run first (`check`, serve_after).
+  if (!started.noWorkflows && launch?.caller !== undefined) {
+    const first = !laid.length && !drafted;
+    const all = laid.length && view.first_choice === "not_promoted" ? await promotions() : [];
+    const unchecked = saved !== undefined || (view.first_choice === "not_promoted" && laid.some((workflow) => !all.some((one) => one.workflow === workflow)));
+    if (first || unchecked) {
+      const threshold = thresholdOf(setting, !first);
+      const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
+      if (counted !== undefined && counted < threshold.after) items.push({ kind: "runs_until", what: threshold.what, n: threshold.after - counted });
+    }
   }
   return receiptOf(items);
 }

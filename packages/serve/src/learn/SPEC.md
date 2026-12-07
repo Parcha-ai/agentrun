@@ -583,9 +583,11 @@ harness, and nothing is stored for it:
   claim made it (`cost_stop`: the two sides its journal's `workflow_first` entry kept, never today's costs;
   `no_by_hand_cost`); the promotion records are read as they stood when the run ended, so a later promotion or hold
   never changes an older run's receipt;
-- with no learned workflow yet, how far the agent is from the next threshold (`runs_until`): `learning-setting.ts`
-  thresholdOf is the one read of it (today compile_after), over its caller's completed runs started up to the run read
-  (lastOwnRuns `upTo`), so an older run reads the same later;
+- how far the agent is from the next threshold (`runs_until`): with no learned workflow yet and no draft on the run,
+  its first draft (`compile`, draft_after); with a draft the run wrote, or one it was offered that no promotion record
+  names yet, the check that lets it run first (`check`, serve_after; the run says no `workflow_checking` for that
+  draft, which is not being checked). `learning-setting.ts` thresholdOf is the one read of both, over its caller's
+  completed runs started up to the run read (lastOwnRuns `upTo`), so an older run reads the same later;
 - its learning cost (`cost.learning_usd`), said when it is not $0, unknown while its audit's shadow is at work;
 - `off` alone, for an agent whose definition says `learning: false`, one that learns on a server whose learning is off,
   a `use` run, and one on a disk of its own.

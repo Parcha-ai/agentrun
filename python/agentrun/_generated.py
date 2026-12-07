@@ -7088,7 +7088,7 @@ class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=
 
 class RunLearningReceiptItemsItem10(TypedDict):
     kind: Literal["runs_until"]
-    what: Literal["compile"]
+    what: Literal["compile", "check"]
     n: int
 
 

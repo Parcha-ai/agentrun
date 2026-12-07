@@ -1019,7 +1019,7 @@ export type Run = {
       by_hand_usd?: number;
     } | {
       kind: "runs_until";
-      what: "compile";
+      what: "compile" | "check";
       n: number;
     } | {
       kind: "learning_cost_usd";

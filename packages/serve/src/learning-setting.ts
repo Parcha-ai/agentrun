@@ -148,10 +148,11 @@ export function draftAfterOf(learning: unknown): number {
 }
 
 /** The count of completed runs the loop waits for next, the one place a run's receipt reads it (learning-receipt.ts,
- *  "N more runs until ..."): `compile`, the agent's job is written as a learned workflow once it has `after` completed
- *  runs of its own (compile_after). */
-export type Threshold = { readonly what: "compile"; readonly after: number };
-export const thresholdOf = (learning: unknown): Threshold => ({ what: "compile", after: loopOf(learning).compile_after });
+ *  "N more runs until ..."). `compile`: with no draft yet, the agent's job is written as its first draft once it has
+ *  `after` completed runs of its own (draft_after). `check`: with a draft whose check has not started, the check that
+ *  lets it run first starts once the agent has `after` completed runs of its own (serve_after). */
+export type Threshold = { readonly what: "compile" | "check"; readonly after: number };
+export const thresholdOf = (learning: unknown, drafted = false): Threshold => (drafted ? { what: "check", after: serveAfterOf(learning) } : { what: "compile", after: draftAfterOf(learning) });
 
 /** The audit's numbers for a revision's `learning`: its object's, each one it leaves out at its default (AUDIT_DEFAULTS). */
 export function auditLoopOf(learning: unknown): AuditLoop {
