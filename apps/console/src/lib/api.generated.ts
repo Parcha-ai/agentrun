@@ -569,6 +569,8 @@ export interface components {
     };
     approvals?: "ask" | "never";
     learning?: boolean | {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -1226,6 +1228,7 @@ export interface components {
         kind: "workflow_compiled";
         workflow: string | null;
         kept: boolean;
+        draft?: true;
       } | {
         kind: "workflow_served";
         workflow: string;
@@ -1253,7 +1256,7 @@ export interface components {
         by_hand_usd?: number;
       } | {
         kind: "runs_until";
-        what: "compile";
+        what: "compile" | "draft" | "check";
         n: number;
       } | {
         kind: "learning_cost_usd";
@@ -1272,6 +1275,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
@@ -1303,6 +1307,8 @@ export interface components {
     workflow_first?: boolean;
     learning?: "use" | {
       settings?: {
+        draft_after?: number;
+        serve_after?: number;
         compile_after?: number;
         agree_min?: number;
         alone_min?: number;
@@ -1654,6 +1660,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };

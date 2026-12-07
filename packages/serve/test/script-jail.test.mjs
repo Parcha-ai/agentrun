@@ -338,3 +338,20 @@ test("an idle child of one jail never takes a script under another", { skip: !LI
     assert.equal(answer.text, `The script failed: the ${which} jail`);
   }
 });
+
+// The OOM kill's choice holds in the jail (runner/oom-score.ts): a run's process scores above its runner, and a script's
+// jailed child, a process the run started, inherits its score; the jail takes no privilege that would let it go lower.
+test("a script's jailed child scores for the OOM kill as the run's process that started it", { skip: realOnly, timeout: 60_000 }, async (t) => {
+  const own = Number(readFileSync("/proc/self/oom_score_adj", "utf8"));
+  if (own === 1000) return t.skip("this process already scores the most there is");
+  const raised = Math.min(1000, own + 500);
+  // This process stands in for a run's process, raised as run-child.ts raises its own (and never lowered back: it can't).
+  writeFileSync("/proc/self/oom_score_adj", String(raised));
+  jailed(REAL);
+  keepWarmChild(false);
+  const seen = [];
+  const { nested } = nestedCalls(async () => seen.push(...hosts("javascript").map((pid) => Number(readFileSync(`/proc/${pid}/oom_score_adj`, "utf8")))));
+  const answer = await js('await tools.read_file({});\nreturn "done";', nested);
+  assert.equal(answer.structured, "done", answer.text);
+  assert.deepEqual(seen, [raised], `the jailed child's score: ${JSON.stringify(seen)}`);
+});

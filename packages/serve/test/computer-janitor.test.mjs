@@ -13,7 +13,9 @@ import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
 import { ownerLabels, releaseOlder, runHash } from "@parcha/agentrun-computer";
+import { BrowserbaseProvider } from "@parcha/agentrun-computer/browserbase";
 import { KernelProvider } from "@parcha/agentrun-computer/kernel";
+import { RenderProvider } from "@parcha/agentrun-computer/render";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -375,6 +377,29 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
 });
 
+for (const first of ["short", "long"]) test(`scoped recovery uses each provider's horizon with the ${first} provider first`, async () => {
+  const hour = 60 * 60_000;
+  const short = provider("browserbase", [], { lifetime: "vendor", listing: "scoped" });
+  const long = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  short.made.recoveryLookbackMs = 24 * hour;
+  const visits = { browserbase: [], kernel: [] };
+  for (const [account, maxLifetimeMs] of [[short, 6 * hour], [long, 72 * hour]]) {
+    const capabilities = account.made.capabilities;
+    account.made.capabilities = () => ({ ...capabilities(), maxLifetimeMs });
+    account.made.listForRecovery = async (runId) => {
+      visits[account.made.id].push(runId);
+      return { ok: true, value: [] };
+    };
+  }
+  const recent = { ...RUNS["run-mine"], startedAt: NOW - 12 * hour, endedAt: NOW - 12 * hour };
+  const older = { ...recent, id: "run-older", startedAt: NOW - 30 * hour, endedAt: NOW - 30 * hour };
+  const db = store({ [recent.id]: recent, [older.id]: older });
+  db.runs.list = async ({ state }) => state === "ended" ? [recent, older] : [];
+  const configured = computers(first === "short" ? [short, long] : [long, short], { BROWSERBASE_KEY: "fake", KERNEL_KEY: "fake" });
+  await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: configured, now: () => NOW });
+  assert.deepEqual(visits, { browserbase: [recent.id], kernel: [recent.id, older.id] });
+});
+
 test("a rate-limited scoped list ends the provider's pass without a release", async () => {
   const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
   const first = { ...await here.runs.get("run-mine"), startedAt: 2 };
@@ -430,6 +455,111 @@ test("a Kernel sweep uses at most four list pages, one release and seven confirm
   ]);
   assert.equal(peak, 1);
   assert.deepEqual(result.swept.value.deleted, ["run-mine"]);
+});
+
+test("a Browserbase sweep uses at most four status reads, one release and seven confirmation reads", async () => {
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  const projectId = "fixture-project";
+  const made = new BrowserbaseProvider({
+    apiKey: "fake", projectId, confirm: { polls: 12, intervalMs: 1 }, sleep: async () => {},
+    fetch: async (input, { method, body }) => {
+      const url = new URL(input);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (url.pathname === "/v1/sessions") {
+          const q = url.searchParams.get("q");
+          const run = /^user_metadata\['agentrun_run'\]:'([^']+)'$/.exec(q)?.[1];
+          const status = url.searchParams.get("status");
+          calls.push([method, run, status]);
+          return Response.json(status === "RUNNING" ? [{ id: run, projectId, status, userMetadata: { agentrun_run: run, agentrun_epoch: "1", agentrun_run_server: HERE } }] : []);
+        }
+        calls.push([method, url.pathname]);
+        if (method === "POST") {
+          assert.deepEqual(JSON.parse(body), { projectId, status: "REQUEST_RELEASE" });
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ id: "run-mine", status: "RUNNING" });
+      } finally {
+        active--;
+      }
+    },
+  });
+  const first = { ...RUNS["run-mine"], startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const db = store({ [first.id]: first, [second.id]: second });
+  db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }) });
+  assert.deepEqual(calls, [
+    ["GET", first.id, "PENDING"], ["GET", first.id, "RUNNING"], ["GET", second.id, "PENDING"], ["GET", second.id, "RUNNING"],
+    ["POST", "/v1/sessions/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/v1/sessions/run-mine"]),
+  ]);
+  assert.equal(peak, 1);
+  assert.equal(result.swept.error.code, "timeout");
+});
+
+test("a Render sweep recovers only its marked terminal sandbox and bounds reads to the candidate", async () => {
+  const run = "run-mine";
+  const legacy = (name) => `${name}-r${runHash(run)}-e1`;
+  const versioned = (name, runId, server) => `${name}-v2-${runHash(runId)}-1-${BigInt(`0x${server}`).toString(36)}`;
+  const names = Array.from({ length: 5 }, (_, i) => `computer-${String(i + 1).padStart(12, "0")}`);
+  const rows = [versioned(names[0], run, HERE), versioned(names[1], run, THERE), legacy(names[2]), legacy(names[3]), versioned(names[4], "run-live", HERE)]
+    .map((name, i) => ({ id: `sbx-${i + 1}`, name, status: "running", plan: "1c-2g" }));
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  let denyList = false;
+  const made = new RenderProvider({
+    apiKey: "fake", ownerId: "tea-test", timeouts: { pollMs: 1 },
+    fetch: async (input, { method }) => {
+      const url = new URL(input);
+      calls.push(`${method} ${url.pathname}`);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (url.pathname === "/v1/sandboxes") {
+          assert.deepEqual([...url.searchParams], [["ownerId", "tea-test"], ["limit", "100"]]);
+          if (denyList) return Response.json({ message: "not allowed" }, { status: 401 });
+          return Response.json(rows.filter(({ status }) => status === "running").map((sandbox) => ({ sandbox, cursor: sandbox.id })));
+        }
+        const id = url.pathname.split("/")[3] ?? url.hostname.split(".")[0];
+        const row = rows.find((one) => one.id === id);
+        assert.ok(row, `unexpected request for ${id}`);
+        if (url.pathname.endsWith("/runs/sync/token")) return Response.json({ token: "fixture-token", uri: `https://${id}.fixture.example/runs/sync` });
+        if (url.pathname === "/runs/sync") {
+          const labels = row.id === "sbx-4" ? stamped(run, 1, HERE) : { ...stamped(run, 1, THERE), "agentrun.computer.name": names[0] };
+          return Response.json({ stdout: JSON.stringify(labels), stderr: "", exit_code: 0 });
+        }
+        if (url.pathname.endsWith("/terminate")) {
+          row.status = "terminated";
+          return new Response(null, { status: 204 });
+        }
+        return Response.json(row);
+      } finally { active--; }
+    },
+  });
+  const registry = computers([{ made }], { RENDER_KEY: "fake" });
+  const ours = { ...store(), settings: settingsFor(HERE) };
+  const foreign = { ...store({ [run]: { ...RUNS["run-live"], id: run } }), settings: settingsFor(THERE) };
+  const deps = { store: ours, computers: registry, now: () => NOW };
+  const [result] = await sweepServerComputers(deps);
+  assert.deepEqual(result?.swept.value?.deleted, [names[0]]);
+  assert.deepEqual(calls, ["GET /v1/sandboxes", "GET /v1/sandboxes/sbx-1", "POST /v1/sandboxes/sbx-1/runs/sync/token", "POST /runs/sync",
+    "GET /v1/sandboxes/sbx-1", "POST /v1/sandboxes/sbx-1/terminate", "GET /v1/sandboxes/sbx-1", "GET /v1/sandboxes/sbx-1"]);
+  assert.equal(peak, 1);
+  calls.length = 0;
+  await sweepServerComputers(deps);
+  await sweepServerComputers({ ...deps, store: foreign });
+  await sweepServerComputers({ ...deps, store: { ...ours, settings: { putIfAbsent: async () => { throw Error("unreadable"); } } } });
+  assert.deepEqual(calls, ["GET /v1/sandboxes"]);
+  calls.length = 0;
+  denyList = true;
+  const [denied] = await sweepServerComputers(deps);
+  assert.equal(denied.swept.error?.code, "denied");
+  assert.deepEqual(calls, ["GET /v1/sandboxes"]);
+  assert.deepEqual(rows.slice(1).map(({ status }) => status), Array(4).fill("running"));
 });
 
 for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer after its end could not release it`, async () => {

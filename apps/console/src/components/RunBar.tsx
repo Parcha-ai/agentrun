@@ -1,6 +1,6 @@
 import { Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CodingAgentHandoff } from "@/components/CodingAgentHandoff";
+import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { FieldInput, FieldIssues } from "@/components/FieldInput";
 import { FilePicker, type UploadLimits, useAttachments } from "@/components/FilePicker";
 import { Picker } from "@/components/ui/picker";
@@ -10,6 +10,7 @@ import { Input, Textarea } from "@/components/ui/field";
 import { capWords } from "@/components/NeedsYou";
 import type { Agent } from "@/lib/agentForm";
 import { type Client, ClientError, type FieldIssue } from "@/lib/client";
+import { runAgentPrompt } from "@/lib/codingAgentPrompts";
 import { agentInputOf, clearsContentIssue, contentIssueOf, type FieldSpec, fieldIssueWords, fieldLabel, fieldOfIssue, fieldStartText, fieldValid, fieldValues } from "@/lib/inputForm";
 import { exampleHint, exampleInput, keeper, startBody, submitStart } from "@/lib/runStart";
 import { type ParameterText, paramHelp } from "@/lib/templatePackages";
@@ -98,6 +99,9 @@ export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, play
   };
   // What is wrong with the cap: the box's own check, else the server's refusal of it. Said at the box, not again below.
   const capIssue = !workflow ? (!built.ok && built.field === "max_cost_usd" ? built.message : problem?.fields?.find((f) => f.field === "max_cost_usd")?.message ?? null) : null;
+  const handoffUnavailable = attachments.items.length ? "Remove the attached files first: they are for a run started here, and are deleted when you leave this page. Your coding agent uploads its own."
+    : !built.ok && built.field === "max_cost_usd" && cap.trim() ? "Fix the spend cap first: the handoff carries it, and a cap that is not a positive number of dollars cannot be handed over." : undefined;
+  const handoffBody = { revision: agent.revision, ...(built.ok ? { input: built.body.input, max_cost_usd: built.body.max_cost_usd } : {}), effort: effort || undefined };
   // A 422 names its fields; each one whose message says more than the refusal's is listed under it (the cap's at its box).
   const more = (problem?.fields ?? []).filter((f) => f.message !== problem?.message && !(capIssue && f.field === "max_cost_usd") && atField(f) === null && f !== contentIssue);
   const messageLabel = form ? (form.contentRequired ? "The run's message" : "The run's message (optional)") : "The run's first message";
@@ -154,10 +158,8 @@ export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, play
             a word a line. */}
         <div className="mt-3 flex flex-wrap items-center gap-2 max-sm:mt-0">
           <div className="min-w-0 flex-[1_1_20rem]"><FilePicker attachments={attachments} limits={limits} disabled={!!blocked} compact /></div>
-          <CodingAgentHandoff label="Run with your coding agent" className="max-sm:hidden"
-            unavailable={attachments.items.length ? "Remove the attached files first: they are for a run started here, and are deleted when you leave this page. Your coding agent uploads its own."
-              : !built.ok && built.field === "max_cost_usd" && cap.trim() ? "Fix the spend cap first: the handoff carries it, and a cap that is not a positive number of dollars cannot be handed over." : undefined}
-            context={() => ({ kind: "run", agentId: agent.agent_id, revision: agent.revision, ...(built.ok ? { input: built.body.input } : {}), ...(effort ? { effort } : {}), ...(built.ok && built.body.max_cost_usd !== undefined ? { maxCostUsd: built.body.max_cost_usd } : {}) })} />
+          <div className="max-sm:hidden"><CodingAgentAction label="Run with your coding agent" review unavailable={handoffUnavailable}
+            prompt={runAgentPrompt(location.origin, agent.agent_id, { kind: "prepared", body: handoffBody })} /></div>
           {playgroundHref && <a href={playgroundHref} className="text-small text-muted-foreground underline underline-offset-2 hover:text-foreground max-sm:hidden">Open in API playground</a>}
         </div>
       </div>

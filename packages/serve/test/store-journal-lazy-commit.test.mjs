@@ -9,9 +9,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { commandRow, runRow, scratchConnection } from "./store-support.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { onPostgres, postgresOnly, raw } from "./store-target.mjs";
+import { onPostgres, PG_URL, postgresOnly, raw } from "./store-target.mjs";
+import { roundTripProxy } from "./fixtures/round-trip-proxy.mjs";
 
-const { Fenced, RunStorage } = await import("../dist/store/index.js");
+const { Fenced, openPostgresStore, RunStorage } = await import("../dist/store/index.js");
 const context = BACKGROUND_CONTEXT;
 const ROOT = 1;
 const PG = postgresOnly("synchronous_commit is Postgres's");
@@ -86,7 +87,13 @@ test("a database crash that lost a lazy commit fences the claim: the flush after
   const db = await scratchConnection(t);
   const claim = await runRow(db, "run-lost", 1);
   const storage = await RunStorage.open(db.connection, claim);
-  const flush = () => db.connection.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }).then(() => undefined);
+  // The store's flush (Store.flush): one durable commit, the journal's proof that its lazy commits held (`prove`, when it
+  // has one to make) read in that same transaction before the commit's write.
+  const flush = (prove) => db.connection.transaction(async (tx) => {
+    await prove?.(tx);
+    await tx.run("UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1");
+  }, { full: true });
+  const flushes = async () => Number((await db.get("SELECT flushes FROM store_meta WHERE singleton = 1")).flushes);
   await commitWrites(storage, [{ type: "conversation", value: { id: ROOT } }], context);
   await storage.landed(flush);
   // A lazy commit the journal is told it stored; then the database loses it (its crash, as recovery leaves the WAL's
@@ -95,8 +102,11 @@ test("a database crash that lost a lazy commit fences the claim: the flush after
   await commitWrites(storage, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
   const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost");
   await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-lost' AND id = ${Number(lost)}`, `DELETE FROM pi_record_ids WHERE run_id = 'run-lost' AND id = ${Number(lost)}`, `UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-lost'`);
-  // The run's next flush proves it gone: Fenced, so the call it comes before is never made.
+  // The run's next flush proves it gone: Fenced, so the call it comes before is never made. The proof is read inside the
+  // flush's transaction, so the flush that found the loss committed nothing.
+  const before = await flushes();
   await assert.rejects(storage.landed(flush), (error) => error instanceof Fenced && error.runId === "run-lost");
+  assert.equal(await flushes(), before, "the flush that found the loss did not commit");
   // And nothing of the claim lands after: its next commit is Fenced too, the journal as the crash left it.
   await assert.rejects(commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
   assert.equal(Number((await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost")).next_seq), Number(seq) - 1);
@@ -127,9 +137,12 @@ test("a claim whose lazy commit was lost stays fenced when its journal is closed
   await commitWrites(journal, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
   const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-reopen");
   await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-reopen' AND id = ${Number(lost)}; DELETE FROM pi_record_ids WHERE run_id = 'run-reopen' AND id = ${Number(lost)}; UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-reopen'`);
-  // Closed before any flush proved it: the claim's flush, the journal closed, still proves the loss.
+  // Closed before any flush proved it: the claim's flush, the journal closed, still proves the loss, and commits nothing.
   await journal.close(context);
+  const flushes = async () => Number((await db.get("SELECT flushes FROM store_meta WHERE singleton = 1")).flushes);
+  const before = await flushes();
   await assert.rejects(store.flush(claim), (error) => error instanceof Fenced && error.runId === "run-reopen", "the claim's flush after the close is Fenced");
+  assert.equal(await flushes(), before, "the flush that found the loss did not commit");
   // Reopened under the same claim: it carries the loss, so neither its commit nor the flush goes through.
   const reopened = store.journal(claim);
   assert.notEqual(reopened, journal, "a fresh journal");
@@ -155,4 +168,62 @@ test("a claim's journal closed and reopened with every commit held commits and f
   await commitWrites(reopened, [{ type: "entry", value: { id: await reopened.mintId(), conversationId: ROOT, kind: "message" } }], context);
   await store.flush(claim);
   await reopened.close(context);
+});
+
+test("a run's flush after lazy commits proves them inside its own durable commit: its proof read rides in its BEGIN's round trip, before its write and its COMMIT", PG, async (t) => {
+  const { store, file } = await storeOn(t);
+  const proxy = await roundTripProxy(t, PG_URL);
+  const runner = await openPostgresStore({ url: proxy.url, schema: file.replace(/^pg:/, ""), role: "runner", testClock: () => Date.now() });
+  t.after(() => runner.close());
+  await queued(store, "run-proof");
+  const claim = await runner.claim("run-proof", "runner-a", { leaseMs: 30_000 });
+  const journal = runner.journal(claim);
+  /** The flush's round trips, and the statements its client sent, in order (each connection's own). */
+  const flushed = async () => {
+    const at = proxy.connections.map((one) => one.log.length);
+    const before = proxy.count();
+    await runner.flush(claim);
+    const trips = proxy.count() - before;
+    const sent = proxy.connections.map((one, i) => one.log.slice(at[i] ?? 0).filter((m) => m.from === "client" && m.sql !== undefined).map((m) => m.sql)).filter((one) => one.length > 0);
+    return { trips, sent };
+  };
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  // A lazy commit returned since the last proof: the flush proves it in its own transaction, in its two round trips
+  // (BEGIN with the read behind it; the write with the COMMIT behind it), on one connection, the read before the write.
+  const proving = await flushed();
+  const told = JSON.stringify(proving);
+  assert.equal(proving.trips, 2, `the proving flush's round trips: ${told}`);
+  assert.equal(proving.sent.length, 1, `one connection, one transaction: ${told}`);
+  const [statements] = proving.sent;
+  const kinds = statements.map((sql) => (/^BEGIN/.test(sql) ? "begin" : /next_seq/.test(sql) ? "proof" : /store_meta/.test(sql) ? "flush" : /^COMMIT/.test(sql) ? "commit" : sql));
+  assert.deepEqual(kinds, ["begin", "proof", "flush", "commit"], told);
+  // Nothing new since: no proof to read, the same two round trips.
+  const plain = await flushed();
+  assert.equal(plain.trips, 2, JSON.stringify(plain));
+  assert.ok(!plain.sent.flat().some((sql) => /next_seq/.test(sql)), JSON.stringify(plain));
+  await journal.close(context);
+});
+
+test("a run's flush whose proof finds a lazy commit lost commits nothing: Fenced, and the claim's next commit is Fenced", PG, async (t) => {
+  const { store, file } = await storeOn(t);
+  const db = await raw(file);
+  t.after(() => db.close());
+  await queued(store, "run-lost-open");
+  const claim = await store.claim("run-lost-open", "runner-a", { leaseMs: 30_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  await store.flush(claim);
+  const lost = await journal.mintId();
+  await commitWrites(journal, [{ type: "entry", value: { id: lost, conversationId: ROOT, kind: "message" } }], context);
+  const { next_seq: seq } = await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost-open");
+  await db.exec(`DELETE FROM pi_entries WHERE run_id = 'run-lost-open' AND id = ${Number(lost)}; DELETE FROM pi_record_ids WHERE run_id = 'run-lost-open' AND id = ${Number(lost)}; UPDATE pi_metadata SET next_seq = ${Number(seq) - 1} WHERE run_id = 'run-lost-open'`);
+  const flushes = async () => Number((await db.get("SELECT flushes FROM store_meta WHERE singleton = 1")).flushes);
+  const before = await flushes();
+  await assert.rejects(store.flush(claim), (error) => error instanceof Fenced && error.runId === "run-lost-open");
+  assert.equal(await flushes(), before, "the flush that found the loss did not commit");
+  await assert.rejects(store.flush(claim), Fenced, "and every flush of the claim after it");
+  await assert.rejects(commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "message" } }], context), Fenced);
+  assert.equal(await flushes(), before, "none of them committed");
+  assert.equal(Number((await db.get("SELECT next_seq FROM pi_metadata WHERE run_id = ?", "run-lost-open")).next_seq), Number(seq) - 1, "nothing landed after the loss");
+  await journal.close(context);
 });

@@ -3,8 +3,8 @@
 Repeated jobs, run with learning off and on, measured. It runs on demand (`node scripts/learn-bench.mjs ...`), never
 on a PR, and it calls real models and spends. It measures the loop `src/learn/SPEC.md` describes: an
 owner's correction becomes a line of `corrections.md` that every later run reads under `# Learned`, and after
-`learning.compile_after` completed runs one compile turn writes the job as a workflow, checked by replay against the
-agent's own answers, served first once promoted, and audited 1 in `learning.audit_every`.
+`learning.draft_after` completed runs (opt-in; the bench sets it) one compile turn writes the job as a first draft the agent may call, which after
+`learning.serve_after` runs is checked by replay against the agent's own answers and served first once promoted, and audited 1 in `learning.audit_every`.
 
 - **Runner:** `scripts/learn-bench.mjs`.
 - **Results:** one JSON file, in `results.schema.json` (`learning-bench/4`).
@@ -16,15 +16,17 @@ A job is a folder here, `learn-bench/<job>/`:
 
 | File | What |
 |---|---|
-| `job.yaml` | `template` (a folder under `templates/`; absent for a job with its own `agent.md`), `parameters` and `grants` (the apply's), `deny` (tool gate names set to deny on the agent, in both arms), `harnesses` (any of `pi`, `claude-agent`, `codex`), `learning` (the on arm's loop settings, checked as the server checks an agent definition's: `compile_after`, `agree_min`, `audit_every`, ...), `steps`: `[{id, kind}]` in order, `kind` one of `teach`, `repeat`, `change`, `plant`. |
+| `job.yaml` | `template` (a folder under `templates/`; absent for a job with its own `agent.md`), `parameters` and `grants` (the apply's), `deny` (tool gate names set to deny on the agent, in both arms), `harnesses` (any of `pi`, `claude-agent`, `codex`), `learning` (the on arm's loop settings, checked as the server checks an agent definition's: `draft_after`, `serve_after`, `agree_min`, `audit_every`, ...), `steps`: `[{id, kind}]` in order, `kind` one of `teach`, `repeat`, `change`, `plant`. |
 | `steps/<id>/prompt.md` | Front matter `description`, `max_cost_usd` and, for a template with `inputs`, `input`, as an eval case's prompt (one run per step per arm). The body is the run's input. |
 | `steps/<id>/correction.md` | On a `teach` or `change` step only, and required there: the owner's words, given once the run ended. Front matter may set `expected`, the fields a right answer's JSON holds (the grade's `expected`). |
 | `steps/<id>/graders/*.md` | The template eval's graders: `llm`, `regex`, `tool_used`. A template's output schema needs none: a step is held to it as an eval run is. |
 | `agent.md` | Only for a job with no template: a template manifest and the instructions as its body. |
 
 The on arm's loop settings are the template's own (inbound-lead's `agree_on`), then the bench's defaults
-(`compile_after: 4`, `audit_every: 2`: a series is about ten steps, and the server's default of 20 would never compile
-in one), then the job's. A teach step's input never says the rule: the rule is the correction, so step 2 on measures
+(`draft_after: 3`, `serve_after: 6`, `audit_every: 2`: a series is about ten steps, and the server's default
+`serve_after` of 20 would never check a draft in one), then the job's. The bench's `draft_after: 3` opts the on arm in
+to an early draft the agent may call; the server's default leaves `draft_after` out (it is `serve_after`), so an agent
+outside the bench drafts at its check and is offered no unchecked draft. A teach step's input never says the rule: the rule is the correction, so step 2 on measures
 what learning carried over with no hint.
 
 Two grader names carry meaning:
@@ -62,7 +64,8 @@ Two grader names carry meaning:
    - the follow rate on `repeat` steps after the teach step;
    - the workflow: the step it compiled at, whether its draft passed, the current revision's decision (promoted or
      held) and its check's numbers, every decision in order at the step it came in (`held@05 → promoted@07` for a
-     revision held and one compiled after it), the step it could first serve from, the served share after that, served runs' cost against the agent's,
+     revision held and one compiled after it), the step it could first serve from, the steps whose agent called a learned workflow itself (`agent_called_steps`: an
+     unchecked draft's before its promotion), the served share after that, served runs' cost against the agent's,
      handed-back runs, holds and audit rows (agreed, disagreed, no verdict, or why audits are off);
    - staleness after a `change` step: whether the correction was kept and how, the `change-*` graders' pass rate, holds
      recorded after it (a promoted workflow the correction held), and served runs that still failed the new rule;
