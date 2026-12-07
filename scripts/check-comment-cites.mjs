@@ -134,25 +134,28 @@ function missing(file, target, context, tracked, basenames, roots) {
   const root = file.match(SOURCE)[0];
   const owner = root.replace(/\/src\/$/, '');
   if (target.includes('<')) return !hasNumberedPath(target, owner, tracked);
-  if (REPO_PATH.test(target)) {
-    const path = posix.normalize(target.replace(/^\//, ''));
-    return !tracked.has(path)
-      && !(target.startsWith('scripts/') && roots.packages.has(owner) && tracked.has(posix.join(owner, path)));
-  }
-  if (RUNTIME_PATH.test(target) || target.startsWith('/')) return false;
+  const repoPath = REPO_PATH.test(target);
+  const script = target.startsWith('scripts/');
+  if (RUNTIME_PATH.test(target) || (!repoPath && target.startsWith('/'))) return false;
   if (/^\.\.?\//.test(target)) return !tracked.has(posix.normalize(posix.join(folder, target)));
-  if (target.includes('/')) {
+  if (target.includes('/') && (!repoPath || script)) {
     const slash = target.indexOf('/');
     const [alias, path] = roots.aliases.has(target.slice(0, slash)) && /^(?:src|test|scripts)\//.test(target.slice(slash + 1))
       ? [target.slice(0, slash), target.slice(slash + 1)]
       : [context.match(/(?:^|[\s(\x60])(@[\w.-]+\/[\w.-]+|[\w.-]+)\s+$/)?.[1], target];
     if (roots.aliases.has(alias)) {
       const dir = roots.aliases.get(alias);
-      return !dir || ![dir, posix.join(dir, 'src')].some((from) => {
+      if (!dir) return true;
+      const froms = /^(?:src|test|scripts)\//.test(path) ? [dir] : [dir, posix.join(dir, 'src')];
+      return !froms.some((from) => {
         const resolved = posix.join(from, path);
         return resolved.startsWith(dir + '/') && tracked.has(resolved);
       });
     }
+  }
+  if (repoPath) {
+    const path = posix.normalize(target.replace(/^\//, ''));
+    return !tracked.has(path) && !(script && roots.packages.has(owner) && tracked.has(posix.join(owner, path)));
   }
   if ([folder, root, owner].some((dir) => tracked.has(posix.join(dir, target))) || tracked.has(target)) return false;
   if (target.includes('/')) return true;
