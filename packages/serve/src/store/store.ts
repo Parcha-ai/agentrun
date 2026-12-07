@@ -52,12 +52,22 @@ export interface Claim {
    *  turn's count across the fleet (run-death.ts RUN_DEATH_RESUMES), never by one runner's memory. 0 on a claim that
    *  starts a turn: a turn's deaths never count against the next. Absent where `turn` is. */
   readonly deaths?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because the store failed its step with
+   *  a fault a retry can mend (run_attempts.fault, store/fault.ts): read in the same statement as `deaths`, so a turn the
+   *  store keeps failing ends after RUN_STORE_FAULT_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a
+   *  turn. Absent where `turn` is. */
+  readonly storeFaults?: number;
 }
 
 /** How a run's own process died under its runner, said on the claim's attempt when its runner hands the run back to be
  *  resumed (run_attempts.died, the release's `died`): the kernel's OOM kill, a signal, a crash, a hang its runner killed,
  *  or a lost process. */
 export type AttemptDeath = "oom-kill" | "signal" | "crash" | "hung" | "gone";
+
+/** Why a claim handed its run back that is no death of its process: `store`, the store failed the run's step with a fault
+ *  a retry can mend (a deadline, a lock, a lost connection: store/fault.ts), said on the claim's attempt
+ *  (run_attempts.fault, the release's `fault`) so the next claim counts it (Claim.storeFaults). */
+export type AttemptFault = "store";
 
 /** Why a claim let its run go while the run was still at work, so another claim does that work again: `drain`, its
  *  runner closed (a deploy, a scale-down) and handed the run back; `retry`, its loop ended interrupted on its own (or its
@@ -2360,8 +2370,10 @@ export interface Store {
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). `died`, with `cut` "retry": the claim lets
    *  the run go because its own process died, said on its attempt (run_attempts.died) in the release's own transaction, so
-   *  the hand-back and its count land together or not at all, and a fenced release writes neither. */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath }): Promise<void>;
+   *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
+   *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
+   *  (run_attempts.fault), written in that same statement. */
+  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
