@@ -155,11 +155,11 @@ test("behind a gateway, a codex agent naming no model runs on AGENT_MODEL as the
   assert.equal(gw.seen[0].body.model, "team/model", "the gateway gets its own id, as configured");
 });
 
-test("behind a gateway, AGENT_MODEL_CODEX names codex's own default: a codex agent naming no model is sent that id, priced at its own price, while pi stays on AGENT_MODEL", { timeout: 90_000 }, async (t) => {
+test("a codex run in its own process uses AGENT_MODEL_CODEX and books it at AGENT_MODEL_CODEX_PRICE", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
   // The gateway's default is a Claude model, which codex's catalog does not list; the operator names codex's own. The
   // gateway takes bare ids, and codex's goes as configured all the same, never cut at its slash.
-  const { api } = await codexServe(t, gw, "claude-test", { AGENT_MODEL_CODEX: "team/gpt-test-codex", AGENT_MODEL_CODEX_PRICE: "3,4", AGENT_MODEL_GATEWAY_IDS: "bare" });
+  const { api } = await codexServe(t, gw, "claude-test", { AGENT_MODEL_CODEX: "team/gpt-test-codex", AGENT_MODEL_CODEX_PRICE: "3,4", AGENT_MODEL_GATEWAY_IDS: "bare" }, { childLog: () => {} });
   const harnesses = (await api("GET", "/capabilities")).body.harnesses;
   const offer = (id) => harnesses.find((h) => h.id === id);
   assert.equal(offer("codex").default_model, "agent-model/team/gpt-test-codex");

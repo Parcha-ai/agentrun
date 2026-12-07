@@ -1,15 +1,16 @@
-// What a Codex pane's commands print, cut of the values granted to its agent. Codex runs every command through `codex
-// exec-server` in the sandbox, whose stdio the runner relays line by line (runner/codex-attach.ts bridgeConnection), and a
-// person's own commands through the session's front (codex-front.ts `run`). Each value the pane's keys hold (pane-secrets.ts
-// shown: what prime read at the claim's start, over the fake 1Password at the SDK's boundary) is put as `*`s of its
-// length in each chunk of output before Codex, its model or a person sees it (onepassword/codex-secrets.ts).
+// A Codex pane's keys from 1Password. Codex runs every command through `codex exec-server` in the sandbox, whose stdio
+// the runner relays line by line (runner/codex-attach.ts bridgeConnection), and a person's own commands through the
+// session's front (codex-front.ts `run`). Both get what a pane's tool bridge gives the other CLIs' commands
+// (pane-bridge.ts): `agentrun-secret exec --keys … --` found in the command, its keys resolved through the claim's lease
+// (pane-secrets.ts, over the fake at the SDK's boundary) into that one process's environment, a name not granted refused
+// by name with nothing run, and every value cut from what the command prints before Codex, its model or a person sees it.
 // The exec-server here is the pinned Codex's own, fetched as the runner fetches it (runnerCodex), run on this machine by
 // a stand-in sandbox client; its frames are the ones app-server 0.172 sends it.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,10 +19,12 @@ import { fakeMaker } from "../dist/onepassword/fake.js";
 import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
+import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 
 const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
+const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
 /** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
  *  and the pinned Codex is fetched from npm as the runner fetches it. */
@@ -43,15 +46,17 @@ const stars = (text) => "*".repeat(text.length);
 /** The thread a command is for: exec-server takes a UUID. */
 const THREAD = randomUUID();
 
-/** Pane keys over the fake 1Password and a settings row of grants. */
-async function paneKeys(t) {
+/** Pane keys over the fake 1Password and a settings row of `grants`. `lease` is the claim's: `next()` starts the next
+ *  claim's, as a new claim reads 1Password again. */
+async function paneKeys(t, grants = GRANTS) {
   const fx = onePasswordFixture(scratch(t));
-  const rows = new Map([[SECRET_GRANTS_KEY, { grants: GRANTS }]]);
+  const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
-  const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const leaseOf = () => new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  let lease = leaseOf();
   const secrets = paneSecrets({ agentId: "triage", settings: { get: async (key) => rows.get(key) }, lease: () => lease, carry: (values) => carried.push(...values), audit: (lines) => audit.push(...lines) });
-  return { fx, secrets, carried, audit };
+  return { fx, secrets, carried, audit, next: () => void (lease = leaseOf()) };
 }
 
 /** A sandbox's computer client whose processes run here: process.start, write, read and signal as the protocol has them. */
@@ -146,6 +151,48 @@ async function relayed(t, secrets) {
   return { run, read, folder, sent: () => ws.sent.join("\n") };
 }
 
+test("a Codex pane's command gets its granted keys in its own process's environment through the exec-server relay; what it prints reaches Codex as *s; ls lists the names", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { fx, secrets, carried, audit } = await paneKeys(t);
+  const codex = await relayed(t, secrets);
+  const asked = await codex.run(`agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf %s "$GH_TOKEN" | wc -c; printenv GH_TOKEN'`);
+  assert.equal(asked.exitCode, 0, asked.output);
+  assert.equal(asked.output.trim(), `${fx.values.github.length}\n${stars(fx.values.github)}`, "the process had the value; Codex was sent *s of its length");
+  assert.deepEqual(carried, [fx.values.github], "carried into the run's redactor");
+  assert.deepEqual(audit.map((line) => [line.name, line.outcome, line.to]), [["GH_TOKEN", "granted", "pane"]]);
+  // A command that does not ask has none, and a pipe after the `--` sees them.
+  const other = await codex.run("printenv GH_TOKEN; echo end");
+  assert.equal(other.output.trim(), "end", "only the process that asked has the key");
+  const piped = await codex.run("agentrun-secret exec --keys GH_TOKEN,LINEAR_API_KEY -- printenv LINEAR_API_KEY | wc -c");
+  assert.equal(piped.output.trim(), String(fx.values.envLinear.length + 1));
+  assert.equal((await codex.run("agentrun-secret ls")).output, "GH_TOKEN\nLINEAR_API_KEY\n");
+  for (const value of Object.values(fx.values)) assert.equal(codex.sent().includes(value), false, "no value in anything sent to Codex");
+});
+
+test("a Codex pane's command naming a key not granted, or using agentrun-secret any other way, is refused in one line naming it, and nothing it asked runs", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { secrets, carried } = await paneKeys(t);
+  const codex = await relayed(t, secrets);
+  const refused = await codex.run("agentrun-secret exec --keys GH_TOKEN,OPS_KEY -- touch ran");
+  assert.equal(refused.exitCode, 2);
+  assert.equal(refused.output, "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n");
+  assert.equal(existsSync(join(codex.folder, "ran")), false, "nothing ran");
+  assert.deepEqual(carried, [], "no value read for a refused command");
+  const misused = await codex.run("agentrun-secret get GH_TOKEN; touch ran");
+  assert.equal(misused.output, `agentrun-secret: ${SECRET_USAGE}\n`);
+  assert.equal(existsSync(join(codex.folder, "ran")), false);
+});
+
+test("a Codex pane whose agent is granted nothing: ls lists nothing, and each way of asking for a key is refused in one line, nothing it asked run", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { secrets } = await paneKeys(t, []);
+  const codex = await relayed(t, secrets);
+  for (const listing of ["agentrun-secret ls", "agentrun-secret ls # the names"]) assert.deepEqual(await codex.run(listing).then((r) => [r.exitCode, r.output]), [0, ""], listing);
+  const notGranted = "agentrun-secret: DEMO_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n";
+  assert.deepEqual(await codex.run("agentrun-secret exec --keys DEMO_KEY -- true").then((r) => [r.exitCode, r.output]), [2, notGranted]);
+  assert.deepEqual(await codex.run(`echo "agentrun-secret exec --keys DEMO_KEY -- x" > f`).then((r) => [r.exitCode, r.output]), [2, notGranted], "found anywhere in the command, quoted too");
+  assert.equal(existsSync(join(codex.folder, "f")), false);
+  for (const misuse of ["agentrun-secret ls --keys X; touch ran", "agentrun-secret get X"]) assert.deepEqual(await codex.run(misuse).then((r) => [r.exitCode, r.output]), [2, `agentrun-secret: ${SECRET_USAGE}\n`], misuse);
+  assert.equal(existsSync(join(codex.folder, "ran")), false);
+});
+
 test("a value granted to a Codex pane's agent is cut from what any of its commands print, from the claim's start: a file an earlier command saved, split across output chunks, and in a read of the process's output", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
   const { fx, secrets } = await paneKeys(t);
   await secrets.prime();
@@ -159,10 +206,26 @@ test("a value granted to a Codex pane's agent is cut from what any of its comman
   assert.equal(codex.sent().includes(fx.values.github), false);
 });
 
-test("a Codex pane with no keys: what its commands print reaches Codex as it is", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+test("a Codex pane on a runner with no keys: a command that asks is refused, saying why; every other runs, and what it prints reaches Codex as it is", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
   const codex = await relayed(t, undefined);
+  const refused = await codex.run("agentrun-secret exec --keys GH_TOKEN -- touch ran");
+  assert.equal(refused.exitCode, 2);
+  assert.match(refused.output, /^agentrun-secret: this pane has no keys: its runner holds no seal key to read 1Password with/);
+  assert.equal(existsSync(join(codex.folder, "ran")), false);
   writeFileSync(join(codex.folder, "plain.txt"), "nothing to cut here\n");
   assert.equal((await codex.run("cat plain.txt")).output, "nothing to cut here\n");
+});
+
+test("a Codex pane's key, its token revoked: the next claim's command that asks is refused by name, and nothing runs", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { fx, secrets, next } = await paneKeys(t);
+  const codex = await relayed(t, secrets);
+  assert.equal((await codex.run("agentrun-secret exec --keys GH_TOKEN -- true")).exitCode, 0);
+  fx.edit((fixture, token) => (fixture.tokens[token].revoked = true));
+  next();
+  const refused = await codex.run("agentrun-secret exec --keys GH_TOKEN -- touch ran");
+  assert.equal(refused.exitCode, 2);
+  assert.match(refused.output, /^agentrun-secret: 1Password refused GH_TOKEN \(.*revoked.*\): its owner checks the connection and each grant's reference in Settings → API Keys → 1Password\n$/);
+  assert.equal(existsSync(join(codex.folder, "ran")), false);
 });
 
 test("a chunk Codex reads again after its cut form is no longer kept comes back as *s: a value split across it and the chunk before is never shown", async () => {
@@ -178,28 +241,57 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   assert.equal(sent, `token ${stars(value)} done\n`, "in order, the split value is *s");
   // Enough chunks after them that their cut forms are no longer kept.
   for (let seq = 2; seq < 4200; seq++) relay.outbound(output(chunk(seq, "x")));
-  relay.inbound(JSON.stringify({ id: 9, method: "process/read", params: { processId: "p1" } }));
+  await relay.inbound(JSON.stringify({ id: 9, method: "process/read", params: { processId: "p1" } }));
   const read = JSON.parse(relay.outbound(JSON.stringify({ id: 9, result: { chunks: [head, tail], nextSeq: 2, exited: true, exitCode: 0, closed: false } })));
   const again = read.result.chunks.map((one) => text(one.chunk));
   assert.deepEqual(again.map((one) => one.length), [head, tail].map((one) => text(one.chunk).length), "each chunk keeps its length");
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
 });
 
-test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec): every value granted to the agent cut from both of its streams", async (t) => {
-  const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
+test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  let granting = 0;
+  const stuck = { shown: () => [], names: async () => ["GH_TOKEN"], grant: () => (granting++, new Promise(() => {})) };
+  const relay = codexRelay(stuck, 50);
+  const started = Date.now();
+  const sent = JSON.parse(await relay.inbound(JSON.stringify(startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- touch ran", "/tmp"))));
+  assert.ok(Date.now() - started < 5_000, "answered at the deadline");
+  assert.equal(granting, 1);
+  assert.deepEqual(sent.params.argv.slice(0, 2), ["/bin/sh", "-c"]);
+  assert.match(sent.params.argv[2], /agentrun-secret: this pane.*keys did not answer in 50 ms; run the command again/);
+  assert.equal(JSON.stringify(sent.params.env ?? {}).includes("GH_TOKEN"), false, "no key in its environment");
+  const next = JSON.stringify(startFrame(2, "p2", "echo next", "/tmp"));
+  assert.equal(await relay.inbound(next), next, "the next frame goes on as it is");
+});
+
+test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the same: keys asked for in its environment, a refusal by name with nothing run, and every value cut from what it prints", async (t) => {
   const { fx, secrets } = await paneKeys(t);
   await secrets.prime();
   const folder = scratch(t);
   writeFileSync(join(folder, "held.txt"), fx.values.github);
-  // The front's run, here on this machine: argv in the folder.
+  const runs = [];
+  // The front's run, here on this machine: argv in the folder, with the environment it adds.
   const local = (command) => new Promise((resolve) => {
+    runs.push(command);
     execFile(command.argv[0], command.argv.slice(1), { cwd: folder, env: { PATH: process.env.PATH, HOME: folder, ...command.env } }, (error, stdout, stderr) => resolve({ exitCode: error ? (error.code ?? 1) : 0, stdout, stderr, timedOut: false }));
   });
   const run = secretRun(local, secrets);
-  const shell = await run({ argv: ["bash", "-lc", "cat held.txt; echo; cat held.txt >&2"], cwd: folder, timeoutMs: 10_000 });
-  assert.deepEqual([shell.exitCode, shell.stdout, shell.stderr], [0, `${stars(fx.values.github)}\n`, stars(fx.values.github)]);
+  const shell = (command) => run({ argv: ["bash", "-lc", command], cwd: folder, timeoutMs: 10_000 });
+  const asked = await shell(`agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf %s "$GH_TOKEN" | wc -c; printenv GH_TOKEN >&2'`);
+  assert.deepEqual([asked.exitCode, asked.stdout.trim(), asked.stderr.trim()], [0, String(fx.values.github.length), stars(fx.values.github)]);
+  const before = runs.length;
+  const refused = await shell("agentrun-secret exec --keys OPS_KEY -- touch ran");
+  assert.deepEqual(refused, { exitCode: 2, stdout: "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n", stderr: "", timedOut: false });
+  assert.equal(runs.length, before, "nothing was run");
+  // A view's command/exec that unsets variables comes as the front builds it, `env -u NAME … bash -lc …`: granted the same.
+  const unset = await run({ argv: ["env", "-u", "PAGER", "-u", "LESS", "bash", "-lc", `agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf %s "$GH_TOKEN" | wc -c'`], cwd: folder, timeoutMs: 10_000 });
+  assert.deepEqual([unset.exitCode, unset.stdout.trim()], [0, String(fx.values.github.length)]);
+  // Any other wrapper is refused, nothing run.
+  const wrapped = await run({ argv: ["env", "X=1", "bash", "-lc", "agentrun-secret ls"], cwd: folder, timeoutMs: 10_000 });
+  assert.deepEqual([wrapped.exitCode, wrapped.stdout], [2, "agentrun-secret: it runs in a bash command (bash -c), not as env's argument\n"]);
   const viewed = await run({ argv: ["cat", "held.txt"], cwd: folder, timeoutMs: 10_000 });
   assert.equal(viewed.stdout, stars(fx.values.github), "a view's command's output, cut");
-  const none = secretRun(local, undefined);
-  assert.equal((await none({ argv: ["cat", "held.txt"], cwd: folder, timeoutMs: 10_000 })).stdout, fx.values.github, "a pane with no keys: as it is");
+  // The value went in the environment of the one command that asked, and in no command's text.
+  assert.deepEqual(runs.map((one) => one.env?.GH_TOKEN === fx.values.github), [true, true, false]);
+  assert.equal(JSON.stringify(runs.map((one) => one.argv)).includes(fx.values.github), false, "no value in a command's text");
 });

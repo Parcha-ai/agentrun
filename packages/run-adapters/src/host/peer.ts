@@ -32,6 +32,21 @@ export interface ProcessPin {
   readonly start: string;
 }
 
+/** Process details for the refusal log. */
+export interface HolderNote extends ProcessPin {
+  readonly ppid: number | null;
+  readonly comm: string | null;
+}
+
+export async function holderNote({ pid, start }: ProcessPin): Promise<HolderNote> {
+  const stat = await statOf(pid);
+  if (stat?.start !== start) return { pid, ppid: null, start, comm: null };
+  const comm = await readFile(`/proc/${pid}/comm`, "utf8").then((name) => name.trim().slice(0, 64), () => "");
+  // The name must belong to the same process even if the PID was reused during the read.
+  const current = comm ? await statOf(pid) : undefined;
+  return { pid, ppid: stat.ppid, start, comm: current?.start === start ? comm : null };
+}
+
 /** The parent and start time of `pid`, from /proc/<pid>/stat, or undefined once it is gone. The command name (field 2) is
  *  in parentheses and may hold spaces and parentheses itself, so the fields are read after its last `)`. */
 async function statOf(pid: number): Promise<{ ppid: number; start: string } | undefined> {

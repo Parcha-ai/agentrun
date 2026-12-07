@@ -8,6 +8,7 @@ import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
+import { openerEnv } from "./helper-env.js";
 import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
@@ -850,7 +851,7 @@ if (process.argv[2] === "eval-template") {
   // first visit sets the password with nothing to look up. That code works once and for 30 minutes, unlike the token, so
   // the opener's arguments and the browser's history hold nothing that outlasts the setup.
   // API-only: there is no console, so nothing to open.
-  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true, env: openerEnv(process.env) }).on("error", () => {}).unref();
   const record = join(resolve(data), SERVER_FILE);
   // The record goes only while it is this server's: a server that takes the lock next writes its own, which this stop must
   // not remove. One stop per press or process-manager stop; a later signal, or a stop past its deadline, stops at once
