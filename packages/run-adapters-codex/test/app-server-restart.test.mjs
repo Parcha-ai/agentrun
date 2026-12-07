@@ -21,7 +21,7 @@ const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
 
 /** A session on the stand-in whose turns do `script`'s steps in order across its app-servers, and the count of turns it
  *  started (the script's place, kept beside it). */
-async function session(t, script, tools = [], wrap = (writer) => writer) {
+async function session(t, script, tools = [], wrap = (writer) => writer, env = (dir) => ({})) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -30,7 +30,7 @@ async function session(t, script, tools = [], wrap = (writer) => writer) {
     model: 'luna-test',
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
     sessionsDir: join(dir, 'sessions'),
-    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file, ...env(dir) } },
     log: (message, fields) => logs.push(`${message} ${JSON.stringify(fields ?? {})}`),
   });
   const spec = { key: 's1', label: 'root', system: [], tools, context: 'fresh' };
@@ -64,6 +64,17 @@ test("a host call app-server finished before it died is answered from the log on
   assert.equal(end.status, 'completed', JSON.stringify(end));
   assert.equal(calls, 1, 'the call ran once, before the app-server died');
 });
+
+for (const method of ['thread/start', 'turn/start']) {
+  test(`app-server that dies while a ${method} waits on its answer is restarted too, never the turn failed with its restarts left`, async (t) => {
+    const { s, logs, started } = await session(t, ['all done'], [], undefined, (dir) => ({ FAKE_CODEX_DIE_ON: `${method} ${join(dir, 'died')}` }));
+    await s.send('Work.');
+    const end = await s.turnEnd();
+    assert.equal(end.status, 'completed', JSON.stringify({ end, logs }));
+    assert.equal(started(), 1, 'the one turn, on the app-server started after the death');
+    assert.equal(logs.filter((line) => /app-server exited mid-drive; the drive is rebuilt from the log/.test(line)).length, 1, logs.join('\n'));
+  });
+}
 
 test("app-server that dies every time: restarted twice, then the turn fails naming its exit", async (t) => {
   const { s, started } = await session(t, ['die', 'die', 'die', 'never reached']);

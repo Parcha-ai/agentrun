@@ -180,6 +180,12 @@ export const MAX_LOST_RUNNERS = 3;
 export const LOST_READS = 3;
 const LOST_READ_BACKOFF_MS = 200;
 
+/** The release of a claim given back before its loop started (a closing runner's batch, a claim gate that closed, a
+ *  give-back): cut `drain` when its turn has deaths (Claim.deaths), so the next claim works the same turn again and carries
+ *  them. Released with nothing cut, the next claim would start a new turn at none, and a run whose process keeps dying
+ *  would get the turn's resumes again from each give-back. */
+const keepsDeaths = (claim: Claim): { cut?: "drain" } => ((claim.deaths ?? 0) > 0 ? { cut: "drain" } : {});
+
 /** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
  *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
  *  (`drain`, a deploy; `retry`) ends the count, as does another turn. 0 for a claim with no turn (a store keeping no
@@ -1763,7 +1769,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Asked again, fresh, before any loop starts on what this poll claimed: a run claimed as the gate's answer changed is
       // given back untouched (released at its epoch, as a closing runner gives back a batch), for a runner that can serve it.
       if (claims.length > 0 && !(await gateOpen(true))) {
-        for (const claim of claims) await release(claim, {}).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "claim give-back", message: message(error) }));
+        for (const claim of claims) await release(claim, keepsDeaths(claim)).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "claim give-back", message: message(error) }));
         return;
       }
       // A claim whose run must only end, with no loop (endRetried), so no turn, model request or tool runs on it:
@@ -1811,7 +1817,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const keepsLost = (lost === "unread" || (typeof lost === "number" && lost > 0)) && !liveHold(runs.get(claim.runId));
         const giveBack = async (said: boolean) => {
           if (!keepsLost) {
-            await release(claim, {}).then(() => {
+            await release(claim, keepsDeaths(claim)).then(() => {
               if (said) emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" });
             }, () => {});
             return;
@@ -1872,7 +1878,7 @@ export function startRunner(options: RunnerOptions): Runner {
         if (closed || killed || holding) {
           // Closed while the batch was claimed (or a run this runner still holds, which a claim cannot be): given back.
           if (holding) emit({ type: "error", runId: claim.runId, step: "claim", message: "claimed a run this runner still holds" });
-          await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
+          await release(claim, keepsDeaths(claim)).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
           continue;
         }
         stepped(claim.runId, "runner.claim.reads", claimedAt);
@@ -2246,7 +2252,10 @@ export function startRunner(options: RunnerOptions): Runner {
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       await until(stopBy, Promise.all([...live.map((held) => held.done), ...endings, until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
+      // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
+      // lost claim's loop still cleaning up), which leaves that set once it has.
       for (const held of runs.values()) if (!over.has(held)) held.loop.killNow?.();
+      for (const held of replaced) held.loop.killNow?.();
       // A lost create's recovery in this process (one under way at the close's start, or one a create the stop cut began)
       // ends before the close does, so the browser it finds is released before the process goes: each waited for to
       // its own bound from the close's start, or the drain, whichever is later, and its margin, within the window.

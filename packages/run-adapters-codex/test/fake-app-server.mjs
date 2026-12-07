@@ -566,6 +566,14 @@ async function handle(m) {
   const reply = (result) => send({ id: m.id, result });
   const fail = (code, message) => send({ id: m.id, error: { code, message } });
   const p = m.params ?? {};
+  // `FAKE_CODEX_DIE_ON` (`<method> <file>`): the first request of that method across processes (its file not there yet:
+  // made now) is never answered: app-server SIGKILLs itself with the request pending.
+  const [dieOn, dieOnce] = (process.env.FAKE_CODEX_DIE_ON ?? '').split(' ');
+  if (dieOn && m.method === dieOn && !existsSync(dieOnce)) {
+    writeFileSync(dieOnce, '');
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   switch (m.method) {
     case 'initialize':
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).

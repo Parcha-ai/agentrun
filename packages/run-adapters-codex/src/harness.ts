@@ -35,7 +35,7 @@ import {
   type TranscriptEntry,
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
-import { AppServer, type AppServerOptions, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -247,6 +247,9 @@ export const LAGGING_RESULT = "Not run: the session's log had not caught up with
 const COMMAND_MARGIN_MS = 25_000;
 /** The kernel's own bound on an invocation when the World reports no deadline (`DriverOptions.maxInvocationMs`'s default). */
 const DEFAULT_INVOCATION_MS = 10 * 60_000;
+/** How long a request app-server failed without an answer waits for its `closed` (which waits up to 1 s for the exit),
+ *  to tell its death from another failure, ms. */
+const APP_SERVER_GONE_MS = 2_000;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
 /** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
@@ -1162,7 +1165,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       stopped.catch(() => {});
       lost.catch(() => {});
       died.catch(() => {});
-      const guard = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost, died]);
+      // A request its app-server's death rejected (AppServer rejects what is pending a moment before `closed` resolves, and
+      // one sent once its stdin closed before that) takes the death's way, `died`: a Restart while the drive was not
+      // ending, never the turn failed with its restarts left. An answer that is an error (RpcError) stays that error.
+      const gone = async (): Promise<boolean> => {
+        let timer: NodeJS.Timeout | undefined;
+        const closed = await Promise.race([rpc.closed.then(() => true), new Promise<boolean>((resolve) => (timer = setTimeout(resolve, APP_SERVER_GONE_MS, false)))]);
+        clearTimeout(timer);
+        return closed;
+      };
+      const guard = <T>(p: Promise<T>): Promise<T> =>
+        Promise.race([p.catch(async (err: unknown) => (!(err instanceof RpcError) && (await gone()) ? died : Promise.reject(err))) as Promise<T>, stopped, lost, died]);
 
       const init = early ? early.init : await guard(rpc.initialize());
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];

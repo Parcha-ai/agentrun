@@ -667,3 +667,39 @@ test("lostInARow counts the claims, ending with the claim's own, that took its t
   assert.equal(lostInARow(rows.slice(0, 3), { epoch: 4, turn: 1 }), 0, "a claim with no row of its own");
   assert.equal(lostInARow([], { epoch: 1, turn: 1 }), 0);
 });
+
+// A claim given back before its loop starts (here: a claim gate that closed between its two asks) keeps its turn's deaths:
+// released cut drain when it carries any, so the next claim works the same turn and counts them, never a new turn at none.
+test("a claim given back before its loop starts keeps its turn's deaths: the next claim works the same turn and counts them", async (t) => {
+  const { server, runners: [a] } = await stores({ runners: 1 });
+  await queue(server, RUN);
+  // Two deaths' hand-backs in the run's first turn, as two runners' child hosts write them.
+  for (const runner of ["runner-x", "runner-y"]) {
+    const [claim] = await a.runs.claimMany(runner, 1, { leaseMs: 60_000 });
+    assert.equal(claim?.runId, RUN);
+    await a.release(claim, { cut: "retry", died: "signal" });
+  }
+  const started = [];
+  const createLoop = () => ({
+    async start(claim) {
+      started.push(claim);
+      return { state: "interrupted" };
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop() {},
+  });
+  // Open at the poll's ask, closed at the fresh ask before any loop starts: the batch is given back.
+  const asked = [];
+  const gated = runnerOn(t, a, { createLoop }, "runner-gated", { claimGate: async (fresh) => (asked.push(fresh), fresh ? "closed for a test" : undefined) });
+  await until(() => asked.includes(true), "the gate asked fresh after a claim");
+  await gated.close();
+  assert.deepEqual(started, [], "no loop started on the given-back claim");
+  const [next] = await a.runs.claimMany("runner-z", 1, { leaseMs: 60_000 });
+  assert.equal(next?.runId, RUN);
+  assert.deepEqual([next.turn, next.deaths], [1, 2], "the same turn, its two deaths counted");
+  const rows = (await server.runAttempts.forRun(RUN)).sort((x, y) => x.epoch - y.epoch);
+  assert.deepEqual(rows.map((row) => [row.runner, row.turn, row.cut]), [["runner-x", 1, "retry"], ["runner-y", 1, "retry"], ["runner-gated", 1, "drain"], ["runner-z", 1, null]]);
+  await a.release(next, {});
+});
