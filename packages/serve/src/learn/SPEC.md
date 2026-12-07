@@ -550,14 +550,17 @@ made of. The server derives it at read time from what the run's records already 
 harness, and nothing is stored for it:
 
 - the run's learning rounds (`store-reads/learning.ts` roundsOf): the corrections its rounds kept, every round counted
-  (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`, kept or failed);
+  (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`: kept only when its round merged,
+  so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed);
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
   workflow's champion), a workflow still in its check (`workflow_checking`);
-- why none served when one was there to: a hold from the promotion records (`workflow_held`: its audits, its check, a
-  correction, a failed draft, nothing to check it on; `recompiling` unless it stopped), or the money rule's stop (its
-  two sides, `workflowCostsOf`);
+- why none served when one was there to (first choice `not_promoted` or `held`): a hold from the newest promotion
+  record of the laid workflow (`workflow_held`: its audits, its check, a correction, a failed draft, nothing to check it
+  on; `recompiling` unless it stopped), or its check at work (`workflow_checking`); or the money rule's stop as the
+  claim made it (`cost_stop`: the two sides its journal's `workflow_first` entry kept, never today's costs;
+  `no_by_hand_cost`);
 - with no learned workflow yet, how far the agent is from the next threshold (`runs_until`): `learning-setting.ts`
   thresholdOf is the one read of it (today compile_after), over its caller's completed runs started up to the run read
   (lastOwnRuns `upTo`), so an older run reads the same later;

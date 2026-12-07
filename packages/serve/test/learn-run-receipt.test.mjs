@@ -11,6 +11,8 @@
 //   - an agent's own call of a draft not checked yet, of a checked workflow, a hold by audits, and the money rule's stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { putLearning } from "./learn-support.mjs";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -25,6 +27,7 @@ const dropped = { state: "dropped", reason: "empty", detail: "Nothing new to kee
 const merged = (corrections) => ({ state: "merged", reason: null, merged: "b".repeat(40), corrections, detail: "Kept your correction." });
 const call = (caller, digest = DIGEST, usd = 0.04) => ({ workflow: "answer", digest, caller, outcome: "answered", usd });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ROOT = 1;
 
 /** A server with no runner and agent `source` (its definition's `learning`), each run ended in the store as a runner ends
  *  it: its cost, its record's metrics, and the learning its end kept (`kept`, a learning_proposals row). */
@@ -34,11 +37,18 @@ async function world(t, learning, options = {}) {
   assert.equal((await api("POST", "/agents", agent("source", learning === undefined ? {} : { learning }))).status, 201);
   const revisionId = (await store.agents.get("source")).currentRevision;
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
-  const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, state = "ended" } = {}) => {
+  const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, state = "ended", entries = [] } = {}) => {
     await store.runs.create({ id, agentId: "source", revisionId }, { body });
     if (state === "queued") return;
     const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
     if (state === "running") return;
+    // What its claim wrote on its journal's root, as a runner commits it.
+    if (entries.length) {
+      const journal = store.journal(claim);
+      const writes = [{ type: "conversation", value: { id: ROOT } }];
+      for (const { kind, data } of entries) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, data } });
+      await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+    }
     await store.runs.update(claim, { state, costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] } : undefined);
     // Runs are told apart by their start: one millisecond is enough.
     await sleep(3);
@@ -152,11 +162,27 @@ test("the agent's own call: a draft not checked yet says so, a checked one does 
     { workflow: "answer", digest: DIGEST, at: new Date(1_000).toISOString(), decided: "promote", reason: "checked: promoted" },
     { workflow: "answer", digest: DIGEST, at: new Date(2_000).toISOString(), decided: "hold", reason: "held: its audits disagreed", audit: { window: 10, disagree: 3, rows: 10, disagreements: [1, 2, 3].map(disagreement) } },
   ]);
-  await end("held-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "held" }, kept: null });
-  assert.deepEqual(await receipt("held-1"), {
-    text: "My workflow `answer` is held: 3 of 10 audits disagreed; recompiling.",
-    items: [{ kind: "workflow_held", workflow: "answer", reason: "audits", recompiling: true, disagreed: 3, of: 10 }],
-  });
+  const heldBy = { text: "My workflow `answer` is held: 3 of 10 audits disagreed; recompiling.", items: [{ kind: "workflow_held", workflow: "answer", reason: "audits", recompiling: true, disagreed: 3, of: 10 }] };
+  // A hold reaches the claim as a promotion verdict that serves none (first_choice not_promoted), and as a check that
+  // refused it at the claim (held): each says the hold.
+  await end("held-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "not_promoted" }, kept: null });
+  assert.deepEqual(await receipt("held-1"), heldBy);
+  await end("held-2", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "held" }, kept: null });
+  assert.deepEqual(await receipt("held-2"), heldBy);
+  // Its recompile's check at work: not promoted, being checked.
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DRAFT, at: new Date(3_000).toISOString(), decided: "replaying", reason: "checking" }]);
+  await end("checking-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "not_promoted" }, kept: null });
+  assert.equal((await receipt("checking-1")).text, "My workflow `answer` is being checked; I answered this run myself.");
+});
+
+test("a compiled draft is said written only when its round saved it; one whose save was refused is not", async (t) => {
+  const { end, receipt } = await world(t, { compile_after: 5 });
+  const compiled = { workflow: "answer", digest: DIGEST };
+  await end("wrote-1", { kept: { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled } });
+  assert.deepEqual(await receipt("wrote-1"), { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] });
+  // Its draft passed its checks, but a run it started from was purged before the save: nothing was written.
+  await end("unsaved-1", { kept: { state: "dropped", reason: "purged_since_seed", detail: "Nothing kept.", compiled } });
+  assert.deepEqual(await receipt("unsaved-1"), { text: "Learning kept nothing from this run: a run it started from was deleted.", items: [{ kind: "dropped", reason: "purged_since_seed" }] });
 });
 
 test("money rule: a workflow stopped for costing as much as the agent by hand says both sides", async (t) => {
@@ -164,9 +190,18 @@ test("money rule: a workflow stopped for costing as much as the agent by hand sa
   await end("by-hand", { costUsd: 0.61 });
   const served = { path: "workflow", workflow: "answer", workflow_digest: DIGEST, workflow_calls: [{ ...call("platform"), usd: 0.7 }], first_choice: "served" };
   for (let n = 1; n <= 10; n++) await end(`served-${n}`, { body: learns(["answer"]), costUsd: 0.7, metrics: served, kept: null });
-  await end("stopped-1", { body: learns(["answer"]), costUsd: 0.61, metrics: { path: "agent", workflow_calls: [], first_choice: "cost_stop" }, kept: null });
-  assert.deepEqual(await receipt("stopped-1"), {
+  // Its claim kept the stop's two numbers on its journal, as a runner does.
+  const stop = { kind: "agentrun.workflow_first", data: { workflow: "answer", digest: DIGEST, revision: "a".repeat(40), outcome: "needs_revision", served_usd: 0.7, by_hand_usd: 0.61, runs: 10 } };
+  await end("stopped-1", { body: learns(["answer"]), costUsd: 0.61, metrics: { path: "agent", workflow_calls: [], first_choice: "cost_stop" }, kept: null, entries: [stop] });
+  const stopped = {
     text: "My workflow `answer` is held: it cost $0.70 a run against $0.61 by hand.",
     items: [{ kind: "workflow_held", workflow: "answer", reason: "cost", recompiling: false, served_usd: 0.7, by_hand_usd: 0.61 }],
-  });
+  };
+  assert.deepEqual(await receipt("stopped-1"), stopped);
+  // Runs by hand since cost more: today the workflow is under the line, and the stop still reads as its claim made it.
+  for (let n = 1; n <= 3; n++) await end(`dear-${n}`, { costUsd: 2 });
+  assert.deepEqual(await receipt("stopped-1"), stopped, "a stop's numbers are the claim's, never today's");
+  // A stop for no by-hand cost to hold it to says so, though a by-hand cost is known since.
+  await end("unheld-1", { body: learns(["answer"]), costUsd: 0.5, metrics: { path: "agent", workflow_calls: [], first_choice: "no_by_hand_cost" }, kept: null });
+  assert.equal((await receipt("unheld-1")).text, "My workflow `answer` is held: no run by hand has a known cost to hold it to.");
 });

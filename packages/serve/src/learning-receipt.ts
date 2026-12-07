@@ -15,8 +15,11 @@ import { lastOwnRuns, draftFailedOf } from "./learn/compile.js";
 import { championOf, type PromotionRecord, promotionsOf } from "./learn/promote.js";
 import { workflowCallsIn, type WorkflowCall } from "./learning-cost.js";
 import { pastRunsOverStore, roundsOf } from "./store-reads/learning.js";
-import { workflowCostsOf } from "./runner/workflow-first.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Revise, WORKFLOW_FIRST, workflowCostsOf } from "./runner/workflow-first.js";
 import { CORRECTED_HOLD } from "./runner/promotion.js";
+import { isTerminalStatus } from "./run-status.js";
+import { runEntries } from "./store-reads/journal.js";
 
 /** Why a run of an agent that would learn learned nothing by design: `agent`, its definition turned learning off
  *  (`learning: false`); `server`, this server's learning is off; `use`, its start asked to use what its agent learned
@@ -148,7 +151,6 @@ export type ReceiptView = {
   readonly first_choice?: unknown;
   readonly cost?: { readonly usd?: unknown; readonly upper_bound?: unknown } | null;
 };
-const TERMINAL = ["completed", "failed", "cancelled"];
 const usdOf = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
 /** Run `runId`'s receipt as its read gives it (`view`, the run read with its costs), less its learning cost
@@ -158,7 +160,7 @@ const usdOf = (value: unknown): number | null => (typeof value === "number" && N
  *  for a run that learns. */
 export async function receiptOverStore(store: Store, runId: string, view: ReceiptView, { learning, shown: shownOf }: { readonly learning: LearningMode; readonly shown: () => Promise<{ readonly name: (name: string) => string }> }): Promise<Receipt | null> {
   if (view.kind !== "agentic" || view.audit_of || view.imported_from || view.path === "replay") return null;
-  if (!TERMINAL.includes(view.status as string) || view.poll_after_ms !== 0) return null;
+  if (typeof view.status !== "string" || !isTerminalStatus(view.status) || view.poll_after_ms !== 0) return null;
   if (view.learning?.state === "reflecting") return null;
   const row = await store.runs.get(runId);
   if (!row || typeof view.agent_id !== "string") return null;
@@ -183,16 +185,25 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   const reason = view.learning?.reason;
   if ((RECEIPT_DROPPED as readonly unknown[]).includes(reason)) items.push({ kind: "dropped", reason: reason as ReceiptDropped });
 
-  // What its rounds kept: its owner's corrections (a count, never their words), and its compile turn's draft.
+  // What its rounds kept: its owner's corrections (a count, never their words), and its compile turn's draft. A draft is
+  // written only when its round merged: a digest says the draft passed its checks, and a round whose save failed or was
+  // refused (dropped, its reason said above) keeps the record all the same, so that draft is said as nothing written.
   const rounds = await roundsOf(store, runId).catch(() => []);
   let corrections = 0;
   let compiled: ReceiptItem | undefined;
+  let drafted = false;
   for (const round of rounds) {
     const kept = (round.proposal ?? {}) as { state?: unknown; corrections?: unknown; compiled?: unknown; draft_errors?: unknown };
     if (kept.state === "merged" && typeof kept.corrections === "number" && Number.isInteger(kept.corrections) && kept.corrections > 0) corrections += kept.corrections;
     const record = kept.compiled as { workflow?: unknown; digest?: unknown } | undefined;
-    if (record && typeof record === "object" && typeof record.workflow === "string") compiled = { kind: "workflow_compiled", workflow: name(record.workflow), kept: typeof record.digest === "string" };
-    else if (Array.isArray(kept.draft_errors) && kept.draft_errors.length) compiled = { kind: "workflow_compiled", workflow: null, kept: false };
+    if (record && typeof record === "object" && typeof record.workflow === "string") {
+      drafted = true;
+      const passed = typeof record.digest === "string";
+      compiled = passed && kept.state !== "merged" ? undefined : { kind: "workflow_compiled", workflow: name(record.workflow), kept: passed };
+    } else if (Array.isArray(kept.draft_errors) && kept.draft_errors.length) {
+      drafted = true;
+      compiled = { kind: "workflow_compiled", workflow: null, kept: false };
+    }
   }
   if (corrections > 0) items.push({ kind: "corrections_added", count: corrections });
   if (compiled) items.push(compiled);
@@ -218,27 +229,38 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     own.set(call.workflow, (own.get(call.workflow) ?? false) || checked);
   }
   for (const [workflow, checked] of own) items.push({ kind: "workflow_called", workflow: name(workflow), checked });
+  // A laid workflow that did not serve for want of a promotion: `not_promoted` when its promotion's verdict served none
+  // (its newest record holds it, or its check is at work or not started), `held` when a check refused it at the claim.
+  // The record kept names no workflow, so it is the laid one the agent did not call itself whose newest record says why,
+  // the newest such record first.
   if (view.first_choice === "held" || view.first_choice === "not_promoted") {
     const all = await promotions();
-    const newest = (workflow: string) => all.findLast((one) => one.workflow === workflow);
-    if (view.first_choice === "held") {
-      const held = laid.map((workflow) => ({ workflow, record: newest(workflow) })).filter((one): one is { workflow: string; record: PromotionRecord } => one.record?.decided === "hold").sort((a, b) => (a.record.at < b.record.at ? 1 : -1))[0];
-      if (held) items.push(heldOf(name(held.workflow), held.record));
+    const why = laid.filter((workflow) => !own.has(workflow)).map((workflow) => ({ workflow, record: all.findLast((one) => one.workflow === workflow) }))
+      .filter(({ record }) => record === undefined || record.decided === "hold" || (view.first_choice === "not_promoted" && record.decided === "replaying"))
+      .sort((a, b) => (a.record === undefined ? 1 : b.record === undefined ? -1 : a.record.at < b.record.at ? 1 : -1))[0];
+    if (why?.record?.decided === "hold") items.push(heldOf(name(why.workflow), why.record));
+    else if (why && view.first_choice === "not_promoted") items.push({ kind: "workflow_checking", workflow: name(why.workflow) });
+  }
+  // The money rule's stop, as the run's claim made it: a cost stop's two numbers are kept on the run's journal (its
+  // WORKFLOW_FIRST entry, needs_revision), never read again from today's costs, which runs since may have moved. A stop
+  // with no such entry (the agent's own tool stopped), and no_by_hand_cost (which keeps none), name the laid workflow the
+  // money rule holds; the reason is the record's either way.
+  if (view.first_choice === "cost_stop" || view.first_choice === "no_by_hand_cost") {
+    const kept = view.first_choice === "cost_stop" ? await runEntries(store, runId, BACKGROUND_CONTEXT).then((entries) => entries.findLast((entry) => entry.kind === WORKFLOW_FIRST && (entry.data as { outcome?: unknown } | undefined)?.outcome === "needs_revision")?.data as Partial<Revise> | undefined, () => undefined) : undefined;
+    if (kept && typeof kept.workflow === "string" && typeof kept.served_usd === "number" && typeof kept.by_hand_usd === "number") {
+      items.push({ kind: "workflow_held", workflow: name(kept.workflow), reason: "cost", recompiling: false, served_usd: kept.served_usd, by_hand_usd: kept.by_hand_usd });
     } else {
-      const checking = laid.find((workflow) => !own.has(workflow) && (newest(workflow) === undefined || newest(workflow)?.decided === "replaying"));
-      if (checking) items.push({ kind: "workflow_checking", workflow: name(checking) });
+      const past = await pastRunsOverStore(store, agentId).catch(() => undefined);
+      const line = past ? workflowCostsOf(past).find((one) => one.state === "needs_revision" && laid.includes(one.workflow)) : undefined;
+      const workflow = line?.workflow ?? (laid.length === 1 ? laid[0] : undefined);
+      if (workflow && view.first_choice === "cost_stop" && line?.reason === "over_line" && line.served && line.by_hand) items.push({ kind: "workflow_held", workflow: name(workflow), reason: "cost", recompiling: false, served_usd: line.served.mean_usd, by_hand_usd: line.by_hand.mean_usd });
+      else if (workflow && view.first_choice === "no_by_hand_cost") items.push({ kind: "workflow_held", workflow: name(workflow), reason: "no_by_hand_cost", recompiling: false });
     }
   }
-  if (view.first_choice === "cost_stop" || view.first_choice === "no_by_hand_cost") {
-    const past = await pastRunsOverStore(store, agentId).catch(() => undefined);
-    const line = past ? workflowCostsOf(past).find((one) => one.state === "needs_revision" && laid.includes(one.workflow)) : undefined;
-    if (line && line.reason === "over_line" && line.served && line.by_hand) items.push({ kind: "workflow_held", workflow: name(line.workflow), reason: "cost", recompiling: false, served_usd: line.served.mean_usd, by_hand_usd: line.by_hand.mean_usd });
-    else if (line) items.push({ kind: "workflow_held", workflow: name(line.workflow), reason: "no_by_hand_cost", recompiling: false });
-  }
 
-  // Counting toward the next threshold: an agent with no learned workflow yet and nothing compiled on this run, its own
+  // Counting toward the next threshold: an agent with no learned workflow yet and nothing drafted on this run, its own
   // caller's completed runs up to this one (a run no caller started counts toward nothing: run-caller.ts).
-  if (!laid.length && !compiled && !started.noWorkflows && launch?.caller !== undefined) {
+  if (!laid.length && !drafted && !started.noWorkflows && launch?.caller !== undefined) {
     const threshold = thresholdOf(setting);
     const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
     if (counted !== undefined && counted < threshold.after) items.push({ kind: "runs_until", what: threshold.what, n: threshold.after - counted });
