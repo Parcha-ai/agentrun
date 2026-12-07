@@ -45,7 +45,7 @@ function fakeVendors(t, { seed = [] } = {}) {
   const kernel = [];
   const sessions = new Map();
   const add = (id, labels) => sessions.set(id, { id, status: "RUNNING", connectUrl: `wss://connect.browserbase.com/?signingKey=signed-${id}`, userMetadata: labels, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), endedAt: null, proxyBytes: 0 });
-  for (const one of seed) add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch) });
+  for (const one of seed) add(one.id, { agentrun_run: one.run, agentrun_epoch: String(one.epoch), ...(one.server ? { agentrun_run_server: one.server } : {}) });
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const { hostname, pathname } = new URL(String(url));
@@ -306,13 +306,16 @@ test("a run's process that asks a session end past the vendor's longest lifetime
   assert.deepEqual(idle.deleted, [`${none}:delete`, `${far}:delete`], "deleted at the vendor's longest lifetime (72 h), not the run's ask");
 });
 
-test("once a run is final, its run end deletes the run's plane browser sessions still at the vendor, on the runner's keys, and no other run's", { timeout: 60_000 }, async (t) => {
+test("server-scoped run end deletes the run's own plane browser sessions on the runner's keys", { timeout: 60_000 }, async (t) => {
   const seed = [
     { id: "sess-left", run: "run-b", epoch: 1 },
+    { id: "sess-here", run: "run-b", epoch: 1, server: "0123456789ab" },
+    { id: "sess-there", run: "run-b", epoch: 1, server: "fedcba987654" },
     { id: "sess-of-another-run", run: "run-other", epoch: 1 },
   ];
   const { asked } = fakeVendors(t, { seed });
   const { store } = await storeOn(t);
+  await store.settings.put("server_id", { v: 1, id: "0123456789ab" });
   await store.agents.create({ id: "agent-b", name: "b" }, { id: "rev-b", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
   await store.agents.create({ id: "agent-r", name: "r" }, { id: "rev-r", kind: "agentic", body: { instructions: "Read.", tools: ["read"] } });
   await store.runs.create({ id: "run-b", agentId: "agent-b", revisionId: "rev-b" });
@@ -324,7 +327,7 @@ test("once a run is final, its run end deletes the run's plane browser sessions 
   const claim = await store.claim("run-b", "runner-1", { leaseMs: 60_000 });
   await end({ runId: "run-b", epoch: claim.epoch });
   const released = asked.filter((call) => call.method === "POST" && /^\/v1\/sessions\/[^/]+$/.test(call.path)).map((call) => call.path.split("/").at(-1));
-  assert.deepEqual(released, ["sess-left"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
+  assert.deepEqual(released, ["sess-left", "sess-here"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
 });
 
 test("a run's end whose plane vendor never answers a delete is answered at its bound, the sessions left said in the log", { timeout: 60_000 }, async (t) => {
