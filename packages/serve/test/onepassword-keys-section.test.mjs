@@ -19,7 +19,7 @@ const claim = (cli, agentId = "triage") => ({ runId: "run-1", agentId, cli, epoc
 
 test("a pane's Keys section names the keys granted to its agent (its own and every agent's), sorted, with the command that asks for them; never a reference", async () => {
   const settings = settingsOf(GRANTS);
-  for (const cli of ["claude", "pi", "agy"]) {
+  for (const cli of ["claude", "pi", "agy", "codex"]) {
     const [section, ...more] = await keysSection(settings).sections(claim(cli));
     assert.equal(more.length, 0);
     assert.equal(section.id, KEYS_SECTION);
@@ -32,11 +32,10 @@ test("a pane's Keys section names the keys granted to its agent (its own and eve
   }
 });
 
-test("no section for an agent granted nothing, nor for a codex pane (agentrun-secret does not reach its commands yet); a grant made since the last claim is what the next is told", async () => {
+test("no section for an agent granted nothing; a grant made since the last claim is what the next is told", async () => {
   const settings = settingsOf([]);
   assert.deepEqual(await keysSection(settings).sections(claim("claude")), []);
   settings.saved.set(SECRET_GRANTS_KEY, { grants: GRANTS });
-  assert.deepEqual(await keysSection(settings).sections(claim("codex")), []);
   assert.deepEqual(await keysSection(settings).sections(claim("claude", "other")).then((all) => all.map((one) => one.body.split("\n")[0])), ["Keys: GH_TOKEN."]);
   settings.saved.set(SECRET_GRANTS_KEY, { grants: GRANTS.slice(0, 1) });
   assert.deepEqual(await keysSection(settings).sections(claim("claude", "other")), [], "a grant taken back is gone at the next claim");
