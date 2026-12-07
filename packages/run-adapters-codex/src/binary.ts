@@ -17,7 +17,7 @@ import { env } from 'node:process';
  */
 
 /** The Codex version this package is built and tested against. */
-export const CODEX_VERSION = '0.164.0';
+export const CODEX_VERSION = '0.174.0';
 
 const TARGETS: Record<string, { target: string; pkg: string }> = {
   'linux-x64': { target: 'x86_64-unknown-linux-musl', pkg: 'linux-x64' },

@@ -37,7 +37,7 @@ test("codex is offered on the pinned build: available with a model key, unavaila
 test("a Codex that is not the pinned build is unavailable as that, with the install line, even with a model key", { skip }, async (t) => {
   const dir = await scratch(t);
   const bin = join(dir, "codex");
-  await writeFile(bin, "#!/bin/sh\necho codex-cli 0.164.0\n");
+  await writeFile(bin, "#!/bin/sh\necho codex-cli 0.174.0\n");
   await chmod(bin, 0o755);
   const data = join(dir, "data");
   await linkHarnesses(data, { codexBin: bin });
@@ -46,5 +46,5 @@ test("a Codex that is not the pinned build is unavailable as that, with the inst
   assert.match(offer.reason, /is not the pinned build: its binary sha256 is [0-9a-f]{64}, not [0-9a-f]{64}/);
   // The offers are the start's, so the reason ends saying to restart AgentRun once the pinned build is installed.
   const line = installLine(join(data, "harnesses", "codex"), HARNESS_INSTALLS.codex.lock);
-  assert.ok(offer.reason.endsWith(`. Install @openai/codex@0.164.0 again with: ${line}; once the pinned build is installed, restart AgentRun.`), offer.reason);
+  assert.ok(offer.reason.endsWith(`. Install @openai/codex@0.174.0 again with: ${line}; once the pinned build is installed, restart AgentRun.`), offer.reason);
 });

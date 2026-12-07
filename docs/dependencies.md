@@ -132,13 +132,13 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @modelcontextprotocol/sdk | 1.32.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | @modelcontextprotocol/server | 2.4.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @napi-rs/wasm-runtime | 1.2.6 | MIT | eve | yes | 1 |
-| @openai/codex | 0.164.0 | Apache-2.0 | agentrun, run-adapters-codex, serve | no | 1 |
-| @openai/codex | 0.164.0-darwin-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.164.0-darwin-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.164.0-linux-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.164.0-linux-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.164.0-win32-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
-| @openai/codex | 0.164.0-win32-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0 | Apache-2.0 | agentrun, run-adapters-codex, serve | no | 1 |
+| @openai/codex | 0.174.0-darwin-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0-darwin-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0-linux-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0-linux-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0-win32-arm64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
+| @openai/codex | 0.174.0-win32-x64 | Apache-2.0 | agentrun, run-adapters-codex, serve | yes | 1 |
 | @opentelemetry/api-logs | 0.222.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @opentelemetry/api | 1.10.0 | Apache-2.0 | agentrun, serve | no | 1 |
 | @opentelemetry/api | 1.9.1 | Apache-2.0 | agentrun, pi-browser, serve | no | 1 |

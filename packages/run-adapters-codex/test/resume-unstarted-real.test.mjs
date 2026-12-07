@@ -9,7 +9,7 @@ import { openDrive } from '@parcha/agentrun-kernel/kernel';
 import { NativeJournal } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
-import { findCodex } from '../dist/binary.js';
+import { CODEX_VERSION, findCodex } from '../dist/binary.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 import { CLASSIC_MODEL } from './offer.mjs';
 
@@ -109,7 +109,7 @@ for (const priorInvalidOutput of [false, true]) test(priorInvalidOutput
   const thread = journal.records('codex.thread').at(-1)?.data;
   assert.ok(thread);
   const lines = (await journal.read(`rollout:${thread.threadId}`)).map((record) => JSON.parse(record.data));
-  assert.equal(lines[0].payload.cli_version, '0.164.0');
+  assert.equal(lines[0].payload.cli_version, CODEX_VERSION);
   assert.equal(lines.filter((line) => line.payload?.type === 'function_call_output' && line.payload.call_id === 'call_1').length, 1);
   assert.ok(lines.every((line, i) => Number.isSafeInteger(line.ordinal) && (i === 0 || line.ordinal > lines[i - 1].ordinal)), 'every native or settled row has ordered pagination metadata');
 });
