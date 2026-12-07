@@ -62,7 +62,7 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) {
     const server = await serve(t, { runner: false });
     const agentId = "sdk-compile-results";
     assert.equal((await server.api("POST", "/agents", { definition: {
-      id: agentId, name: agentId, instructions, sdk: { runtime }, learning: { compile_after: 5 }, tools: [], output_schema: tool.output_schema,
+      id: agentId, name: agentId, instructions, sdk: { runtime }, learning: { draft_after: 5, serve_after: 5 }, tools: [], output_schema: tool.output_schema,
     } })).status, 201);
     const { route, requests } = scriptedRoute(corrected);
     let sequence = 0;

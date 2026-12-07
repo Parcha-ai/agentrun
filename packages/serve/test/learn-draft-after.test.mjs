@@ -16,7 +16,7 @@ import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startRunner } from "../dist/runner/runner.js";
 import { openSqliteStore } from "../dist/store/index.js";
 
-const { learningSettingIssue, loopOf } = await import("../dist/learning-setting.js");
+const { draftAfterOf, learningSettingIssue, loopOf } = await import("../dist/learning-setting.js");
 const { promotionGate, toolFlowsFor } = await import("../dist/runner/promotion.js");
 const { putGrade, promotionsOf, recordPromotion } = await import("../dist/learn/promote.js");
 const { secretsShown, seedOf } = await import("../dist/learning.js");
@@ -52,6 +52,8 @@ test("learning takes draft_after and serve_after; compile_after is serve_after's
   assert.equal(loopOf({ serve_after: 7 }).compile_after, 7);
   assert.equal(loopOf({ compile_after: 9 }).compile_after, 9);
   assert.equal(loopOf(true).compile_after, 20);
+  // The first draft: draft_after, else min(3, the check's window).
+  assert.deepEqual([true, { compile_after: 5 }, { compile_after: 2 }, { serve_after: 1 }, { draft_after: 7, serve_after: 9 }].map(draftAfterOf), [3, 3, 2, 1, 7]);
 });
 
 /** A store in a directory of its own, agent-1 of `body`, and run-1 launched as a learning start over its learning. */

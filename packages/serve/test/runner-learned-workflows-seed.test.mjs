@@ -135,11 +135,17 @@ test("a run of a workflow revision (kind workflow) lists no learned workflow, th
   assert.equal(learnedOf((await piSpec(t, { kind: "workflow" })).spec), undefined);
 });
 
-test("active drafts with no check promotion are not offered to pi, Claude or Codex as learned_workflow", async (t) => {
-  assert.equal(learnedOf((await piSpec(t, { promoted: false })).spec), undefined);
-  for (const harness of ["claude-agent", "codex"]) {
-    assert.equal(learnedOf((await cliSpec(t, harness, { promoted: false })).spec), undefined, harness);
-  }
+test("active drafts with no check promotion are offered to pi, Claude and Codex as learned_workflow marked unchecked drafts, never a pending, retired or secret-holding one", async (t) => {
+  const drafted = (spec, harness) => {
+    const tool = learnedOf(spec);
+    assert.ok(tool, `${harness}: the run lists learned_workflow`);
+    assert.match(tool.description, /^- answer \(unchecked draft\) \{question\* string\}: Answers a question as a number$/m, tool.description);
+    assert.match(tool.description, /^A workflow marked \(unchecked draft\) was learned from your earlier runs and not yet checked/m, tool.description);
+    for (const name of ["later", "old-flow", "leaky"]) assert.equal(tool.description.includes(name), false, `${harness}: ${name} is not the run's`);
+    assert.deepEqual(tool.inputSchema?.properties?.name?.enum, ["answer"], harness);
+  };
+  drafted((await piSpec(t, { promoted: false })).spec, "pi");
+  for (const harness of ["claude-agent", "codex"]) drafted((await cliSpec(t, harness, { promoted: false })).spec, harness);
 });
 
 test("a seed read whose secrets read fails starts the run with no learned workflow and says so: it never stops the run", async () => {

@@ -29,7 +29,7 @@ function route(sent) {
 }
 for(const runtime of ["claude-agent-sdk","codex-sdk"])test(`${runtime} real compile threshold, malformed retry and reclaimed end preserve request identity and cost once`,async t=>{
  const s=await serve(t,{runner:false}),id="sdk-compiler";
- assert.equal((await s.api("POST","/agents",{definition:{id,name:id,instructions:"Report release readiness using the declared backend callback.",sdk:{runtime},learning:{compile_after:5},tools:[],output_schema:tool.output_schema}})).status,201);
+ assert.equal((await s.api("POST","/agents",{definition:{id,name:id,instructions:"Report release readiness using the declared backend callback.",sdk:{runtime},learning:{draft_after:5,serve_after:5},tools:[],output_schema:tool.output_schema}})).status,201);
  const sent=[],grader=route(sent);
  const settle=async(runId,crash=false)=>{
   const claim=await s.store.claim(runId,"sdk-compiler-proof",{leaseMs:60_000});assert.ok(claim);

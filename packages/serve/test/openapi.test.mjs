@@ -721,8 +721,9 @@ test("what a run learned and what learning changed for its agent are described: 
 
   // Run 1 learns nothing; run 2 is corrected by its owner; runs 3 and 4 start from the correction.
   const id = "described";
-  await made(api, learner(id));
-  const views = [(await ended(api, await started(api, id))).view];
+  // Its first draft not due within these 4 runs (default draft_after 3): each run here is about corrections alone.
+  await made(api, learner(id, { learning: { draft_after: 20 } }));
+  const views =[(await ended(api, await started(api, id))).view];
   views.push((await fedBack(api, id)).view);
   for (let i = 0; i < 2; i++) views.push((await ended(api, await started(api, id))).view);
   const learnings = [];
