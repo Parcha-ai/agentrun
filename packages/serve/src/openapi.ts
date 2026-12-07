@@ -1371,6 +1371,7 @@ const COMPUTER_PROVIDER_GPU = closedWith({
   region: { type: "string", description: "The one region its GPU computers run in." },
   perGpu: closed({ cpus: { type: "integer" }, memoryMb: { type: "integer" }, diskMb: { type: "integer" } }, "What a GPU computer is given per GPU, by default."),
   mounts: { type: "array", items: { type: "string" }, description: "The mount kinds its GPU computers take, where fewer than its own: one that is not listed is refused as not proven." },
+  images: { type: "array", items: { type: "string" }, description: "The images its GPU computers start from, where it makes them from these alone (Daytona's GPU snapshot, or its default): a computer that would start from another, such as a snapshot this server's operator names, gets no GPUs there." },
   fence: { enum: ["netns", "userns-netns"], description: "How the computer's daemon holds a GPU computer's programs off its network, where it is not the plain network namespace: `userns-netns`, one made inside a user namespace (Modal's gVisor, where root may not make one itself). Either way the programs reach their own loopback alone." },
   why: { type: "string", description: "Why a run on this server cannot have its GPUs: its GPU computers take no mount of this server's folder mode." },
 });
@@ -1594,7 +1595,7 @@ const HELD_PICK = closed({
   measured_at: { type: ["string", "null"], description: "When they were measured." },
   conformance_passed_at: { type: ["string", "null"], description: `Its last conformance pass. One older than the router's ${MAX_AGE_DAYS} days does not count: the provider is skipped.` },
   isolation: { type: ["string", "null"], description: "How its configuration for these needs isolates a computer (its GPUs' where GPUs are asked)." },
-  gpu: { ...NULLABLE(closedWith({ types: { type: "array", items: { type: "string" } }, max: { type: "integer", minimum: 1 } }, { isolation: { type: "string" } })), description: "The GPUs it declares: their types and the most one computer has. Null for none." },
+  gpu: { ...NULLABLE(closedWith({ types: { type: "array", items: { type: "string" } }, max: { type: "integer", minimum: 1 } }, { isolation: { type: "string" }, images: { type: "array", items: { type: "string" } } })), description: "The GPUs it declares: their types and the most one computer has, and the images a GPU computer starts from where it takes no other (`images`). Null for none." },
   images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone." },
 });
 const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
