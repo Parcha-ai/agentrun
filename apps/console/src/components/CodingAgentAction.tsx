@@ -1,8 +1,9 @@
 import { Textarea } from "@/components/ui/field";
-import { ArrowUpRight, Check, ChevronDown, Code, Copy, MousePointer2, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Code, Copy, MousePointer2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { codingAgentLabels, codingAgentLink, codingAgents, CODING_AGENT_EVENT, readCodingAgent, rememberCodingAgent, type CodingAgent } from "@/lib/codingAgentLinks";
 import codexIcon from "@/assets/coding-agents/codex.png";
@@ -47,12 +48,10 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
   const [fallback, setFallback] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [position, setPosition] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null);
-  const primary = useRef<HTMLButtonElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const container = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
-  const dialog = useRef<HTMLDivElement>(null);
   const copyRequest = useRef(0);
   const id = useId();
   const disabled = off || !!unavailable;
@@ -63,7 +62,6 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
   const closePrompt = () => {
     copyRequest.current++;
     setDraft(null); setFallback(false); setCopied(false);
-    (review ? primary : trigger).current?.focus();
   };
   const copy = async (value = prompt) => {
     const request = ++copyRequest.current;
@@ -78,7 +76,10 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
       field.current?.focus(); field.current?.select();
     }
   };
-  const openDraft = () => { setOpen(false); setDraft(prompt); };
+  const openDraft = () => {
+    if (open) trigger.current?.focus();
+    setOpen(false); setDraft(prompt);
+  };
   useEffect(() => {
     setCopied(false); setFallback(false);
     // Invalidate feedback after a context change or unmount, not the already requested clipboard write.
@@ -120,10 +121,7 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
   useEffect(() => {
     if (open && positioned) (menu.current?.querySelector<HTMLElement>('[aria-checked="true"]') ?? menu.current?.querySelector<HTMLElement>('[role="menuitemradio"]'))?.focus();
   }, [open, positioned]);
-  useEffect(() => {
-    if (fallback || reviewing) field.current?.focus();
-    if (fallback) field.current?.select();
-  }, [fallback, reviewing]);
+  useEffect(() => { if (fallback) { field.current?.focus(); field.current?.select(); } }, [fallback]);
   const navigate = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") { event.preventDefault(); close(); return; }
     if (event.key === "Tab") { close(); return; }
@@ -145,7 +143,7 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
   return <div ref={container} role="group" aria-label={`${label} options`} data-state={open ? "open" : "closed"} data-size={size} className={cn(buttonVariants({ variant, size }), "shrink-0 items-stretch gap-0 overflow-hidden px-0 has-[:focus-visible]:outline has-[:focus-visible]:outline-focus has-[:focus-visible]:outline-offset-focus has-[:focus-visible]:outline-ring", activeTone)}>
     {href && !disabled
       ? <a href={href} title={actionTitle} aria-label={compact ? label : undefined} className={cn(buttonVariants({ variant: "ghost", size: "sm" }), actionClass)}>{content}</a>
-      : <Button ref={primary} variant="ghost" size="sm" className={actionClass} disabled={disabled} title={actionTitle} aria-label={compact ? label : undefined} aria-haspopup={review ? "dialog" : undefined} onClick={() => review ? openDraft() : agent ? void copy() : setOpen(true)}>{content}</Button>}
+      : <Button variant="ghost" size="sm" className={actionClass} disabled={disabled} title={actionTitle} aria-label={compact ? label : undefined} aria-haspopup={review ? "dialog" : undefined} onClick={() => review ? openDraft() : agent ? void copy() : setOpen(true)}>{content}</Button>}
     <Button ref={trigger} variant="ghost" size="icon" className={cn("h-full !rounded-none border-0 bg-transparent text-inherit hover:bg-transparent focus-visible:bg-transparent focus-visible:outline-none", size === "lg" ? "w-9" : size === "md" ? "w-8" : "w-7")} disabled={disabled} title={unavailable} aria-label={`Choose coding agent for ${label}`} aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}
       onClick={() => setOpen((v) => !v)} onKeyDown={(event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); } }}><ChevronDown aria-hidden /></Button>
     <span className="sr-only" role="status">{copied && !reviewing ? "Prompt copied" : ""}</span>
@@ -158,26 +156,14 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
       {playgroundHref && <a role="menuitem" tabIndex={-1} href={playgroundHref} className={itemStyle} onClick={() => setOpen(false)}><Code className="size-4" aria-hidden />{playgroundLabel}</a>}
       <button type="button" role="menuitem" tabIndex={-1} className={itemStyle} onClick={() => { if (review) openDraft(); else { trigger.current?.focus(); void copy(); } }}><Copy className="size-4" aria-hidden />{review ? "Review prompt" : "Copy prompt"}</button>
     </div>, document.body)}
-    {(reviewing || fallback) && createPortal(<div className="fixed inset-0 z-popover grid place-items-center bg-overlay/70 p-4" onClick={(event) => { if (event.target === event.currentTarget) closePrompt(); }}>
-      <div ref={dialog} role="dialog" aria-modal="true" aria-label={reviewing ? label : "Copy prompt"} className="w-full max-w-xl border bg-background p-5 shadow-float" onKeyDown={(event) => {
-        if (event.key === "Escape") { event.preventDefault(); closePrompt(); }
-        if (event.key === "Tab") {
-          const items = [...dialog.current!.querySelectorAll<HTMLElement>("button, textarea")];
-          if (event.shiftKey && document.activeElement === items[0]) { event.preventDefault(); items.at(-1)?.focus(); }
-          else if (!event.shiftKey && document.activeElement === items.at(-1)) { event.preventDefault(); items[0]?.focus(); }
-        }
-      }}>
-        <div className="mb-3 flex items-center justify-between gap-3"><p className="font-semibold">{reviewing ? label : "Copy prompt"}</p><Button size="icon" variant="ghost" aria-label="Close prompt" onClick={closePrompt}><X aria-hidden /></Button></div>
-        {reviewing && <p className="mb-3 text-body text-muted-foreground">Review and edit this prompt, then paste it into {agent ? codingAgentLabels[agent] : "your coding agent"}.</p>}
-        {fallback && <p className="mb-3 text-body text-muted-foreground" role="status">Clipboard access is unavailable. {reviewing ? "Copy the selected prompt with your keyboard." : "Copy this prompt into your coding agent."}</p>}
-        <Textarea ref={field} readOnly={!reviewing} aria-label="Prompt to copy" value={draft ?? prompt} rows={9} className="w-full resize-y border bg-card p-3 font-mono text-small"
-          onFocus={(event) => { if (!reviewing) event.currentTarget.select(); }}
-          onChange={(event) => { copyRequest.current++; setDraft(event.target.value); setCopied(false); setFallback(false); }} />
-        {reviewing && <div className="mt-3 flex items-center justify-end gap-3">
-          {copied && <span role="status">Prompt copied</span>}
-          <Button size="sm" onClick={() => void copy(draft)} disabled={!draft.trim()}><Copy aria-hidden /> Copy prompt</Button>
-        </div>}
-      </div>
-    </div>, document.body)}
+    {(reviewing || fallback) && <Dialog open onClose={closePrompt} initialFocus={field} title={reviewing ? label : "Copy prompt"}
+      description={reviewing ? `Review and edit this prompt, then paste it into ${agent ? codingAgentLabels[agent] : "your coding agent"}.` : undefined}
+      footer={reviewing ? <>{copied && <span role="status">Prompt copied</span>}
+        <Button size="sm" onClick={() => void copy(draft)} disabled={!draft.trim()}><Copy aria-hidden /> Copy prompt</Button></> : undefined}>
+      {fallback && <p className="mb-3 text-body text-muted-foreground" role="status">Clipboard access is unavailable. {reviewing ? "Copy the selected prompt with your keyboard." : "Copy this prompt into your coding agent."}</p>}
+      <Textarea ref={field} readOnly={!reviewing} aria-label="Prompt to copy" value={draft ?? prompt} rows={9} className="w-full resize-y border bg-card p-3 font-mono text-small"
+        onFocus={(event) => { if (!reviewing) event.currentTarget.select(); }}
+        onChange={(event) => { copyRequest.current++; setDraft(event.target.value); setCopied(false); setFallback(false); }} />
+    </Dialog>}
   </div>;
 }
