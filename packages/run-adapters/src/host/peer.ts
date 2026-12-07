@@ -267,8 +267,10 @@ function holdsIn(dir: string, link: string): boolean | undefined | null {
   return false;
 }
 
-/** holdsIn, for a walk: the same reads, the event loop let run between slices of a long table (`turn`). */
-async function holdsInSliced(dir: string, link: string, turn: () => Promise<void> | undefined): Promise<boolean | undefined | null> {
+/** holdsIn, for a walk: the same reads, the event loop let run between slices of a long table (`turn`). `held` is called
+ *  on the read that finds `link`, in the same synchronous step, before anything else can run: a holder is judged as it
+ *  was read, not after an await that lets it close the socket first. */
+async function holdsInSliced(dir: string, link: string, turn: () => Promise<void> | undefined, held: () => void): Promise<boolean | undefined | null> {
   let fds: string[];
   try {
     fds = readdirSync(dir);
@@ -281,10 +283,16 @@ async function holdsInSliced(dir: string, link: string, turn: () => Promise<void
       const due = turn();
       if (due) await due;
     }
+    let target: string;
     try {
-      if (readlinkSync(`${dir}/${fds[at]}`) === link) return true;
+      target = readlinkSync(`${dir}/${fds[at]}`);
     } catch {
       // Closed while it was read.
+      continue;
+    }
+    if (target === link) {
+      held();
+      return true;
     }
   }
   return false;
@@ -382,25 +390,25 @@ async function holdersOf(
   const tree = await treeOf(first, turn);
   const early = new Set(tree);
   pids = [...tree, ...pids.filter((pid) => !early.has(pid))];
-  // A holder is judged by keptNow as soon as it is read holding the socket: one that lets go of it later in the walk was
-  // still read with it.
+  // A holder is judged by keptNow as soon as it is read holding the socket, in the same synchronous step as that read
+  // (holdsInSliced's `held`): one that lets go of it later in the walk, or the moment after, was still read with it.
   const holding = (pid: number) => {
     holders.push(pid);
     if (keptNow(pid)) kept.push(pid);
   };
   const one = async (pid: number) => {
     if (!runsAs(pid, uid)) return;
-    const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn);
+    const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn, () => holding(pid));
     // A zombie's files are closed: it can't be read, and it holds nothing.
     if (held === undefined && !exited(pid)) return void unreadable.push(pid);
-    if (held) return void holding(pid);
+    if (held) return;
     if (!threads || held === null) return;
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
-      if (tid !== String(pid) && await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn)) return void holding(pid);
+      if (tid !== String(pid) && await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid))) return;
     }
   };
   for (const pid of pids) {

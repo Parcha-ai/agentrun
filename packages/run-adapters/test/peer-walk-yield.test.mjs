@@ -103,6 +103,8 @@ delay.enable();
 const started = performance.now();
 const verdict = await peerOf({ socket: accepted.inode, proxy: accepted.proxy, client: accepted.client }, [await pinOf(process.pid)], process.getuid());
 const ms = performance.now() - started;
+// The last stretch, from the timer's last turn to the walk's end, counts too: a long last slice must not escape.
+mostCpuMs = Math.max(mostCpuMs, cpu() - lastCpu);
 delay.disable();
 clearInterval(turns);
 client.destroy();
