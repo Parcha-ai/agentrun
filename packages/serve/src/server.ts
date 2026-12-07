@@ -2740,6 +2740,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
+  let stopUploadRetention: (() => Promise<void>) | undefined;
   if (uploadRetention !== undefined) {
     // An uploaded file no run names, older than the retention, is deleted from the uploads disk (Mode 2 only): once an
     // hour, each sweep after the last one ends.
@@ -2752,10 +2753,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
     const uploadsTimer = setInterval(sweepUploads, UPLOAD_SWEEP_EVERY_MS);
     uploadsTimer.unref();
-    stops.unshift(async () => {
+    stopUploadRetention = async () => {
       clearInterval(uploadsTimer);
       await sweeping;
-    });
+    };
+    stops.unshift(stopUploadRetention);
   }
   const documents = options.documents ?? process.env[DOCUMENTS_ENV];
   if (documents !== undefined && !(await stat(documents).then((info) => info.isDirectory(), () => false))) throw new Error(`the documents directory ${documents} is not a directory`);
@@ -8648,7 +8650,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   stops.unshift(async () => gauge?.stop());
   // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
   const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;
-  stops.unshift(async () => heapWatch?.stop());
+  const stopHeapWatch = async () => heapWatch?.stop();
+  stops.unshift(stopHeapWatch);
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -8931,6 +8934,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(localSourceTimer);
     loopWatch.stop();
     gauge?.stop();
+    const uploadRetentionStopped = stopUploadRetention?.();
+    await stopHeapWatch();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);
@@ -8999,6 +9004,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await stopRerecord();
     // A ChatGPT renewal OpenAI is answering saves its new pair first (renewalsStopped, above): none started since.
     await renewalsStopped;
+    await uploadRetentionStopped;
     // The store's EXCLUSIVE lock is the one-server lock: closing it releases it for the next server.
     await store.close();
     dataLock.release();
