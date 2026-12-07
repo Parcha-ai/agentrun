@@ -37,6 +37,7 @@ export const ENTRIES = {
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",
   "runner/run-child": "serveFile",
+  "runner/run-child-oom": "serveFile: a run's process takes it by --import before run-child's chunks (run-child-host.ts childArgv)",
   "runner/run-cut-worker": "serveFile",
   secrets: "serveFile",
   "store/sqlite/worker": "serveFile",

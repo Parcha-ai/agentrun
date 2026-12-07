@@ -1576,18 +1576,21 @@ const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
 /** A run's process's young generation cap: memory-claim.ts, which weighs the process by it. */
 export { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib };
 
-/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib) in either: dist/runner/
- *  run-child.js under `--import dist/secrets.js`, or the bundle's run-child.js under the bundle's own secrets.js (one
- *  instance of the secrets a run's process is handed), as RUN_CHILD_BUNDLE_ENV says. Either run-child.js raises its own
- *  OOM score at its first line (run-child-oom.ts; the bundle keeps that order, scripts/bundle-runner.mjs). */
+/** The node and modules a run's process starts with, as RUN_CHILD_BUNDLE_ENV says: dist/runner/run-child.js under
+ *  `--import dist/secrets.js`, or the bundle's run-child.js under the bundle's own secrets.js (one instance of the secrets
+ *  a run's process is handed). Either way its young generation capped (runSemiSpaceMib), and its OOM score raised
+ *  (run-child-oom.ts) by an `--import` before any other module: run-child.ts imports it first too, but node reads and
+ *  compiles run-child's whole module graph before that runs (~0.7 s), and a split bundle (the bundle's, the packed
+ *  package's) runs an entry's shared chunks, nearly every module, before the entry's own code. */
 export const childArgv = (env: NodeJS.ProcessEnv = process.env, from: string | undefined = runnerBundle()): string[] => {
   const node = [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`];
   const asked = env[RUN_CHILD_BUNDLE_ENV];
   const folder = asked === "0" ? undefined : asked === "1" ? (from ?? serveFile(`${dirname(RUN_CHILD_BUNDLE)}/`).href) : from;
-  if (folder === undefined) return [...node, "--import", servePath("dist/secrets.js"), servePath("dist/runner/run-child.js")];
+  if (folder === undefined) return [...node, "--import", servePath("dist/runner/run-child-oom.js"), "--import", servePath("dist/secrets.js"), servePath("dist/runner/run-child.js")];
   const entry = fileURLToPath(new URL("run-child.js", folder));
   if (!existsSync(entry)) throw new RunChildBundleMissing(`${RUN_CHILD_BUNDLE_ENV}=1 names the run bundle, and ${RUN_CHILD_BUNDLE} is not built: run \`node scripts/bundle-runner.mjs\` in the serve package after its build, or unset ${RUN_CHILD_BUNDLE_ENV}`);
-  return [...node, "--import", fileURLToPath(new URL("secrets.js", folder)), entry];
+  const file = (name: string) => fileURLToPath(new URL(name, folder));
+  return [...node, "--import", file("run-child-oom.js"), "--import", file("secrets.js"), entry];
 };
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.

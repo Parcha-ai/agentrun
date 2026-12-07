@@ -253,6 +253,7 @@ test("with the runner's bundle in the package, a runner starts from its bin.js w
   const beside = start(at, ["server-and-runner", "--data", "/data", "--port", String(port), "--max-runs", "2"], { secrets });
   const runner = await until("the runner starts", () => up(at.log, "runner"));
   assert.deepEqual(runner.args, ["runner", "(bin.js)", "--data", "/data", "--loops", "2"], "beside the server, the bundle's bin.js with the runner's arguments");
+  assert.deepEqual(runner.v8, ["--max-semi-space-size=4"], "the bundle's runner caps its young generation too");
   assert.equal(runner.secrets, Buffer.from("AGENTRUN_SEAL_KEY=c2VhbA==\0", "utf8").toString("hex"), "the same secrets less the server's own, over a pipe of its own");
   beside.child.kill("SIGTERM");
   assert.equal((await beside.exited).code, 0, beside.seen.err);
@@ -264,6 +265,7 @@ test("with the runner's bundle in the package, a runner starts from its bin.js w
     assert.equal(ups.length, 1);
     assert.equal(ups[0].detail.pid, alone.child.pid, "the script's own process, by exec");
     assert.deepEqual(ups[0].detail.args, args, JSON.stringify(env));
+    assert.deepEqual(ups[0].detail.v8, ["--max-semi-space-size=4"], `a runner alone caps its young generation, from either entry: ${JSON.stringify(env)}`);
     assert.equal(ups[0].detail.secrets, secrets.toString("hex"), "the launcher's pipe handed straight on");
   }
 });

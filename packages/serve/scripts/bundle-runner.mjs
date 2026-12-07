@@ -40,8 +40,11 @@ const PACKAGE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SERVE_NAME = "@parcha/agentrun-serve";
 /** Where the bundles go, under dist/. */
 export const OUT = "dist/runner-bundle";
-/** The entries: each a path under dist/ (no extension), written as OUT/<basename>.js. */
-export const ENTRIES = ["runner/bin", "runner/run-child", "secrets"];
+/** The entries: each a path under dist/ (no extension), written as OUT/<basename>.js. run-child-oom is one of its own,
+ *  which a run's process from the bundle is started with `--import` first (run-child-host.ts childArgv): run-child.ts
+ *  imports it before any other module, and a split bundle evaluates the entry's shared chunks (nearly every module it
+ *  holds) before the entry's own code, so inside run-child.js its OOM score would rise only after they had all loaded. */
+export const ENTRIES = ["runner/bin", "runner/run-child", "runner/run-child-oom", "secrets"];
 /** The bundle's resolve hook and the map it reads (workspace exports to their entries), written beside the bundles. */
 export const HOOK = "bundle-hook.js";
 export const WORKSPACE_MAP = "workspace.json";
