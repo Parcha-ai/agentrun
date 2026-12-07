@@ -159,10 +159,14 @@ export class Channel {
     this.post(h, RELEASE, []);
   });
   readonly #targets = new Map<string, Dispatch>();
-  /** What has come in of the next frames, in the chunks it came in, and their total length: a frame is gathered from them
-   *  once it is whole, in one copy, never by copying what came before at each chunk. */
-  #chunks: Buffer[] = [];
-  #have = 0;
+  /** The next frame's four-byte head as it comes in, and how many of its bytes have come. */
+  readonly #head = Buffer.alloc(4);
+  #headHave = 0;
+  /** The body of a frame whose head has come and passed maxFrame, made at its length once, and how much of it has come:
+   *  each chunk's bytes are copied straight into it, so a frame costs one copy of its bytes and one buffer, however many
+   *  chunks it comes in. Undefined between frames. */
+  #body: Buffer | undefined;
+  #bodyHave = 0;
   #closed: Error | undefined;
 
   constructor(socket: Duplex, options: ChannelOptions = {}) {
@@ -238,6 +242,7 @@ export class Channel {
   close(why: Error = new ChannelClosed("the channel was closed")): void {
     if (this.#closed) return;
     this.#closed = why;
+    this.#body = undefined;
     for (const { reject } of this.#pending.values()) reject(why);
     this.#pending.clear();
     for (const ref of this.#signals.values()) {
@@ -283,69 +288,50 @@ export class Channel {
   }
 
   #read(chunk: Buffer): void {
-    if (this.#closed) return;
-    this.#chunks.push(chunk);
-    this.#have += chunk.length;
-    while (this.#have >= 4) {
-      // A head split across chunks is gathered first: four bytes, and at most the chunk the last of them is in.
-      if (this.#chunks[0]!.length < 4) {
-        const head = this.#take(this.#headLength());
-        this.#chunks.unshift(head);
-        this.#have += head.length;
+    let at = 0;
+    while (!this.#closed && at < chunk.length) {
+      if (!this.#body) {
+        // The head, gathered across chunks when it is split.
+        const headTake = Math.min(4 - this.#headHave, chunk.length - at);
+        chunk.copy(this.#head, this.#headHave, at, at + headTake);
+        this.#headHave += headTake;
+        at += headTake;
+        if (this.#headHave < 4) return;
+        const length = this.#head.readUInt32BE(0);
+        if (length > this.#maxFrame) return this.close(new ChannelBroken(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
+        this.#headHave = 0;
+        // A body the chunk holds whole is read where it is, with no copy.
+        if (chunk.length - at >= length) {
+          const body = chunk.subarray(at, at + length);
+          at += length;
+          this.#deliver(body);
+          continue;
+        }
+        this.#body = Buffer.allocUnsafe(length);
+        this.#bodyHave = 0;
       }
-      const length = this.#chunks[0]!.readUInt32BE(0);
-      if (length > this.#maxFrame) return this.close(new ChannelBroken(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
-      if (this.#have < 4 + length) return;
-      const body = this.#take(4 + length).subarray(4);
-      let message: unknown;
-      try {
-        message = deserialize(body);
-      } catch (error) {
-        return this.close(new ChannelBroken(`a frame did not read: ${(error as Error).message}`));
-      }
-      if (!this.#isMessage(message)) return this.close(new ChannelBroken("a frame is not a message of the channel"));
-      this.#handle(message);
+      const body = this.#body;
+      const bodyTake = Math.min(body.length - this.#bodyHave, chunk.length - at);
+      chunk.copy(body, this.#bodyHave, at, at + bodyTake);
+      this.#bodyHave += bodyTake;
+      at += bodyTake;
+      if (this.#bodyHave < body.length) return;
+      this.#body = undefined;
+      this.#bodyHave = 0;
+      this.#deliver(body);
     }
   }
 
-  /** The length of the leading chunks that hold the next frame's four-byte head. */
-  #headLength(): number {
-    let length = 0;
-    for (const chunk of this.#chunks) {
-      length += chunk.length;
-      if (length >= 4) break;
+  /** A whole frame's body, read as a message and handled; one that does not read as a message closes the channel. */
+  #deliver(body: Buffer): void {
+    let message: unknown;
+    try {
+      message = deserialize(body);
+    } catch (error) {
+      return this.close(new ChannelBroken(`a frame did not read: ${(error as Error).message}`));
     }
-    return length;
-  }
-
-  /** The next `length` bytes that came in, taken off the chunks: a view of the first chunk when it holds them all, else
-   *  the chunks they span gathered in one copy. */
-  #take(length: number): Buffer {
-    this.#have -= length;
-    const first = this.#chunks[0]!;
-    if (first.length >= length) {
-      if (first.length === length) this.#chunks.shift();
-      else this.#chunks[0] = first.subarray(length);
-      return first.subarray(0, length);
-    }
-    // The chunks it spans are let go of in one splice: a frame can come in many thousands of them.
-    const pieces: Buffer[] = [];
-    let left = length;
-    let spanned = 0;
-    while (left > 0) {
-      const chunk = this.#chunks[spanned]!;
-      if (chunk.length <= left) {
-        pieces.push(chunk);
-        left -= chunk.length;
-        spanned++;
-      } else {
-        pieces.push(chunk.subarray(0, left));
-        this.#chunks[spanned] = chunk.subarray(left);
-        left = 0;
-      }
-    }
-    this.#chunks.splice(0, spanned);
-    return Buffer.concat(pieces, length);
+    if (!this.#isMessage(message)) return this.close(new ChannelBroken("a frame is not a message of the channel"));
+    this.#handle(message);
   }
 
   #isMessage(value: unknown): value is Message {
