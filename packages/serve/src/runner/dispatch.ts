@@ -220,6 +220,9 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     async endFor(cause) {
       await inner?.endFor?.(cause);
     },
+    killNow() {
+      inner?.killNow?.();
+    },
     // Not chosen yet: the inner loop reads LoopDeps.releaseBy when its release begins.
     closing() {
       inner?.closing?.();

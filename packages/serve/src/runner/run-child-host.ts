@@ -97,11 +97,12 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded, RunProcessDied } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
-import { Channel, ChannelClosed } from "./run-channel.js";
+import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
+import { deathOf, deathWords, diedForGood, killTreeNow, oomKillCount, procState, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths } from "./run-death.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -149,6 +150,12 @@ const commandGraceMs = (releaseBound: number, releaseMargin: number): number => 
 /** How long a run's process has to exit once its loop ended, at the least: a lost create's recovery under way in it ends
  *  first (run-child.ts), so its exit is given the release's bound when that is longer (LoopDeps.releaseBoundMs). */
 const EXIT_GRACE_MS = 5_000;
+/** How long a run's process whose channel closed is waited for to exit, to read how it died (run-death.ts deathOf), ms. */
+const DEATH_EXIT_WAIT_MS = 2_000;
+/** A liveness tick this much later than its interval says the runner's own loop was held, not the run's process, ms. */
+const PING_LATE_MS = 5_000;
+/** A run's slowest answer to its runner's ping is said on the runner's log at its claim's end from this long, ms. */
+const PING_SLOW_MS = 1_000;
 
 /** How this runner's runs are kept apart: each a process of its own, and with the helper each a uid of its own. */
 export type RunIsolation =
@@ -1481,6 +1488,16 @@ export interface ChildLoopsOptions {
   /** The runs' GenAI tracing: this runner's (otel/tracer.ts), from its OTEL_* env, by default. A run's process posts its
    *  trace's calls here (tracePosts) and exports nothing itself. A test gives its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
+  /** How many processes of the runner's cgroup the kernel's OOM kill has ended (run-death.ts oomKillCount, by default): a
+   *  run's process that ended on SIGKILL while that count rose died by an OOM kill, and its words say so. */
+  readonly oomKills?: () => number | undefined;
+  /** How often the runner asks each run's process to answer, and how long one may leave it unanswered before it is held
+   *  hung, killed and its run handed back, before its first answer and after (run-death.ts RUN_PING_EVERY_MS,
+   *  RUN_START_HUNG_MS, RUN_HUNG_MS, by default); false for no ask. */
+  readonly liveness?: { readonly everyMs: number; readonly hungMs: number; readonly startMs?: number } | false;
+  /** How many times a run whose process died is handed back to resume, on this runner, before the next death ends it
+   *  (run-death.ts RUN_DEATH_RESUMES, by default). */
+  readonly deathResumes?: number;
 }
 
 /** The node and module a run's process starts with. */
@@ -1579,6 +1596,8 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
   // on a slot this one holds.
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
+  // Each run's deaths on this runner: a run whose process died is handed back to resume, its budget counted here.
+  const deaths = new RunDeaths(options.deathResumes);
   const here = resolveRunnerLoop(options.deps);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
   // The image's installs checked against their seals now, off the claim path, so a first claim's look (held.ts
@@ -1598,7 +1617,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, options.log)("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login, reaper);
+      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
   });
@@ -1680,14 +1699,26 @@ export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: 
 
 /** `login`: the Claude login this run's claim read (staysInRunner), the one its runner hands the run (ClaimReads). */
 /** `reaper`: the shim childLoops tried (probeSubreaper), else the one options name, untried. */
-export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined, reaper?: Promise<readonly string[] | undefined>): Loop {
+/** `deaths`: each run's deaths on this runner (childLoops'), its resumes' budget. */
+export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined, reaper?: Promise<readonly string[] | undefined>, deaths: RunDeaths = new RunDeaths(options.deathResumes)): Loop {
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
   const log = (line: string) => options.log(headCut(cut, line, SHOWN_HEAD_CHARS));
   let channel: Channel | undefined;
   let child: ChildProcess | undefined;
   let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+  /** The process's exit once it came (exited's), else undefined. */
+  let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   let stopping: StopReason | undefined;
+  /** The cgroup's count of OOM kills as the run's process was spawned (ChildLoopsOptions.oomKills). */
+  let oomAtSpawn: number | undefined;
+  const oomKills = options.oomKills ?? (() => oomKillCount());
+  /** How long the run's process had left its runner's ping unanswered when the runner held it hung and killed it. */
+  let hungFor: number | undefined;
+  /** A person's stop's grace, cut to end by `by` (ms since the epoch) when that is sooner: the runner's close (closing). */
+  let cutGrace: ((by: number) => void) | undefined;
+  /** The run this loop's start claimed. */
+  let claimed: string | undefined;
   let keeps = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
@@ -1785,8 +1816,63 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     slots.retire(slot);
     log(`run ${runId}: slot ${slot} is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`);
   };
+  /** Whether the run's process never started (its spawn's error): no death, its start fails as before. */
+  let unstarted = false;
+  /** The run's process's exit, waited for `ms` at most: its channel can close a moment before its exit is told. */
+  const exitWithin = async (ms: number): Promise<{ code: number | null; signal: NodeJS.Signals | null } | undefined> => {
+    if (exit || !exited) return exit;
+    let timer: NodeJS.Timeout | undefined;
+    const how = await Promise.race([exited, new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), ms)))]);
+    clearTimeout(timer);
+    return how;
+  };
+  /** Asks the run's process to answer (its channel's loop.ping) every `everyMs`; one that leaves an ask unanswered for
+   *  `hungMs` (`startMs` before its first answer: it is still loading) is hung: said, killed (its whole tree, kill), and
+   *  its start ends as its process's death says (hungFor). A tick that comes late (this runner's own loop was held: a
+   *  host stall) starts the wait over, so a runner held never holds its run's process hung. Returns the watch's end, which
+   *  says the slowest answer once it was PING_SLOW_MS or more (its first, at its start, left out). */
+  const watch = (runId: string): (() => void) => {
+    const live = options.liveness ?? { everyMs: RUN_PING_EVERY_MS, hungMs: RUN_HUNG_MS };
+    if (live === false) return () => undefined;
+    const startMs = live.startMs ?? Math.max(live.hungMs, RUN_START_HUNG_MS);
+    let asked: { since: number } | undefined;
+    let tick = Date.now();
+    let slowest = 0;
+    let answers = 0;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const late = now - tick > live.everyMs + PING_LATE_MS;
+      tick = now;
+      if (!channel || channel.closed || hungFor !== undefined) return;
+      if (asked === undefined) {
+        const ask = (asked = { since: now });
+        const sent = now;
+        const answered = () => {
+          if (answers++ > 0) slowest = Math.max(slowest, Date.now() - sent);
+          if (asked === ask) asked = undefined;
+        };
+        // Any answer is an answer: a refusal says the process's loop runs as well as a pong does.
+        channel.call("loop", "ping", []).then(answered, (error: unknown) => void (error instanceof ChannelClosed ? undefined : answered()));
+        return;
+      }
+      if (late) {
+        asked.since = now;
+        return;
+      }
+      if (now - asked.since < (answers > 0 ? live.hungMs : startMs)) return;
+      hungFor = now - asked.since;
+      log(`run ${runId}: its process answered its runner nothing for ${Math.round(hungFor / 1000)} s (state ${procState(child?.pid) ?? "unknown"}): held hung, killed, and its run handed back`);
+      void kill();
+    }, live.everyMs);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      if (slowest >= PING_SLOW_MS) log(`run ${runId}: its process's slowest answer to its runner's ping took ${slowest} ms`);
+    };
+  };
   return {
     start(claim) {
+      claimed = claim.runId;
       // However its start ends, a throw before its process is up among them (a store read, the server's settings, its
       // keys), a command or stop handed over waits no longer: it finds no channel and says so.
       return (started ??= (async (): Promise<LoopEnd> => {
@@ -1952,6 +2038,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;
           at = stepNow();
+          oomAtSpawn = oomKills();
           child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
           // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
           mark("child.spawn", at);
@@ -1959,9 +2046,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // connections.
           viewer?.close();
           exited = new Promise((resolve) => {
-            child!.once("exit", (code, signal) => resolve({ code, signal }));
+            child!.once("exit", (code, signal) => resolve((exit = { code, signal })));
             // A process that never started has no exit to wait for.
             child!.once("error", (error) => {
+              unstarted = true;
               log(`run ${claim.runId}: its process did not start: ${error.message}`);
               resolve({ code: null, signal: null });
             });
@@ -2062,16 +2150,42 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const died = exited.then((how) => {
             throw Object.assign(new ChannelClosed(`the run's process exited (${how.signal ?? `code ${how.code}`}) before its loop ended`), { died: true });
           });
+          // Its process asked to answer every so often: one that leaves an ask unanswered past its bound is hung.
+          const unwatch = watch(claim.runId);
           try {
-            return (await Promise.race([ended, died])) as LoopEnd;
+            const end = (await Promise.race([ended, died])) as LoopEnd;
+            // Its process lived to its loop's end: its deaths on this runner start over, but where its claim was cut.
+            if (end.state !== "interrupted") deaths.lived(claim.runId);
+            return end;
           } catch (error) {
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
             // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
+            const gone = error instanceof ChannelClosed || (error as { died?: boolean }).died === true;
+            // Its process died under it (a signal, the kernel's OOM kill, a crash) or hung and was killed for it, with no
+            // stop asked of it: the run is handed back, interrupted, and its next claim resumes it from its journal by the
+            // journal's own recovery rule, as a drain's hand-back does (a call with an intent and no outcome is never run
+            // again). RUN_DEATH_RESUMES times at most on this runner; the death after ends it failed, naming the cause. A
+            // channel its process broke (a frame no channel sends) is no death, nor a process that ended itself (exit code
+            // 0): the run fails in those words, as before.
+            const unasked = gone && stopping === undefined && !unstarted && !(broke instanceof ChannelBroken);
+            const how = unasked ? await exitWithin(DEATH_EXIT_WAIT_MS) : undefined;
+            if (unasked && (hungFor !== undefined || how?.code !== 0)) {
+              const death = deathOf(how, oomAtSpawn, oomKills(), hungFor);
+              const count = deaths.died(claim.runId);
+              if (count <= deaths.resumes) {
+                log(`run ${claim.runId}: its process died (${deathWords(death)}): handed back to resume from its journal (resume ${count} of ${deaths.resumes})`);
+                return { state: "interrupted" };
+              }
+              log(`run ${claim.runId}: its process died (${deathWords(death)}), its death ${count} on this runner, past its ${deaths.resumes} resumes: the run ends`);
+              throw new RunProcessDied(headCut(cut, diedForGood(death, count, deaths.resumes), SHOWN_HEAD_CHARS));
+            }
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
-            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
+            if (gone) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
             throw error;
+          } finally {
+            unwatch();
           }
         } finally {
           ready();
@@ -2112,10 +2226,29 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       const releaseBy = loopDeps.releaseBy?.();
       const told = channel.call("loop", "stop", releaseBy === undefined ? [reason] : [reason, releaseBy]).catch(() => undefined);
       const margin = loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS;
-      const grace = reason.kind === "command" ? commandGraceMs(loopDeps.releaseBoundMs ?? releaseBoundMs(), margin) : Math.max(STOP_GRACE_MS / 3, releaseBy === undefined ? 0 : releaseBy - Date.now() + margin);
+      // A shutdown's grace ends with the close's window (the release's cut and its booking's margin: never past the
+      // window's end, runner.ts runnerStopBy), so its kill comes inside the close; with no close, STOP_GRACE_MS / 3.
+      const grace = reason.kind === "command" ? commandGraceMs(loopDeps.releaseBoundMs ?? releaseBoundMs(), margin) : releaseBy === undefined ? STOP_GRACE_MS / 3 : Math.max(0, releaseBy - Date.now() + margin);
       let timer: NodeJS.Timeout | undefined;
-      const late = await Promise.race([told.then(() => false), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), grace)))]);
+      let graceEnds = Date.now() + grace;
+      const late = await Promise.race([
+        told.then(() => false),
+        new Promise<boolean>((resolve) => {
+          const arm = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => resolve(true), Math.max(0, graceEnds - Date.now()));
+          };
+          arm();
+          // A person's stop under way as the runner closes: its grace ends with the close's window too (closing).
+          cutGrace = (by) => {
+            if (by >= graceEnds) return;
+            graceEnds = by;
+            arm();
+          };
+        }),
+      ]);
       clearTimeout(timer);
+      cutGrace = undefined;
       // A loop that did not stop in its grace: its process ends now (its group, or every process of its slot's uid), and
       // the run's start ends as its process's exit says.
       if (late) await kill();
@@ -2139,7 +2272,22 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       // The close's cut of the release, to the run's process: a loop a person's stop already stops gets no shutdown stop.
       const releaseBy = loopDeps.releaseBy?.();
       if (releaseBy === undefined || !started) return;
+      // Its stop's grace (commandGraceMs, longer than any close) ends with the close's window: its kill comes inside it.
+      cutGrace?.(releaseBy + (loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS));
       void up.then(() => (channel && !channel.closed ? channel.call("loop", "closing", [releaseBy]) : undefined)).catch(() => undefined);
+    },
+    // The end of the runner's close's window, this loop not ended: every process of the run killed at once, before the
+    // runner exits (its stop's own kill may still be walking the tree). Under uid isolation the helper's reap of the slot,
+    // sent now; under process isolation the run's process's group and every process under it (run-death.ts killTreeNow).
+    killNow(): void {
+      if (isolation.kind === "uid") {
+        void hold?.kill();
+        return;
+      }
+      const root = child?.pid;
+      if (root === undefined || child!.exitCode !== null || child!.signalCode !== null) return;
+      log(`run ${claimed ?? "?"}: its process (pid ${root}) was still alive at the end of its runner's close: killed with every process under it`);
+      killTreeNow(root);
     },
   };
 }

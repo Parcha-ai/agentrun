@@ -24,7 +24,7 @@ import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, PlatformEnded, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, PlatformEnded, RunProcessDied, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun } from "./memory-pressure.js";
@@ -122,7 +122,10 @@ const READS_BUSY = "reads-busy";
 /** A failed end's code when the runner ended the run for the machine's cause (PlatformEnded: memory-pressure.ts
  *  memoryEnder): a resume would start the run the runner just ended. */
 const PLATFORM_ENDED = "platform-ended";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED]);
+/** A failed end's code when the run's process died once more than its runner resumes it (RunProcessDied): resumed after
+ *  each death before, it ends here rather than start again. */
+const PROCESS_DIED = "process-died";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -1551,7 +1554,7 @@ export function startRunner(options: RunnerOptions): Runner {
           ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message } }
           : error instanceof FrameTooLarge
           ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
-          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : "loop-threw", message: message(error) } };
+          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : error instanceof RunProcessDied ? PROCESS_DIED : "loop-threw", message: message(error) } };
       }
       await finish(held, end, threw);
     })();
@@ -2141,9 +2144,15 @@ export function startRunner(options: RunnerOptions): Runner {
       // a whole window, so a renewal sent while the read above stalled still has its full wait; the tell is never later
       // than RUNNER_RENEWALS_SERVED_MS, so that wait ends inside RUNNER_RENEWAL_BOUND_MS.
       tell(Date.now() + leaseMs - stopMarginMs);
+      // Which loops have ended by the window's end: any other still has a process (its own, stopped or hung, or its stop's
+      // kill still walking its tree), killed below before the close is done.
+      const over = new Set<Held>();
+      for (const held of runs.values()) void held.done?.then(() => over.add(held));
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       await until(stopBy, Promise.all([...live.map((held) => held.done), ...endings, until(claimBy, claiming)]));
+      // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
+      for (const held of runs.values()) if (!over.has(held)) held.loop.killNow?.();
       // A lost create's recovery in this process (one under way at the close's start, or one a create the stop cut began)
       // ends before the close does, so the browser it finds is released before the process goes: each waited for to
       // its own bound from the close's start, or the drain, whichever is later, and its margin, within the window.

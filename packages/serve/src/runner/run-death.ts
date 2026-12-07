@@ -1,0 +1,188 @@
+// A run's process that dies under its runner (run-child-host.ts): killed by a signal, by the kernel's OOM kill, crashed,
+// or hung and killed by its runner. Its run is handed back as interrupted and resumed from its journal, by the journal's
+// own recovery rule (a call with an intent and no outcome is never run again), as a drain's hand-back is: at most
+// RUN_DEATH_RESUMES times a run on one runner. The death after those ends the run failed for good, in words that name
+// the cause (RunProcessDied), so a run whose process dies every time ends, never loops.
+import { readdirSync, readFileSync } from "node:fs";
+import { CGROUP_ROOT, cgroupDirs, cgroupPaths, SELF_CGROUP } from "./memory-pressure.js";
+
+/** How many times a run whose process died is handed back to resume from its journal, on one runner, before the next
+ *  death ends it failed. */
+export const RUN_DEATH_RESUMES = 2;
+
+/** How often a runner asks a run's process to answer (its channel's loop.ping), ms. */
+export const RUN_PING_EVERY_MS = 10_000;
+
+/** How long a run's process may leave a ping unanswered before its runner holds it hung, kills it and hands its run back,
+ *  ms. A busy process still answers: the hammer's loaded 1-vCPU ramps put a runner's event-loop delay p95 under 200 ms,
+ *  and the worst stall it saw on the shared host (the 40-min soak, every process stalled) was 5.8 s. 60 s is ten times
+ *  that stall, so only a process that is stopped (SIGSTOP, state T), stuck in the kernel (state D) or spinning on its
+ *  event loop for a minute trips it; a hung one holds its slot about a minute more before it is resumed. */
+export const RUN_HUNG_MS = 60_000;
+
+/** The same bound before a run's process has answered once: it is still loading its modules and opening its claim, which
+ *  on a loaded 1-vCPU pod takes 11-19 s to the first model request (the hammer's codex ramps), so it is given longer. */
+export const RUN_START_HUNG_MS = 120_000;
+
+/** How many runs' deaths a runner keeps count of at once (RunDeaths): the oldest is forgotten past it. */
+const DEATHS_KEPT = 1_000;
+
+/** Why a run's process ended before its loop did. */
+export type RunDeath =
+  | { readonly kind: "oom-kill" }
+  | { readonly kind: "signal"; readonly signal: string }
+  | { readonly kind: "crash"; readonly code: number }
+  | { readonly kind: "hung"; readonly ms: number }
+  | { readonly kind: "gone" };
+
+/** How many of its processes the kernel's OOM kill has ended in the runner's cgroup and below: cgroup v2's memory.events
+ *  oom_kill at the runner's own cgroup (its count takes in every cgroup under it), else cgroup v1's memory.oom_control.
+ *  Undefined where neither can be read. */
+export function oomKillCount(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): number | undefined {
+  let paths: { v2?: string; v1?: string } = {};
+  try {
+    paths = cgroupPaths(membership());
+  } catch {
+    // No membership: the mount alone.
+  }
+  const field = (file: string): number | undefined => {
+    try {
+      const value = /^oom_kill (\d+)$/m.exec(read(file))?.[1];
+      return value === undefined ? undefined : Number(value);
+    } catch {
+      return undefined;
+    }
+  };
+  if (paths.v2 !== undefined || paths.v1 === undefined) {
+    const v2 = field(`${root}${cgroupDirs(paths.v2)[0]}/memory.events`);
+    if (v2 !== undefined) return v2;
+  }
+  return field(`${root}/memory${cgroupDirs(paths.v1)[0]}/memory.oom_control`);
+}
+
+/** What a run's process's exit (`how`, undefined when none was seen) says of its death: hung when its runner killed it
+ *  for that (`hungMs`); an OOM kill when it ended on SIGKILL while the cgroup's count of OOM kills rose past the one at its
+ *  spawn (`oomBefore`, `oomNow`); else the signal it ended on, or its exit code. */
+export function deathOf(how: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined, oomBefore: number | undefined, oomNow: number | undefined, hungMs?: number): RunDeath {
+  if (hungMs !== undefined) return { kind: "hung", ms: hungMs };
+  if (!how) return { kind: "gone" };
+  if (how.signal === "SIGKILL" && oomBefore !== undefined && oomNow !== undefined && oomNow > oomBefore) return { kind: "oom-kill" };
+  if (how.signal) return { kind: "signal", signal: how.signal };
+  if (how.code !== null) return { kind: "crash", code: how.code };
+  return { kind: "gone" };
+}
+
+/** A death in the words the run's timeline and the runner's log say it. */
+export function deathWords(death: RunDeath): string {
+  switch (death.kind) {
+    case "oom-kill":
+      return "an OOM kill: its machine ran out of memory, and the kernel ended the run's process to free it";
+    case "signal":
+      return `a signal: the run's process was killed by ${death.signal}, sent by none of its runner's`;
+    case "crash":
+      return `a crash: the run's process exited with code ${death.code} before its loop ended`;
+    case "hung":
+      return `a hang: the run's process answered its runner nothing for ${Math.round(death.ms / 1000)} s (stopped, or stuck), so its runner killed it`;
+    case "gone":
+      return "a lost process: the run's channel to its process closed before its loop ended";
+  }
+}
+
+/** The words a run ends in when its process died `deaths` times on its runner, the last of `death`, and was resumed after
+ *  each of the first `resumes`. */
+export const diedForGood = (death: RunDeath, deaths: number, resumes: number): string =>
+  `the run's process died ${deaths === 1 ? "once" : `${deaths} times`} on its runner, the last by ${deathWords(death)}. ${resumes === 0 ? "Its runner resumes no run whose process died" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than start it again.`;
+
+/** The state letter of process `pid` (/proc/<pid>/stat: R, S, D, T, Z...), undefined when it can't be read. */
+export function procState(pid: number | undefined, read: (path: string) => string = (path) => readFileSync(path, "utf8")): string | undefined {
+  if (pid === undefined) return undefined;
+  try {
+    const stat = read(`/proc/${pid}/stat`);
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `root` and every process under it, by parent (each of its threads' /proc/<pid>/task/<tid>/children, down the tree),
+ *  with each one's process group: read at once, no walk of every process on the machine, so a runner's close can kill a
+ *  run's whole tree in the moment it has left. A run's process is its tree's subreaper (subreaper.ts), so what its
+ *  children left is its child too. */
+export function treeNow(root: number, read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: (path: string) => readonly string[] = (path) => readdirSync(path)): { readonly pid: number; readonly pgid: number }[] {
+  const out: { pid: number; pgid: number }[] = [];
+  const seen = new Set<number>();
+  const pending = [root];
+  while (pending.length > 0) {
+    const pid = pending.pop()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    let stat: string;
+    try {
+      stat = read(`/proc/${pid}/stat`);
+    } catch {
+      continue;
+    }
+    const pgid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]);
+    out.push({ pid, pgid });
+    let tasks: readonly string[] = [];
+    try {
+      tasks = list(`/proc/${pid}/task`);
+    } catch {
+      // Gone meanwhile.
+    }
+    for (const tid of tasks) {
+      try {
+        for (const child of read(`/proc/${pid}/task/${tid}/children`).split(" ")) if (/^\d+$/.test(child)) pending.push(Number(child));
+      } catch {
+        // Gone meanwhile.
+      }
+    }
+  }
+  return out;
+}
+
+/** SIGKILLs `root`'s process group, and every process under it with its group (treeNow), at once: never this process or
+ *  its own group. What a runner's close does to a run's processes still alive at the end of its window. */
+export function killTreeNow(root: number, tree: (root: number) => readonly { readonly pid: number; readonly pgid: number }[] = treeNow, kill: (pid: number, signal: NodeJS.Signals) => void = (pid, signal) => void process.kill(pid, signal)): void {
+  const rows = tree(root);
+  let own: number | undefined;
+  try {
+    own = Number(readFileSync("/proc/self/stat", "utf8").replace(/^.*\) /s, "").split(" ")[2]);
+  } catch {
+    // No procfs: only this process is spared.
+  }
+  const groups = new Set([root, ...rows.map((row) => row.pgid)].filter((group) => Number.isInteger(group) && group > 1 && group !== process.pid && group !== own));
+  for (const group of groups) {
+    try {
+      kill(-group, "SIGKILL");
+    } catch {}
+  }
+  for (const row of rows) {
+    try {
+      if (row.pid !== process.pid) kill(row.pid, "SIGKILL");
+    } catch {}
+  }
+}
+
+/** Each run's deaths on one runner (its child loops', childLoops): counted at each death, forgotten once a claim of the
+ *  run ends with its process alive to its loop's end. At most DEATHS_KEPT runs, the oldest forgotten first. */
+export class RunDeaths {
+  readonly #deaths = new Map<string, number>();
+  constructor(readonly resumes: number = RUN_DEATH_RESUMES) {}
+  /** Counts one more death of `runId`'s process: the run's deaths so far, this one included. */
+  died(runId: string): number {
+    const deaths = (this.#deaths.get(runId) ?? 0) + 1;
+    this.#deaths.delete(runId);
+    this.#deaths.set(runId, deaths);
+    if (this.#deaths.size > DEATHS_KEPT) this.#deaths.delete(this.#deaths.keys().next().value!);
+    return deaths;
+  }
+  /** `runId`'s claim ended with its process alive to its loop's end: its count starts over. */
+  lived(runId: string): void {
+    this.#deaths.delete(runId);
+  }
+  /** `runId`'s deaths so far on this runner. */
+  of(runId: string): number {
+    return this.#deaths.get(runId) ?? 0;
+  }
+}

@@ -95,6 +95,8 @@
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
  *   one JSON line with when it came and this process's pid
  *   (`{ at, pid, frame }`).
+ * - `die`: once the turn has started and its user message is in the rollout,
+ *   app-server SIGKILLs itself, as a kill or the kernel's OOM kill ends it.
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -404,6 +406,11 @@ async function runTurn(turnId, clientId, text) {
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
   const lag = process.env.FAKE_CODEX_LAG === '1';
+  if (trimmed === 'die') {
+    await sleep(thinkMs);
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   if (process.env.FAKE_CODEX_MODEL === 'responses') {
     last = await modelTurn(turnId);
     if (last === INTERRUPTED) {

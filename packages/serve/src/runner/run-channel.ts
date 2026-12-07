@@ -25,6 +25,12 @@ export class ChannelClosed extends Error {
   override name = "ChannelClosed";
 }
 
+/** The channel ended because a frame broke its protocol (past the cap, unreadable, not a message): the other side wrote
+ *  what no channel sends, never a socket that closed under it. */
+export class ChannelBroken extends ChannelClosed {
+  override name = "ChannelBroken";
+}
+
 /** A call the other side refused before running it: no such target or method. */
 export class ChannelRefused extends Error {
   override name = "ChannelRefused";
@@ -278,7 +284,7 @@ export class Channel {
     this.#buffer = this.#buffer.length ? Buffer.concat([this.#buffer, chunk]) : chunk;
     while (this.#buffer.length >= 4) {
       const length = this.#buffer.readUInt32BE(0);
-      if (length > this.#maxFrame) return this.close(new ChannelClosed(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
+      if (length > this.#maxFrame) return this.close(new ChannelBroken(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
       if (this.#buffer.length < 4 + length) return;
       const body = this.#buffer.subarray(4, 4 + length);
       this.#buffer = this.#buffer.subarray(4 + length);
@@ -286,9 +292,9 @@ export class Channel {
       try {
         message = deserialize(body);
       } catch (error) {
-        return this.close(new ChannelClosed(`a frame did not read: ${(error as Error).message}`));
+        return this.close(new ChannelBroken(`a frame did not read: ${(error as Error).message}`));
       }
-      if (!this.#isMessage(message)) return this.close(new ChannelClosed("a frame is not a message of the channel"));
+      if (!this.#isMessage(message)) return this.close(new ChannelBroken("a frame is not a message of the channel"));
       this.#handle(message);
     }
   }

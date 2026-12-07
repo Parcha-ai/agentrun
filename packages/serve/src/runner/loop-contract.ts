@@ -133,6 +133,13 @@ export class PlatformEnded extends Error {
   override name = "PlatformEnded";
 }
 
+/** A run whose process died once more than its runner resumes it (run-death.ts RUN_DEATH_RESUMES: killed, OOM-killed,
+ *  crashed or hung): its loop throws this, and the run ends failed for good in its words, which name the cause, never a
+ *  parked run's resume to try again. */
+export class RunProcessDied extends Error {
+  override name = "RunProcessDied";
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";
@@ -187,6 +194,10 @@ export interface Loop {
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */
   closing?(): void;
+  /** The runner's close reached the end of its window with this loop not ended (its process stopped, hung, or its stop's
+   *  kill still under way): every process of the run is sent SIGKILL now, synchronously where the runner can, so nothing
+   *  of it outlives the runner. Absent from a loop with no processes of its own. */
+  killNow?(): void;
 }
 
 /** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go, and what a cut's booking gets,
