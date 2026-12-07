@@ -153,6 +153,22 @@ test("an in-place restore takes a new copy even when the completed marker names 
   assert.notEqual(identity(backup).ino, saved.ino, "a completion marker without an inode takes a copy");
 });
 
+test("an in-place restore cannot reuse a pending backup of the previous store", { ...sqlite, timeout: 20_000 }, async (t) => {
+  const { dir, file, backup } = oldStore(t);
+  await killAt(t, dir, "fetch_group");
+  const previousFile = identity(file);
+  const previousCopy = identity(backup);
+  const restored = oldStore(t);
+  const before = catalog(restored.file);
+  renameSync(restored.file, file);
+  assert.notEqual(identity(file).ino, previousFile.ino);
+  await assert.rejects(async () => (await openSqliteStore({ dataDir: dir })).close(),
+    (error) => error.message.includes(file) && error.message.includes(backup),
+    "a replaced store with a pending backup is refused");
+  assert.deepEqual(catalog(file), before, "the replacement's catalog was not changed");
+  assert.deepEqual(identity(backup), previousCopy, "the previously published copy is kept");
+});
+
 test("a runner writes neither a marker nor a copy", sqlite, async (t) => {
   const { dir, file } = oldStore(t, new URL("./store-fixtures/store-v0.1.0-beta.363.sql", import.meta.url));
   await (await openSqliteStore({ dataDir: dir, role: "runner" })).close();
