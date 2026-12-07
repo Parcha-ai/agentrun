@@ -152,20 +152,21 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, byHash
 
 const terminalRun = (run: RunRow): boolean => run.purgedAt === null && run.importedFrom === null && FINAL_STATES.includes(run.state);
 
-type TerminalComputer = { readonly runId: string; readonly epoch: number };
+type TerminalComputer = { readonly runId: string; readonly epoch: number; readonly endedAfter?: number };
 
 /** Re-read the store's claim and run immediately before the vendor delete. */
-async function stillTerminal(store: JanitorDeps["store"], { runId, epoch }: TerminalComputer): Promise<boolean> {
+async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, endedAfter }: TerminalComputer): Promise<boolean> {
   if ((await store.runs.heldAt(runId)) !== undefined) return false;
   const run = await store.runs.get(runId);
-  return run !== undefined && terminalRun(run) && Number.isSafeInteger(run.epoch) && epoch <= run.epoch;
+  return run !== undefined && terminalRun(run) && Number.isSafeInteger(run.epoch) && epoch <= run.epoch &&
+    (endedAfter === undefined || (run.endedAt !== null && run.endedAt >= endedAfter));
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
 type ScopedList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
 /** Rotate terminal states and keep each state's position between passes, even when its latest runs keep changing. */
-async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor): Promise<TerminalComputer[]> {
+async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, endedAfter: number): Promise<TerminalComputer[]> {
   const start = cursor.state;
   cursor.state = (start + 1) % FINAL_STATES.length;
   const ready: TerminalComputer[] = [];
@@ -174,14 +175,20 @@ async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor): Pr
     const before = cursor.before[state];
     const rows = await store.runs.list({ state, limit: SCOPED_RUN_PAGE, ...(before ? { before } : {}) });
     let examined = 0;
+    let passedHorizon = false;
     for (const row of rows) {
       examined++;
       cursor.before[state] = { startedAt: row.startedAt, id: row.id };
-      const candidate = { runId: row.id, epoch: row.epoch };
+      if (row.endedAt === null || !Number.isFinite(row.endedAt)) continue;
+      if (row.endedAt < endedAfter) {
+        passedHorizon = true;
+        continue;
+      }
+      const candidate = { runId: row.id, epoch: row.epoch, endedAfter };
       if (terminalRun(row) && Number.isSafeInteger(row.epoch) && !ready.some((run) => run.runId === row.id) && (await stillTerminal(store, candidate))) ready.push(candidate);
       if (ready.length === SCOPED_RUNS) break;
     }
-    if (examined === rows.length && rows.length < SCOPED_RUN_PAGE) delete cursor.before[state];
+    if (passedHorizon || (examined === rows.length && rows.length < SCOPED_RUN_PAGE)) delete cursor.before[state];
   }
   return ready;
 }
@@ -406,10 +413,13 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
       const options = providerOptions(entry.id, await keysOf(entry.id), providerSettings, computers.keyTable ?? KEY_TABLE);
       if (!options.ok) continue;
       const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
-      const { lifetime, listing, persistence } = provider.capabilities();
+      const { lifetime, listing, maxLifetimeMs, persistence } = provider.capabilities();
       const eligible = lifetime === "vendor" && persistence === undefined;
       const list = eligible && listing === "scoped" ? provider.listForRecovery?.bind(provider) : undefined;
-      const scopedList: ScopedList | undefined = list ? async (cut) => listScopedRuns(store, await (terminal ??= scopedRuns(store, cursor)), list, cut) : undefined;
+      // An idle orphan past the longest timeout this provider accepts has already had its full idle window.
+      const scopedList: ScopedList | undefined = list && Number.isSafeInteger(maxLifetimeMs) && maxLifetimeMs > 0
+        ? async (cut) => listScopedRuns(store, await (terminal ??= scopedRuns(store, cursor, at - maxLifetimeMs)), list, cut)
+        : undefined;
       const terminalRecovery = eligible && (listing === "bulk" || scopedList !== undefined);
       if (lifetime !== "janitor" && !terminalRecovery) continue;
       const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, entry.id) : undefined;
