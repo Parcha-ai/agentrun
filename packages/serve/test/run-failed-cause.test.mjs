@@ -1,0 +1,114 @@
+// A run that ends failed says why, in the runner's log and on its error, wherever it failed: its run_ended line names
+// the failure's class (`cause`) and the first line of the failure's own words (`said`, through the runner's redactor,
+// clipped), and the run's error carries the same class as `details.reason`. Before, a failed run's run_ended line said
+// only `status=failed`, and its error only "The run failed" or the words of whatever failed, so a run that failed before
+// its harness answered could not be told from one its model refused.
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
+
+const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+
+/** The fields of run `runId`'s run_ended line, once the runner has said it. */
+async function endedLine(lines, runId) {
+  for (let i = 0; i < 200; i++) {
+    const line = lines.find((one) => / event=run_ended /.test(one) && one.includes(` run=${runId} `));
+    if (line) return fields(line);
+    await sleep(50);
+  }
+  assert.fail(`no run_ended line for ${runId}:\n${lines.join("\n")}`);
+}
+
+/** Runs agent `id` (made with `extra`) on `content` to its failed end; its run_ended line's fields and its view's error. */
+async function failed(server, lines, id, content, extra = {}) {
+  const { api } = server;
+  assert.equal((await api("POST", "/agents", agent(id, extra))).status, 201);
+  const run = await api("POST", `/agents/${id}/runs`, { input: { content } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await follow(api, run.body.run_id, ["failed"], { deadlineMs: 55_000 });
+  const line = await endedLine(lines, run.body.run_id);
+  const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  return { line, error: view.error };
+}
+
+test("a run whose model's provider refused it: run_ended says model_error and the provider's words, and so does its error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { log: (line) => lines.push(line) });
+  const gate = join(await scratch(t), "gate");
+  await writeFile(gate, "");
+  const { line, error } = await failed(server, lines, "refused", `Fail once ${gate} exists.`);
+  assert.equal(line.status, "failed");
+  assert.equal(line.cause, "model_error", JSON.stringify(line));
+  assert.match(line.said, /the provider refused the request/, JSON.stringify(line));
+  assert.ok(!line.said.includes("Fail once"), "the prompt's words are never said");
+  assert.equal(error.code, "run_failed");
+  assert.deepEqual(error.details, { reason: "model_error" }, JSON.stringify(error));
+});
+
+test("a run whose CLI harness's turn ended on its own error: run_ended says harness_error and the harness's first line", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const { line, error } = await failed(server, lines, "cli", "hi", { harness: "codex", instructions: "Fail with: the harness could not reach its door" });
+  assert.equal(line.cause, "harness_error", JSON.stringify(line));
+  assert.match(line.said, /the harness could not reach its door/, JSON.stringify(line));
+  assert.deepEqual(error.details, { reason: "harness_error" }, JSON.stringify(error));
+});
+
+test("a run whose own process exited before its loop ended: run_ended says child_exit with the exit code", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { childRuns: {}, log: (line) => lines.push(line) });
+  const { line, error } = await failed(server, lines, "crash", "Crash after one request.", { tools: ["write"] });
+  assert.equal(line.cause, "child_exit", JSON.stringify(line));
+  assert.match(line.said, /code 3/, JSON.stringify(line));
+  assert.ok(!line.said.includes("\n"), "one line");
+  assert.deepEqual(error.details, { reason: "child_exit" }, JSON.stringify(error));
+});
+
+test("the run_ended line of a completed run is as before: no cause, no words", async () => {
+  const { runLine } = await import("../dist/print.js");
+  const line = runLine({ type: "ended", runId: "r1", agent: "a", status: "ended", costUsd: 0 });
+  assert.ok(!/ cause=| said=/.test(line), line);
+});
+
+test("a failed run's words on its run_ended line are cut of every key the runner holds", { timeout: 90_000 }, async (t) => {
+  const key = "not-a-secret-held-model-key-0123456789";
+  withEnv(t, { OPENROUTER_API_KEY: key });
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const { line } = await failed(server, lines, "echo", "hi", { harness: "codex", instructions: `Fail with: the provider refused key ${key} for this run` });
+  assert.equal(line.cause, "harness_error", JSON.stringify(line));
+  assert.match(line.said, /the provider refused key/, JSON.stringify(line));
+  assert.ok(!line.said.includes(key) && !line.said.includes(key.slice(0, 20)), `no key in ${line.said}`);
+});
+
+test("a failure's class is read off its type or its setup code, never its words; a class a run's process names is taken only when it is one", async () => {
+  const { failureOf } = await import("../dist/runner/failure-of.js");
+  const { causeOfEnd, saidOf } = await import("../dist/runner/failure-cause.js");
+  const { ClaimRefused, RunProcessDied, RunProcessGone } = await import("../dist/runner/loop-contract.js");
+  const { ChannelClosed, FrameTooLarge } = await import("../dist/runner/run-channel.js");
+  assert.equal(failureOf(Object.assign(new Error("Claude Agent SDK not installed"), { code: "CLAUDE_AGENT_NOT_INSTALLED" })), "harness_install");
+  assert.equal(failureOf(Object.assign(new Error("not the pinned build"), { code: "CODEX_PIN_MISMATCH" })), "harness_install");
+  assert.equal(failureOf(new ClaimRefused("a handed sign-in will not read back", { failure: "harness_signin" })), "harness_signin");
+  assert.equal(failureOf(new ClaimRefused("an MCP pin was refused")), "refused");
+  // One made again across the channel (run-channel.ts) has only the fields it was sent: an unknown one reads refused.
+  assert.equal(failureOf(Object.assign(Object.create(ClaimRefused.prototype), { failure: "anything" })), "refused");
+  assert.equal(failureOf(new RunProcessGone("exited (code 3)", true)), "child_exit");
+  assert.equal(failureOf(new RunProcessGone("it broke its channel")), "protocol");
+  assert.equal(failureOf(new RunProcessDied("died past its resumes")), "child_exit");
+  assert.equal(failureOf(new ChannelClosed("a frame did not read")), "protocol");
+  assert.equal(failureOf(new FrameTooLarge("too big")), "protocol");
+  assert.equal(failureOf(new Error("harness not installed: sign in again")), "internal", "words are never read");
+  assert.equal(failureOf(new Error("x"), "setup"), "setup");
+  assert.equal(causeOfEnd({ error: { code: "run-failed", cause: "model_error" } }), "model_error");
+  assert.equal(causeOfEnd({ error: { code: "run-failed", cause: "level=error injected" } }), undefined, "no class it does not know");
+  assert.equal(causeOfEnd({ error: { code: "workflow-failed" } }), "workflow_failed");
+  assert.equal(saidOf("\n  first line  \nsecond"), "first line");
+  assert.equal(saidOf("x".repeat(500)).length, 200);
+  assert.equal(saidOf(""), undefined);
+});
