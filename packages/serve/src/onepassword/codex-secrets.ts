@@ -1,16 +1,18 @@
-// What a Codex pane's commands print, cut of the values granted to its agent (pane-secrets.ts shown: every one prime read
-// at the claim's start, and every one a command was given). Codex runs every command in the sandbox: the model's through
-// `codex exec-server` there, whose stdio the runner relays line by line (runner/codex-attach.ts bridgeConnection), and a
-// person's own (a `!command`, a view's `command/exec`) through the session's front (runner/codex-front.ts `run`). Each
-// chunk of a command's output is put as `*`s of each value's length (screen-mask.ts byteMask) on its way back, so Codex,
-// its model, its rollout and a person's TUI never get the value, as the pane's tool bridge cuts what the other CLIs are
-// shown (pane-bridge.ts).
+// A Codex pane's keys (pane-secrets.ts) where its commands run. Codex runs every command in the sandbox: the model's
+// through `codex exec-server` there, whose stdio the runner relays line by line (runner/codex-attach.ts
+// bridgeConnection), and a person's own (a `!command`, a view's `command/exec`) through the session's front
+// (runner/codex-front.ts `run`). Each gets what the pane's tool bridge gives the other CLIs' commands (pane-bridge.ts
+// /exec): `agentrun-secret` found in the command (secret-command.ts secretExec), the keys it asks for in that one
+// process's environment and the shell function before its script, a refusal printed in one line with nothing it asked
+// run, and every value granted to the agent cut from what the command prints (screen-mask.ts byteMask), as `*`s of its
+// length, before Codex, its model, its rollout or a person's TUI gets it.
 //
-// A file Codex reads itself through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) gets the file as it
-// is, so a patch never writes `*`s over a key.
+// Codex's own file operations through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) are not cut: a
+// patch writes back what it read, and a cut there would write `*`s over the key.
 import type { FrontRun } from "../runner/codex-front.js";
 import type { PaneSecrets } from "./pane-secrets.js";
 import { byteMask } from "./screen-mask.js";
+import { SECRET_PROGRAM, secretAsk, secretExec, shellQuote } from "./secret-command.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
  *  answers them as sent. An older chunk read again is answered as `*`s. */
@@ -29,19 +31,42 @@ const parse = (frame: string): Json | undefined => {
   }
 };
 
+/** How long the relay waits for the pane's keys to answer a command's grant: every frame after it waits as long. */
+export const GRANT_MS = 30_000;
+
+/** Where a bash command's script is in `argv` (`bash -lc <script>`, as Codex runs every command; after `env -u NAME …`,
+ *  as the front runs a view's command that unsets variables), else undefined. */
+function bashScript(argv: readonly string[]): number | undefined {
+  let at = 0;
+  if (argv[0] === "env") for (at = 1; argv[at] === "-u" && at + 1 < argv.length; at += 2);
+  return argv.length === at + 3 && /(^|\/)bash$/.test(argv[at]!) && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? at + 2 : undefined;
+}
+
+/** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
+ *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
+async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
+  if (!secretAsk(argv.join(" "))) return undefined;
+  const at = bashScript(argv);
+  if (at === undefined) return { refused: `${SECRET_PROGRAM}: it runs in a bash command (bash -c), not as ${argv[0]}'s argument` };
+  const asked = await secretExec(argv[at]!, secrets);
+  if (!asked || "refused" in asked) return asked;
+  return { argv: argv.map((arg, i) => (i === at ? asked.prelude + arg : arg)), ...(asked.env ? { env: asked.env } : {}) };
+}
+
 /** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
 export type CodexRelay = {
-  /** A frame from Codex, as it goes on to exec-server: a `process/read`'s id is noted, since its answer names no
-   *  process. */
-  inbound(frame: string): string;
+  /** A frame from Codex, as it goes on to exec-server: a `process/start` whose command uses `agentrun-secret` is granted
+   *  (the keys in its `env`, the shell function before its script) or refused (the process prints the refusal and ends
+   *  2; nothing it asked runs). The caller sends frames on in the order they came, each after the one before. */
+  inbound(frame: string): Promise<string>;
   /** A frame from exec-server, as it goes on to Codex: each chunk of a process's output, in a `process/output` or a
    *  `process/read` answer, cut of every value granted to the agent. */
   outbound(frame: string): string;
 };
 
-export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
+export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS): CodexRelay {
   const values = () => secrets?.shown() ?? [];
-  // A read's request id, to its process.
+  // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
   // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
   // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
@@ -70,12 +95,27 @@ export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
     }, KEPT_MS).unref();
   };
   return {
-    inbound(frame) {
-      if (!secrets || !frame.includes('"process/read"')) return frame;
+    async inbound(frame) {
+      if (!frame.includes(SECRET_PROGRAM) && !(secrets && frame.includes('"process/read"'))) return frame;
       const message = parse(frame);
       const params = objectOf(message?.params);
-      if (message?.method === "process/read" && message.id !== undefined && typeof params?.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
-      return frame;
+      if (!message || !params) return frame;
+      if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
+      const argv = params.argv;
+      if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return frame;
+      // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
+      // grant still unanswered is this command's refusal (an answer after that is not used).
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<{ refused: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` }), grantMs);
+      });
+      const asked = secretArgv(argv, secrets).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
+      if (!got) return frame;
+      const started = "refused" in got
+        ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] }
+        : { ...params, argv: got.argv, env: { ...objectOf(params.env), ...got.env } };
+      return JSON.stringify({ ...message, params: started });
     },
     outbound(frame) {
       if (!secrets) return frame;
@@ -107,11 +147,13 @@ export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
   };
 }
 
-/** The front's `run` (a person's `!command`, a view's `command/exec`), with every value granted to the agent cut from
- *  both of its streams. */
+/** The front's `run` (a person's `!command`, a view's `command/exec`), with `agentrun-secret` granted or refused as the
+ *  relay does it, and every value granted to the agent cut from both of its streams. A refused command is not run. */
 export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): FrontRun {
   return async (command) => {
-    const ran = await run(command);
+    const got = await secretArgv(command.argv, secrets);
+    if (got && "refused" in got) return { exitCode: 2, stdout: `${got.refused}\n`, stderr: "", timedOut: false };
+    const ran = await run(got ? { ...command, argv: got.argv, ...(got.env ? { env: { ...command.env, ...got.env } } : {}) } : command);
     if (!secrets?.shown().length) return ran;
     const shown = (text: string) => byteMask(() => secrets.shown())(Buffer.from(text, "utf8")).toString("utf8");
     return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
