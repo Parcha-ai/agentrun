@@ -20,6 +20,7 @@ import { type Revise, WORKFLOW_FIRST, workflowCostsOf } from "./runner/workflow-
 import { CORRECTED_HOLD } from "./runner/promotion.js";
 import { isTerminalStatus } from "./run-status.js";
 import { runEntries } from "./store-reads/journal.js";
+import { sdkBindingOf } from "./sdk/runtimes.js";
 
 /** Why a run of an agent that would learn learned nothing by design: `agent`, its definition turned learning off
  *  (`learning: false`); `server`, this server's learning is off; `use`, its start asked to use what its agent learned
@@ -82,7 +83,9 @@ function sentenceOf(item: ReceiptItem): string | undefined {
     case "dropped": return `Learning kept nothing from this run: ${DROPPED_WORDS[item.reason]}.`;
     case "corrections_added": return `Learned ${plural(item.count, "correction")}.`;
     case "workflow_compiled":
-      if (item.kept) return `Wrote my draft workflow ${named(item.workflow ?? "")}; I can call it from my next run, and it runs first once its check passes.`;
+      // The same words for a managed agent, whose learned_workflow tool offers the draft from its next run, and a
+      // connected SDK agent, whose starts are given promoted workflows alone: what the draft waits for is its check.
+      if (item.kept) return `Wrote my draft workflow ${named(item.workflow ?? "")}; it serves once its check passes.`;
       return item.workflow ? `My draft of workflow ${named(item.workflow)} failed its checks.` : "My workflow draft failed its checks.";
     case "workflow_served": {
       const cost = item.served_usd === null ? "" : item.by_hand_usd === null ? `: ${receiptUsd(item.served_usd)}` : `: ${receiptUsd(item.served_usd)} instead of ${receiptUsd(item.by_hand_usd)} by hand`;
@@ -271,11 +274,13 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   // counts toward nothing: run-caller.ts). With no learned workflow yet and nothing drafted on this run: its first draft
   // (`compile`, draft_after). With a draft this run wrote, or one it was offered that served none for want of a
   // promotion (first choice `not_promoted`) and no promotion record names yet (its check has not started): that check,
-  // which lets it run first (`check`, serve_after).
+  // which lets it run first (`check`, serve_after). Never for a connected SDK agent's draft: its check is its native
+  // turns' shadow checks, never this count, and it never runs first.
   if (!started.noWorkflows && launch?.caller !== undefined) {
+    const sdk = sdkBindingOf((revision?.body as { sdk?: unknown } | undefined)?.sdk) !== undefined;
     const first = !laid.length && !drafted;
-    const all = laid.length && view.first_choice === "not_promoted" ? await promotions() : [];
-    const unchecked = saved !== undefined || (view.first_choice === "not_promoted" && laid.some((workflow) => !all.some((one) => one.workflow === workflow)));
+    const all = !sdk && laid.length && view.first_choice === "not_promoted" ? await promotions() : [];
+    const unchecked = !sdk && (saved !== undefined || (view.first_choice === "not_promoted" && laid.some((workflow) => !all.some((one) => one.workflow === workflow))));
     if (first || unchecked) {
       const threshold = thresholdOf(setting, !first);
       const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
