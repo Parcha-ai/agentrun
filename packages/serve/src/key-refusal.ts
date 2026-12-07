@@ -163,15 +163,15 @@ export function redactedAnswer(text: string, secrets: readonly string[]): string
  *  text would. Only the head the reader is shown is read: pieces stop once they show more than `shown` characters, and
  *  the pass also reads the text where they stopped (peek), so a value or a shape the stop split is seen whole. Every
  *  character returned was read; the caller cuts it to `shown`. For a bounded result the property-name check reads the
- *  whole text, with the part after the display stop covered. */
+ *  whole text, with the cuts already made and the part after the display stop covered. */
 export function redactedCall(text: string, secrets: readonly string[], shown: number, show: (piece: string) => string = (piece) => piece): string {
   if (!text) return text;
-  const { out, seen, short, readTo } = inPieces(text, secrets, shown, show);
+  const { out, seen, short, readTo, sourceCuts } = inPieces(text, secrets, shown, show);
   // A read that stopped on what it read, before what it shows reached `shown`, ends as a cut does ("...", timeline/util.ts
   // cut), so a reader (the link check) knows it is not whole.
   const result = short ? `${out}...` : out;
   if (heldIn(seen, secrets, result)) return "[redacted]";
-  if (readTo < text.length && holds(text, heldNeedles(secrets), { cuts: [[readTo, text.length]], propertyNamesOnly: true })) return "[redacted]";
+  if (readTo < text.length && holds(text, heldNeedles(secrets), { cuts: [...sourceCuts, [readTo, text.length]], propertyNamesOnly: true })) return "[redacted]";
   return result;
 }
 
@@ -206,7 +206,7 @@ function heldIn(seen: Seen, secrets: readonly string[], shown: string): boolean 
  *  pieces cut (`cuts`), and the pieces each redacted, for the shapes (`shapes`). */
 type Seen = { raw: string; cuts: Span[]; shapes: string; unread: boolean };
 /** A stretch of the text as it came, as the pass reads it, and the spans of it its piece cut. */
-type Read = { text: string; cuts: readonly Span[] };
+type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span };
 
 /** `text` read in pieces as redactedAnswer says (pieceEnd), each redacted by itself: what the pieces show, joined, and
  *  what the pass after them reads (heldIn): each piece as it came and the spans its redaction cut, and each piece
@@ -216,7 +216,7 @@ type Read = { text: string; cuts: readonly Span[] };
  *  value or a shape the cut split. With `enough`, no piece is read once the pieces show more than `enough` characters,
  *  and the text where they stopped, `hold` characters the matcher sees of it (peek), goes to the pass the same way.
  *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown. */
-function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number } {
+function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[] } {
   const hold = 6 * secrets.reduce((most, value) => Math.max(most, value.length), 0) + 16;
   const fold = foldsHeld(secrets);
   const out: string[] = [];
@@ -252,7 +252,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       else {
         shapes.push(`${redactSecrets(head, secrets, Buffer.byteLength(head))}[redacted]`);
         const both = `${head}\n${tail}`;
-        reads.push({ text: both, cuts: [[0, both.length]] });
+        reads.push({ text: both, cuts: [[0, both.length]], hidden: [start, to] });
       }
       out.push("[redacted]");
       shown += "[redacted]".length;
@@ -260,7 +260,7 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
     } else {
       const cut = cutSecrets(raw, secrets, Buffer.byteLength(raw));
       const part = cut === "whole" ? "[redacted]" : cut.out;
-      reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans });
+      reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans, from });
       // A piece that ends inside a run (runCut's): its run goes on in the next piece.
       if (to < text.length && /\S/.test(text[to - 1] ?? "") && /\S/.test(text[to] ?? "")) run ??= { from, at: out.length };
       else run = undefined;
@@ -289,15 +289,21 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
   // line break as nothing, so a value whole across two pieces is no form found as it stands there, and is left.
   let raw = "";
   const cuts: Span[] = [];
+  const sourceCuts: Span[] = [];
+  const bounded = from < text.length;
   reads.forEach((read, at) => {
     if (at > 0) raw += "\n";
-    for (const [start, end] of read.cuts) cuts.push([raw.length + start, raw.length + end]);
+    if (bounded && read.hidden) sourceCuts.push(read.hidden);
+    for (const [start, end] of read.cuts) {
+      cuts.push([raw.length + start, raw.length + end]);
+      if (bounded && read.from !== undefined) sourceCuts.push([read.from + start, read.from + end]);
+    }
     raw += read.text;
   });
   const [shows, cutShapes] = [out.join(""), shapes.join("")];
   // Each of the three joins read once.
   scanned.chars += raw.length + shows.length + cutShapes.length;
-  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: from < text.length && shown <= enough, readTo: from };
+  return { out: shows, seen: { raw, cuts, shapes: cutShapes, unread }, short: bounded && shown <= enough, readTo: from, sourceCuts };
 }
 
 /** text from `from` on, each run of whitespace in it written short (collapsed), as far as `count` characters every view
