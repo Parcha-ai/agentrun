@@ -55,26 +55,29 @@ export const UI_RIGHT_CLICK_MS = 800;
 export const UI_CLICK_GAP_MS = 60;
 /** The pause after each swipe of a ui.act scroll, on a phone, in the foreground (UiDriver.java). */
 export const UI_SCROLL_GAP_MS = 30;
+/** How long a phone reads its window back after a ui.act step for a sign it landed: phoned's Settle.SIGN_MS. */
+export const UI_SIGN_MS = 400;
 
-/** How long a ui.act's steps hold a phone at least: each drag's ms (DEFAULT_DRAG_MS when it names none), and, when the
- *  act allows the foreground (where a phone touches instead of asking the app), a right click's UI_RIGHT_CLICK_MS,
- *  UI_CLICK_GAP_MS between a click's taps, and a scroll's swipe: its larger of |dx| and |dy| in ms, DEFAULT_DRAG_MS at
- *  least, then UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer (its swipes move device pixels), so a
- *  scroll counts at least this. Without the foreground those steps are the app's own actions, which wait for nothing.
- *  A step that is not an object counts 0. */
+/** How long a ui.act's steps hold a phone at least: after each step, UI_SIGN_MS waiting for a sign it landed (a scroll
+ *  that moves nothing waits for none); each drag's ms (DEFAULT_DRAG_MS when it names none); and, when the act allows the
+ *  foreground (where a phone touches instead of asking the app), a right click's UI_RIGHT_CLICK_MS, UI_CLICK_GAP_MS
+ *  between a click's taps, and a scroll's swipe: its larger of |dx| and |dy| in ms, DEFAULT_DRAG_MS at least, then
+ *  UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer (its swipes move device pixels), so a scroll counts at
+ *  least this. Without the foreground those steps are the app's own actions, which hold no touch. Not counted: a step
+ *  that brings another app in front reads that app's window for up to the act's settle (MAX_SETTLE_MS) instead. A step
+ *  that is not an object counts 0. */
 export function actStepsMs(steps: unknown, foreground: boolean): number {
 	if (!Array.isArray(steps)) return 0;
 	return steps.reduce<number>((sum, step) => {
 		if (typeof step !== "object" || step === null) return sum;
 		const one = step as Record<string, unknown>;
-		if ("drag" in one) return sum + (typeof one.ms === "number" ? one.ms : DEFAULT_DRAG_MS);
-		if (!foreground) return sum;
-		if ("click" in one) return sum + (one.button === "right" ? UI_RIGHT_CLICK_MS : typeof one.count === "number" && one.count > 1 ? (one.count - 1) * UI_CLICK_GAP_MS : 0);
+		if ("drag" in one) return sum + UI_SIGN_MS + (typeof one.ms === "number" ? one.ms : DEFAULT_DRAG_MS);
 		if ("scroll" in one) {
 			const move = Math.max(Math.abs(typeof one.dx === "number" ? one.dx : 0), Math.abs(typeof one.dy === "number" ? one.dy : 0));
-			return sum + (move === 0 ? 0 : Math.max(DEFAULT_DRAG_MS, move) + UI_SCROLL_GAP_MS);
+			return move === 0 ? sum : sum + UI_SIGN_MS + (foreground ? Math.max(DEFAULT_DRAG_MS, move) + UI_SCROLL_GAP_MS : 0);
 		}
-		return sum;
+		if ("click" in one && foreground) return sum + UI_SIGN_MS + (one.button === "right" ? UI_RIGHT_CLICK_MS : typeof one.count === "number" && one.count > 1 ? (one.count - 1) * UI_CLICK_GAP_MS : 0);
+		return sum + UI_SIGN_MS;
 	}, 0);
 }
 
