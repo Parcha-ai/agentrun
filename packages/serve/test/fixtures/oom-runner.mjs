@@ -5,14 +5,17 @@
 // past its limit, and the kernel's OOM kill takes a process. The runs' processes wait to grow until a line on this
 // process's stdin says how many MiB each takes, so what the cgroup holds before any grows (the runner and its runs'
 // processes as they start: Node baselines, which differ from host to host) is read first, and the sizes set from it.
-// The runs grow one at a time, each once the one before it has its whole size or is gone: the process the kill takes is
-// then one that holds still, whose memory the kernel frees at once (its OOM reaper), never one that is still allocating,
-// which a busy host may leave unscheduled while the next allocation, finding the memory not yet freed, kills one more.
+// The runs grow one at a time, each once the one before it has its whole size or is gone, and a growing run waits for
+// room before each 16 MiB: the process the kill takes is then one that holds still, and no allocation goes past the limit
+// again before its memory is freed. Four growing at once (or a run growing on into memory not yet freed) let one kill's
+// victim, still unfreed on a busy host, make the next allocation kill one more.
 // It prints one JSON line per event: {up} with each run's pid, this process's RSS (rssMib) and the cgroup's
 // memory.current (heldMib) once every run's process is up, {ended, run, error} as each run's start settles, and {alive}
 // once every run settled (the runs left are ended `holdMs` after the last one grew and every run the OOM kill took
 // ended), with the cgroup's count of OOM kills (oomKills): a runner the OOM kill took prints no {alive}, and exits on
-// SIGKILL.
+// SIGKILL. Its child loops resume no run whose process died (deathResumes 0): no runner here claims a run again, so the
+// OOM kill's death is past the turn's budget at once and its run ends in the machine's words (run-child-death.test.mjs
+// proves the budget's hand-back first).
 //
 //   node oom-runner.mjs <data dir> <runs> <ballast MiB> <hold ms>    stdin: <MiB each run grows>
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -47,7 +50,7 @@ for (let i = 0; i < runs; i++) {
   await store.runs.create({ id, agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim(id, "oom-runner", { leaseMs: 120_000 });
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, "-e", grow] })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, deathResumes: 0, argv: [process.execPath, "-e", grow] })({
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const started = loop.start(claim).then(

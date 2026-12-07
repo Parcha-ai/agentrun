@@ -47,7 +47,17 @@ export interface Claim {
    *  took the run, absent on a claim read back (claimsOf) and on a store that keeps none (a test's). */
   readonly turn?: number;
   readonly attempt?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its own process died
+   *  (run_attempts.died): read in the claim's own transaction, so a run whose process dies every time is ended by its
+   *  turn's count across the fleet (run-death.ts RUN_DEATH_RESUMES), never by one runner's memory. 0 on a claim that
+   *  starts a turn: a turn's deaths never count against the next. Absent where `turn` is. */
+  readonly deaths?: number;
 }
+
+/** How a run's own process died under its runner, said on the claim's attempt when its runner hands the run back to be
+ *  resumed (run_attempts.died, the release's `died`): the kernel's OOM kill, a signal, a crash, a hang its runner killed,
+ *  or a lost process. */
+export type AttemptDeath = "oom-kill" | "signal" | "crash" | "hung" | "gone";
 
 /** Why a claim let its run go while the run was still at work, so another claim does that work again: `drain`, its
  *  runner closed (a deploy, a scale-down) and handed the run back; `retry`, its loop ended interrupted on its own (or its
@@ -224,6 +234,15 @@ export interface ListedRun {
   /** The listing is behind now (Runs.behind's three ways): a list builds it before it shows it. */
   readonly behind: boolean;
 }
+
+/** A run's journal head, row state and held state as seen together by the timeline wake. */
+export type TimelineActivity = readonly [
+  nextSeq: number,
+  state: RunState,
+  epoch: number,
+  runner: string | null,
+  held: string | null,
+];
 /** A run's listing as its row keeps it (Runs.putListing's item and cut, and what it kept for the Agent Factory). */
 export interface KeptListing {
   readonly item: Record<string, unknown>;
@@ -1380,6 +1399,8 @@ export interface Runs {
   putListing(runId: string, mark: number, listing: RunListing): Promise<boolean>;
   /** Run `runId`'s list_mark now (the mark a build of its listing starts from), or undefined when there is no such run. */
   listMark(runId: string): Promise<number | undefined>;
+  /** The timeline wake's read for this run. Undefined once the run is missing or purged. */
+  timelineActivity(runId: string): Promise<TimelineActivity | undefined>;
   /** Moves the mark of every run whose listing read something outside the run (`flags`, RUN_LISTING_COLUMNS' listing_flags),
    *  of agent `agentId` when given: the server's keys changed, or an agent's learning did. The number of runs moved. */
   relist(options: { flags: number; agentId?: string }): Promise<number>;
@@ -2337,8 +2358,10 @@ export interface Store {
   renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
-   *  that makes it final (a release asked for one is refused with a TypeError). */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" }): Promise<void>;
+   *  that makes it final (a release asked for one is refused with a TypeError). `died`, with `cut` "retry": the claim lets
+   *  the run go because its own process died, said on its attempt (run_attempts.died) in the release's own transaction, so
+   *  the hand-back and its count land together or not at all, and a fenced release writes neither. */
+  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
