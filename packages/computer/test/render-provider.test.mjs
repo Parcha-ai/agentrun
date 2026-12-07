@@ -527,7 +527,7 @@ test("a recovery listing reads labels only for the requested run hashes", async 
 	assert.equal(listed.ok, true, listed.error?.message);
 	assert.deepEqual(listed.value.map(({ ref }) => ref.id), ids);
 	assert.ok(render.runs().length > 0);
-	assert.ok(render.runs().every(({ url }) => new URL(url).hostname.startsWith(`${ids[0]}.`)));
+	assert.ok(render.runs().every(({ url }) => url.hostname.startsWith(`${ids[0]}.`)));
 });
 
 test("a listing with an unreadable sandbox this host terminated, which Render still reads running, succeeds: its guest is never read", async () => {

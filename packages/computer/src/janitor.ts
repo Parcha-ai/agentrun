@@ -21,13 +21,15 @@ export interface SweepOptions {
 	 * this store) answers true for its own alone.
 	 */
 	mine?: (labels: Record<string, string>) => boolean | Promise<boolean>;
+	/** Opt in to recovery on a vendor-lifetime provider. Delete only run computers the caller confirms are terminal. */
+	recoverTerminal?: (info: ComputerInfo) => boolean | Promise<boolean>;
 	signal?: AbortSignal;
 }
 
 export interface Swept {
 	/** The names of the computers deleted. */
 	deleted: string[];
-	/** How many were left, their deadline still ahead. */
+	/** How many of the listed computers the sweep left. */
 	kept: number;
 	/** For a provider with sweepLeftovers: what its computers left behind that the sweep removed, by name. */
 	leftovers?: string[];
@@ -77,11 +79,13 @@ async function ownerEnds(info: ComputerInfo, owner: ComputerOwner, at: number, o
  * its owner is gone (ownerGone), or once it has been detached for longer than its owner's idle TTL. One whose owner
  * the janitor cannot read is kept. A
  * provider that declares persistence is swept for its agents' computers alone under lifetime "vendor", since no vendor
- * ends them.
+ * ends them. A caller that opts into recoverTerminal instead sweeps only run computers it confirms are terminal,
+ * regardless of deadline, and does not sweep leftovers.
  */
-export async function sweep(provider: ComputerProvider, { labels = {}, now, ownerGone, mine, signal }: SweepOptions = {}): Promise<Result<Swept>> {
+export async function sweep(provider: ComputerProvider, { labels = {}, now, ownerGone, mine, recoverTerminal, signal }: SweepOptions = {}): Promise<Result<Swept>> {
 	const { lifetime, maxLifetimeMs, persistence } = provider.capabilities();
-	if (lifetime !== "janitor" && persistence === undefined) {
+	const recover = lifetime === "vendor" ? recoverTerminal : undefined;
+	if (lifetime !== "janitor" && persistence === undefined && recover === undefined) {
 		return fail("refused", `the ${provider.id} provider declares lifetime "${lifetime}": its vendor ends its computers itself, so the janitor does not sweep them`);
 	}
 	if (now !== undefined && !(now instanceof Date && !Number.isNaN(now.getTime()))) return fail("invalid", "now must be a Date");
@@ -100,13 +104,15 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 		const tenure = tenureOf(info, persistence);
 		// An agent's computer goes by its owner's rules, never a deadline: one whose owner the janitor cannot read is kept.
 		// A run's goes by its deadline, and under lifetime "vendor" its vendor ends it.
-		const ends = tenure.agent ? tenure.owner !== undefined && (await ownerEnds(info, tenure.owner, at, ownerGone)) : lifetime === "janitor" && !alive(deadline, at, cap);
+		const ends = recover ? !tenure.agent && (await recover(info)) === true
+			: tenure.agent ? tenure.owner !== undefined && (await ownerEnds(info, tenure.owner, at, ownerGone))
+			: lifetime === "janitor" && !alive(deadline, at, cap);
 		if (!ends) {
 			kept++;
 			continue;
 		}
 		if (signal?.aborted) return fail("aborted", `the sweep was aborted; it had deleted ${deleted.join(", ") || "none"}`);
-		const released = await provider.release(ref, "delete");
+		const released = await provider.release(ref, "delete", recover ? { signal } : undefined);
 		if (released.ok) deleted.push(ref.name);
 		else {
 			firstError ??= released.error;
@@ -117,7 +123,7 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	// computer released above takes its own parts with it.
 	let leftovers: string[] | undefined;
 	let leftBehind: string | undefined;
-	if (provider.sweepLeftovers) {
+	if (provider.sweepLeftovers && !recover) {
 		if (signal?.aborted) return fail("aborted", `the sweep was aborted; it had deleted ${deleted.join(", ") || "none"}`);
 		const left = await provider.sweepLeftovers({ labels, now: new Date(at), signal, ...(mine === undefined ? {} : { mine }) });
 		if (left.ok) leftovers = left.value;

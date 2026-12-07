@@ -1,5 +1,5 @@
 // The computer janitor (workspace/computer-janitor.ts): at the runner's start, then on its interval, it ends each computer
-// of this server past its deadline, over each provider whose keys the server has and whose vendor doesn't end its own.
+// of this server past its deadline, and recovers terminal runs' computers on supported vendor-lifetime providers.
 // Never another server's computer (its run is not in this store), never one a claim holds, and a provider that fails is
 // said and the others swept. Its close never waits on a stuck vendor past its bound. The runner process starts it only
 // when asked, and never under --faux.
@@ -56,9 +56,9 @@ const labels = (run, epoch) => ({ "agentrun.run": run, "agentrun.epoch": String(
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined },
-  "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3 },
-  "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null },
+  "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, purgedAt: null, importedFrom: null },
+  "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, purgedAt: null, importedFrom: null },
 };
 const store = (runs = RUNS) => ({ runs: { get: async (id) => runs[id], list: async () => Object.values(runs), heldAt: async (id) => runs[id]?.held }, computerLedger: {} });
 
@@ -159,10 +159,10 @@ test("closing the janitor never waits on a stuck vendor call past its bound (rev
   assert.ok(Date.now() - started < 5_000, `close returned in ${Date.now() - started} ms`);
 });
 
-test("a provider whose keys aren't here, or whose vendor ends its own computers, is not asked", async () => {
+test("a provider whose keys aren't here, or whose computers cannot be listed across runs, is not asked", async () => {
   const keyless = provider("orgo", theThree());
-  const vendor = provider("daytona", theThree(), { lifetime: "vendor" });
-  const swept = await sweepServerComputers({ store: store(), computers: computers([keyless, vendor], { DAYTONA_KEY: "k" }), now: () => NOW });
+  const vendor = provider("browserbase", theThree(), { lifetime: "vendor" });
+  const swept = await sweepServerComputers({ store: store(), computers: computers([keyless, vendor], { BROWSERBASE_KEY: "k" }), now: () => NOW });
   assert.deepEqual(swept, []);
   assert.deepEqual([keyless.released, vendor.released], [[], []]);
 });
@@ -174,7 +174,12 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
   daytona.made.release = async () => ({ ok: false, error: { code: ++attempts < 3 ? "unreachable" : "refused", message: "the vendor did not release the computer" } });
   assert.equal((await daytona.made.release({ id: "ended", name: "ended" }, "delete")).ok, false);
   const deps = {
-    store: store({ ...RUNS, "run-mine": { ...RUNS["run-mine"], revisionId: "rev" }, "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW } }),
+    store: store({
+      ...RUNS,
+      "run-mine": { ...RUNS["run-mine"], revisionId: "rev" },
+      "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW },
+      "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
+    }),
     computers: computers([daytona], { DAYTONA_KEY: "k" }),
     now: () => NOW,
   };
@@ -196,6 +201,7 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
     { name: "newer", labels: labels("run-mine", 2) },
     { name: "unknown-epoch", labels: { "agentrun.run": "run-mine" }, deadline: PAST },
     { name: "purged", labels: labels("run-purged", 1), deadline: PAST },
+    { name: "held", labels: labels("run-held", 1), deadline: PAST },
   ];
   daytona.computers.push(...controls);
   await sweepServerComputers(deps);
