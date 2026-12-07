@@ -724,16 +724,16 @@ function geminiAdded(earlier: BilledRequest, body: Record<string, unknown>): unk
   if (laterContents.length < earlierContents.length) return undefined;
   for (let k = 0; k < earlierContents.length; k++) if (JSON.stringify(earlierContents[k]) !== JSON.stringify(laterContents[k])) return undefined;
   const added = laterContents.slice(earlierContents.length);
-  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part)) || geminiMedia(content))) return undefined;
+  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part) || geminiMedia(part)))) return undefined;
   return added;
 }
 
-/** Whether a Gemini content carries an image or a file at any depth: in its own parts or in a tool result's
- *  (`functionResponse.parts`). */
-function geminiMedia(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(geminiMedia);
-  if (!plain(value)) return false;
-  return "inlineData" in value || "fileData" in value || Object.values(value).some(geminiMedia);
+/** Whether a Gemini content part is an image or a file, or a tool result that carries one in its own parts
+ *  (`functionResponse.parts`). A tool's arguments and its `response` are read as text, whatever keys they hold. */
+function geminiMedia(part: unknown): boolean {
+  if (!plain(part)) return false;
+  if ("inlineData" in part || "fileData" in part) return true;
+  return plain(part.functionResponse) && list(part.functionResponse.parts).some(geminiMedia);
 }
 
 /** The image a body's `data` (base64, or a data URL) carries: the bytes it takes, and its size when its header says it.
