@@ -5,7 +5,7 @@
 import type { KindCapabilities } from "./kinds.js";
 import type { MountKind, Unmounted } from "./mount.js";
 import type { ComputerKind } from "./protocol.js";
-import type { NetworkForm } from "./provider.js";
+import type { Isolation, NetworkForm } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
 
@@ -43,6 +43,9 @@ export interface DescriptorSetting {
  * as an offered one's, and why it is parked, in words. The conformance suite holds a built one to it as to an offered one.
  */
 export type ParkedConfiguration = KindCapabilities & { readonly image: string; readonly why: string };
+
+/** The isolations a configuration may declare (provider.ts Isolation), weakest first. */
+export const ISOLATIONS = ["host", "container", "gvisor", "microvm", "vm", "machine"] as const satisfies readonly Isolation[];
 
 /** A program a provider runs on the server's own machine: the command it looks for on PATH, and what installs it. */
 export interface HostCommand {
@@ -242,6 +245,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (!Array.isArray(d.capabilities) || d.capabilities.length === 0) problems.push("capabilities is not a list of one configuration or more");
 	else if (d.capabilities.some((one) => typeof one?.kind !== "string" || !Array.isArray(one.groups))) problems.push("each configuration is a machine kind and its groups");
 	else {
+		if (d.capabilities.some((one) => !(ISOLATIONS as readonly unknown[]).includes(one.isolation))) problems.push(`each configuration says its isolation: ${ISOLATIONS.join(", ")}`);
 		const images = new Set<string>();
 		for (const one of d.capabilities) {
 			if (one.image !== undefined && (typeof one.image !== "string" || one.image.trim() === "" || one.image !== one.image.trim())) problems.push(`a configuration's image ${JSON.stringify(one.image)} is not a name`);

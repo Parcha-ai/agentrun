@@ -1129,6 +1129,7 @@ __all__ = [
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
+    "RunComputerGpu",
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
@@ -1189,6 +1190,7 @@ __all__ = [
     "RunSummaryCliLearning",
     "RunSummaryCliLearningUsage",
     "RunSummaryComputer",
+    "RunSummaryComputerGpu",
     "RunSummaryComputerHeld",
     "RunSummaryFactory",
     "RunSummaryFactoryChildrenItem",
@@ -3737,8 +3739,15 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    image: str
+    gpu: RunSummaryComputerGpu
     why: str
     held: RunSummaryComputerHeld
+
+
+class RunSummaryComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunSummaryComputerHeldRequired(TypedDict):
@@ -6186,6 +6195,7 @@ class ListComputersResponseKindsItemProvidersItemGpu(_ListComputersResponseKinds
     region: str
     perGpu: ListComputersResponseKindsItemProvidersItemGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -6509,8 +6519,15 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    image: str
+    gpu: RunComputerGpu
     why: str
     held: RunComputerHeld
+
+
+class RunComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunComputerHeldRequired(TypedDict):
@@ -7233,6 +7250,7 @@ class SaveComputerKeysResponseGpu(_SaveComputerKeysResponseGpuRequired, total=Fa
     region: str
     perGpu: SaveComputerKeysResponseGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 

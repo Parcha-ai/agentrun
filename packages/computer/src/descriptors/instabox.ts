@@ -18,7 +18,7 @@ export const INSTABOX = defineProvider({
 	mounts: [],
 	// All three are init's, through root in the microVM (the machine user's passwordless sudo).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	defaultImage: { sandbox: INSTABOX_IMAGE },
 	load: () => import("../instabox.js"),
 });
