@@ -366,7 +366,7 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
   if (entry && entry.mounts.includes("bind") && answers) {
     const said = await answers(entry.id);
     // It names the box whose probe said no (a refusal's details.box), as the box check did.
-    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode), box: entry.id };
+    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode, { noFolder }), box: entry.id };
     if (!said.up) return { refused: `This agent's computer is ${aLabel(entry.label)} ${resolved.kind}, and this server cannot run it: ${said.reason.replace(/[.!?]+$/, "")}.`, box: entry.id };
   }
   const host = entry ? hostWhy?.(entry.id) : undefined;
@@ -687,7 +687,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         if (error instanceof TripwireRefused) return error;
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
-        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode));
+        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
         return failure(error, `${entry.label} could not start a ${kind} computer`, "claim");
       };
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose

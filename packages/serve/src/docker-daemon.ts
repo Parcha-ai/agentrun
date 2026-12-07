@@ -62,10 +62,12 @@ const either = (names: readonly string[]): string => (names.length < 2 ? names.j
  *  run folders on this server's disk; 2: on Archil): Settings → Computers' why, a run's start refusal and the claim's
  *  launch refusal, all alike. It names only what works in the mode, of `providers` (this server's), none needing a local
  *  daemon: a sandbox holds the run's folder, so it is one that mounts Archil, and in Mode 1 those need Archil turned on
- *  first; a desktop, phone or browser holds none, so any that takes no folder of this machine (no bind) does. */
-export function noDockerWords(kind: string, providers: readonly Named[], mode: 1 | 2): string {
-  const vendors = providers.filter((one) => one.kinds.includes(kind) && (kind === "sandbox" ? one.mounts.includes("archil") : !one.mounts.includes("bind"))).map((one) => one.label);
+ *  first; a desktop, phone or browser holds none, so any that takes no folder of this machine (no bind) does. So does a
+ *  sandbox held with no agent (`noFolder`: POST /v2/computers/held), which holds no run's folder either. */
+export function noDockerWords(kind: string, providers: readonly Named[], mode: 1 | 2, { noFolder = false }: { readonly noFolder?: boolean } = {}): string {
+  const holdsFolder = kind === "sandbox" && !noFolder;
+  const vendors = providers.filter((one) => one.kinds.includes(kind) && (holdsFolder ? one.mounts.includes("archil") : !one.mounts.includes("bind"))).map((one) => one.label);
   if (vendors.length === 0) return `${NO_DOCKER_HERE} Pick another kind of computer, or none.`;
-  if (kind === "sandbox" && mode === 1) return `${NO_DOCKER_HERE} A vendor sandbox (${either(vendors)}) needs Archil turned on in Settings → Workspace.`;
+  if (holdsFolder && mode === 1) return `${NO_DOCKER_HERE} A vendor sandbox (${either(vendors)}) needs Archil turned on in Settings → Workspace.`;
   return `${NO_DOCKER_HERE} Use a vendor computer, e.g. ${either(vendors)} for a ${kind}.`;
 }
