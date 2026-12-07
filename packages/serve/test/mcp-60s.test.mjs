@@ -3,17 +3,22 @@
 // answer time (55 s), a tool past it in words that name it and say how to read what it did; computers_start answers
 // `starting` with an idempotency_key (one it made when none was given) once its start outlives 50 s, and a retry with
 // that key moves the same start on and never starts a second computer; computers_list lists a start still on its way;
-// computers_call never asks the computer to wait more than 50 s.
+// computers_call never asks the computer to wait more than 50 s. No write tool past the answer time is told to call it
+// again unless a key makes that safe: runs_start, agents_create and runs_respond send an idempotency_key (one made when
+// none was given) as their route's Idempotency-Key, and their words past it carry that key; every other write tool's
+// say what to read.
 //
 // The served cases run on --faux's desktops, claimed through the runner's seam (computers-held-fixture.mjs) with the claim
 // held until the test lets it go, and the endpoint's times shortened (serve's mcpTiming), so nothing is rented.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { claimSeam, tableNow } from "./computers-held-fixture.mjs";
-import { scratch, serve } from "./support.mjs";
+import { agent, scratch, serve } from "./support.mjs";
 
 const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
 const { WAIT_MS } = await import("../dist/computer-exec.js");
+const { TOOLS } = await import("../dist/mcp.js");
+const { lateResult } = await import("../dist/mcp-tool.js");
 
 const MINTED = /^mcp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -112,7 +117,7 @@ test("a tool past the endpoint's answer time is a tool error naming it, saying i
   for (const id of [up.id, other.id]) await tool("computers_release", { id });
 });
 
-/** A computer tool (computers_call by default) over scripted routes: each request kept, each answered `answer(request)`. */
+/** A tool (computers_call by default) over scripted routes: each request kept, each answered `answer(request)`. */
 function scripted(answer, name = "computers_call") {
   const sent = [];
   const context = {
@@ -122,7 +127,7 @@ function scripted(answer, name = "computers_call") {
     },
     tool: async () => ({}), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test",
   };
-  const tool = computerTools().find((one) => one.name === name);
+  const tool = [...TOOLS, ...computerTools()].find((one) => one.name === name);
   // An argument refused is answered by the endpoint (mcp.ts) as a 422 by field: the same here.
   const run = (args) => tool.run(args, context).catch((error) => {
     if (typeof error?.field !== "string") throw error;
@@ -222,4 +227,89 @@ test("computers_list only reads: a start on its way is listed starting from its 
   assert.equal(tool.annotations.readOnlyHint, true);
   assert.doesNotMatch(tool.description, /moved on by the read/);
   assert.match(tool.description, /only reads/);
+});
+
+test("past the answer time only a read, or a write under its idempotency_key, is retryable: runs_start, agents_create, runs_respond and computers_start take a key, and their words carry it; every other write tool is told what to read, never to call it again", () => {
+  const all = [...TOOLS, ...computerTools()];
+  const keyed = all.filter((tool) => tool.inputSchema.properties?.idempotency_key !== undefined).map((tool) => tool.name).sort();
+  assert.deepEqual(keyed, ["agents_create", "computers_start", "runs_respond", "runs_start"], "a key wherever the route takes Idempotency-Key");
+  const args = { agent_id: "calc", run_id: "run-1", id: "run-1", kind: "desktop", method: "exec.run", argv: ["true"] };
+  for (const tool of all) {
+    const reads = tool.annotations.readOnlyHint === true;
+    const error = lateResult(tool, args, 55_000, "req_test").structuredContent.error;
+    assert.equal(error.code, "still_working");
+    assert.equal(error.retryable, reads, `${tool.name} with no key: ${JSON.stringify(error)}`);
+    assert.equal(error.idempotency_key, undefined, tool.name);
+    if (reads) continue;
+    assert.doesNotMatch(error.message, new RegExp(`call ${tool.name} again`, "i"), `${tool.name} with no key: ${error.message}`);
+    assert.match(error.message, /\bread\b/i, `${tool.name} says what to read: ${error.message}`);
+    if (!keyed.includes(tool.name)) continue;
+    const under = lateResult(tool, { ...args, idempotency_key: "job-7" }, 55_000, "req_test").structuredContent.error;
+    assert.equal(under.retryable, true, `${tool.name} under a key: ${JSON.stringify(under)}`);
+    assert.equal(under.idempotency_key, "job-7");
+    for (const words of [`Call ${tool.name} again`, 'idempotency_key "job-7"']) assert.ok(under.message.includes(words), `${tool.name} says ${words}: ${under.message}`);
+  }
+});
+
+test("runs_start, agents_create and runs_respond send their idempotency_key as the route's Idempotency-Key, never in the body; a key over 255 characters is refused on the field with nothing sent", async () => {
+  const created = (request) => ({ run_id: "run-1", status: "queued", agent: request.body?.definition });
+  for (const [name, args, body] of [
+    ["runs_start", { agent_id: "calc", input: { content: "hi" }, idempotency_key: "job-7" }, { input: { content: "hi" } }],
+    ["agents_create", { name: "Calc", instructions: "Answer.", idempotency_key: "job-7" }, { definition: { name: "Calc", instructions: "Answer." } }],
+    ["runs_respond", { run_id: "run-1", content: "Ireland.", idempotency_key: "job-7" }, { content: "Ireland." }],
+  ]) {
+    const sent = scripted(created, name);
+    await sent.run(args);
+    assert.equal(sent.sent[0].headers?.["idempotency-key"], "job-7", name);
+    assert.deepEqual(sent.sent[0].body, body, name);
+    const long = scripted(() => assert.fail("nothing is sent"), name);
+    const refused = await long.run({ ...args, idempotency_key: "k".repeat(256) });
+    assert.deepEqual(refused.structuredContent.error?.fields?.map((one) => one.field), ["idempotency_key"], `${name}: ${JSON.stringify(refused)}`);
+    assert.equal(long.sent.length, 0);
+  }
+});
+
+/** A gate for the server's beforeKeep seam: `reached` with the answer once a create under `path` made it, held there,
+ *  its answer not yet kept under its key, until `release`. */
+function holdAt(path) {
+  const hold = { armed: true };
+  hold.reached = new Promise((resolve) => (hold.reach = resolve));
+  hold.held = new Promise((resolve) => (hold.release = resolve));
+  hold.beforeKeep = async (at, answer) => {
+    if (at !== path || !hold.armed) return;
+    hold.armed = false;
+    hold.reach(answer);
+    await hold.held;
+  };
+  return hold;
+}
+
+test("runs_start past the answer time answers the idempotency_key it sent (one it made when none was given), retryable; a retry with that key answers the same run and starts no second one", { timeout: 120_000 }, async (t) => {
+  const hold = holdAt("/agents/calc/runs");
+  const server = await serve(t, { runner: false, beforeKeep: hold.beforeKeep, mcpTiming: { answerMs: 500 } });
+  assert.equal((await server.api("POST", "/agents", agent("calc"))).status, 201);
+  const tool = caller(server);
+  const start = { agent_id: "calc", input: { content: "What is six times seven?" } };
+
+  const late = await tool("runs_start", start);
+  const made = await hold.reached;
+  assert.equal(late.isError, true, JSON.stringify(late));
+  const error = late.structuredContent.error;
+  assert.deepEqual([error.code, error.retryable], ["still_working", true], JSON.stringify(error));
+  assert.match(error.idempotency_key ?? "", MINTED, `the key it made, answered: ${JSON.stringify(error)}`);
+  for (const words of ["runs_start", `idempotency_key "${error.idempotency_key}"`, "runs_get"]) assert.ok(error.message.includes(words), `it says ${words}: ${error.message}`);
+
+  // The first start is still at work under the key: a retry is told so, and starts nothing.
+  const busy = await tool("runs_start", { ...start, idempotency_key: error.idempotency_key });
+  assert.equal(busy.structuredContent.error?.code, "idempotency_in_progress", JSON.stringify(busy));
+  hold.release();
+  let again;
+  for (const end = Date.now() + 30_000; Date.now() < end; await sleep(100)) {
+    again = await tool("runs_start", { ...start, idempotency_key: error.idempotency_key });
+    if (again.structuredContent.error?.code !== "idempotency_in_progress") break;
+  }
+  assert.equal(again.isError, undefined, JSON.stringify(again));
+  assert.equal(again.structuredContent.run_id, made.run_id, "the run the first call started");
+  const runs = (await server.api("GET", "/runs?limit=100")).body.runs.map((run) => run.run_id);
+  assert.deepEqual(runs, [made.run_id], "one run, however many retries");
 });
