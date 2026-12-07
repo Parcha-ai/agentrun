@@ -3,7 +3,9 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openSqliteStore } from "../dist/store/index.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { catalogAt, loadSnapshot } from "./store-schema-snapshot-support.mjs";
 import { raw, sqliteOnly } from "./store-target.mjs";
@@ -11,6 +13,7 @@ import { raw, sqliteOnly } from "./store-target.mjs";
 const clock = Date.UTC(2026, 0, 5, 12);
 const fixture = (version) => new URL(`./store-fixtures/store-v${version}.sql`, import.meta.url);
 const deps = { origin: "https://runs.example.test", serverSecrets: () => [], now: () => clock };
+const answer = "The fixture was read.";
 const states = {
   backoff: "running", cancelled: "stopped", claimed: "running", "cli-interrupted": "stopped",
   completed: "ended", "completed-workflow": "ended", "end-retry": "running", escalated: "ended",
@@ -55,6 +58,17 @@ for (const version of ["0.1.0-beta.230", "0.1.0-beta.363"]) {
           const view = await viewOverStore(store, id, deps);
           assert.ok(view, id);
           if (name in waits) assert.equal(view.pending?.kind, waits[name], id);
+          if (name === "completed-workflow") assert.deepEqual(view.result?.output, { answer }, id);
+          if (name === "imported") {
+            assert.equal(view.result?.final_answer, answer, id);
+            const timeline = await runTimeline(store, id, BACKGROUND_CONTEXT);
+            assert.equal(timeline.find((entry) => entry.kind === "final_answer")?.text, answer, id);
+          }
+          if (name === "native") {
+            assert.equal(view.native?.runtime, "claude-code", id);
+            assert.equal(view.native?.project, "/fixture/project", id);
+            assert.deepEqual(view.native?.selector, { kind: "project" }, id);
+          }
         }
       }
       for (const name of ["backoff", "end-retry"]) {
