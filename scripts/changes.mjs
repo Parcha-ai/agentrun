@@ -645,9 +645,16 @@ async function checkPostgresUpgradeAdvice(root, base, fragments) {
   if (!advice.length) return;
   const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
   const lines = new Set(fragments.filter(({ file, kind, packages }) => changed.has(`changes/${file}`)
-    && kind === 'breaking' && packages.includes('@parcha/agentrun-serve')).flatMap(({ body }) => body.split(/\r?\n/).map(line => line.trim())));
+    && kind === 'breaking' && packages.includes('@parcha/agentrun-serve')).flatMap(({ body }) => openingParagraphLines(body)));
   const missing = advice.filter(line => !lines.has(line));
-  if (missing.length) throw new Error(missing.map(line => `Add this line to a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`).join('\n'));
+  if (missing.length) throw new Error(missing.map(line => `Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`).join('\n'));
+}
+
+// The release notes summarize the first paragraph of each breaking entry.
+function openingParagraphLines(body) {
+  const lines = body.split(/\r?\n/).map(line => line.trim());
+  const boundary = lines.findIndex(line => !line || /^(?:[-*+]|\d+[.)])\s/.test(line));
+  return boundary === -1 ? lines : lines.slice(0, boundary);
 }
 
 function hasRunnerBreakingHeader(sql) {
