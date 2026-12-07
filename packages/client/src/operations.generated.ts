@@ -1036,7 +1036,7 @@ export type Run = {
     } | {
       kind: "compile";
       outcome: "refused";
-      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
     } | {
       kind: "compile";
       outcome: "errored";
@@ -6063,7 +6063,7 @@ export type GetRunLearningResponse = {
     first_error: string | null;
   } | {
     outcome: "refused";
-    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
   } | {
     outcome: "errored";
     reason: string;

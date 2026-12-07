@@ -69,8 +69,9 @@ export type Learning = {
 };
 /** Why a compile was refused before it asked a model: `no_budget`, the run's cap was reached (before the turn, or by
  *  its first ask); `unknown_cost`, its spend under its cap is unknown; `secret_in_prompt`, its prompt held a secret;
- *  `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show. */
-export const COMPILE_REFUSED = ["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"] as const;
+ *  `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show; `safety_bound`, a
+ *  bound on learning's own work stopped it (kept for that bound's writer: nothing here writes it yet). */
+export const COMPILE_REFUSED = ["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"] as const;
 export type CompileRefused = (typeof COMPILE_REFUSED)[number];
 /** Why no compile was due: `runs`, fewer of the caller's own completed runs than its threshold (`runs` of
  *  `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not

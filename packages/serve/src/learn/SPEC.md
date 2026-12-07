@@ -652,7 +652,9 @@ whether a compile was asked:
 - `kept_nothing`: every draft failed its checks: how many (`drafts`), and the first one's first error (`first_error`);
 - `refused`: no turn asked: `no_budget` (its cap reached, before the turn or by its first ask), `unknown_cost`,
   `secret_in_prompt` (its prompt held a secret), `hook_withheld` (the launch hook's host did not keep a held revise's
-  text);
+  text), `safety_bound` (a bound on learning's own work stopped it: a slot for that bound, which nothing writes yet).
+  `no_budget` and `unknown_cost` record the run cap's refusal where the step makes one today, and nothing else reads
+  them;
 - `errored`: its facts threw (never swallowed: kept with the error's words and logged), its turn ended before it
   answered (with the ask's failure), its facts could not read the agent's learning, or a draft that passed was not
   merged;

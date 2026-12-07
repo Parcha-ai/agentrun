@@ -330,7 +330,7 @@ test("what became of the compile: kept (the revision), kept nothing (how many dr
 });
 
 test("what became of the compile when its facts asked none: their reason (not due, refused), or not_due with none; a run with no compile facts keeps none", async () => {
-  for (const why of [{ outcome: "not_due", reason: "runs", runs: 3, compile_after: 20 }, { outcome: "not_due", reason: "no_caller" }, { outcome: "refused", reason: "secret_in_prompt" }, { outcome: "refused", reason: "hook_withheld" }]) {
+  for (const why of [{ outcome: "not_due", reason: "runs", runs: 3, compile_after: 20 }, { outcome: "not_due", reason: "no_caller" }, { outcome: "refused", reason: "secret_in_prompt" }, { outcome: "refused", reason: "hook_withheld" }, { outcome: "refused", reason: "safety_bound" }]) {
     const { hook, input, calls } = hookWith({ compile: ({ skipped }) => (skipped(why), undefined) });
     const end = kept(await hook(input()));
     assert.deepEqual([end.state, end.reason, end.compile], ["dropped", "empty", why], JSON.stringify(why));

@@ -2125,7 +2125,7 @@ const GRADE_FIELDS = {
 };
 /** What became of a run's compile (learning.ts LearningCompile), its parts the learning read and the receipt share. */
 const COMPILE_DIGEST = { ...NULL_STRING, description: "The kept draft's digest (as `compiled.digest`); null when its check gave none." };
-const COMPILE_REFUSED_REASON = { enum: [...COMPILE_REFUSED], description: "`no_budget`, the run's cap was reached (before the turn, or by its first ask); `unknown_cost`, its spend under its cap is unknown; `secret_in_prompt`, the compile's prompt held a secret; `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show." };
+const COMPILE_REFUSED_REASON = { enum: [...COMPILE_REFUSED], description: "`no_budget`, the run's cap was reached (before the turn, or by its first ask); `unknown_cost`, its spend under its cap is unknown; `secret_in_prompt`, the compile's prompt held a secret; `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show; `safety_bound`, a bound on learning's own work stopped it." };
 const COMPILE_NOT_DUE_REASON = { enum: [...COMPILE_NOT_DUE], description: "`runs`, fewer of the caller's own completed runs than the threshold (`runs` of `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a recompile's failed drafts until a correction or new runs; `revise_asked`, its held workflow was asked its one revise already. Absent when the server gave no reason." };
 const RUN_LEARNING = {
   oneOf: [

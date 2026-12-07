@@ -7134,7 +7134,7 @@ class RunLearningReceiptItemsItem12(TypedDict):
 class RunLearningReceiptItemsItem13(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["refused"]
-    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
 
 
 class RunLearningReceiptItemsItem14(TypedDict):
@@ -9299,7 +9299,7 @@ class GetRunLearningResponseObjectCompile2(TypedDict):
 
 class GetRunLearningResponseObjectCompile3(TypedDict):
     outcome: Literal["refused"]
-    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
 
 
 class GetRunLearningResponseObjectCompile4(TypedDict):

@@ -108,6 +108,7 @@ function compileSentence(item: ReceiptCompile, items: readonly ReceiptItem[]): s
         unknown_cost: "I did not write my workflow: its cost was not known.",
         secret_in_prompt: "I did not write my workflow: what it would be told holds a secret.",
         hook_withheld: "I did not revise my workflow: the launch hook's host did not keep it.",
+        safety_bound: "I stopped writing my workflow at a safety bound.",
       }[item.reason];
     case "errored": return has((one) => one.kind === "dropped" && one.reason === "reflect_failed") ? undefined : "My workflow compile failed; the run's learning says why.";
     case "not_due":
