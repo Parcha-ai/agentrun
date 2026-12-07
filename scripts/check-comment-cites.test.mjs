@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const checker = fileURLToPath(new URL('./check-comment-cites.mjs', import.meta.url));
-const baseline = 'scripts/check-comment-cites.baseline.tsv';
+const baseline = 'scripts/check-comment-cites.baseline.txt';
 
 function fixture(t, files) {
   const cwd = mkdtempSync(join(tmpdir(), 'comment-cites-'));

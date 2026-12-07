@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import ts from 'typescript';
 import { isMain } from './is-main.mjs';
 
-const BASELINE = 'scripts/check-comment-cites.baseline.tsv';
+const BASELINE = 'scripts/check-comment-cites.baseline.txt';
 const SOURCE = /^(?:packages\/[^/]+\/src\/|apps\/console\/src\/)/;
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const PATH = /(?<![\w./@-])[\w./-]+\.(?:tsx?|mjs|md|sh)(?![\w/-]|\.[\w-])/g;
