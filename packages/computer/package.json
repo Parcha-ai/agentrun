@@ -16,7 +16,8 @@
     "instabox",
     "northflank",
     "maritime",
-    "freestyle"
+    "freestyle",
+    "sandboxplease"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -106,6 +107,10 @@
     "./archil": {
       "types": "./dist/archil.d.ts",
       "default": "./dist/archil.js"
+    },
+    "./sandboxplease": {
+      "types": "./dist/sandboxplease.d.ts",
+      "default": "./dist/sandboxplease.js"
     },
     "./maritime": {
       "types": "./dist/maritime.d.ts",

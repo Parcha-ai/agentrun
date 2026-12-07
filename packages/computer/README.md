@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/sandboxplease`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -766,6 +766,7 @@ live under:
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
   | `ARCHIL_API_KEY` | Archil's `apiKey`: the key serve's Archil folders take; its `region` is the `archilRegion` setting, with no default and required: serve offers no Archil sandbox until a server names it |
+  | `SANDBOXPLEASE_API_KEY`, `AGENTRUN_SANDBOXPLEASE_SANDBOX` | SandboxPlease's `apiKey` (the name SandboxPlease's own SDKs and CLI read) and `sandbox` (unset: `auto`, the router's pick) |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3880,6 +3881,80 @@ sandbox). Every computer of a run lives at most 30 minutes.
 
 Live in aws-us-east-1 (2026-12-03): processes run as root; a paused sandbox keeps its processes and comes back in
 about 0.3 s; Archil's GCP region has no sandboxes.
+
+## SandboxPlease
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The key is the caller's to pass (serve's SANDBOXPLEASE_API_KEY).
+const sp = await providerFor("sandboxplease", { apiKey, sandbox: "e2b", provider: { allow_fallbacks: false } });
+const made = await sp.create({ image: "sandboxplease/base", lifetimeMs: 600_000, network: "none" }, { requestId: "r1#3" });
+```
+
+A SandboxPlease computer is kind `linux`, a sandbox that [SandboxPlease](https://sandboxplease.com) starts on one of
+the providers it routes to: the one `sandbox` names (`"e2b"`, or a provider and size such as `"e2b/standard"`), else
+the router's pick (`"auto"`, the default). `provider` is SandboxPlease's routing (`sort`, `order`, `only`, `ignore`,
+`require`, `allow_fallbacks`, `region`), sent with each create as it is given. With no image named, a computer starts
+from `sandboxplease/base`, the same Ubuntu on every provider. SandboxPlease runs on the shared machine-host adapter
+([PROVIDERS.md](PROVIDERS.md)): `src/sandboxplease.ts` is its `MachineHost`, over SandboxPlease's REST API
+(`https://api.sandboxplease.com/v1`, `Authorization: Bearer <key>`) with `fetch` and the shared REST client.
+
+| MachineHost | SandboxPlease |
+| --- | --- |
+| `create` | `POST /v1/sandboxes` with `sandbox`, the image as `template`, the spec's size (whole CPUs and GiB) when it names one, the routing, and `timeout` to the request's backstop, under an `Idempotency-Key` of the request; then the labels are written to `/etc/agentrun-labels.json` as root. A sandbox they could not be written to is deleted |
+| `get` | `GET /v1/sandboxes/{id}`: `running` is running, `paused` stopped, `killed` none; a running one's labels are its labels file (`GET .../files?path=`) |
+| `list` | `GET /v1/sandboxes`, then each running sandbox's labels file, kept where it carries every asked label |
+| `delete` | `DELETE /v1/sandboxes/{id}`; a 404 is done |
+| `run` | `POST .../exec` to its end, its exit code and output |
+| `exec` | through `framedExec`: one `POST .../exec` starts the argv detached (`setsid`) in a directory of its own, its stdin a fifo held open, its stdout and stderr files; its output is a streamed `POST .../exec` (NDJSON) of `tail -f` on those files from the byte read to, read again after any stream that ends while the process runs; each write is one exec of at most 64 KiB, as base64, into the fifo; the kill is the shared pid kill, as root |
+| `upload` | `PUT /v1/sandboxes/{id}/files?path=`, the bytes as they are |
+| `extend` | the labels file written again with the deadline label moved |
+
+What SandboxPlease lacks or this host works around:
+
+- Its exec takes no stdin and holds no process open, hence the detached process above. There is no end of stdin (a
+  fifo held open has none), which nothing the adapter runs waits for. Each stream drops a U+FEFF that starts it, so
+  each output read prints one `.` first, which the host takes off.
+- It keeps no labels: they are a root-owned file in the sandbox, so a listing reads each running sandbox once, and a
+  sandbox whose create stopped before the labels were written is found by no listing (SandboxPlease's own timer still
+  ends it at the backstop). A sandbox whose read fails at its provider (502) is left out of that listing alone.
+- The base template on E2B leaves `/usr/local`, `/usr/bin/envd` and `/etc/inittab` writable by other users, so they
+  are `facts.rootOnly`, as on E2B's own provider.
+- A command runs as the sandbox's user, root or one with passwordless sudo (`user` on E2B), which the adapter's
+  scripts use.
+- A `timeout` is at most a day, and an account's first week caps it at an hour, with 3 sandboxes at once: a create past
+  either answers 403 `new_account_limit`, read as `limit`.
+- The daemon uploaded is `computerd-linux-amd64`: a provider on arm64 fails its install. `isolation` says `container`,
+  the weakest a router may pick, though most providers run a microVM. No desktop, no Archil mount and no `extend` of
+  SandboxPlease's own timer.
+
+### Conformance on SandboxPlease
+
+```sh
+export COMPUTER_SANDBOXPLEASE_API_KEY=... COMPUTER_SANDBOXPLEASE_SANDBOX=e2b
+before="$(mktemp -d)/before.json"   # each run its own: --before refuses a file that is already there
+node packages/computer/dist/conformance/sweep.js --provider sandboxplease --before "$before"
+AGENTRUN_COMPUTER_LIVE_SANDBOXPLEASE=1 pnpm --filter @parcha/agentrun-computer run conformance --provider sandboxplease --long --concurrency 3 \
+  --run "$(node -p 'require(process.argv[1]).run' "$before")"
+node packages/computer/dist/conformance/sweep.js --provider sandboxplease --after "$before"
+```
+
+The conformance module, `dist/conformance/sandboxplease.js`, checks `AGENTRUN_COMPUTER_LIVE_SANDBOXPLEASE=1` first,
+then reads `COMPUTER_SANDBOXPLEASE_API_KEY` (`apiKey`, required), `COMPUTER_SANDBOXPLEASE_API_URL` (`apiUrl`, https
+alone), `COMPUTER_SANDBOXPLEASE_SANDBOX` (`sandbox`), `COMPUTER_SANDBOXPLEASE_IMAGE` (the run's image, default
+`sandboxplease/base`) and `COMPUTER_SANDBOXPLEASE_DAEMON`, never `SANDBOXPLEASE_API_KEY`. Every computer of a run lives
+at most 30 minutes. The live sweep is the shared one; its scope is the key's account.
+
+### Live runs
+
+On 2026-12-07, pinned to E2B (`COMPUTER_SANDBOXPLEASE_SANDBOX=e2b`) on Node 24.22.3: the exec pre-check passed every
+check (8 MiB through `cat` in 55 s, one exec per 64 KiB written; the daemon goes in through `upload` instead), and the
+`--long` run at `--concurrency 4` passed Core 67/67 and Full 14/41 (the rest not declared) on 24 sandboxes, every one
+on E2B. A run before `facts.rootOnly` failed `isolation.root-runs`: the base template on E2B leaves `/usr/local`,
+`/usr/bin/envd` and `/etc/inittab` writable by other users, as E2B's own template does. On Node 26 the run stopped
+part way: its fetch's HTTP/2 session threw `socket idle timeout` as an error no caller can catch. The sweep after the
+last run read `{"swept":0,"gone":0,"stillThere":[],"leftAlone":0}`.
 
 ## Conformance
 

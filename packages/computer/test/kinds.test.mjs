@@ -50,6 +50,7 @@ import { PhoneHarnessProvider } from "../dist/phone-harness.js";
 import { CloudflareProvider } from "../dist/cloudflare.js";
 import { FlyProvider } from "../dist/fly.js";
 import { RenderProvider } from "../dist/render.js";
+import { SandboxPleaseProvider } from "../dist/sandboxplease.js";
 import { SmolcloudProvider } from "../dist/smolcloud.js";
 import { fakePhoneHarness, KEY as PHONE_KEY } from "./fake-phone-harness.mjs";
 
@@ -207,6 +208,7 @@ test("PROVIDERS' default images: each kind is one of the entry's own, and each v
 		northflank: undefined,
 		// None: its computers start from the snapshot of the box image the operator built in the account.
 		freestyle: undefined,
+		sandboxplease: { sandbox: all.SANDBOXPLEASE_IMAGE },
 	};
 	for (const [id, images] of Object.entries(expected)) {
 		assert.deepEqual(PROVIDERS.find((entry) => entry.id === id)?.defaultImage, images, `${id}: its default images are its modules' constants`);
@@ -220,6 +222,7 @@ test("PROVIDERS' default images: each kind is one of the entry's own, and each v
 	assert.equal(all.GROUNDBOX_OWN_IMAGE, "default");
 	assert.equal(all.SPRITES_IMAGE, "default");
 	assert.equal(all.INSTABOX_IMAGE, "minimal");
+	assert.equal(all.SANDBOXPLEASE_IMAGE, "sandboxplease/base");
 	assert.equal("MODAL_DEFAULT_IMAGE" in all, false, "no Modal default image: its prepareImage() answers the box image");
 	for (const name of ["E2B_BASE_TEMPLATE", "E2B_DESKTOP_TEMPLATE"]) assert.equal(name in all, false, `no ${name}: E2B's prepareImage() answers the box template`);
 });
@@ -375,6 +378,7 @@ const BUILT = {
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),
 	render: [() => new RenderProvider({ apiKey: "fake-test-key", ownerId: "tea-abcdefghij0123456789", fetch: async () => new Response(null, { status: 500 }) })],
 	smolcloud: [() => new SmolcloudProvider({ apiKey: "fake-test-key", apiUrl: "https://api.example.test", fetch: async () => new Response(null, { status: 500 }) })],
+	sandboxplease: [() => new SandboxPleaseProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 };
 
 test("a built provider's capabilities, in each configuration, are its entry's static capabilities, and its network forms its entry's", () => {
