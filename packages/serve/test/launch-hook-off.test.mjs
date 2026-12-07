@@ -48,7 +48,10 @@ test("a server's start says the no-hook state once when it is API-only with no h
 async function cliStart(t, extra) {
   const data = join(await scratch(t), "agents");
   const { AGENTRUN_PUBLIC_URL: _, RENDER_EXTERNAL_URL: __, AGENTRUN_API_ONLY: ___, AGENTRUN_LAUNCH_HOOK_URL: ____, AGENTRUN_LAUNCH_HOOK_SECRET: _____, ...inherited } = process.env;
-  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX], { env: { ...inherited, AGENTRUN_TOKEN: TOKEN, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
+  // An API-only start needs the Archil settings (runner/local-run-folders.ts): a region serve knows is enough, and no run
+  // runs here.
+  const archil = extra.AGENTRUN_API_ONLY ? { AGENTRUN_ARCHIL_REGION: "aws-us-east-1" } : {};
+  const child = spawn(process.execPath, [CLI, "--data", data, "--port", "0", "--faux", FAUX], { env: { ...inherited, AGENTRUN_TOKEN: TOKEN, ...archil, ...extra }, stdio: ["ignore", "pipe", "pipe"] });
   let err = "";
   child.stderr.on("data", (chunk) => (err += chunk));
   const exited = new Promise((resolve) => child.once("exit", resolve));

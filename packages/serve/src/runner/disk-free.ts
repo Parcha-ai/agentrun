@@ -9,12 +9,17 @@
 // disk (the image's server-and-runner, compose's runners on one /data volume); any other runner is disk-free. A store
 // whose server has not said its data root yet (one older than this) is taken as shared, as every runner was before.
 // SQLite is in the data directory, so a runner on it always shares the server's.
+//
+// Whatever its disk, a runner claims nothing while a claim would be refused a local run folder (local-run-folders.ts):
+// on an API-only server with no Archil settings, or with settings that don't load. Sharing the server's disk, or
+// SQLite, never lets a run's files onto this machine's disk there.
 import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ARCHIL_SETTINGS_ENV, archilSettingsFromEnv, loadArchilSettings } from "../archil-settings.js";
 import { envValue, type KeyEnv } from "../key-meta.js";
 import type { Settings } from "../store/store.js";
+import { localRunFolderRefusal } from "./local-run-folders.js";
 import { serverRunEnv } from "./runner-check.js";
 
 /** The file in the server's data root that holds its id (made once, kept across starts). */
@@ -65,17 +70,26 @@ export async function serverInArchilMode(store: { settings: Pick<Settings, "get"
   return names !== undefined && names.includes(ARCHIL_SETTINGS_ENV.region);
 }
 
-/** Why a runner on `dataDir` can't serve the runs its store holds now, or undefined while it can. On Postgres, a runner
- *  whose `dataDir` is not the server's disk can't while the server keeps runs' folders on that disk (Mode 1: the server
- *  holds no Archil settings, saved or in its environment), whatever this runner's environment holds; nor while the server
- *  is in Mode 2 by its own environment and this runner holds no Archil settings, so its claim would keep the run's folder
- *  on its own disk. On SQLite always undefined: the store is in the data directory, so the runner's is the server's. */
+/** Why a runner on `dataDir` can't serve the runs its store holds now, or undefined while it can. Any runner, on either
+ *  store and whatever its disk, can't while its claim would be refused a local run folder (local-run-folders.ts
+ *  localRunFolderRefusal: an API-only server with no Archil settings, or settings that don't load). On Postgres,
+ *  a runner whose `dataDir` is not the server's disk can't while the server keeps runs' folders on that disk (Mode 1: the
+ *  server holds no Archil settings, saved or in its environment), whatever this runner's environment holds; nor while the
+ *  server is in Mode 2 by its own environment and this runner holds no Archil settings, so its claim would keep the run's
+ *  folder on its own disk. */
 export async function diskFreeRefusal(store: { settings: Pick<Settings, "get"> }, dataDir: string, env: KeyEnv, storeKind: string): Promise<string | undefined> {
-  if (storeKind === "sqlite") return undefined;
-  if ((await sharesServerDisk(store, dataDir)) !== false) return undefined;
-  if (!(await serverInArchilMode(store))) return DISK_FREE_MODE_1;
-  if ((await loadArchilSettings(store, env)) === undefined) return DISK_FREE_NO_ARCHIL;
-  return undefined;
+  // A store no server has said whom it serves in: its server is older than this. A runner on SQLite is on the server's
+  // own data directory, whose start says it before a run is made; one on Postgres may run beside an older server.
+  const local = await localRunFolderRefusal(store, env, storeKind === "sqlite" ? "local" : "refuse");
+  if (storeKind === "sqlite" || (await sharesServerDisk(store, dataDir)) !== false) return local;
+  // A saved row that does not read: `local` says so, in its words.
+  const serverMode2 = await serverInArchilMode(store).catch(() => undefined);
+  if (serverMode2 === undefined) return local;
+  if (!serverMode2) return DISK_FREE_MODE_1;
+  // The server is in Mode 2 by its environment: a claim here needs Archil settings of this runner's own, whatever the stamp
+  // says, or the run's folder lands on this runner's disk while the server reads it on Archil.
+  if ((await loadArchilSettings(store, env).catch(() => null)) === undefined) return DISK_FREE_NO_ARCHIL;
+  return local;
 }
 
 /** A disk-free runner's words while the server is in Mode 1: what the runner can't do, why, and the two ways out. */
@@ -95,7 +109,8 @@ export async function archilS3Refusal(store: { settings: Pick<Settings, "get"> }
   if (envValue(env, ARCHIL_SETTINGS_ENV.region) === undefined || envValue(env, ARCHIL_SETTINGS_ENV.s3Url) !== undefined) return undefined;
   const names = await serverRunEnv(store);
   if (names?.includes(ARCHIL_SETTINGS_ENV.region)) return names.includes(ARCHIL_SETTINGS_ENV.s3Url) ? ARCHIL_S3_URL_NOT_HELD : undefined;
-  const saved = await loadArchilSettings(store);
+  // A saved row that does not read is diskFreeRefusal's to say.
+  const saved = await loadArchilSettings(store).catch(() => undefined);
   return saved !== undefined && saved.s3Url !== archilSettingsFromEnv(env)?.s3Url ? ARCHIL_S3_URL_NOT_HELD : undefined;
 }
 
@@ -109,11 +124,22 @@ export const DISK_FREE_GATE_MS = 5_000;
 /** The runner's claim gate (runner.ts claimGate) for a runner on `dataDir`: archilS3Refusal, else diskFreeRefusal, its
  *  answer kept for DISK_FREE_GATE_MS between polls and read again when asked fresh. */
 export function diskFreeGate(store: { settings: Pick<Settings, "get"> }, dataDir: string, env: KeyEnv, storeKind: string, now: () => number = Date.now): (fresh: boolean) => Promise<string | undefined> {
+  return keptGate(async () => (await archilS3Refusal(store, env)) ?? (await diskFreeRefusal(store, dataDir, env, storeKind)), now);
+}
+
+/** The claim gate of the runner beside the server (runner/beside.ts): localRunFolderRefusal alone, since it shares the
+ *  server's disk, its answer kept as diskFreeGate's is. */
+export function localRunFolderGate(store: { settings: Pick<Settings, "get"> }, env: KeyEnv, now: () => number = Date.now): (fresh: boolean) => Promise<string | undefined> {
+  return keptGate(() => localRunFolderRefusal(store, env), now);
+}
+
+/** `ask`'s answer, kept for DISK_FREE_GATE_MS between polls and asked again when asked fresh. */
+function keptGate(ask: () => Promise<string | undefined>, now: () => number): (fresh: boolean) => Promise<string | undefined> {
   let kept: { at: number; words: string | undefined } | undefined;
   return async (fresh) => {
     const at = now();
     if (!fresh && kept && at - kept.at < DISK_FREE_GATE_MS) return kept.words;
-    const words = (await archilS3Refusal(store, env)) ?? (await diskFreeRefusal(store, dataDir, env, storeKind));
+    const words = await ask();
     kept = { at, words };
     return words;
   };

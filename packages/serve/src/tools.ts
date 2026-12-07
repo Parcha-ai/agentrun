@@ -19,7 +19,7 @@ import { defineExtension, defineTool, type Extension, type Harness, ROOT_CONVERS
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./background.js";
-import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
+import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
@@ -161,8 +161,8 @@ export type ToolHost = {
    *  browser's answers pass through before pi stores them or the model reads them. */
   redact: (text: string) => string;
   /** The run's own Workspace (on the runner: the run's local folder in Mode 1, its folder on the run's disk in Mode 2),
-   *  where a tool files what the run's read finds later (monid's whole answer past the model's cut). Absent, the local
-   *  folder at `where.work`. */
+   *  where a tool files what the run's read finds later (monid's whole answer past the model's cut). Absent, a tool that
+   *  files there (the browser's evidence, web_save, fal) refuses: it never falls back to a local folder at `where.work`. */
   workspace?: Workspace;
   /** The agent's computer, where it is a browser (computer-for-claim.ts): the browser tool opens its sessions through the
    *  claim's provider, whatever the tool plane picked. Absent: the plane's vendor, opened the same way (browser-computer.ts
@@ -214,9 +214,24 @@ function installTool(host: Pick<ToolHost, "install">, name: string, tool: ToolRe
 /** What a call node's effect gets from the run's process: its signal, environment and work directory, one completion
  *  on the run's models (the `llm` tool's), and the ledger its paid requests are booked in (paid-calls.ts). `workspace`:
  *  the work directory as the run's Workspace, which a tool that reads or writes the run's files goes through (on Archil,
- *  the run's folder on its disk, with no folder of this machine's at `work`); absent, the folder on this machine at
- *  `work`. */
+ *  the run's folder on its disk, with no folder of this machine's at `work`); absent, a tool that files there refuses: it
+ *  never falls back to a folder of this machine at `work`. */
 export type EffectRun = { signal: AbortSignal; env: NodeJS.ProcessEnv; work: string; workspace?: Workspace; complete?: Complete; ledger?: Ledger; search?: SearchOn };
+
+/** The words a tool that files in the run's own Workspace refuses in where its host hands it none. */
+const noRunWorkspace = (tool: string): string => `${tool}: this run has no Workspace of its own here, so ${tool} files nothing: it never falls back to a folder on this machine`;
+
+/** The run's own Workspace a tool files in (ToolHost.workspace), or a refusal in words: never a local folder in its place. */
+function runWorkspaceOf(host: Pick<ToolHost, "workspace">, tool: string): Workspace {
+  if (host.workspace === undefined) throw new Error(noRunWorkspace(tool));
+  return host.workspace;
+}
+
+/** The run's own Workspace a call node's effect writes in (EffectRun.workspace), or a refusal in words. */
+function effectWorkspaceOf(run: Pick<EffectRun, "workspace">, tool: string): Workspace {
+  if (run.workspace === undefined) throw new Error(noRunWorkspace(tool));
+  return run.workspace;
+}
 
 /** What a tool's own ask (ToolEntry.asks) reads: the run's host, and how many calls of a tool the run has run to a good
  *  end, from the run's record (its journal), so a pause and a new host count them all; `made`, the arguments of those
@@ -696,7 +711,7 @@ const browserTool: ToolEntry = {
     const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}) });
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
-    const work = host.workspace ?? localWorkspace(host.where.work);
+    const work = runWorkspaceOf(host, "browser");
     // browser_downloads copies through that Workspace's own calls (downloadsInto), never by a path of this machine. It is
     // listed only where the run's Workspace is a folder of this machine (Mode 1), and only for a provider that keeps a
     // session's downloads (Browserbase's; Kernel's keeps none).
@@ -919,7 +934,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     bind: async (host) => {
       const web = host.web;
       // Each URL checked against its host's robots.txt past the run's first pages of the host, with web_fetch's (robotsOf).
-      return installTool(host, "web-save", webSaveTool(() => host.workspace ?? localWorkspace(host.where.work), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)), host.saveSlots, robotsOf(host.env)) as unknown as ToolRegistration);
+      return installTool(host, "web-save", webSaveTool(() => runWorkspaceOf(host, WEB_SAVE_TOOL), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)), host.saveSlots, robotsOf(host.env)) as unknown as ToolRegistration);
     },
   },
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
@@ -935,7 +950,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     bind: async (host) => {
       const web = host.web;
       const { falToolOf } = await import("./fal-gateway.js");
-      return installTool(host, "fal", booking(falToolOf(host, () => host.workspace ?? localWorkspace(host.where.work), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)))) as unknown as ToolRegistration);
+      return installTool(host, "fal", booking(falToolOf(host, () => runWorkspaceOf(host, FAL_TOOL), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)))) as unknown as ToolRegistration);
     },
   },
   // The email tools (email/tools.ts) on the server's one email account (Settings → Email), every harness's as web_fetch is;
@@ -964,7 +979,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   },
   [PDF_PAGES_TOOL]: callOnly(
     "A workflow call: { path, maxPages?, dpi? } -> { name, pageCount, dpi, pages: [{ page, image }], text }; the document's first pages drawn as PNGs under work/pages/<stem>/<dpi>/ (the dpi lowered so a page's long side is at most 1568 px), from the server's documents (--documents) or the run's work directory.",
-    (args, run) => pdfPages(args, { work: run.workspace ?? localWorkspace(run.work), documents: run.env[DOCUMENTS_ENV], signal: run.signal }),
+    async (args, run) => pdfPages(args, { work: effectWorkspaceOf(run, PDF_PAGES_TOOL), documents: run.env[DOCUMENTS_ENV], signal: run.signal }),
     PDF_PAGES_OUTPUT_SCHEMA,
     PDF_PAGES_INPUT_SCHEMA,
   ),

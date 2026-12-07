@@ -6158,6 +6158,7 @@ export type GetHealthResponse = {
     missed: number;
     failed: number;
   };
+  run_folders?: "local";
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */

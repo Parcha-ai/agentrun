@@ -3242,6 +3242,7 @@ export interface operations {
         missed: number;
         failed: number;
       };
+      run_folders?: "local";
     };
   };
   getLearnedWorkflowReplay: {

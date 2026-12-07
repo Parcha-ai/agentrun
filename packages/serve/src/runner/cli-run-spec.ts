@@ -58,7 +58,8 @@ import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { runArchilSettings } from "./local-run-folders.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
@@ -638,8 +639,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in
-  // this claim's memory only, dropped at the release); else Mode 1, the run's local folder.
-  const archilSettings = await loadArchilSettings(deps.store, deps.env);
+  // this claim's memory only, dropped at the release); else Mode 1, the run's local folder, only where the server is not
+  // API-only (local-run-folders.ts runArchilSettings: refused in words otherwise, before any folder is made).
+  const archilSettings = await runArchilSettings(deps.store, deps.env);
   const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
   // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
   const noExec = noExecRegionOf(archilSettings);

@@ -33,7 +33,8 @@ import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { composePaneInstructions, generatedSections } from "./pane-instructions.js";
-import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { archilProviderSettings, noExecRegionOf } from "../archil-settings.js";
+import { runArchilSettings } from "./local-run-folders.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import type { RunLaunch } from "../run-launch.js";
@@ -331,8 +332,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const capModel = model.route ? capModelOf(model.route) : planCapModel(modelName, "openai-responses", null);
             await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
 
-            // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
-            const archilSettings = await loadArchilSettings(host.store, host.env);
+            // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine, only where the server
+            // is not API-only (local-run-folders.ts runArchilSettings: refused in words otherwise, before its folder is made).
+            const archilSettings = await runArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
             const noExec = noExecRegionOf(archilSettings);
             const archil = archilSettings === undefined

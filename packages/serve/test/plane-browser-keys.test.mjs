@@ -11,6 +11,7 @@ import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
 import fakeVendors, { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
+import { localWorkspace } from "../dist/workspace/index.js";
 
 const { childLoops, heldFor } = await import("../dist/runner/run-child-host.js");
 const { launchBody } = await import("../dist/run-launch.js");
@@ -211,7 +212,7 @@ test("the browser tool, bound in a run's process with its runner holding the pla
     vendors: { create: async (vendor) => (made.push(vendor), "ctx-by-runner"), remove: async () => {} },
   };
   const env = { [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }) };
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-b" } }, env, redact: heldRedactor((text) => text), install() {}, onConversation() {}, beforeResume() {}, beforeRelease() {}, store, claim, sealKey: SEAL_KEY, planeBrowsers };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-b" } }, workspace: localWorkspace(join(root, "work")), env, redact: heldRedactor((text) => text), install() {}, onConversation() {}, beforeResume() {}, beforeRelease() {}, store, claim, sealKey: SEAL_KEY, planeBrowsers };
   const bound = await tools.TOOLS.browser.bind(host);
   assert.ok(bound.tools.some((tool) => tool.name === "snapshot"), "the browser's tools are bound");
   assert.deepEqual(opened, ["browserbase"], "the plane's vendor opened through the runner's browser");

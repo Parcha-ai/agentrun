@@ -6,6 +6,7 @@
 // words naming no pointer; a create that another run's save beat goes at the vendor, and the run takes the saved one.
 // The vendors' APIs are the faux one (fixtures/faux-vendor-api.mjs, noting each call's key); the browser is the faux one.
 import assert from "node:assert/strict";
+import { localWorkspace } from "../dist/workspace/index.js";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -54,7 +55,7 @@ async function runner(t) {
     mkdirSync(join(root, "work"), { recursive: true });
     const env = { [FAUX_ENV]: "faux", [tools.FAUX_BROWSER_ENV]: FAUX_BROWSER, [tools.FAUX_VENDOR_API_ENV]: FAUX_VENDORS, [TOOL_PLANE_ENV]: JSON.stringify({ browser: vendor }), ...keysOf(run) };
     // The runner's one redactor, as the run's spec hands its ToolHost (run.redact): held, over the env's secrets.
-    return { where: { root, work: join(root, "work"), ref: { id: run } }, env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install() {}, onConversation() {}, beforeResume() {}, beforeRelease() {}, store: s.store, claim: claims[run], sealKey: KEY, ...more };
+    return { where: { root, work: join(root, "work"), ref: { id: run } }, workspace: localWorkspace(join(root, "work")), env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install() {}, onConversation() {}, beforeResume() {}, beforeRelease() {}, store: s.store, claim: claims[run], sealKey: KEY, ...more };
   };
   const saved = async (agent, vendor) => {
     const row = await s.store.signIns.get(`agent-${agent}`, vendor);

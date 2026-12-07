@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { webHostTools } from "../dist/runner/adapter-run-spec.js";
 import { TOOLS } from "../dist/tools.js";
+import { localWorkspace } from "../dist/workspace/index.js";
 import { scratch } from "./support.mjs";
 
 const URL_BIG = "https://www.gutenberg.example/cache/epub/2600/pg2600.txt";
@@ -57,7 +58,8 @@ test("bound with no save tool on its host (a workflow's model node), web_fetch n
 
 test("web_save, called as web_fetch's answer says, keeps the whole 3.3 MB page as a file the run reads", async (t) => {
   const work = await workOf(t);
-  const tools = await webHostTools(hostOn(work), ["web_fetch", "web_save"], ctxOf(work));
+  // The run's own Workspace, as the run spec hands it (Mode 1's local folder here): web_save files only there.
+  const tools = await webHostTools(hostOn(work, { workspace: localWorkspace(work) }), ["web_fetch", "web_save"], ctxOf(work));
   const save = tools.find((tool) => tool.name === "web_save");
   const saved = JSON.parse((await save.call({ url: URL_BIG, path: "page.txt" }, { callId: "c-save" })).text);
   assert.equal(saved.ok, true, JSON.stringify(saved));

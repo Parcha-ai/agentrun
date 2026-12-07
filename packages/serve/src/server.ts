@@ -194,6 +194,7 @@ import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
 import { recordDataRoot } from "./runner/disk-free.js";
+import { apiOnlyStartRefusal, LOCAL_RUN_FOLDERS_WARNING, recordApiOnly, runFoldersLocal } from "./runner/local-run-folders.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
@@ -433,6 +434,9 @@ export type ServeOptions = {
    *  (the console, sign-in, setup, settings, MCP, triggers, hooks, ...) with a 404 before anything reads the request.
    *  It has no owner: accounts and open setup are off, there being no page to sign in to. */
   apiOnly?: boolean;
+  /** For tests alone, never the CLI's or the environment's: with `apiOnly`, start without the Archil settings and keep run
+   *  folders on this server's disk (Mode 1), saying in the store that it is not API-only. An API-only server otherwise never starts without them (runner/local-run-folders.ts). */
+  apiOnlyLocalRunFoldersForTests?: boolean;
   /** The share host (`--share-host`, AGENTRUN_SHARE_HOST=1, share-host.ts): serve shares under /r/ alone (a share's page,
    *  its stored bundle, the page's assets, /r/v2/shares and /r/v2/health) and refuse every other address with a 404
    *  before anything reads the request. No runner beside it, no owner (accounts and open setup are off), and its share
@@ -1757,6 +1761,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // runner/runner-check.ts): this data root's id, and the names (never the values) of the run-facing environment this
   // server holds, each said in the store at every start, replacing the last start's.
   await recordDataRoot(store, data);
+  // Where its runs' files may be (runner/local-run-folders.ts). An API-only server keeps them on Archil and does not
+  // start without the Archil settings: none set, a variable set blank, or a saved row that does not read. A share host
+  // runs no run. Any other server keeps local run folders as its default, and one that serves others (`servesOthers`,
+  // above) says so on its log (and GET /health says run_folders "local"). Whether it is API-only is said in the store for
+  // its runners, which read it at every claim.
+  const apiOnly = Boolean(options.apiOnly && !options.shareHost && !options.apiOnlyLocalRunFoldersForTests);
+  if (apiOnly) {
+    const refused = await apiOnlyStartRefusal(store, process.env);
+    if (refused !== undefined) throw new Error(refused);
+  } else if (servesOthers && !options.shareHost && await runFoldersLocal(store, process.env)) noticeOf(options)(LOCAL_RUN_FOLDERS_WARNING);
+  await recordApiOnly(store, apiOnly);
   // Harness modules and recipes this start was given as options (--harness-module, --harness-recipe) are said under the
   // setting a runner apart reads them from, as an exported setting is: a runner without them would claim their runs and
   // have no harness to run them on.
@@ -2826,6 +2841,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
   const refusedNow = () => runnersRefused(store.runners);
+  // Whether the runs of a server that serves others keep their files on its own disk now (runner/local-run-folders.ts):
+  // GET /health says run_folders "local" while it holds, read at each answer, so saved Archil settings clear it at once.
+  const localRunFoldersNow = options.shareHost ? undefined : async () => servesOthers && (await runFoldersLocal(store, process.env));
   // While it holds, the runs still queued fail in those words (Runs.failUnclaimed), every REFUSED_SWEEP_MS: a run queued
   // before the refusal was known never waits for good. A run a runner claimed is not one of them.
   let refusedSweep: Promise<void> = Promise.resolve();
@@ -6286,7 +6304,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // Its reads on the store's readiness connection where it has one (Postgres: Store.readiness), never behind the
       // store's pool, which requests may hold whole while the server is busy.
       const ready = store.readiness;
-      const health = await healthOf(ready ?? store, data, minFreeBytes, undefined, ready ? () => runnersRefused(ready.runners) : refusedNow);
+      const health = await healthOf(ready ?? store, data, minFreeBytes, undefined, ready ? () => runnersRefused(ready.runners) : refusedNow, localRunFoldersNow);
       // The read-aheads that went wrong since the start, counts alone (host.ts ReadAheadCounts): the image's exporter
       // reports them from here.
       return send(res, health.status === "failing" ? 503 : 200, { ...health, read_ahead: { missed: readAheadFallbacks.missed, failed: readAheadFallbacks.failed } } satisfies Health);

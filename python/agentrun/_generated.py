@@ -10026,6 +10026,7 @@ class _GetHealthResponseRequired(TypedDict):
 class GetHealthResponse(_GetHealthResponseRequired, total=False):
     runner_refused: str
     read_ahead: GetHealthResponseReadAhead
+    run_folders: Literal["local"]
 
 
 class _GetHealthResponseChecksRequired(TypedDict):
