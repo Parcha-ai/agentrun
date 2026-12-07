@@ -8,6 +8,7 @@
 //   GET    /computers/held             the ones still held
 //   GET    /computers/held/{id}        one; a walk's first run advances its walk one step
 //   POST   /computers/held/{id}/call   a protocol call (server.ts: the handler POST /runs/{id}/computer/call has)
+//   POST   /computers/held/{id}/exec   a command in the background, through that handler (computer-exec.ts execRoute)
 //   DELETE /computers/held/{id}        let go, and read until its run ended
 //
 // Each is routes this server has, called in process with the caller's token (in-process.ts), as the MCP tools' calls
@@ -65,6 +66,7 @@ import { isObject, type Json } from "./validate.js";
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
 registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
 registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
+registerNotSecretWrite("execHeldComputer", "A command started on the held computer writes no key.");
 registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under

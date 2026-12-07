@@ -2934,6 +2934,18 @@ export interface operations {
       created: string[];
     };
   };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
+    };
+  };
   finishChatGPTSignIn: {
     body: {
       redirect_url: string;
