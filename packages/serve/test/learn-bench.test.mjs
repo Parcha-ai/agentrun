@@ -185,6 +185,11 @@ test("a workflow held and compiled again says its current revision's decision, t
   const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "j", harness: "pi", arm: "on", steps, metrics: metricsOf(steps, true, learning) }] });
   assert.match(text, /compiled@04, held@05 → promoted@07, serving/);
   assert.doesNotMatch(text, /held@08/, "never a first decision beside a later promotion");
+  // The serving revision then held by a correction merged after it: its newest word is held.
+  const corrected = { ...learning, promotions: [...learning.promotions, { workflow: "brief", digest: "d2", at: "2026-12-01T00:08:10.000Z", decided: "hold", reason: "a correction merged after it was promoted" }] };
+  const after = metricsOf(steps, true, corrected).workflow;
+  assert.equal(after.decision, "held");
+  assert.deepEqual(after.history.map((h) => `${h.decided}@${h.step}`), ["held@05", "promoted@07", "held@08"]);
 });
 
 test("the bench's scratch folder is removed even with read-only folders in it (a harness install's), and a real failure still throws", () => {
