@@ -73,6 +73,7 @@ import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_EN
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
+import { falCatalogModels } from "./fal-catalog.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -301,8 +302,6 @@ import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, delete
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
-import { waitEndedKey } from "./browser-wait-ended.js";
-import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
@@ -957,6 +956,8 @@ export const ROUTES: readonly Route[] = [
   // The prices this server meters computer and browser time at, as its meters read them (prices.ts).
   { method: "GET", pattern: /^\/settings\/prices$/, name: "getPrices" },
   { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
+  // The fal models an agent can pick (fal-catalog.ts): a featured order, then fal's public catalog, read with no key.
+  { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -4025,14 +4026,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
         throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
       });
-      // Its settings: an SDK run's row, its browser wait's end and take, the Archil disk it resolved to, the learning work it
-      // started (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
+      // Its settings: an SDK run's row, the Archil disk it resolved to, and the learning work it started
+      // (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
       // key copy erased before this, agent-delete.ts endLearningWork).
       // Its kept computer's row (workspace/computer-kept.ts) is left to the janitor, which deletes the computer of a run no
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await store.settings.remove(sdkRunKey(runId));
-      await store.settings.remove(waitEndedKey(runId));
-      await store.settings.remove(browserHoldKey(runId));
       await store.settings.remove(runDiskKey(runId));
       await store.settings.remove(learningWorkKey(runId));
       await forgetKept("run", runId);
@@ -7574,6 +7573,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getPrices":
         // Read at each request from this process's settings, where the runner beside it reads them too.
         return send(res, 200, pricesInForce(process.env));
+      case "listFalModels": {
+        // fal's public catalog, searched (fal-catalog.ts): no key is read or sent, and nothing is stored.
+        const controller = new AbortController();
+        req.once("close", () => controller.abort());
+        return send(res, 200, await falCatalogModels(url.searchParams, { signal: controller.signal }), { "cache-control": "no-store" });
+      }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
         // With what runs last heard each model key's provider say of it (key-refusals.ts), from its one store row.
