@@ -12,6 +12,7 @@ import { startModelProxy } from '../dist/host/proxy.js';
 const UID = 1000;
 const PIN = { pid: 101, start: '100' };
 const CHILD = 102;
+const LEGACY_CHILD = 103;
 const LINK = 'socket:[92]';
 const connection = {
   socket: '91',
@@ -28,13 +29,19 @@ function missing(code = 'ENOENT') {
   throw Object.assign(new Error(code), { code });
 }
 
-// Each read of the process directory starts a scan. In the release case, the second scan observes the child after exec.
+// Each read of the process directory starts a scan.
 async function checked(t, scenario) {
   let scans = 0;
-  const released = () => scenario === 'release' && scans > 1;
-  const changed = () => scenario === 'changed' || released();
+  const mixed = scenario === 'mixed';
+  const inExec = () => scenario === 'exec-window' && scans === 2;
+  const released = () => ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
+  const changed = () => scenario === 'changed' || inExec() || released();
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
-  const childOwns = () => !released();
+  function owns(pid) {
+    if (pid === PIN.pid) return true;
+    if (pid === LEGACY_CHILD) return mixed && scans <= 6;
+    return pid === CHILD && !released();
+  }
   function intercept(module, method, read) {
     const original = module[method];
     t.mock.method(module, method, (path, ...rest) => typeof path === 'string' && path.startsWith('/proc')
@@ -48,7 +55,7 @@ async function checked(t, scenario) {
     if (entry === 'stat') {
       const fields = Array(50).fill('0');
       fields[0] = 'S';
-      fields[1] = child && scenario !== 'unrelated' ? PIN.pid : 1;
+      fields[1] = Number(pid) !== PIN.pid && scenario !== 'unrelated' ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
@@ -57,7 +64,12 @@ async function checked(t, scenario) {
       return `${pid} (fixture (cli)) ${fields.join(' ')}\n`;
     }
     if (entry === 'comm') return child && changed() ? 'fixture-tool\n' : 'fixture-cli\n';
-    if (entry === 'cmdline') return child && !(scenario === 'restart-on-rescan' && scans > 1) ? 'fixture child\0' : 'fixture parent\0';
+    if (entry === 'cmdline') {
+      if (child && inExec()) return '';
+      if (child && !restarted()) return 'fixture child\0';
+      return scenario === 'restarted' && child ? 'fixture restarted\0' : 'fixture parent\0';
+    }
+    if (entry === 'fdinfo') return 'flags:\t02000000\n';
     return missing();
   }
   function executable(pid) {
@@ -69,16 +81,17 @@ async function checked(t, scenario) {
   intercept(fs, 'readdirSync', (path) => {
     if (path === '/proc') {
       scans++;
-      return [String(PIN.pid), String(CHILD)];
+      const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+      return pids.map(String);
     }
-    if (path === `/proc/${PIN.pid}/fd`) return ['8'];
-    if (path === `/proc/${CHILD}/fd`) return childOwns() ? ['8'] : [];
+    if (path.endsWith('/fd')) return owns(Number(path.split('/')[2])) ? ['8'] : [];
     return missing();
   });
   intercept(fs, 'readlinkSync', (path) => {
     const [, , pid, entry, fd] = path.split('/');
     if (entry === 'exe') return executable(Number(pid));
-    if (entry === 'fd' && fd === '8' && (Number(pid) === PIN.pid || childOwns())) return LINK;
+    if (entry === 'ns') return 'user:[fixture]';
+    if (entry === 'fd' && fd === '8' && owns(Number(pid))) return LINK;
     return missing();
   });
   intercept(fsp, 'readlink', async (path) => executable(Number(path.split('/')[2])));
@@ -124,6 +137,25 @@ test('a holder with a changed layout on the next scan is refused', async (t) => 
   assert.equal(verdict.ok, false);
   assert.equal(verdict.step, 'pid-chain');
   assert.equal(verdict.rescans, 1);
+  assert.deepEqual(verdict.childChecks, [{
+    pid: CHILD, start: '200', imageEqual: true, layoutReadable: true, layoutEqual: false,
+    cmdlineBytes: 'fixture parent\0'.length, allCloseOnExec: true, userNs: true, kept: true,
+  }]);
+});
+
+test('a request can settle while a child finishes starting its program', async (t) => {
+  const verdict = await checked(t, 'exec-window');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 2);
+  assert.equal(verdict.childChecks, undefined);
+});
+
+test('another child keeps its normal settle time after the first child lets go', async (t) => {
+  const verdict = await checked(t, 'mixed');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 6);
 });
 
 // Measure the spawn call on the client side, including the time until the new program has started.
