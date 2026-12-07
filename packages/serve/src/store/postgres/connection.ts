@@ -669,7 +669,9 @@ export class PgConnection implements StoreConnection {
     if (this.#listener || this.#listening || this.#closed || this.#url === undefined || this.#queuedListeners.size === 0) return;
     this.#listening = true;
     const client = new (storeClient(this.#connectMs))({ connectionString: this.#url, types, application_name: `agentrun-store-listen:${this.schema}`, keepAlive: true, keepAliveInitialDelayMillis: KEEPALIVE_IDLE_S * 1_000 });
+    let ended = false;
     const lost = () => {
+      ended = true;
       if (this.#listener !== client) return;
       this.#listener = undefined;
       void client.end().catch(() => undefined);
@@ -697,6 +699,11 @@ export class PgConnection implements StoreConnection {
     }
     this.#listening = false;
     if (this.#closed || this.#queuedListeners.size === 0) return void (await client.end().catch(() => undefined));
+    // Lost between the LISTEN's answer and here: nothing holds it yet, so the retry is this one's to start.
+    if (ended) {
+      await destroyed(client);
+      return this.#retryListen();
+    }
     this.#listener = client;
   }
 
