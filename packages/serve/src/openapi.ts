@@ -28,7 +28,7 @@ import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
-import { HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
+import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
 import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
@@ -101,7 +101,8 @@ import { ARCHIL_S3_URLS } from "./archil-settings.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { LEARNING_CHILD_MS } from "./learning-work.js";
-import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, MAX_LINE_BYTES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
+import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, ISOLATION_NEEDS, MAX_LINE_BYTES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
+import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK_MS } from "./computers-held.js";
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
 
@@ -1370,6 +1371,7 @@ const COMPUTER_PROVIDER_GPU = closedWith({
   region: { type: "string", description: "The one region its GPU computers run in." },
   perGpu: closed({ cpus: { type: "integer" }, memoryMb: { type: "integer" }, diskMb: { type: "integer" } }, "What a GPU computer is given per GPU, by default."),
   mounts: { type: "array", items: { type: "string" }, description: "The mount kinds its GPU computers take, where fewer than its own: one that is not listed is refused as not proven." },
+  images: { type: "array", items: { type: "string" }, description: "The images its GPU computers start from, where it makes them from these alone (Daytona's GPU snapshot, or its default): a computer that would start from another, such as a snapshot this server's operator names, gets no GPUs there." },
   fence: { enum: ["netns", "userns-netns"], description: "How the computer's daemon holds a GPU computer's programs off its network, where it is not the plain network namespace: `userns-netns`, one made inside a user namespace (Modal's gVisor, where root may not make one itself). Either way the programs reach their own loopback alone." },
   why: { type: "string", description: "Why a run on this server cannot have its GPUs: its GPU computers take no mount of this server's folder mode." },
 });
@@ -1518,6 +1520,8 @@ const RUN_COMPUTER = {
     provider: { type: "string" },
     state: { enum: ["starting", "ready", "taken_over", "released", "ended", "failed"], description: "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)." },
   }, {
+    image: { type: "string", description: "The image the computer starts from, where its agent's `computer.image` names one: absent, the kind's default." },
+    gpu: { ...closed({ type: { type: "string" }, count: { type: "integer", minimum: 1 } }), description: "A sandbox's GPUs, where its agent's `computer.gpu` asks for them: a computer that came up has that type and count, as its provider's checks hold it to them." },
     why: { type: "string", description: "With `failed`: the server's words, naming the setting to fill." },
     held: {
       ...closedWith({
@@ -1526,6 +1530,7 @@ const RUN_COMPUTER = {
       }, {
         until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. Absent once released." },
         why: { enum: ["timeout", "lost"], description: "Why it was let go when no release did: `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, and its computer with it." },
+        agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run." },
       }),
       description: "A run started with `hold: true`: where its held computer is.",
     },
@@ -1562,6 +1567,66 @@ const AGENT_ARCHIL_VIEW = closed({
   },
 });
 const COMPUTER_MARK = { "x-agentrun-serve": "computer/1" };
+/** A computer protocol call's body and its answer: a run's computer's (POST /runs/{run_id}/computer/call) and a held
+ *  computer's (POST /computers/held/{id}/call), one handler. */
+const COMPUTER_CALL_BODY = closedWith({ method: { enum: [...PROTOCOL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." } });
+const COMPUTER_CALL_ANSWER = {
+  oneOf: [
+    closed({ ok: { const: true }, value: { description: "The method's result." } }),
+    closed({ ok: { const: false }, error: { type: "object", additionalProperties: true, required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } }, description: "The computer's error: its code, its words and its data." } }),
+  ],
+};
+/** heldcomputers/1: a computer from the best provider here, held for its caller (computers-held.ts). */
+const HELD_MARK = { "x-agentrun-serve": "heldcomputers/1" };
+const HELD_KIND: Json = { enum: [...HELD_KINDS], description: "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone." };
+const HELD_ID = { name: "id", in: "path", required: true, description: "The held computer's id, as POST /computers/held answered it: its run's id.", schema: { type: "string", minLength: 1 } };
+const HELD_KEY = { name: "Idempotency-Key", in: "header", required: false, description: `Makes a start safe to retry: a retry under the same key answers the computer the first start got (\`why\` \`replayed\`, with \`Idempotent-Replayed: true\`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most ${MAX_HELD_KEY} characters.`, schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } };
+const HELD_ISOLATION: Json = { enum: [...ISOLATION_NEEDS], description: "The least isolation the computer needs: only providers whose declared configuration isolates at least this much are picked." };
+const HELD_GPU = { ...closed({ type: { type: "string", minLength: 1 }, count: { type: "integer", minimum: 1 } }), description: "GPUs: a type a provider declares (a pick's `gpu.types`) and how many." };
+const NULLABLE = (schema: Json): Json => ({ oneOf: [schema, { type: "null" }] });
+/** A pick of the router's, as GET /computers/providers answers it (computers-held.ts pickOf). */
+const HELD_PICK = closed({
+  provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
+  unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: ranked after every measured one, its numbers null." },
+  in_region: { type: "boolean", description: "Whether it was measured in the region asked." },
+  boot_ms: { type: ["number", "null"], minimum: 0, description: "How long its computer took to come up, measured." },
+  rtt_ms: { type: ["number", "null"], minimum: 0, description: "A call's round trip, measured." },
+  usd_per_hour: { type: ["number", "null"], minimum: 0, description: "What an hour of its computer costs, as measured." },
+  measured_from: { type: ["string", "null"], description: "Where the numbers were measured from." },
+  measured_at: { type: ["string", "null"], description: "When they were measured." },
+  age_days: { type: ["integer", "null"], minimum: 0, description: "How many whole days before now, on this server's clock, they were measured. Shown only: it never reorders or removes a pick." },
+  conformance_passed_at: { type: ["string", "null"], description: `Its last conformance pass. One more than the router's ${MAX_AGE_DAYS} days before the table's newest measurement does not count: the provider is skipped.` },
+  demoted: { type: ["string", "null"], description: "Why it is offered last: it was measured with no conformance pass on record. Null for a pick that is not demoted." },
+  isolation: { type: ["string", "null"], description: "How its configuration for these needs isolates a computer (its GPUs' where GPUs are asked)." },
+  gpu: { ...NULLABLE(closedWith({ types: { type: "array", items: { type: "string" } }, max: { type: "integer", minimum: 1 } }, { isolation: { type: "string" }, images: { type: "array", items: { type: "string" } } })), description: "The GPUs it declares: their types and the most one computer has, and the images a GPU computer starts from where it takes no other (`images`). Null for none." },
+  images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone." },
+});
+const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
+const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
+/** What came of one provider a start tried. */
+const HELD_TRIED = {
+  type: "array",
+  description: "Each provider the start tried, in turn: `outcome` `up` for the one that came up; for one that did not, why (its run's error, or not up in time), its error's `code` and `reason` where its run failed with one, and what was left of it (`left`: `nothing`, else what was seen).",
+  items: closedWith({ provider: { type: "string" }, run_id: ref("schemas/Id"), outcome: { type: "string" } }, { code: { type: "string" }, reason: { type: "string" }, left: { type: "string" } }),
+};
+const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
+const HELD_GOT = {
+  until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first." },
+  image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default." },
+  gpu: { ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
+};
+const HELD_UP = closed({
+  id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT,
+  why: { oneOf: [HELD_PICK, { enum: ["named", "replayed"] }], description: "Why this provider: the router's pick, `named` for the provider the start named, `replayed` for a retry under its key." },
+  tried: HELD_TRIED,
+}, "The computer, up and held.");
+const HELD_READ = closedWith({
+  id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] },
+  state: { type: ["string", "null"], enum: ["starting", "waiting", "started", "ended", "released", null], description: "Its hold's state: `waiting` while it is up for calls; `released` once let go." },
+  ...HELD_GOT,
+  run_status: ref("schemas/RunStatus"),
+}, { tried: HELD_TRIED });
+const HELD_LISTED = closed({ id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", description: "Its hold's state: `waiting` while it is up for calls." }, until: HELD_GOT.until });
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
 const WORKSPACE_DISK_VIEW = closed({
@@ -1572,6 +1637,7 @@ const WORKSPACE_DISK_VIEW = closed({
       pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
       folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
       desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
+      agents: { type: "array", description: "Each of the workspace's unarchived agents, by id: its folder on the disk and its instructions file there.", items: closed({ agent_id: { type: "string" }, folder: { type: "string" }, instructions: { type: "string" } }) },
     }), { type: "null" }],
     description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
   },
@@ -2607,6 +2673,12 @@ const HOME_PATH = {
   description: "A path relative to the agent's home. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+/** A path on a workspace's own disk, from its root (workspace-disk-files.ts). */
+const WORKSPACE_DISK_PATH = {
+  name: "path", in: "path", required: true,
+  description: "A path from the workspace disk's root, such as `desk/AGENTS.md`. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
+  schema: { type: "string", minLength: 1, maxLength: 1024 },
+};
 const RAW = { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } }, "*/*": { schema: { type: "string" } } };
 const HOME_PATHS = "A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`.";
 const HOME_WRITES = "A path more than 16 directories deep, past where the list goes, is `400 invalid_file_path`. A path at or under one of `capabilities.home.host_owned` (`learning/`, `sign-ins/`) is `403 system_file_forbidden` with `details.reason` `host_owned`: matched on the path as normalized, by its first segment folded (compatibility form, any case, no combining marks), so `./Learning/x` too. A link on the way, or as the file, is `403 system_file_forbidden` with `details.reason` `link`: never followed. A path that names a directory, or runs through a file, is `400 invalid_file_path`. An archived agent's home is written as any other's. Where \`capabilities.home.writes\` is false (no /proc/self/fd, as on macOS), the write or delete is \`501 unsupported_here\`.";
@@ -2693,7 +2765,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Ten tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond and runs_cancel. A server started with AGENTRUN_MCP_COMPUTERS=1 (off by default) has five computer tools beside them: computers_providers, computers_start, computers_call, computers_list and computers_release. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Fifteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -2997,19 +3069,8 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "callRunComputer", tags: ["runs"], summary: "Send a run's computer one protocol call",
       description: `One call of the computer protocol (spec/computer) on a running run's computer: a sandbox, a desktop or a phone. A run that holds its computer (\`hold: true\`) takes calls before its agent starts, while it runs, and after it ended until the release; each call starts the hold's \`hold_minutes\` again. The answer is the computer's, verbatim: \`{ok: true, value}\` or \`{ok: false, error: {code, message, data?}}\`, the method's result or error as the protocol defines it. A row the run's runner answers, behind the owner's take-over as the agent's calls are: while a person holds the desktop or phone, the call waits for the hand-back. A call runs ${CALL_MS / 1000} seconds at most, its wait included (then \`{ok: false, error: {code: "timeout"}}\`); exec.run and process.wait run their own \`timeoutMs\` and ${CALL_GRACE_MS / 1000} seconds more, at most ${CALL_MAX_MS / 60_000} minutes. For longer work, or behind a proxy that cuts a long request sooner, start it with process.start and read it with process.wait calls of a shorter \`timeoutMs\`: a process.wait that times out answers \`running: true\` and leaves the process running. A call still running when the run ends is cut then and answers \`{ok: false, error: {code: "aborted"}}\`; a stop that keeps a held computer answers the owner's calls until the hold ends. The run's record keeps each call's method, outcome and time, never its params or its answer's bytes. \`method\` is one of the protocol's methods (422 otherwise). 404 for no such run; 409 \`computer_not_live\` when the run is not running, has no computer that takes calls, or let its computer go; 503 when no runner took the row in time. The owner's: the server's token or the owner's session. A run never holds the server's token, so its agent drives its computer through its own tools alone.`,
       parameters: [ref("parameters/RunId")],
-      requestBody: {
-        required: true,
-        content: { "application/json": { schema: closedWith({ method: { enum: [...PROTOCOL_METHODS], description: "The protocol method." } }, { params: { type: "object", additionalProperties: true, description: "The method's params. Absent: {}." } }) } },
-      },
-      responses: {
-        "200": json({
-          oneOf: [
-            closed({ ok: { const: true }, value: { description: "The method's result." } }),
-            closed({ ok: { const: false }, error: { type: "object", additionalProperties: true, required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } }, description: "The computer's error: its code, its words and its data." } }),
-          ],
-        }, "The computer's answer."),
-        ...errors(401, 404, 409, 422, 429, 500, 503),
-      },
+      requestBody: { required: true, content: { "application/json": { schema: COMPUTER_CALL_BODY } } },
+      responses: { "200": json(COMPUTER_CALL_ANSWER, "The computer's answer."), ...errors(401, 404, 409, 422, 429, 500, 503) },
       "x-agentrun-serve": "channel/1",
     },
   },
@@ -3104,6 +3165,84 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Each run that is queued, working, paused or waiting on its person and whose agent has a computer (a sandbox, a desktop, a phone or a browser), as GET /runs/{run_id} answers it: its `computer` says the kind and provider, `starting`, `ready` or `taken_over`, and a held run's hold. The runs list carries no computer, so this is the one read of the computers up across runs and agents. It costs a run read for each such run and nothing for a run with no computer. An agent's own computer kept between runs is on the agent's read (`own_computer`), and a paired computer on GET /computers (`paired`); neither is a run here.",
       responses: { "200": json(RUNNING_COMPUTERS, "The runs still going that have a computer, newest first."), ...errors(401, 429, 500) },
       ...COMPUTER_MARK,
+    },
+  },
+  "/computers/providers": {
+    get: {
+      operationId: "listComputerProviders", tags: ["computers"], summary: "The providers a held computer of a kind would be tried on, best first, and why each other is skipped",
+      description: "The router's answer (the computer package's routeComputer): the providers GET /computers lists that can give a held computer here now (its keys saved, its daemon or program here, the network it needs, and no run refused it), of those only the ones whose declared configuration gives the needs asked (an image, GPUs, an isolation at least, read off their descriptors with no vendor call), ranked by the measured table by `prefer`: `fast` (boot, then a call's round trip) or `cheap` (an hour's price). The table is judged by its own dates, never by the clock: a provider whose last conformance pass is more than " + MAX_AGE_DAYS + " days before the table's newest measurement is skipped; one measured with no pass on record is offered last, `demoted` saying why; one with no row at all is ranked after every measured one that passed, `unmeasured`. Each pick's `age_days` is how old its measurement is on this server's clock, shown only. Every other provider of the kind is in `skipped`, with why, so a server with no keys answers no picks and says what to set for each. With `kind`, that kind's answer; without, one for each kind a computer may be held as (sandbox, desktop, phone). A parameter not right is 422 input_invalid naming it. A held computer holds no run folder, so a remote sandbox is ready here whether run folders are on this server's own disk or on Archil, where GET /computers' `ready` (which is an agent run's) says Docker alone in the first case. It never makes a computer, so it never spends.",
+      parameters: [
+        { name: "kind", in: "query", required: false, description: "The kind. Absent: each kind, under `kinds`.", schema: HELD_KIND },
+        { name: "prefer", in: "query", required: false, description: "How the picks are ranked.", schema: { enum: [...PREFERS], default: "fast" } },
+        { name: "region", in: "query", required: false, description: "Where the caller is: rows measured there rank first.", schema: { type: "string", minLength: 1 } },
+        { name: "image", in: "query", required: false, description: "An image the computer starts from: only providers that may start it are picked (a pick's `images`).", schema: { type: "string", minLength: 1 } },
+        { name: "isolation", in: "query", required: false, schema: HELD_ISOLATION },
+        { name: "gpu_type", in: "query", required: false, description: "With gpu_count: a GPU type a provider declares.", schema: { type: "string", minLength: 1 } },
+        { name: "gpu_count", in: "query", required: false, description: "With gpu_type: how many.", schema: { type: "integer", minimum: 1 } },
+      ],
+      responses: { "200": json({ oneOf: [HELD_ROUTED, closed({ kinds: { type: "array", items: HELD_ROUTED } })] }, "The picks and the skipped providers: of the kind asked, else under `kinds`, one for each."), ...errors(401, 422, 429, 500) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held": {
+    post: {
+      operationId: "startHeldComputer", tags: ["computers"], summary: "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
+      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within ${START_MS / 1000} s), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, under the run's \`max_cost_usd\`. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), and by the janitor once its run is over. A refusal of the run itself (its cap, the token) is answered as POST /runs answers it, with no other provider tried. A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
+      parameters: [HELD_KEY],
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": {
+            schema: closedWith({ kind: HELD_KIND }, {
+              provider: { type: "string", minLength: 1, description: "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks." },
+              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: { type: "string", minLength: 1, description: "The image to start from: one a pick's `images` lists. Absent: the kind's default." }, isolation: HELD_ISOLATION }, description: "What the computer needs. Absent: any." },
+              prefer: { enum: [...PREFERS], default: "fast", description: "How the picks are ranked (GET /computers/providers)." },
+              region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
+              hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
+              max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap." },
+              wait: { type: "boolean", default: true, description: "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}." },
+            }),
+          },
+        },
+      },
+      responses: {
+        "201": json(HELD_UP, "The computer, up and held."),
+        "202": { ...json(HELD_STARTING, "With `wait: false`: the start, on its way."), headers: { Location: { description: "GET it to move the start on: /v2/computers/held/{id}.", schema: { type: "string" } } } },
+        ...errors(400, 401, 409, 422, 429, 500, 503),
+      },
+      ...HELD_MARK,
+    },
+    get: {
+      operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now",
+      description: "Each computer POST /computers/held started that is still held: its run not over and its hold not released. Found by its run's label (GET /runs?label=agentrun.mcp:computer), each read for its hold.",
+      responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers still held."), ...errors(401, 429, 500) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}": {
+    get: {
+      operationId: "getHeldComputer", tags: ["computers"], summary: "A held computer: where its start is, or the computer",
+      description: "One computer POST /computers/held answered. Its id while its start is on its way (`wait: false`) moves the start on one step: 202 with where it is; once up, 200 with the computer (its `id` the run of the provider it came up on, which every other route of it takes) and `tried`; once the start is over without one, its refusal (409 computer_unavailable or computer_cleanup_unconfirmed, as POST answers). Any other id it answered reads its computer, 200. 404 for any run that is not a computer these routes started.",
+      parameters: [HELD_ID],
+      responses: { "200": json(HELD_READ, "The computer."), "202": json(HELD_STARTING, "The start, still on its way."), ...errors(401, 404, 409, 429, 500) },
+      ...HELD_MARK,
+    },
+    delete: {
+      operationId: "releaseHeldComputer", tags: ["computers"], summary: "Let a held computer go",
+      description: `Lets the computer go (its run's release) and waits up to ${RELEASE_MS / 1000} s until its hold reads released and its run has ended: \`run_status\` \`cancelled\` for a computer whose agent never started, as every one these routes hold; still \`queued\` only when its end did not land in time. The computer is deleted with its run's end. One let go already answers released too. The \`id\` of a start still coming up (the one a 202 answered, or an attempt of it not up) lets the whole start go: the attempt it is on now, and any not ended, is let go and read until it ended, no other provider is tried (by this server or another reading the start), and a GET of it is then 409 computer_unavailable; \`run_status\` is the last attempt's. 409 computer_not_released when the hold does not read released in time, or an attempt is not seen to end. 404 for any run that is not a computer these routes started.`,
+      parameters: [HELD_ID],
+      responses: { "200": json(closed({ id: ref("schemas/Id"), released: { const: true }, run_status: ref("schemas/RunStatus") }), "Let go."), ...errors(401, 404, 409, 429, 500, 503) },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/call": {
+    post: {
+      operationId: "callHeldComputer", tags: ["computers"], summary: "Send a held computer one protocol call",
+      description: "One call of the computer protocol (spec/computer), answered as POST /runs/{run_id}/computer/call answers it, by the same handler: the computer's answer verbatim, `{ok: true, value}` or `{ok: false, error}`. Each call starts the hold's minutes again. 404 for any run that is not a computer POST /computers/held started; 409 computer_not_live once it is let go.",
+      parameters: [HELD_ID],
+      requestBody: { required: true, content: { "application/json": { schema: COMPUTER_CALL_BODY } } },
+      responses: { "200": json(COMPUTER_CALL_ANSWER, "The computer's answer."), ...errors(401, 404, 409, 422, 429, 500, 503) },
+      ...HELD_MARK,
     },
   },
   "/computers/{provider}/keys": {
@@ -3229,6 +3368,35 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 412, 429, 500, 503),
         "424": { description: "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files": {
+    get: {
+      operationId: "listWorkspaceDiskFiles", tags: ["agents"], summary: "EXPERIMENTAL: files on the workspace's own disk",
+      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). Paths are from the disk's root. 404 when the workspace has no disk yet.",
+      parameters: [{ name: "under", in: "query", required: false, description: "A folder of the disk to list instead of `desk/` and `agents/`, from its root.", schema: { type: "string", minLength: 1, maxLength: 1024 } }],
+      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean" }, truncated: { type: "boolean" } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files/{path}": {
+    get: {
+      operationId: "readWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: one file of the workspace's own disk, raw",
+      description: `Raw bytes with the file's content type, as an agent's home file is read. Any file on the disk is read, every pane's folder included, as it is now. ${HOME_PATHS} 404 when the workspace has no disk yet, or no such file.`,
+      parameters: [WORKSPACE_DISK_PATH, { name: "download", in: "query", required: false, description: "`1` forces a download.", schema: { type: "integer", enum: [0, 1], default: 0 } }],
+      responses: {
+        "200": { description: "The whole file.", headers: { "Content-Disposition": ref("headers/ContentDisposition"), "X-Content-Type-Options": ref("headers/NoSniff") }, content: RAW },
+        ...errors(400, 401, 403, 404, 429, 500, 503),
+      },
+      ...ARCHIL_MARK,
+    },
+    put: {
+      operationId: "writeWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: write one file under desk/ or an agent's folder",
+      description: `The raw body becomes the file, whole (or, as \`application/json\`, \`{content}\`, its text as UTF-8); of two writes at once the last wins. Only under \`desk/\` (such as \`desk/AGENTS.md\`) and an agent's folder \`agents/<agent>/\` (such as its \`AGENTS.md\`): \`wt/\` (each pane writes its own folder alone), \`repos/\` (the server's mirrors) and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. ${HOME_PATHS} A path more than 16 directories deep is \`400 invalid_file_path\`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.`,
+      parameters: [WORKSPACE_DISK_PATH],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["content"], properties: { content: { type: "string", description: "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON." } } } }, ...RAW } },
+      responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },
   },
@@ -5996,6 +6164,13 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     runs_in_flight: closed({ runs: { type: "array", items: { type: "string" }, description: "The agent's runs not ended (DELETE /agents/{agent_id})." } }),
     learning_busy: closed({ runs: { type: "array", items: { type: "string" }, description: "What of the agent's learning is at work (DELETE /agents/{agent_id}, DELETE /agents/{agent_id}/learning): each run of it not ended (a run of its own, whose compile turn and look-back are at its end, a check's replay or an audit's shadow among them), by its id." } }),
     run_not_final: closed({ runs: { type: "array", items: { type: "string" }, description: "What is live (DELETE /runs/{run_id}, and an archived agent's DELETE /agents/{agent_id}): the run itself, each run made from it that is live, or each live run of the agent, by its id." } }),
+    computer_unavailable: {
+      type: "object", additionalProperties: false,
+      description: "A held computer's start (POST /computers/held, GET /computers/held/{id}) with none up: the providers `skipped` when none gives the needs, the `provider` named and its `reason` when it can't, or each one `tried`.",
+      properties: { skipped: { type: "array", items: HELD_SKIPPED }, provider: { type: "string" }, reason: { type: "string" }, tried: HELD_TRIED },
+    },
+    computer_cleanup_unconfirmed: closed({ id: { ...ref("schemas/Id"), description: "The run not seen to end: DELETE /computers/held/{id} lets it go." }, tried: HELD_TRIED }, "A held computer's start stopped at a provider whose run was not seen to end."),
+    idempotency_mismatch: { type: "object", additionalProperties: false, properties: { id: { type: "string", description: "A held computer's start (POST /computers/held): the run its key made." } } },
     purged: {
       oneOf: [
         closed({

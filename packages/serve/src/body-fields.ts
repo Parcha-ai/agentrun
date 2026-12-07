@@ -28,6 +28,7 @@ const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
 export const BODY_FIELDS = {
   createAgent: DEFINITION_BODY_FIELDS,
+  writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
@@ -48,6 +49,9 @@ export const BODY_FIELDS = {
   startRun: NONE,
   callRunComputer: ["method", "params"],
   releaseRunComputer: NONE,
+  // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
+  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "max_cost_usd", "wait"],
+  callHeldComputer: ["method", "params"],
   putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
   saveToolKey: ["values"],
   saveHarnessKey: ["value"],

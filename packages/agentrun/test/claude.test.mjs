@@ -110,6 +110,29 @@ test("agentrun claude --new refuses -c and resume, before any request", { timeou
   }
 });
 
+test("agentrun claude and agy: a --max-cost-usd not applied is said again once the terminal is left (agy clears the screen it starts on), last before the leave's words", { timeout: 60_000, skip: SCRIPT ? false : "no script(1) here to give the command a terminal" }, async (t) => {
+  for (const name of ["claude", "agy"]) {
+    const silent = await silentServer(t, { cap: 2 });
+    const base = silent.url.replace(/^ws/, "http").replace(/\/runs\/.*$/, "");
+    const { env } = scratch(`${name}-cap-after`);
+    const command = [process.execPath, BIN, name, "--run", "run-7", "--max-cost-usd", "5", "--base-url", base].map((word) => `'${word}'`).join(" ");
+    const child = spawn("script", ["-qfec", command, "/dev/null"], { env: { ...env, AGENTRUN_API_KEY: TOKEN, TERM: "xterm-256color" }, stdio: ["pipe", "pipe", "pipe"] });
+    t.after(() => child.exitCode === null && child.kill("SIGKILL"));
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.stderr.on("data", (chunk) => (out += chunk));
+    const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+    const end = Date.now() + 20_000;
+    while (silent.held.length < 2 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    child.stdin.write("\x1d");
+    assert.equal(await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve("still running"), 20_000))]), 0, `${name}: ${JSON.stringify(out)}`);
+    const text = out.replace(/\r\n/g, "\n");
+    const line = `agentrun ${name}: --max-cost-usd 5 is not applied: run run-7 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n`;
+    assert.ok(text.includes(`${line}agentrun ${name}: run run-7's session goes on.`), `${name}: said again after the terminal: ${JSON.stringify(text)}`);
+  }
+});
+
 test("agentrun claude exits once its terminal is gone, even when the server never answers the WebSocket's close", { timeout: 60_000, skip: SCRIPT ? false : "no script(1) here to give the command a terminal" }, async (t) => {
   // As `agentrun pi` and `agentrun agy` (pane.mjs leaveWith): Node's WebSocket waits for the server's answer to its close
   // with no bound, its socket holding the process open, so on a deployed server the command said how to attach again
@@ -149,7 +172,9 @@ test("--max-cost-usd on a run already started (--run, or the agent's live pane j
     const server = await projectServer(t, TOKEN, { run });
     const got = await of(server.base, ["--run", "run-9", ...argv]);
     assert.equal(got.code, 0, got.said);
-    assert.deepEqual(got.pane, { runId: "run-9", hello: { pty: "last" } }, "the attach goes on as asked");
+    const { capLine, ...pane } = got.pane;
+    assert.deepEqual(pane, { runId: "run-9", hello: { pty: "last" } }, "the attach goes on as asked");
+    assert.equal(capLine === undefined ? "" : `${capLine}\n`, got.said, "the line said is the one handed back, to say again after the terminal");
     return { said: got.said, requests: server.seen.requests };
   };
 

@@ -7,8 +7,9 @@
 
 import { o200kModel, o200kTokens, providerInputOverhead, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, centsMoney, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
+import { AGY_CLI } from "./attach-clis.js";
 import { harnessOf } from "./harness-table.js";
-import { hostModel, thinkingLevel } from "./model.js";
+import { hostModel, type ModelRef, thinkingLevel } from "./model.js";
 import { capBelowWarning, stepAndAnswerFor } from "./wrap-up.js";
 
 /** What the warning reads of an agent's definition: its model, its thinking level, its instructions. */
@@ -66,6 +67,20 @@ export async function capShortOf(env: NodeJS.ProcessEnv, harness: string, revisi
   }
 }
 
+/** An agy pane run's first request as its pane sends it: on the model its pane's driver runs (pane-drivers.ts agyDriver:
+ *  its launch's model, `launched`, else agy's choice for its revision's), on the pane's route (agyPricedRoute, as that
+ *  driver prices it), at the level a pane runs agy's model at (agy-attach.ts AGY_PANE_LEVEL, whatever the revision says),
+ *  its own base measured (AGY_PANE_BASE_INPUT_TOKENS, its tool prompt in it), and the title request it sends beside it
+ *  (AGY_TITLE). Undefined when that model has no priced route here (the run's other checks name it). */
+async function agyPaneFirst(env: NodeJS.ProcessEnv, revision: CapShortRevision, launched: ModelRef | undefined): Promise<{ capModel: CapModel; baseTokens: number; reasoning: Record<string, unknown>; title: { readonly baseInputTokens: number; readonly thinkingLevel: string } } | undefined> {
+  const [{ agyModel }, { agyPricedRoute }, { routeOf }, { capModelOf, PI_WIRES }, { AGY_PANE_BASE_INPUT_TOKENS, AGY_PANE_LEVEL, AGY_TITLE }] = await Promise.all([import("./harness-agy.js"), import("./runner/pane-drivers.js"), import("./runner/model-route.js"), import("./runner/adapter-run-spec.js"), import("./runner/agy-attach.js")]);
+  const chosen = launched ? { model: launched } : agyModel(env, revision.model, { route: true });
+  if ("why" in chosen) return undefined;
+  const { provider, priced } = await agyPricedRoute(env, chosen.model, (named) => routeOf(named, env, "default", PI_WIRES));
+  if (!priced) return undefined;
+  return { capModel: capModelOf({ ...priced, model: provider.modelId }), baseTokens: AGY_PANE_BASE_INPUT_TOKENS, reasoning: effortBody("gemini-generate", AGY_PANE_LEVEL), title: AGY_TITLE };
+}
+
 /** A run's start refused for its model budget (shareShortOf): the refusal's words, and its two figures as numbers, the
  *  budget the run had for model requests and the least one first request needs (whole cents, rounded up), for a caller
  *  that says them in its own words. */
@@ -83,26 +98,43 @@ export type ShareShort = { readonly message: string; readonly modelUsd: number; 
  * its model's provider's rate, as the cap prices it.
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
-export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number): Promise<ShareShort | undefined> {
+export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = "", rateOf?: (provider: string | undefined) => number, pane?: string, launched?: ModelRef): Promise<ShareShort | undefined> {
   try {
-    const first = await firstRequestOf(env, harness, revision);
-    const share = first?.policy.outputShare;
-    if (!first || !share || first.capModel.plan || first.capModel.price === null) return undefined;
+    // A run in an agy pane sends its requests through agy, whatever its agent's harness (a pi agent can run in one): its
+    // first request is agy's, priced as its pane sends it (agyPaneFirst), on the pane's route, its own base measured.
+    const found = await firstRequestOf(env, pane === AGY_CLI ? AGY_CLI : harness, revision);
+    const share = found?.policy.outputShare;
+    if (!found || !share) return undefined;
+    // On the model the pane runs (`launched`: its launch's, as the server resolves it); one that cannot be priced as the
+    // pane sends it says nothing here, never another model's figure.
+    const agyPane = pane === AGY_CLI ? await agyPaneFirst(env, revision, launched) : undefined;
+    if (pane === AGY_CLI && !agyPane) return undefined;
+    const first = agyPane ? { ...found, capModel: agyPane.capModel, baseTokens: agyPane.baseTokens, reasoning: agyPane.reasoning } : found;
+    if (first.capModel.plan || first.capModel.price === null) return undefined;
     const { capModel } = first;
     const text = `${revision.instructions}\n${input}`;
-    const prompt = (o200kModel(capModel.id) ? await o200kTokens(text) : Buffer.byteLength(text, "utf8")) + providerInputOverhead(capModel.api, { tools: true, images: [], model: capModel.id });
+    const words = o200kModel(capModel.id) ? await o200kTokens(text) : Buffer.byteLength(text, "utf8");
+    // The provider's tool prompt, which a measured pane base already holds.
+    const prompt = words + (agyPane ? 0 : providerInputOverhead(capModel.api, { tools: true, images: [], model: capModel.id }));
     // Its model at the share's own ceiling (kernel/cap port.ts sharedOutput), so the least is never clamped below it.
     const model = capModel.outputCeiling !== null && capModel.outputCeiling < share.most ? { ...capModel, outputCeiling: share.most } : capModel;
     // Its least output: the share's, or its policy's for that first request where that is more (agy's answer and its
     // thinking level's allowance, none of its thinking seen yet), as the cap sizes it (kernel/cap port.ts sharedOutput).
     const policyLeast = first.policy.outputLeast?.({ model: capModel.id, ...first.reasoning });
     const least = Math.min(Math.max(share.least, typeof policyLeast === "number" && Number.isSafeInteger(policyLeast) ? policyLeast : 0), share.most);
-    const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: least, outputTokensLeast: least, ...(rateOf ? { rate: rateOf(capModel.chargedBy) } : {}) })?.leastUsd;
+    const rate = rateOf ? { rate: rateOf(capModel.chargedBy) } : {};
+    const turnUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: least, outputTokensLeast: least, ...rate })?.leastUsd;
+    // Beside it, an agy pane's title request (sent with the first prompt), held at its own least (proxy.ts sideShareOf).
+    const titleLeast = agyPane ? first.policy.outputLeast?.({ model: capModel.id, generationConfig: { thinkingConfig: { thinkingLevel: agyPane.title.thinkingLevel } } }) : undefined;
+    const titleUsd = agyPane && typeof titleLeast === "number" ? requestFigures({ kind: "model", id: "title", model, inputTokens: agyPane.title.baseInputTokens + Buffer.byteLength(input, "utf8"), outputAsked: titleLeast, outputTokensLeast: titleLeast, ...rate })?.leastUsd : 0;
+    const needUsd = turnUsd === undefined || titleUsd === undefined ? undefined : turnUsd + titleUsd;
     if (needUsd === undefined || modelUsd >= needUsd) return undefined;
     const tokens = least.toLocaleString("en-US");
     const leastUsd = Math.ceil(needUsd * 100) / 100;
     const need = centsMoney(leastUsd);
-    const message = `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
+    const message = agyPane
+      ? `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for its first prompt on ${capModel.id}: agy sends it with room for at least ${tokens} output tokens, beside its title request, which costs up to ${need} there. Give the run at least ${need} for model requests.`
+      : `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
     return { message, modelUsd, leastUsd };
   } catch {
     return undefined;

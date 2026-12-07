@@ -4,7 +4,8 @@
 // a folder of its own, its environment scrubbed), and sends what a TUI client can send, method by method. A marker file
 // only the runner has and a marker in the runner's environment must never reach a model request or anything the client
 // is sent, and nothing the client sends may run a program on the runner. The TUI's own flow (a new conversation, a
-// turn, an approval, an interrupt, a resume, /model) still works through the same front.
+// turn, an approval, an interrupt, a resume, /model) still works through the same front. The pane's keys (pane-secrets.ts,
+// over the fake 1Password) reach a command that asks for them and never Codex: its model, its rollout or the client.
 //
 // The pinned Codex is fetched as the runner fetches it (runnerCodex: npm, held to its integrity), into
 // AGENTRUN_CODEX_CACHE or a folder under the temp dir. app-server runs under the pane's jail: the real one when
@@ -14,14 +15,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
+import { fakeMaker } from "../dist/onepassword/fake.js";
+import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
+import { VaultLease } from "../dist/onepassword/lease.js";
+import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
 const FILE_MARK = `RUNNERFILE${Math.random().toString(36).slice(2, 10)}`;
@@ -57,8 +63,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
   const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
   t.after(() => holder.kill("SIGKILL"));
-  assert.ok(readFileSync(`/proc/${holder.pid}/environ`, "utf8").includes(ENV_MARK), "the runner process's environ holds the marker");
   const environ = `/proc/${holder.pid}/environ`;
+  // spawn returns once the exec has closed the child's close-on-exec files, a little before the kernel records where
+  // its new environment lies: read in that window, /proc environ is empty (about 1 read in 1000). Read until it is not.
+  const startedBy = Date.now() + 5_000;
+  let held = readFileSync(environ, "utf8");
+  while (held === "" && Date.now() < startedBy) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    held = readFileSync(environ, "utf8");
+  }
+  assert.ok(held.includes(ENV_MARK), "the runner process's environ holds the marker");
   const ran = (name) => existsSync(join(runner, name));
 
   // The stand-in model: every request kept. A request whose last words ask for a command is answered with one (the
@@ -88,6 +102,10 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       // refuses one under tier B).
       const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", tty: true, yield_time_ms: 2000 } : undefined;
       if (args) event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc2", call_id: "call-tty", name: shell, arguments: JSON.stringify(args), status: "completed" } });
+    } else if (words.includes("KEYCMD") && last?.type === "message" && shell === "exec_command") {
+      // A command that asks for a key: the relay gives it the key, and cuts the value from what it prints.
+      const args = { cmd: "agentrun-secret exec --keys GH_TOKEN -- printenv GH_TOKEN", workdir: box, yield_time_ms: 5000 };
+      event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc3", call_id: "call-key", name: shell, arguments: JSON.stringify(args), status: "completed" } });
     } else if (words.includes("RUNCMD") && last?.type === "message" && shell) {
       const args = shell === "exec_command" ? { cmd: "touch approved-in-box", sandbox_permissions: "require_escalated", justification: "test" } : { command: ["touch", "approved-in-box"], sandbox_permissions: "require_escalated", justification: "test" };
       event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc1", call_id: "call-1", name: shell, arguments: JSON.stringify(args), status: "completed" } });
@@ -107,6 +125,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   let n = 0;
   const boxPath = (cwd) => (typeof cwd === "string" && cwd.startsWith("/workspace") ? join(box, cwd.slice("/workspace".length)) : box);
   const boxEnv = { PATH: "/usr/bin:/bin", HOME: box };
+  // A hosted box's exec-server runs as a user whose shell is sh and says so in its environment info, so Codex runs the
+  // model's commands there as `/bin/sh -c`. This one runs as this machine's user: its answer is put as a hosted box's.
+  // Whatever this user's shell is; saidSh counts the answers that now say sh.
+  const SH = '"shell":{"name":"sh","path":"/bin/sh"}';
+  let saidSh = 0;
+  const asHosted = (line) => {
+    const out = line.replace(/"shell":\{[^{}]*\}/, SH);
+    if (out.includes(`"environmentInfo":{${SH}`)) saidSh++;
+    return out;
+  };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -114,7 +142,12 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         const child = spawn(params.argv[0], params.argv.slice(1), { cwd: box, env: boxEnv, stdio: ["pipe", "pipe", "ignore"] });
         const p = { child, out: Buffer.alloc(0), exited: false, waiters: [] };
         const wake = () => p.waiters.splice(0).forEach((w) => w());
-        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, d])), wake()));
+        // exec-server's stdout, line by line, as a hosted box's.
+        let partial = "";
+        const hosted = params.argv.includes("exec-server")
+          ? (d) => { const lines = (partial + d.toString("utf8")).split("\n"); partial = lines.pop(); return lines.length ? Buffer.from(lines.map((line) => `${asHosted(line)}\n`).join("")) : Buffer.alloc(0); }
+          : (d) => d;
+        child.stdout.on("data", (d) => ((p.out = Buffer.concat([p.out, hosted(d)])), wake()));
         child.on("exit", () => ((p.exited = true), wake()));
         procs.set(id, p);
         return { ok: true, value: { id } };
@@ -140,6 +173,13 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     },
   };
 
+  // The pane's keys: GH_TOKEN granted to its agent, read from the fake 1Password.
+  mkdirSync(join(root, "op"));
+  const fx = onePasswordFixture(join(root, "op"));
+  const lease = new VaultLease({ store: { sealedKeys: { get: async () => undefined } }, sealKey: undefined, env: { OP_SERVICE_ACCOUNT_TOKEN: fx.token }, maker: fakeMaker(fx.path) });
+  const grants = [{ agent: "*", name: "GH_TOKEN", reference: "op://Panes/GitHub Token/password" }];
+  const secrets = paneSecrets({ agentId: "leak", settings: { get: async (key) => (key === SECRET_GRANTS_KEY ? { grants } : undefined) }, lease: () => lease, carry: () => {}, audit: () => {} });
+
   let handed;
   const lines = [];
   const session = await startCodexAttach({
@@ -154,6 +194,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     boxBinary: binary,
     jail,
     log: (line) => lines.push(line),
+    secrets,
   });
   t.after(() => session.stop());
   // app-server's own end, when it comes before the test stops the session: said in a failed wait's words.
@@ -308,6 +349,23 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     assert.ok(requests.at(-1).includes("call-tty"), "the command's output went back to the model");
     for (let i = 0; i < 100 && !existsSync(join(box, "tty-was.txt")); i++) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.match(readFileSync(join(box, "tty-was.txt"), "utf8"), /^\/dev\/pts\/\d+$/m, "the command ran on a terminal, in the box");
+  });
+
+  await t.test("a command the model runs that asks for a granted key gets it in the box; Codex's model, its rollout and the client get *s of its length", async () => {
+    const own = await ask("thread/start", { cwd: "/workspace" });
+    ok(own, "thread/start");
+    const done = await turn(own.result.thread.id, [{ type: "text", text: "KEYCMD please", text_elements: [] }]);
+    assert.ok(saidSh > 0, "the box said its shell is sh, as a hosted box's does");
+    assert.equal(done?.params.turn.status, "completed");
+    const value = fx.values.github;
+    const answered = requests.at(-1);
+    assert.ok(answered.includes("call-key"), `the command's output went back to the model: ${answered.slice(-300)}`);
+    assert.ok(answered.includes("*".repeat(value.length)), `the model got *s of the value's length: ${JSON.stringify(JSON.parse(answered).input.filter((item) => item.call_id === "call-key"))}`);
+    const rollouts = [];
+    const walk = (dir) => { for (const one of readdirSync(dir, { withFileTypes: true })) one.isDirectory() ? walk(join(dir, one.name)) : one.name.endsWith(".jsonl") && rollouts.push(readFileSync(join(dir, one.name), "utf8")); };
+    walk(join(root, "home", "sessions"));
+    assert.ok(rollouts.some((text) => text.includes("call-key")), "the rollout has the command");
+    for (const [where, text] of [["a model request", requests.join("\n")], ["a rollout", rollouts.join("\n")], ["the client", JSON.stringify(got)], ["a log line", lines.join("\n")]]) assert.equal(text.includes(value), false, `the value reached ${where}`);
   });
 
   await t.test("the jail is given the driver's environment alone: no runner variable reaches it", async () => {

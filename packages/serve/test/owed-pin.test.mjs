@@ -88,7 +88,7 @@ test("owed is set only in the OWED tables of browser-cost.ts and compute-cost.ts
 // browser's holds set it, in browser-cost.ts: its ledger holds (holdOf: a session's reserve, a reopen's, a delayed
 // release, a person's time) and a browser call's hold. Every other `hold: true` only passes on the one it was given; the
 // recorder's credential `hold` (pi-browser, which reaches no ledger), computer-bench's `hold` (a serve run's create
-// body, asking for a held computer) and the MCP computer tools' one create body (mcp-computers.ts heldRunBody, the same
+// body, asking for a held computer) and the held computers' one create body (computers-held.ts attemptBody, the same
 // ask) are other words for other things. Words in a string (a held computer's "a run
 // started with hold: true", computer-held.ts) set nothing: strings are read as empty.
 const STRINGS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
@@ -108,8 +108,8 @@ test("hold is set in exactly two places in browser-cost.ts and one in compute-co
       }
     });
   }
-  const createBody = setters.filter(({ where }) => where.startsWith("serve/src/mcp-computers.ts:"));
-  assert.equal(createBody.length, 1, `exactly one create body in mcp-computers.ts asks for a held computer: ${JSON.stringify(createBody.map(({ where }) => where))}`);
+  const createBody = setters.filter(({ where }) => where.startsWith("serve/src/computers-held.ts:"));
+  assert.equal(createBody.length, 1, `exactly one create body in computers-held.ts asks for a held computer: ${JSON.stringify(createBody.map(({ where }) => where))}`);
   setters.splice(setters.indexOf(createBody[0]), 1);
   const browser = setters.filter(({ where }) => where.startsWith("serve/src/browser-cost.ts:"));
   const compute = setters.filter(({ where }) => where.startsWith("serve/src/compute-cost.ts:"));

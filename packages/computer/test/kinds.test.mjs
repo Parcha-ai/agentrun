@@ -47,6 +47,10 @@ import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, KERNEL_K
 import { create as createOrgo } from "../dist/orgo.js";
 import { fakeDocker } from "./fake-docker.mjs";
 import { PhoneHarnessProvider } from "../dist/phone-harness.js";
+import { CloudflareProvider } from "../dist/cloudflare.js";
+import { FlyProvider } from "../dist/fly.js";
+import { RenderProvider } from "../dist/render.js";
+import { SmolcloudProvider } from "../dist/smolcloud.js";
 import { fakePhoneHarness, KEY as PHONE_KEY } from "./fake-phone-harness.mjs";
 
 const caps = (fields) => ({ kind: "linux", groups: ["exec", "files", "processes"], ...fields });
@@ -246,7 +250,7 @@ test("the phone's descriptor names adb as the program its server needs, built fo
 });
 
 test("a descriptor is checked when it is defined: its id, keys, settings and configurations, in words", () => {
-	const good = { id: "acme-cloud", label: "Acme", keys: [{ name: "ACME_KEY", option: "apiKey", required: true }], metered: true, mounts: [], network: ["none"], capabilities: [{ kind: "linux", groups: ["exec"] }], load: async () => ({}) };
+	const good = { id: "acme-cloud", label: "Acme", keys: [{ name: "ACME_KEY", option: "apiKey", required: true }], metered: true, mounts: [], network: ["none"], capabilities: [{ kind: "linux", groups: ["exec"], isolation: "microvm" }], load: async () => ({}) };
 	assert.equal(defineProvider(good), good);
 	assert.deepEqual(descriptorProblems(good), []);
 	assert.deepEqual(descriptorProblems({ ...good, unmounted: { archil: "Archil's client hangs here" } }), [], "a kind it doesn't take, with why");
@@ -287,9 +291,11 @@ test("a descriptor is checked when it is defined: its id, keys, settings and con
 		[{ hostCommand: { command: "/usr/bin/adb", from: "Android platform-tools" } }, /hostCommand's command is a program's name, with no path/],
 		[{ hostCommand: { command: "adb", from: " " } }, /hostCommand says in words what installs it/],
 		[{ hostCommand: { command: "adb", from: "Android platform-tools", builds: ["linux x64"] } }, /hostCommand's builds are machines as Node names them/],
-		[{ capabilities: [{ kind: "desktop", groups: [], image: " windows" }] }, /a configuration's image " windows" is not a name/],
-		[{ capabilities: [{ kind: "desktop", groups: [], image: "windows" }, { kind: "desktop", groups: ["exec"], image: "windows" }] }, /two desktop configurations have the image windows/],
-		[{ capabilities: [{ kind: "desktop", groups: [], image: "windows", options: "os=windows" }] }, /a configuration's options are an object/],
+		[{ capabilities: [{ kind: "desktop", groups: [], isolation: "vm", image: " windows" }] }, /a configuration's image " windows" is not a name/],
+		[{ capabilities: [{ kind: "desktop", groups: [], isolation: "vm", image: "windows" }, { kind: "desktop", groups: ["exec"], isolation: "vm", image: "windows" }] }, /two desktop configurations have the image windows/],
+		[{ capabilities: [{ kind: "desktop", groups: [], isolation: "vm", image: "windows", options: "os=windows" }] }, /a configuration's options are an object/],
+		[{ capabilities: [{ kind: "linux", groups: ["exec"] }] }, /each configuration says its isolation: host, container, gvisor, microvm, vm, machine/],
+		[{ capabilities: [{ kind: "linux", groups: ["exec"], isolation: "firecracker" }] }, /each configuration says its isolation/],
 	]) {
 		assert.throws(() => defineProvider({ ...good, ...change }), (error) => words.test(error.message), JSON.stringify(change));
 	}
@@ -365,6 +371,10 @@ const BUILT = {
 	maritime: [() => new MaritimeProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	freestyle: [() => new FreestyleProvider({ apiKey: "fake-test-key", fetch: async () => new Response(null, { status: 500 }) })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
+	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
+	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),
+	render: [() => new RenderProvider({ apiKey: "fake-test-key", ownerId: "tea-abcdefghij0123456789", fetch: async () => new Response(null, { status: 500 }) })],
+	smolcloud: [() => new SmolcloudProvider({ apiKey: "fake-test-key", apiUrl: "https://api.example.test", fetch: async () => new Response(null, { status: 500 }) })],
 };
 
 test("a built provider's capabilities, in each configuration, are its entry's static capabilities, and its network forms its entry's", () => {
@@ -374,10 +384,11 @@ test("a built provider's capabilities, in each configuration, are its entry's st
 	for (const [id, builds] of Object.entries(BUILT)) {
 		const entry = PROVIDERS.find((one) => one.id === id);
 		const built = builds.map((build) => build().capabilities());
-		// Each configuration's kind, groups, GPUs and persistence are its entry's (an image and create() options are the
-		// descriptor's alone): Settings offers a persistent computer only where the built provider keeps one.
-		const shape = ({ kind, groups, gpu, persistence }) => ({ kind, groups, ...(gpu === undefined ? {} : { gpu }), ...(persistence === undefined ? {} : { persistence }) });
-		assert.deepEqual(built.map(shape), entry.capabilities.map(shape), `${id}: each configuration's kind, groups, GPUs and persistence`);
+		// Each configuration's kind, groups, isolation, GPUs and persistence are its entry's (an image and create() options
+		// are the descriptor's alone): Settings offers a persistent computer only where the built provider keeps one, and the
+		// router a computer isolated as asked only where the built provider isolates it so.
+		const shape = ({ kind, groups, isolation, gpu, persistence }) => ({ kind, groups, isolation, ...(gpu === undefined ? {} : { gpu }), ...(persistence === undefined ? {} : { persistence }) });
+		assert.deepEqual(built.map(shape), entry.capabilities.map(shape), `${id}: each configuration's kind, groups, isolation, GPUs and persistence`);
 		// Each configuration's network is among its entry's, and together they are all of it (Orgo: Linux none, Windows open).
 		for (const { network } of built) assert.ok(network.every((form) => entry.network.includes(form)), `${id}: ${network} is among ${entry.network}`);
 		assert.deepEqual([...new Set(built.flatMap(({ network }) => network))].sort(), [...entry.network].sort(), `${id}: its configurations make every form its entry declares`);

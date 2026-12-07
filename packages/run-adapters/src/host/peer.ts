@@ -32,6 +32,21 @@ export interface ProcessPin {
   readonly start: string;
 }
 
+/** Process details for the refusal log. */
+export interface HolderNote extends ProcessPin {
+  readonly ppid: number | null;
+  readonly comm: string | null;
+}
+
+export async function holderNote({ pid, start }: ProcessPin): Promise<HolderNote> {
+  const stat = await statOf(pid);
+  if (stat?.start !== start) return { pid, ppid: null, start, comm: null };
+  const comm = await readFile(`/proc/${pid}/comm`, "utf8").then((name) => name.trim().slice(0, 64), () => "");
+  // The name must belong to the same process even if the PID was reused during the read.
+  const current = comm ? await statOf(pid) : undefined;
+  return { pid, ppid: stat.ppid, start, comm: current?.start === start ? comm : null };
+}
+
 /** The parent and start time of `pid`, from /proc/<pid>/stat, or undefined once it is gone. The command name (field 2) is
  *  in parentheses and may hold spaces and parentheses itself, so the fields are read after its last `)`. */
 async function statOf(pid: number): Promise<{ ppid: number; start: string } | undefined> {
@@ -435,6 +450,16 @@ export type PeerStep =
   /** No process holds the client's socket, or none that could be the session's. */
   | "no-holder";
 
+interface ChildCheck extends ProcessPin {
+  imageEqual: boolean | null;
+  layoutReadable?: boolean;
+  layoutEqual?: boolean;
+  cmdlineBytes?: number | null;
+  allCloseOnExec?: boolean;
+  userNs?: boolean;
+  kept?: boolean;
+}
+
 /** What the check says of one connection, for the host's log: never a key, never a value the client sent. */
 export interface PeerVerdict {
   readonly ok: boolean;
@@ -449,6 +474,8 @@ export interface PeerVerdict {
   readonly unknown: readonly ProcessPin[];
   /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
   readonly rescans?: number;
+  /** Checks observed for a refused holder that was a direct child of a pin. */
+  readonly childChecks?: readonly ChildCheck[];
 }
 
 /** imageOf, read at once. */
@@ -472,6 +499,38 @@ async function imageOf(pid: number): Promise<string | undefined> {
 
 const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.start === b.start;
 
+// The first five settle waits total 43 ms.
+const SAME_PROGRAM_RESCANS = 5;
+
+const LAYOUT_FIELDS = [26, 27, 28, 48, 49, 50, 51];
+
+function processLayout(pid: number): { ppid?: string; start?: string; layout: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    // Code, stack, argument and environment addresses carry across fork. The kernel masks them when read access is denied.
+    const addresses = LAYOUT_FIELDS.map((field) => fields[field - 3]);
+    if (addresses.some((address) => address === undefined || !/^[1-9]\d*$/.test(address))) return undefined;
+    return { ppid: fields[1], start: fields[19], layout: addresses.join(" ") };
+  } catch {
+    return undefined;
+  }
+}
+
+function sameProgram(child: number, parent: number): boolean {
+  const childProc = `/proc/${child}`;
+  const parentProc = `/proc/${parent}`;
+  try {
+    if (readlinkSync(`${childProc}/exe`) !== readlinkSync(`${parentProc}/exe`)) return false;
+    const childExe = statSync(`${childProc}/exe`, { bigint: true });
+    const parentExe = statSync(`${parentProc}/exe`, { bigint: true });
+    if (childExe.dev !== parentExe.dev || childExe.ino !== parentExe.ino) return false;
+    return readFileSync(`${childProc}/comm`, "latin1") === readFileSync(`${parentProc}/comm`, "latin1");
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether the client of `conn` is the session's: see the header. `pins`: the session's own processes, the exact ones that
  * call the proxy. `uid`: the user the proxy runs as. `runUid`: the user the session's processes run as, when that is
@@ -494,64 +553,109 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const held = (await Promise.all(found.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined);
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
+  const shortSettle = new Map<number, string>();
+  const childChecks = new Map<number, ChildCheck>();
+  const canSettle = (child: ProcessPin, parent: ProcessPin, its?: string, parents?: string): boolean => {
+    const imageEqual = its === undefined || parents === undefined ? null : its === parents;
+    const check: ChildCheck = { ...child, imageEqual };
+    childChecks.set(child.pid, check);
+    if (imageEqual && shortSettle.get(child.pid) !== child.start) return true;
+    const programMatches = sameProgram(child.pid, parent.pid);
+    const now = processLayout(child.pid);
+    const pinned = processLayout(parent.pid);
+    check.layoutReadable = now !== undefined && pinned !== undefined;
+    check.layoutEqual = check.layoutReadable && now?.layout === pinned?.layout;
+    if (!programMatches || !check.layoutEqual || now?.ppid !== String(parent.pid)
+      || now.start !== child.start || pinned?.start !== parent.start) return false;
+    shortSettle.set(child.pid, child.start);
+    return true;
+  };
+  const readExec = (pid: number): boolean => {
+    const probe = execProbe(pid, `socket:[${inode}]`);
+    const check = childChecks.get(pid)!;
+    check.cmdlineBytes = probe.cmdline ?? null;
+    check.allCloseOnExec = probe.cloexec.length > 0 && probe.cloexec.every(Boolean);
+    check.userNs = probe.userNs;
+    return midExec(probe);
+  };
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
    *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
    *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
    *  at once, even if it lets go later. One that runs another program and holds it no more exec'd after the scan read
    *  it, and its exec closed it. */
-  const pinsChildren = async (found: number[]): Promise<boolean> => {
+  const settleLimit = async (found: number[]): Promise<number> => {
+    let limit = SETTLE_MS.length;
     for (const pid of found) {
       const stat = await statOf(pid);
       if (!stat) continue;
       if (live.some((own) => samePin(own, { pid, start: stat.start }))) continue;
-      if (!live.some((own) => own.pid === stat.ppid)) return false;
+      const parent = live.find((own) => own.pid === stat.ppid);
+      if (!parent) return 0;
       const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
-      if (its !== undefined && its === parents) continue;
+      if (canSettle({ pid, start: stat.start }, parent, its, parents)) {
+        if (shortSettle.get(pid) === stat.start) limit = SAME_PROGRAM_RESCANS;
+        continue;
+      }
       let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       if (holds === true) {
-        if (midExec(execProbe(pid, `socket:[${inode}]`))) continue;
+        if (readExec(pid)) {
+          if (shortSettle.get(pid) === stat.start) limit = SAME_PROGRAM_RESCANS;
+          continue;
+        }
         // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
         // socket, and closed it. It is read again, as it is now.
         holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       }
       if (holds === null || (holds === undefined && exited(pid))) continue;
-      if (holds !== false) return false;
+      if (holds !== false) return 0;
     }
-    return true;
+    return limit;
   };
   /** Whether `pid`, just read holding the socket, is a live pin's child that runs another program, is not in the middle
-   *  of its exec, and holds the socket still: it kept the socket across its exec (the rule pinsChildren applies), read
+   *  of its exec, and holds the socket still: it kept the socket across its exec, read
    *  as the walk reads it rather than once the walk of every process is over, which on a busy host is hundreds of
    *  milliseconds on, time enough for it to have let go. */
   const keptNow = (pid: number): boolean => {
     const stat = statNow(pid);
-    if (!stat || live.some((own) => samePin(own, { pid, start: stat.start })) || !live.some((own) => own.pid === stat.ppid)) return false;
-    const its = imageNow(pid);
-    if (its !== undefined && its === imageNow(stat.ppid)) return false;
-    if (midExec(execProbe(pid, `socket:[${inode}]`))) return false;
+    if (!stat || live.some((own) => samePin(own, { pid, start: stat.start }))) return false;
+    const parent = live.find((own) => own.pid === stat.ppid);
+    if (!parent) return false;
+    if (canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid))) return false;
+    if (readExec(pid)) return false;
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
-    return holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
+    const kept = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
+    childChecks.get(pid)!.kept = kept;
+    return kept;
   };
   let rescans = 0;
   /** The holders of the socket, looked at again while the only ones that are no pin are pins' own children. */
   const scan = async (threads: boolean) => {
     for (;;) {
+      childChecks.clear();
       const seen = await holdersOf(uid, inode, threads, live.map((pin) => pin.pid), keptNow);
       const judged = await judge(seen.holders);
       if (seen.kept.length > 0) return { seen, held: judged.held, stranger: true };
-      if (!judged.stranger || rescans >= SETTLE_MS.length || !(await pinsChildren(seen.holders))) return { seen, ...judged };
+      if (!judged.stranger || rescans >= SETTLE_MS.length || rescans >= await settleLimit(seen.holders)) return { seen, ...judged };
       await pause(SETTLE_MS[rescans++]!);
     }
   };
   const looked = () => (rescans > 0 ? { rescans } : {});
+  const refused = (holders: readonly ProcessPin[]): PeerVerdict => {
+    const checks = holders.flatMap((holder) => {
+      const check = childChecks.get(holder.pid);
+      return check && samePin(check, holder) ? [check] : [];
+    });
+    return { ok: false, step: "pid-chain", inode, uid, holders, unknown: [], ...looked(),
+      ...(checks.length > 0 ? { childChecks: checks } : {}) };
+  };
   const seen = await scan(false);
-  if (seen.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: seen.held, unknown: [], ...looked() };
+  if (seen.stranger) return refused(seen.held);
   if (seen.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: seen.held, unknown: [], ...looked() };
   // No holder can be read. Only a pin that hides its files can hold it, and only if nothing else of the user hides them.
   const hidden = live.filter((pin) => seen.seen.unreadable.includes(pin.pid));
   if (hidden.length === 0) return { ok: false, step: "no-holder", inode, uid, holders: [], unknown: [], ...looked() };
   const close = await scan(true);
-  if (close.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: close.held, unknown: [], ...looked() };
+  if (close.stranger) return refused(close.held);
   if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
   const trusted = [...live, ...(await hostChain())];
   const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));

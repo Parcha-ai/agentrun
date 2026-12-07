@@ -28,7 +28,10 @@ export const CLOUDFLARE = defineProvider({
 	// A linux computer, or a desktop: the box image's X server and xfwm4, started through computerd over the socket the
 	// container dialed. A desktop's size is the sandbox's, the adapter's default of 2 vCPUs and 4 GiB, which takes
 	// standard-3 (2 vCPUs, 8 GiB, 16 GB of disk; cloudflare.ts).
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box image the relay was deployed with, which prepareImage() reads.
 	prepareImage: true,
 	load: () => import("../cloudflare.js"),

@@ -29,6 +29,7 @@ import {
 	type ArchilEgress,
 	type ArchilMount,
 	type ArchilRoot,
+	type ArchilTakeOver,
 	archilEgressOf,
 	archilLabels,
 	archilMount,
@@ -884,9 +885,20 @@ export class HostedProvider implements ComputerProvider {
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
 			userOf: (asked) => this.#userOf(asked),
-			make: (name) => (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark))),
+			make: async (name) => {
+				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
+				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				try {
+					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
+				} finally {
+					this.#takeOvers.delete(name);
+				}
+			},
 		});
 	}
+
+	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
+	readonly #takeOvers = new Map<string, ArchilTakeOver>();
 
 	/**
 	 * A dial create of one request after any other of it on this server, whichever provider instance makes it. A
@@ -1907,7 +1919,7 @@ export class HostedProvider implements ComputerProvider {
 		let wire: Promise<Result<ProbeReport>> | undefined;
 		let kept = false;
 		try {
-			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder, ...(spec.mount.view === true ? { view: true } : {}) } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
@@ -2038,6 +2050,19 @@ export class HostedProvider implements ComputerProvider {
 			self: computer,
 			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
 			timeoutMs: this.#timeouts.mountMs,
+			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
+			// Every computer this provider lists recording a mount of the same folder, with or without the view at /ws (a
+			// box of that folder made before the view, or without it, holds it just the same): the takeover's boxGone.
+			holders: async () => {
+				const { view: _view, ...bare } = mount;
+				const refs: ComputerRef[] = [];
+				for (const one of [bare, { ...bare, view: true }]) {
+					const listed = await this.list({ [MOUNT_LABEL]: archilLabels(one)[MOUNT_LABEL]! }, signal ? { signal } : {});
+					if (!listed.ok) return listed;
+					for (const { ref } of listed.value) if (!refs.some((seen) => seen.id === ref.id)) refs.push(ref);
+				}
+				return ok(refs);
+			},
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
 			...(signal ? { signal } : {}),
 		});
@@ -2092,6 +2117,7 @@ export class HostedProvider implements ComputerProvider {
 		const until = Date.now() + this.#timeouts.helloMs;
 		let carried = ready;
 		let said: string[] = [];
+		let tries = 0;
 		for (;;) {
 			let words = "";
 			let passed = () => {};
@@ -2100,6 +2126,7 @@ export class HostedProvider implements ComputerProvider {
 				words += text;
 				if (words.split("\n").includes(READY_DONE)) passed();
 			};
+			tries += 1;
 			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early, carried?.argv, carried === undefined ? undefined : heard);
 			if (carried !== undefined) {
 				if (opened.ok) {
@@ -2115,7 +2142,12 @@ export class HostedProvider implements ComputerProvider {
 				said = this.#readyNotes(words);
 				carried = undefined;
 			}
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return { ...opened, said };
+			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) {
+				// A bridge tried after others is given what is left of helloMs: its timeout is said in the whole wait's
+				// words, never in the last try's remainder ("within 0.365 s" after 30 s).
+				if (!opened.ok && opened.error.code === "timeout" && tries > 1) return { ...this.#fail("timeout", `the daemon in ${ref.name} did not answer hello within ${seconds(this.#timeouts.helloMs)} (${tries} bridges tried)`), said };
+				return { ...opened, said };
+			}
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}
@@ -3035,10 +3067,10 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
  * A connection that says its computer was deleted (the vendor's own API can delete it mid-run). Once its client answers
  * gone (the stream ended or failed), the machine is read once, and that one read answers every call in flight at that
  * moment and every later call. A machine the vendor no longer has, or reads gone with no why (going), makes each of them
- * not_found in these words; one still there, a failed one, or a read that failed, leaves the client's own answer, as does
- * a caller's abort or a close during the read. A call with no answer by its own timeout answers timeout at once, as the
+ * gone with reason provider_deleted. A machine still there, a failed machine, a failed read, or a caller's abort or
+ * close during the read leaves the client's own answer. A call with no answer by its own timeout answers timeout, as the
  * client says; the machine is read beside it, and a deleted one ends the connection, so every call still waiting on the
- * hung transport and every later call answers not_found. A connection its caller closed is never read back.
+ * hung transport and every later call answers the confirmed deletion. A connection its caller closed is never read back.
  */
 function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, requestMs: number, connection: ComputerConnection): ComputerConnection {
 	const { client } = connection;
@@ -3051,7 +3083,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 		// Gone with no why is being deleted; a failed machine (gone with its why) keeps the client's own answer.
 		if (got.ok && (got.value === undefined || (got.value.state === "gone" && got.value.why === undefined)) && deleted === undefined && !closing.signal.aborted) {
 			const how = got.value === undefined ? `${label} no longer has it` : `${label} reads it going`;
-			deleted = { code: "not_found", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
+			deleted = { code: "gone", goneReason: "provider_deleted", message: `the computer ${ref.name} (${ref.id}) was deleted: ${how}` };
 			// Every call still waiting on the transport settles now, with these words, as later ones do.
 			void connection.close();
 		}

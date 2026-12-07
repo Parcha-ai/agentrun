@@ -14,7 +14,7 @@ export const MORPH = defineProvider({
 	// a network of their own, their loopback alone (isolation.ts). Open and a list: their one way out is init's egress
 	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "vm" }],
 	// No default image: a Morph image is an account's own snapshot id, so every computer starts from the box snapshot
 	// its prepareImage() finds or builds in the key's account.
 	prepareImage: true,

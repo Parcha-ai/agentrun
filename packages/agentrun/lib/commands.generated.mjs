@@ -253,26 +253,6 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
-      "ensure-workspace-disk"
-    ],
-    "operationId": "ensureWorkspaceDisk",
-    "method": "POST",
-    "path": "/workspace/disk",
-    "pathParams": [],
-    "multiSegment": [],
-    "query": [],
-    "headers": [],
-    "bodyFlags": [],
-    "hasBody": false,
-    "bodyRequired": false,
-    "bodyTypes": [],
-    "secretBody": false,
-    "raw": false,
-    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
-  },
-  {
-    "command": [
-      "agents",
       "forget-sign-in"
     ],
     "operationId": "forgetSignIn",
@@ -402,26 +382,6 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Read source sync and managed Move readiness"
-  },
-  {
-    "command": [
-      "agents",
-      "get-workspace-disk"
-    ],
-    "operationId": "getWorkspaceDisk",
-    "method": "GET",
-    "path": "/workspace/disk",
-    "pathParams": [],
-    "multiSegment": [],
-    "query": [],
-    "headers": [],
-    "bodyFlags": [],
-    "hasBody": false,
-    "bodyRequired": false,
-    "bodyTypes": [],
-    "secretBody": false,
-    "raw": false,
-    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
   },
   {
     "command": [
@@ -1154,6 +1114,298 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "computers",
+      "call"
+    ],
+    "operationId": "callHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/call",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "method",
+        "type": "string",
+        "enum": [
+          "apps.install",
+          "apps.launch",
+          "apps.list",
+          "apps.terminate",
+          "deadline.extend",
+          "exec.run",
+          "files.list",
+          "files.mkdir",
+          "files.move",
+          "files.read",
+          "files.remove",
+          "files.stat",
+          "files.write",
+          "hello",
+          "input.actions",
+          "mount.sync",
+          "ping",
+          "process.list",
+          "process.read",
+          "process.resize",
+          "process.signal",
+          "process.start",
+          "process.wait",
+          "process.write",
+          "screen.read",
+          "screen.shot",
+          "screen.watch",
+          "tar.pull.begin",
+          "tar.pull.end",
+          "tar.pull.read",
+          "tar.push.begin",
+          "tar.push.end",
+          "tar.push.write",
+          "ui.act",
+          "ui.observe"
+        ],
+        "required": true,
+        "description": "The protocol method."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Send a held computer one protocol call"
+  },
+  {
+    "command": [
+      "computers",
+      "get"
+    ],
+    "operationId": "getHeldComputer",
+    "method": "GET",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A held computer: where its start is, or the computer"
+  },
+  {
+    "command": [
+      "computers",
+      "list"
+    ],
+    "operationId": "listHeldComputers",
+    "method": "GET",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The computers held for you now"
+  },
+  {
+    "command": [
+      "computers",
+      "providers"
+    ],
+    "operationId": "listComputerProviders",
+    "method": "GET",
+    "path": "/computers/providers",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": false,
+        "description": "The kind. Absent: each kind, under `kinds`."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "image",
+        "type": "string",
+        "required": false,
+        "description": "An image the computer starts from: only providers that may start it are picked (a pick's `images`)."
+      },
+      {
+        "name": "isolation",
+        "type": "string",
+        "enum": [
+          "container",
+          "gvisor",
+          "microvm",
+          "vm",
+          "machine"
+        ],
+        "required": false,
+        "description": ""
+      },
+      {
+        "name": "gpu_type",
+        "type": "string",
+        "required": false,
+        "description": "With gpu_count: a GPU type a provider declares."
+      },
+      {
+        "name": "gpu_count",
+        "type": "integer",
+        "required": false,
+        "description": "With gpu_type: how many."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "release"
+    ],
+    "operationId": "releaseHeldComputer",
+    "method": "DELETE",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Let a held computer go"
+  },
+  {
+    "command": [
+      "computers",
+      "start"
+    ],
+    "operationId": "startHeldComputer",
+    "method": "POST",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a start safe to retry: a retry under the same key answers the computer the first start got (`why` `replayed`, with `Idempotent-Replayed: true`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most 200 characters."
+      }
+    ],
+    "bodyFlags": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": true,
+        "description": "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone."
+      },
+      {
+        "name": "provider",
+        "type": "string",
+        "required": false,
+        "description": "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked (GET /computers/providers)."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "hold_minutes",
+        "type": "integer",
+        "required": false,
+        "description": "How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30."
+      },
+      {
+        "name": "max_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap."
+      },
+      {
+        "name": "wait",
+        "type": "boolean",
+        "required": false,
+        "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
       "connectors",
       "complete-remote-command"
     ],
@@ -1715,6 +1967,140 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Send a reserved file's bytes"
+  },
+  {
+    "command": [
+      "fs",
+      "cat"
+    ],
+    "operationId": "readWorkspaceDiskFile",
+    "method": "GET",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [
+      {
+        "name": "download",
+        "type": "integer",
+        "required": false,
+        "description": "`1` forces a download."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "EXPERIMENTAL: one file of the workspace's own disk, raw"
+  },
+  {
+    "command": [
+      "fs",
+      "disk"
+    ],
+    "operationId": "getWorkspaceDisk",
+    "method": "GET",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
+  },
+  {
+    "command": [
+      "fs",
+      "ls"
+    ],
+    "operationId": "listWorkspaceDiskFiles",
+    "method": "GET",
+    "path": "/workspace/disk/files",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "under",
+        "type": "string",
+        "required": false,
+        "description": "A folder of the disk to list instead of `desk/` and `agents/`, from its root."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "setup"
+    ],
+    "operationId": "ensureWorkspaceDisk",
+    "method": "POST",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
+  },
+  {
+    "command": [
+      "fs",
+      "write"
+    ],
+    "operationId": "writeWorkspaceDiskFile",
+    "method": "PUT",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json",
+      "application/octet-stream",
+      "*/*"
+    ],
+    "rawBody": true,
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder"
   },
   {
     "command": [
