@@ -1,38 +1,34 @@
-// Red 2: a CLI run streams as a pi run does. A CLI harness's run records its calls and messages as the kernel's entries
-// (agentrun.call.start / call.end / message, runner/journal-kinds.ts), which the reference loop writes as a CLI loop
-// would; the live view reads them through the one reader's kinds into the same events a pi run's tool tasks and entries
-// give: a call is tool_execution_start then tool_execution_end, the model's words are an assistant message.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { referenceSubject } from "./conformance-reference.mjs";
-import { collect, liveWorld, RUN, shape, until } from "./live-support.mjs";
+import { INPUT, liveWorld, RUN, SCRIPT } from "./live-support.mjs";
 
-const { watchRun } = await import("../dist/live/stream.js");
+const deps = { serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}) };
 
-/** A stream's calls and the model's words: the events both kinds of run share. */
-const shared = (events) =>
-  events.flatMap((event) =>
-    event.type === "tool_execution_start" || event.type === "tool_execution_end"
-      ? [[event.type, event.toolName]]
-      : event.type === "message_end" && event.entry?.model?.[0]?.role === "assistant" && JSON.stringify(event.entry.model[0].content).includes("done")
-        ? [["answer", "done"]]
-        : [],
-  );
-
-async function streamed(t, subject) {
-  const w = await liveWorld(t);
-  const stream = await watchRun(w.server, RUN, { pollMs: 20 });
-  t.after(() => stream.stop());
-  const got = collect(stream);
-  await w.run([{ call: "read" }, { say: "done" }], subject ? { subject } : {});
-  await w.ended("ended");
-  await until(() => shared(got.events()).some(([type]) => type === "answer"), "the answer on the stream");
-  return got.events();
+async function timeline(t, subject) {
+  const { server, run, ended } = await liveWorld(t);
+  await run(SCRIPT, subject ? { subject } : {});
+  await ended("ended");
+  return servedTimelineRows(deps, server, RUN, BACKGROUND_CONTEXT);
 }
 
-test("a CLI run's calls and words stream as the same events a pi run's give", async (t) => {
-  const cli = await streamed(t, referenceSubject);
-  const pi = await streamed(t);
-  assert.deepEqual(shared(cli), [["tool_execution_start", "read"], ["tool_execution_end", "read"], ["answer", "done"]], `the CLI run's events: ${JSON.stringify(shape(cli))}`);
-  assert.deepEqual(shared(cli), shared(pi), "the same as the pi run's");
+test("the served CLI and Pi timelines show the same call, successful result and answer in order", { timeout: 40_000 }, async (t) => {
+  const cli = await timeline(t, referenceSubject);
+  const pi = await timeline(t);
+  const visible = (rows) => rows.filter((row) => row.tool_name === "read" || row.kind === "final_answer");
+  const input = pi.filter((row) => row.kind === "user_message");
+  assert.deepEqual(input.map((row) => row.text), [INPUT], "one input for the Pi run");
+  assert.ok(pi.indexOf(input[0]) < pi.indexOf(visible(pi)[0]), "the input precedes the call");
+  for (const rows of [cli, pi]) {
+    const call = visible(rows);
+    assert.deepEqual(call.map((row) => [row.kind, row.tool_name, row.tool_status, row.text]), [
+      ["tool_use", "read", null, null],
+      ["tool_result", "read", "success", null],
+      ["final_answer", null, null, "done"],
+    ]);
+    assert.ok(call[0].tool_use_id, "the call has an identity");
+    assert.equal(call[1].tool_use_id, call[0].tool_use_id, "the result names the same call");
+  }
 });
