@@ -77,9 +77,15 @@ test("or-3: the harness's own settings win over OpenRouter, as on a host without
   // A model the definition names on OpenRouter (pi's name) goes there whatever key is beside it, and needs its key.
   assert.equal(providerFor("anthropic-messages", { ...ONLY, ANTHROPIC_API_KEY: OWN }, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "claude-agent").origin, "https://openrouter.ai/api");
   assert.throws(() => providerFor("anthropic-messages", { ANTHROPIC_API_KEY: OWN }, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "claude-agent"), refused(/OPENROUTER_API_KEY/));
-  // Another vendor's model through OpenRouter is not the harness's.
-  assert.throws(() => providerFor("anthropic-messages", ONLY, { provider: "openrouter", modelId: "openai/gpt-6.1-sol" }, "claude-agent"), refused(/claude-agent runs Anthropic models/));
-  assert.throws(() => providerFor("openai-responses", ONLY, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "codex"), refused(/codex runs OpenAI models/));
+  // Another vendor's model through OpenRouter goes on the runner's model route (wires.ts TRANSLATED), translated onto the
+  // harness's wire from OpenRouter's chat completions on the server's key: its proxy holds no key, and it is priced as the
+  // OpenRouter model it is. Behind a gateway it is the gateway's, as before.
+  for (const [wire, modelId, who] of [["anthropic-messages", "openai/gpt-6.1-sol", "claude-agent"], ["openai-responses", "anthropic/claude-sonnet-5.5", "codex"], ["anthropic-messages", "moonshotai/kimi-k2.5", "claude-agent"]]) {
+    const model = { provider: "openrouter", modelId };
+    const p = providerFor(wire, ONLY, model, who);
+    assert.deepEqual({ origin: p.origin, key: p.credential(), model: p.modelId, priced: p.priceModel, fetch: typeof p.fetch }, { origin: "https://model-route.invalid", key: "model-route", model: modelId, priced: model, fetch: "function" }, `${who} on openrouter/${modelId}`);
+  }
+  // With no OpenRouter key the route has none to spend: the model's own words name it at the run's start, not here.
   // No source at all: each names every key that would do.
   assert.throws(() => providerFor("anthropic-messages", {}, anthropic, "claude-agent"), refused(/ANTHROPIC_API_KEY.*OPENROUTER_API_KEY/));
   assert.throws(() => providerFor("openai-responses", {}, openai, "codex"), refused(/OPENAI_API_KEY.*OPENROUTER_API_KEY/));
@@ -205,9 +211,16 @@ test("or-9: on OpenRouter's key alone, the host's AGENT_MODEL named on OpenRoute
   const codexHost = { ...ONLY, AGENT_MODEL: "openrouter/openai/gpt-6.1-sol" };
   assert.equal(hostModel(codexHost, "default", "codex"), "openrouter/openai/gpt-6.1-sol", "the host's model, not OpenRouter's GPT-6.1 Terra default");
   assert.deepEqual((await modelOn("openai-responses", codexHost, undefined, "codex")), { model: { provider: "openrouter", modelId: "openai/gpt-6.1-sol" } });
-  // Another vendor's model on OpenRouter is not the harness's: it takes its own default, as before.
+  // Another vendor's model on OpenRouter, though the harness runs it through the route, is never its default from the
+  // host's AGENT_MODEL (pi's too): it keeps its own vendor's, as before.
   assert.equal(hostModel(codexHost, "default", "claude-agent"), "anthropic/claude-sonnet-5.5");
   assert.equal(hostModel(claudeHost, "default", "codex"), "openai/gpt-6.1-terra");
+  // The harness's own variable names one for it alone: that one is its default, on the route.
+  const ownHost = { ...claudeHost, AGENT_MODEL_CODEX: "openrouter/anthropic/claude-sonnet-5.5" };
+  assert.equal(hostModel(ownHost, "default", "codex"), "openrouter/anthropic/claude-sonnet-5.5");
+  const own = await modelOn("openai-responses", ownHost, undefined, "codex");
+  assert.deepEqual(own, { model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" } });
+  assert.equal(providerFor("openai-responses", ownHost, own.model, "codex").origin, "https://model-route.invalid");
 });
 
 test("or-10: a server on OpenRouter's key alone names the host's OpenRouter model as each harness's default, and a revision naming one there saves clean and runs it", { timeout: 60_000 }, async (t) => {

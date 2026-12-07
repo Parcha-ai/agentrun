@@ -18,7 +18,7 @@ import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
-import { modelWire, WIRES, wireOf } from "./wires.js";
+import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
 import { authContextOf } from "./secrets.js";
 import { EXPIRED, PLAN_DEFAULT_MODEL, PLAN_ORIGIN, PLAN_PROVIDER, planOf, signedIn, SIGNED_OUT } from "./chatgpt-plan.js";
 import { LOGIN_DEFAULT_MODEL, onClaudeLogin } from "./claude-login.js";
@@ -157,9 +157,19 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
  *  wire's vendor's model (or that vendor's on OpenRouter), or behind serve's gateway, on the wire it serves, any id. */
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
+/** Whether `harness` runs `id` only as the route's translation of another vendor's OpenRouter model onto Anthropic's
+ *  Messages or OpenAI's Responses (wires.ts routedId): never a default the host shares with pi (AGENT_MODEL, a tier's),
+ *  which would move a harness off its own vendor's default; a run names it, or the harness's own variable. */
+const sharedDefaultOff = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => {
+  if (!id.startsWith("openrouter/")) return false;
+  const wire = factsOf(env, harness)?.wire;
+  return (wire === "anthropic-messages" || wire === "openai-responses") && routedId(wire, id);
+};
+
 /** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
  *  own (harnessModelOf: AGENT_MODEL_CODEX, AGENT_MODEL_PI), else AGENT_MODEL,
- *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
+ *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error; the tier's and AGENT_MODEL
+ *  never as another vendor's OpenRouter model the route translates: sharedDefaultOff), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
  *  runs it (pi, a harness on a wire the route translates it onto), the first model of the Ollama here that calls tools
@@ -175,7 +185,7 @@ function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, named: string | undef
   // pi runs, but no harness's own variable applies to it, pi's included.
   const harness = named ?? DEFAULT_HARNESS;
   const own = named === undefined ? undefined : harnessModelOf(env, named);
-  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness) && (id === own || !sharedDefaultOff(env, id, harness))) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
