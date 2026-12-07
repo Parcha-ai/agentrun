@@ -95,8 +95,29 @@ export const RUNNER_RENEWAL_BOUND_MS = RUNNER_RENEWALS_SERVED_MS + RUNNER_LEASE_
 
 /** How often a runner renews the claims it holds, unless told (RunnerOptions.renewEveryMs). */
 export const RUNNER_RENEW_EVERY_MS = 10_000;
-/** How often a free runner asks the store for claimable runs, unless told (RunnerOptions.pollMs). */
+/** How often a free runner asks the store for claimable runs, on average, unless told (RunnerOptions.pollMs). */
 export const RUNNER_POLL_MS = 1_000;
+/** What a woken runner waits per share of its capacity held (wakeWait): with 4 loops, 50 ms a run. */
+export const RUNNER_WAKE_SPREAD_MS = 200;
+/** The random part of a woken runner's wait (wakeWait), below a loop's share of the spread at 4 loops. */
+export const RUNNER_WAKE_JITTER_MS = 25;
+
+/** The wait before a runner's next poll, `load` its share of its capacity held (0 to 1): pollMs times a random factor
+ *  from 0.5 to 1.5, plus up to half a pollMs more as it fills. Never a fixed period: runners that started at different
+ *  times and each polled pollMs after its last poll ended kept their order for as long as they ran, and the runner
+ *  behind the widest gap claimed most runs (4 runners split 26 runs 16/7/2/1). A random wait makes each runner as likely
+ *  as any other to poll first; a fuller runner polls less often, so a runner with room claims more. */
+export function pollWait(pollMs: number, load: number, random: () => number = Math.random): number {
+  return Math.round(pollMs * (0.5 + load / 2 + random()));
+}
+
+/** The wait before a runner woken by a queued run claims (store.watchCommands' "queued", Postgres NOTIFY), `load` its share
+ *  of its capacity held (0 to 1). Every runner hears the wake at once and the first to reach the store claims, so without
+ *  it the runner nearest the database won however much it held. The least loaded runner goes first; the random part
+ *  orders runners equally loaded. */
+export function wakeWait(load: number, random: () => number = Math.random): number {
+  return Math.round(RUNNER_WAKE_SPREAD_MS * load + RUNNER_WAKE_JITTER_MS * random());
+}
 /** The wait after a parked run's resume first fails, each later one twice the one before, unless told
  *  (RunnerOptions.resumeBackoffMs). */
 export const RESUME_BACKOFF_MS = 5_000;
@@ -222,8 +243,10 @@ export interface RunnerOptions {
   stopMarginMs?: number;
   /** How late that loss deadline may fire and still lose the claim at once; later, one renew goes first (revive). */
   lateMarginMs?: number;
-  /** How often the store is asked for claimable runs while a loop is free. */
+  /** How often the store is asked for claimable runs, on average (pollWait). */
   pollMs?: number;
+  /** For tests: the random source of the waits before a poll and after a wake (pollWait, wakeWait). */
+  random?: () => number;
   /** How often each held run's command rows are read: a command reaches its loop within one of these. */
   commandPollMs?: number;
   /** How many times a parked run brought back by a row is tried when its loop cannot start, before that row is refused. */
@@ -493,6 +516,7 @@ export function startRunner(options: RunnerOptions): Runner {
     stopMarginMs = RUNNER_STOP_MARGIN_MS,
     lateMarginMs = RUNNER_LATE_MARGIN_MS,
     pollMs = RUNNER_POLL_MS,
+    random = Math.random,
     commandPollMs = 500,
     resumeTries = 3,
     resumeBackoffMs = RESUME_BACKOFF_MS,
@@ -1951,7 +1975,7 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** The poll's claim in flight, if any: close() waits for it, so a runner whose close resolved claims nothing after it. */
   let claiming: Promise<void> | undefined;
-  /** A run was queued while a poll was in flight (claimNow): one more poll follows that poll's end at once. */
+  /** A run was queued while a poll was in flight (claimNow): one more poll follows that poll's end, after a wake's wait. */
   let pollAgain = false;
   /** The learning deadlines of the learning children among a poll's `claims` (a check's replay, an audit's shadow: each
    *  its launch's, learning-work.ts LEARNING_CHILD_MS), in one read for the whole batch (store.runs.learningDeadlines),
@@ -2018,16 +2042,32 @@ export function startRunner(options: RunnerOptions): Runner {
     void claimed.finally(() => {
       if (claiming === claimed) claiming = undefined;
       if (closed || killed) return;
-      if (pollAgain) poll();
-      else pollTimer = setTimeout(poll, pollMs);
+      pollIn(pollAgain ? wakeWait(load(), random) : pollWait(pollMs, load(), random));
     });
   };
-  /** A run queued through a store in this process (store.watchCommands' "queued"): claimed now, not up to a whole poll
-   *  later. A poll in flight may have read the runs before it was queued, so one more follows that poll's end. */
+  /** The next poll, `ms` from now; `pollAt`, when it is due. */
+  let pollAt = Infinity;
+  const pollIn = (ms: number) => {
+    clearTimeout(pollTimer);
+    pollAt = Date.now() + ms;
+    pollTimer = setTimeout(poll, ms);
+  };
+  /** This runner's share of its capacity held (0 to 1): of its loops, or of its memory budget, whichever is more. */
+  const load = (): number => {
+    const bySlots = (runs.size + replaced.size + endings.size) / loops;
+    const byMemory = memory ? [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0) / memory.budgetMib : 0;
+    return Math.min(1, Math.max(bySlots, byMemory));
+  };
+  /** A run queued through a store in this process, or told queued by any process (store.watchCommands' "queued"):
+   *  claimed after its wake's wait (wakeWait), not up to a whole poll later. A poll in flight may have read the runs
+   *  before it was queued, so one more follows that poll's end, after the same wait. */
   const claimNow = () => {
     if (closed || killed) return;
     if (claiming) pollAgain = true;
-    else poll();
+    else {
+      const ms = wakeWait(load(), random);
+      if (Date.now() + ms < pollAt) pollIn(ms);
+    }
   };
 
   // Its word in the store that a runner that claims is here (presence.ts), for as long as it runs: a server reads a
