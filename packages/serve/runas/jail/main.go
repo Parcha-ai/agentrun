@@ -48,11 +48,16 @@ const (
 	exitRefused = 126
 	exitUsage   = 2
 
-	// Address space, a backstop: the engines' own limits bound what a script takes. Node with the script host's engines
-	// (pi-codemode's QuickJS, Monty, each WebAssembly in a worker thread, under --disable-wasm-trap-handler) reserved
-	// at most 6.0 GiB (JavaScript) and 6.6 GiB (Python), the same under 8 and 16 GiB. Under 4 GiB both still ran only
-	// because V8 shrank its reservations to fit, a path a Node upgrade may change; 1 GiB does not start Node.
-	defaultMemory  = 8 << 30
+	// Address space, a backstop, not a memory cap: the engines' own limits bound what a script takes (256 MiB of
+	// WebAssembly memory, meta-tools.ts CODEMODE_MEMORY_BYTES), and most of a host's address space is reserved, never
+	// touched: each isolate's code range and heap cage, and each WebAssembly memory's whole range, at the engine's start.
+	// The script host (QuickJS inline for JavaScript; Monty and its one pool Worker for Python, under
+	// --disable-wasm-trap-handler) peaks at 5.40 GiB (JavaScript) and 6.64 GiB (Python) on Node 24, and at 5.46 GiB
+	// and 7.41 GiB on Node 26, which reserves 256 MiB more per isolate and does not shrink to fit: a Python host
+	// under 7.25 GiB dies before it is ready. Node 24 shrank its reservations to fit down to 3 GiB. 10 GiB leaves the
+	// Python host 2.59 GiB on Node 26, about three Workers (0.88 GiB each there), so the next Worker or code range an
+	// upgrade adds still starts (test/script-host-headroom.test.mjs holds it to one Worker); 1 GiB does not start Node.
+	defaultMemory  = 10 << 30
 	defaultFiles   = 64
 	defaultThreads = 64
 	// CPU seconds, a backstop: the caller's own deadline ends a script first (the runner's is 600 s of wall clock).
