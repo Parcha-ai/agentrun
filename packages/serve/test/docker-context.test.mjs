@@ -189,7 +189,10 @@ async function consoleImportsOutside() {
     for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
       if (rawInTest(inApp, spec)) continue;
       const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
-      if (relative(CONSOLE, target).startsWith("..")) outside.add(relative(ROOT, target));
+      if (relative(CONSOLE, target).startsWith("..")) {
+        const source = !existsSync(target) && existsSync(`${target}.ts`) ? `${target}.ts` : target;
+        outside.add(relative(ROOT, source));
+      }
     }
   }
   return [...outside].sort();
