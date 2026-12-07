@@ -1007,14 +1007,18 @@ export class PgConnection implements StoreConnection {
         // Behind the statements sent with Tx.later and not yet answered (pipelined: one round trip for them and it). In a
         // transaction block a statement that failed aborts it, and the COMMIT behind it answers ROLLBACK: nothing landed,
         // and the transaction rejects with that statement's own error.
-        const commit = answered(client.query("COMMIT"), Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now()), "its commit");
+        const commitMs = Math.max(COMMIT_FLOOR_MS, deadlineAt + (timer?.held() ?? 0) - performance.now());
+        const commit = answered(client.query("COMMIT"), commitMs, "its commit");
         commit.catch(() => undefined);
         // Answered in order, so the statements ahead of the COMMIT have their answers once it has (their settling may lag
         // by a few ticks, so it is still waited for). A COMMIT that fails first (unanswered within its bound, a connection
         // silent since BEGIN) ends the wait: those statements are never answered, and it goes on to its cleanup below.
+        // Once the COMMIT has answered, what a statement may still wait on is a failed one's error lookup (its unique
+        // index's columns: columnsOf, a ROLLBACK and a catalog read on this client): it gets the commit's bound again, and
+        // past it the client is let go (Unanswered), never waited on with nothing left to end the wait.
         if (laters.size > 0) {
           const settled = Promise.allSettled([...laters]);
-          await Promise.race([settled, commit.then(() => settled, () => undefined)]);
+          await Promise.race([settled, commit.then(() => answered(settled, commitMs, "a statement sent before its commit"), () => undefined)]);
         }
         const committed = await commit;
         if (broken) throw broken;

@@ -485,6 +485,50 @@ test("a transaction whose connection goes silent mid-way is let go at its deadli
   assert.notEqual(await within(read.connection.close(), 3_000), "hung", "the connection's close hung");
 });
 
+test("a statement sent later that fails, whose error's lookup (the index's columns) the database never answers after the COMMIT did, is let go within the commit's bound (Unanswered)", ONLY, async (t) => {
+  const schema = await schemaFor(t);
+  const c = await client();
+  try {
+    await c.query(`CREATE SCHEMA ${schema}`);
+    await c.query(`CREATE TABLE ${schema}.t (k int PRIMARY KEY)`);
+    await c.query(`INSERT INTO ${schema}.t VALUES (1)`);
+  } finally {
+    await c.end();
+  }
+  // A proxy that forwards everything until the client sends a ROLLBACK (the failed statement's error lookup rolls the
+  // transaction back first): from then on nothing more the client sends reaches the database, while what the database
+  // already said (the refused INSERT, the COMMIT's answer) still reaches the client.
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    const target = new URL(PG_URL);
+    const upstream = connect(Number(target.port || 5432), target.hostname);
+    sockets.add(socket).add(upstream);
+    socket.on("error", () => undefined);
+    upstream.on("error", () => socket.destroy());
+    let mute = false;
+    socket.on("data", (chunk) => {
+      if (!mute && chunk.includes(Buffer.from("ROLLBACK\0"))) mute = true;
+      if (!mute) upstream.write(chunk);
+    });
+    upstream.on("data", (chunk) => socket.write(chunk));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    for (const socket of sockets) socket.destroy();
+    server.close(resolve);
+  }));
+  const through = new URL(PG_URL);
+  through.host = `127.0.0.1:${server.address().port}`;
+  // A fresh connection: no index's columns read yet, so the refused INSERT's error needs the lookup.
+  const connection = await PgConnection.open({ url: through.href, schema, connectTimeoutMs: 500 });
+  const outcome = await within(connection.transaction(async (tx) => {
+    tx.later({ sql: "INSERT INTO t VALUES (?)", params: [1] });
+  }, { deadlineMs: 1_000 }), 6_000);
+  assert.notEqual(outcome, "hung", "the transaction waited on the failed statement's lookup past the commit's bound");
+  assert.ok(outcome.error instanceof Unanswered, `Unanswered: ${outcome.error ?? outcome.value}`);
+  assert.notEqual(await within(connection.close(), 3_000), "hung", "the connection's close hung");
+});
+
 test("a single statement (get, all, run outside a transaction) on a connection gone silent is Unanswered past the transaction deadline and the busy wait, and the store still closes", ONLY, async (t) => {
   const schema = await schemaFor(t);
   const host = await silentHost(t, { on: true });
