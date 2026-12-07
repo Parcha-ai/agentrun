@@ -73,10 +73,11 @@ function workerCost() {
 }
 
 /** A stand-in for the jail's exec: what it confines aside, the program runs under RLIMIT_DATA `data` and RLIMIT_AS `as`,
- *  as the jail execs it. */
+ *  as the jail execs it. A limit it cannot set (one past an inherited hard limit) stops it before the program runs, so
+ *  no room is measured against a limit the program does not have. */
 function standIn({ data, as }) {
   const path = join(dir, `jail-${data}-${as}`);
-  writeFileSync(path, `#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nulimit -d ${Math.floor(data / 1024)}\nulimit -v ${Math.floor(as / 1024)}\nexec "$@"\n`);
+  writeFileSync(path, `#!/bin/sh\nset -e\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nulimit -d ${Math.floor(data / 1024)}\nulimit -v ${Math.floor(as / 1024)}\nexec "$@"\n`);
   chmodSync(path, 0o755);
   return path;
 }
