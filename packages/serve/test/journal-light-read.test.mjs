@@ -177,11 +177,27 @@ test("a run's GET answer, its spend and its cost are the same from a light read 
     spendsRead.seen = undefined;
   }
   const deps = { origin: "https://run.test", serverSecrets: () => [] };
-  const light = await viewOverStore(server, "run-view", deps);
+  // The view's own read of the journal is light: a whole read on both sides would compare nothing.
+  const keeps = [];
+  const light = await viewOverStore(keepsSeen(server, keeps), "run-view", deps);
+  assert.equal(typeof keeps[0], "number", `the view read the journal light: ${JSON.stringify(keeps)}`);
   const whole = await viewOverStore(wholeReads(server), "run-view", deps);
   assert.equal(light.result?.final_answer, answer, "the answer whole");
   assert.deepEqual(light, whole);
 });
+
+/** `store` saying in `keeps` what each journal read keeps of each end (readJournal's `keep`; null for a whole read), its
+ *  snapshots' reads too. */
+function keepsSeen(store, keeps) {
+  return new Proxy(store, {
+    get(target, key) {
+      if (key === "readJournal") return (runId, options) => (keeps.push(options?.keep ?? null), target.readJournal(runId, options));
+      if (key === "snapshot") return (read) => target.snapshot((inner) => read(keepsSeen(inner, keeps)));
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 /** A run whose journal holds `inputs`, each a call's input (KINDS.callStart, then its end), on the server's store. */
 async function runWithInputs(server, runId, inputs, { queued = false } = {}) {
