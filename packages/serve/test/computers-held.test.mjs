@@ -456,6 +456,8 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   const why = Object.fromEntries(big.skipped.map((one) => [one.provider, one.reason]));
   assert.equal(why.e2b, "E2B gives each computer the size it makes: an E2B sandbox has the size its template was built with, and its create takes no other");
   assert.match(why.daytona, /^Daytona gives no computer of 8 CPUs with 16 GB or more: its sizes are daytona-small \(1 CPUs, 1 GB, 3 GB disk\); daytona-medium/);
+  const imaged = await ask({ kind: "sandbox", image: "daytona-medium" });
+  assert.deepEqual(imaged.picks.find((one) => one.provider === "daytona")?.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "no size asked: the size its image's exact type has");
   const two = await ask({ kind: "sandbox", cpus: "2" });
   assert.deepEqual(two.picks.find((one) => one.provider === "daytona").size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "the smallest of Daytona's sized snapshots that holds it");
   const gpu = await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1", cpus: "8" });
@@ -505,6 +507,9 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
   assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
+  const byImage = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
+  const started = (await byImage.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "daytona-medium" } } })).body;
+  assert.deepEqual(started.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "its image's exact type: that type's size, not the provider's default");
 
   const desk = fakeRoutes({ script: { modal: [UP] }, kind: "desktop", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   const sized = (await desk.route("startHeldComputer", { body: { kind: "desktop", needs: { cpus: 4, memory_gb: 8 } } })).body;

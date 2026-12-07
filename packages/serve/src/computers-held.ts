@@ -313,11 +313,14 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
   return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, age_days: ageDays, conformance_passed_at: row.conformancePassedAt ?? null, demoted: pick.demoted ?? null, ...offers };
 }
 
-/** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else its
- *  provider's own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider
- *  fixes that (perGpu), else none known; any other's, the catalog's default size. */
-function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined): SizeFit | undefined {
+/** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else the
+ *  size of the exact type its image selected (`type`, the router's setting), where it declares one; else its provider's
+ *  own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider fixes that
+ *  (perGpu), else none known; any other's, the catalog's default size. */
+function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined, type: string | undefined): SizeFit | undefined {
   if (fit !== undefined || asksSize(needs) || !isSized(kind)) return fit;
+  const typed = type === undefined ? undefined : entry.capabilities.find((one) => one.type === type)?.size;
+  if (typed !== undefined) return { via: "configuration", name: type, ...typed };
   const catalog = providerSizes(entry, kind, selectingImage(entry, needs.image));
   const { gpu } = needs;
   if (gpu === undefined) return catalog.types.find((one) => one.via === "default");
@@ -335,7 +338,7 @@ function attemptOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs
   const { setting, size } = offered;
   const sent = size?.via === "range" || size?.via === "type" ? { ...(size.cpus === undefined ? {} : { cpus: size.cpus }), ...(size.memoryGb === undefined ? {} : { memoryMb: Math.ceil(size.memoryGb * 1024) }) } : {};
   const image = setting?.image ?? needs.image;
-  const got = gotOf(entry, kind, needs, size);
+  const got = gotOf(entry, kind, needs, size, setting?.type);
   return {
     setting: { ...(image === undefined ? {} : { image }), ...(needs.gpu === undefined ? {} : { gpu: needs.gpu }), ...(setting === undefined ? {} : { type: setting.type }), ...sent } as HeldSetting,
     ...(got === undefined ? {} : { got }),
@@ -371,7 +374,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick): Json => {
       const entry = providers.find((one) => one.id === pick.provider);
-      return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size) : pick.size) };
+      return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
     };
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   }));
