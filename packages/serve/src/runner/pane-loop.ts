@@ -356,7 +356,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
             const ws = archil === undefined
               ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, redact, log: (line: string) => host.log?.(line) });
             // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
             const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });

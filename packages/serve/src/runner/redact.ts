@@ -152,8 +152,7 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
  *  whole, or refused) when it holds more percent escapes than PERCENT_CAP (read before anything else, so a text of
  *  millions is never read), when a held value stands in it after its in-place cuts, when a decoding of it holds one
  *  (decodedReads, each read with `left`), or when its decodings come to more than READ_BUDGET characters; else its
- *  in-place cut. `binaryMin`: the shortest
- *  printable run read from decoded binary bytes (decodedReads). */
+ *  in-place cut. `binaryMin`: the shortest printable run read from decoded binary bytes (decodedReads). */
 function cutOf(text: string, values: readonly string[], left: (text: string) => boolean, binaryMin: number): string | undefined {
   if (escapesOver(text, PERCENT_CAP)) return undefined;
   const spans = merged(heldSpans(text, values));
@@ -341,8 +340,9 @@ export class HeldLeft extends Error {
  *    hex, folded, split by blanks), each encoded form made from the value itself, as its UTF-8 bytes encode, and its raw
  *    bytes found by its UTF-8 bytes read one to a character too;
  *  - as UTF-16, little- or big-endian (a Windows text file, a registry export);
- *  - in its percent-encoded or base64 runs decoded, up to three levels (decodedReads: partly percent-encoded, encoded
- *    twice, base64 of a percent-encoded value), each read for the value as it stands.
+ *  - in its percent-encoded or base64 runs decoded again and again (decodedReads: partly percent-encoded, encoded
+ *    twice, base64 of a percent-encoded value), each read for the value as it stands; bytes whose decodings come to more
+ *    than READ_BUDGET characters count as holding one, as requestCut refuses such a text.
  *  Not the whole-text matcher requestCut runs on text: on bytes that are no text it costs about 50 ms a kilobyte. A
  *  redactor that does not know its values: whether it changes them. */
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
@@ -359,7 +359,8 @@ export function bytesHold(redact: Redact): (latin1: string) => boolean {
     });
     if (wide.some((form) => latin1.includes(form))) return true;
     const plain = [...new Set([...values, ...spelled])];
-    return decodedReads(latin1).some((read) => plain.some((value) => read.includes(value)));
+    const reads = decodedReads(latin1);
+    return reads === undefined || reads.some((read) => plain.some((value) => read.includes(value)));
   };
 }
 

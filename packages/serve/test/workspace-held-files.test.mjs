@@ -201,7 +201,9 @@ async function heldRun(t) {
   return {
     disk, ws, scratch,
     async attach() {
-      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf(await ws.mountSpec(), EPOCH) }) };
+      // The run's own process never holds the mount credential (run-workspace.ts mountRefused): the computer reads back the
+      // run's folder on the disk as its runner mounted it.
+      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf({ kind: "archil", disk: disk.id, region: DISK.region, folder: ROOT }, EPOCH) }) };
       const attached = await ws.attach(attachable, { readBackOf: (spec, epoch) => readBackOf(spec, epoch), epoch: EPOCH });
       disk.delegate(ROOT);
       return attached;
@@ -257,6 +259,15 @@ test("a file that is not UTF-8 text is refused when it holds a non-ASCII held va
     }
   }
   assert.deepEqual(passed, [], "binary files written with a held value's form in them");
+});
+
+test("a file that is not UTF-8 text whose decodings come to more than the redactor reads is refused, as such a text is: nothing is written", async () => {
+  const { ws, file } = await opened();
+  // Base64 of more text than READ_BUDGET, after a byte no UTF-8 text holds: its decodings are past what is read, so
+  // whether it holds a value is never known, and it is refused rather than written unread.
+  const bytes = Buffer.concat([Buffer.from([0xff, 0]), Buffer.from(Buffer.from("plain words, no value. ".repeat(50_000)).toString("base64"))]);
+  await assert.rejects(ws.write("media/big.bin", bytes), (error) => error.code === "REFUSED" && /^the file being written is not UTF-8 text and holds a value the runner keeps secret/.test(error.message));
+  assert.equal(file("media/big.bin"), undefined, "nothing was written");
 });
 
 test("a file that is not UTF-8 text is refused when it holds a held value as UTF-16 (little- or big-endian), partly percent-encoded, or percent-encoded twice", async () => {
