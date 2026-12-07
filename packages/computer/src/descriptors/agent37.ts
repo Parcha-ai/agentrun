@@ -26,8 +26,12 @@ export const AGENT37 = defineProvider({
 	// deny-all. Open and a list: the instance is made allow-all, and its programs' one way out is init's egress proxy,
 	// which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	// Each configuration built by its own create() options: kind linux is the provider's default.
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	// Each configuration built by its own create() options: kind linux is the provider's default. Its instance type is the
+	// provider's default, vm, which the registry never changes.
+	capabilities: [
+		{ ...SANDBOX, isolation: "vm" },
+		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box template its prepareImage() registers (agentrun-box-<hash>).
 	prepareImage: true,
 	load: () => import("../agent37.js"),

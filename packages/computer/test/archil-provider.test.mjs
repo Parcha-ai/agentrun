@@ -654,3 +654,48 @@ test("on the fake, the module's own cases, the provider group's Core cases and t
 	assert.deepEqual(report.cleanup.sweep.stillThere, []);
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
+
+test("create with an agent's workspace on a workspace disk (view): the helper mounts it, the package's view script mounts the whole disk at /ws as root (the token on its stdin alone), and attach reads both back; a held folder is taken over through the create's own takeover with this provider's listing, never forced", async () => {
+	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+	let mounts = 0;
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (mounts++ === 0 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	const asked = [];
+	const archilTakeOver = async ({ disk, folder, boxGone }) => {
+		asked.push({ disk, folder, gone: await boxGone() });
+		return { ok: true, value: undefined };
+	};
+	const spec = archilSpec({ mount: PANE });
+	assert.deepEqual(provider.check(spec), []);
+	const computer = made(await provider.create(spec, { requestId: `req-${++requests}`, archilTakeOver }));
+	assert.deepEqual(asked, [{ disk: DISK, folder: "agents/a1/workspace", gone: true }], "the listing holds only the computer being made: the holder is gone");
+	const verbs = vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb);
+	assert.deepEqual(verbs, ["preflight", "mount", "mount", "view", "serve"], "held, taken over, mounted again; never a revoke");
+	const view = vendor.fake.rootRuns.find(({ verb }) => verb === "view");
+	assert.equal(view.stdin.trim(), PANE.viewToken, "the view's own read-only token on its stdin, never the folder's");
+	assert.ok(!view.stdin.includes(TOKEN));
+	assert.ok(!JSON.stringify(view.argv).includes(PANE.viewToken), "never in its argv");
+	noToken(view.argv, "the view's argv");
+	assert.deepEqual(view.argv.slice(3), ["sh", DISK, REGION, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
+	const attached = made(await provider.attach({ id: computer.id }));
+	assert.deepEqual({ ...attached.spec.mount, epoch: undefined, exclusive: undefined }, { kind: "archil", disk: DISK, region: REGION, folder: "agents/a1/workspace", view: true, epoch: undefined, exclusive: undefined });
+	noToken(attached.spec, "the attached spec");
+	made(await provider.release(computer, "delete"));
+
+	// A box of the same folder made without the view (before it, or apart from it) still holds the folder: boxGone is
+	// false while it is listed, whatever its label says of /ws.
+	let tries = 0;
+	const { provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+	const older = made(await p3.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+	const seen = [];
+	made(await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), { ok: true, value: undefined }) }).then(async (one) => (one.ok ? (await p3.release(one.value, "delete"), one) : one)));
+	assert.deepEqual(seen, [false], "the box without the view is listed as a holder");
+	made(await p3.release(older, "delete"));
+
+	// No takeover given: a held folder is refused, and nothing is forced.
+	const { vendor: v2, provider: p2 } = await setup({}, { host: { ...QUIET.host, archil: { mount: { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } } } });
+	const refused = await p2.create(spec, { requestId: `req-${++requests}` });
+	assert.equal(refused.ok, false);
+	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
+	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
+});
