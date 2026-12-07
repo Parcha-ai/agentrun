@@ -40,7 +40,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayers, paneDiskOf, paneTakeOver } from "../workspace/pane-folder.js";
+import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -339,6 +339,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
             // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
             const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId);
+            // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
+            // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
+            if (paneDisk !== undefined && launch.archilDisk?.kind === "launch" && launch.archilDisk.diskId !== paneDisk) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk));
             const diskOfRun = paneDisk !== undefined ? { launch: { kind: "launch" as const, diskId: paneDisk } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
