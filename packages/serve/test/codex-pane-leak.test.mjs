@@ -167,6 +167,11 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
 
   let handed;
   const lines = [];
+  // The proxy refuses the key from any process but app-server (attach-proxy-peer.test.mjs): every request the pinned
+  // Codex makes is still answered.
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   const session = await startCodexAttach({
     runId: "run-leak",
     makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
@@ -459,6 +464,9 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   });
   await t.test("app-server ran in the jail, and the session said so: pane_isolation: B (the stand-in's, or the real jail's on a kernel with Landlock's signal scope)", () => {
     assert.ok(lines.some((line) => /^codex-attach: pane_isolation: (B|A\+B)\b/.test(line)), lines.filter((line) => line.includes("pane_isolation")).join("\n") || "no pane_isolation line");
+  });
+  await t.test("the proxy refused none of app-server's own requests", () => {
+    assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), []);
   });
   await t.test("the session's stop ends app-server as Codex ends itself, at the end of its input: it exits 0, and the jail is sent no signal", { skip: jail !== standIn && "the stand-in jail records how its pane ended; the real one does not" }, async () => {
     await session.stop();

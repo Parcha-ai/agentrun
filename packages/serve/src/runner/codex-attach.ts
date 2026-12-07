@@ -15,7 +15,7 @@
 //
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, Codex's policy), admitted
 // and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
-// credential; Codex holds only the proxy's key.
+// credential; Codex holds only the proxy's key, which the proxy takes from app-server alone (its peer check).
 //
 // The session answers on the front's ephemeral port (codex-front.ts) behind a capability token minted here (32 random
 // bytes): handed over sealed under the run's claim (`hand`), checked by the front, held in this process's memory alone.
@@ -37,7 +37,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { installOf, jailedProcessOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
@@ -503,7 +503,7 @@ const STOP_KILL_MS = 3_000;
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
-  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const { peerModeOf, startModelProxy } = await import("@parcha/agentrun-kernel/host");
   const version = ATTACH_CODEX_VERSION;
   const stops: (() => Promise<void>)[] = [];
   const stopAll = async () => {
@@ -552,6 +552,15 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const bridgePort = (bridge.address() as AddressInfo).port;
     bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}) }));
 
+    // The pane's jail, asked before the proxy starts: under tier A app-server runs as the jail's uid, which the proxy's
+    // peer check is told.
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    const jail = opts.jail ?? PANE_JAIL;
+    const path = opts.path ?? "/usr/bin:/bin";
+    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
+    log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
+
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
     const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
@@ -567,6 +576,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         ...(opts.model.headers ? { headers: opts.model.headers } : {}),
         ...(opts.redact ? { redact: opts.redact } : {}),
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`codex-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        // The key from app-server alone, never from another process that read it (the proxy's peer check): admitted as it
+        // starts, below. Under tier A it is the jail's uid, whose sockets the key admits. Logged only, unless the host's
+        // environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.
+        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(isolation.tier !== "none" && isolation.uid !== undefined ? { runUid: isolation.uid } : {}) },
       },
       proxyKey,
     );
@@ -583,9 +596,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, "initialize_timeout_sec = 120", ""].join("\n"),
       { mode: 0o600 },
     );
-    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
     // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
     // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
@@ -594,10 +605,6 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const bind = opts.live?.bind ?? "127.0.0.1";
     const tmp = join(opts.dir, "tmp");
     await mkdir(tmp, { recursive: true, mode: 0o700 });
-    const jail = opts.jail ?? PANE_JAIL;
-    const path = opts.path ?? "/usr/bin:/bin";
-    const isolation = await paneIsolation(jail, { program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] });
-    log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
       program: binary,
       args: ["app-server", "--listen", "stdio://"],
@@ -607,6 +614,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       write: [home, opts.dir],
       connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
     }, isolation, jail);
+    // The process that calls the proxy: app-server, which the jail starts as its child where it runs one.
+    if (app.pid !== undefined) proxy.admitProcess(isolation.tier === "none" ? app.pid : jailedProcessOf(app.pid));
     const spawned = new Promise<never>((_resolve, reject) => app.once("error", reject));
     spawned.catch(() => undefined);
     // Its stop, as Codex ends itself: the end of its input, on which app-server drains and exits (its status the jail's).

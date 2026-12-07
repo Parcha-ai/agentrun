@@ -20,7 +20,7 @@
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, under the policy a
 // native pi run's wire takes: adapters/pi.ts policyFor), admitted and booked by the pane's booking (`hooks`). pi's
 // models.json names the proxy as its one provider, with the proxy's key from pi's environment: pi holds no provider
-// credential.
+// credential, and the proxy takes the key from pi's process alone (its peer check).
 //
 // pi's RPC stream (LF-delimited JSON on its stdin and stdout) is relayed by a front on an ephemeral port behind a
 // capability token minted here (32 random bytes), handed over sealed under the run's claim (`hand`): a frame a client
@@ -320,7 +320,7 @@ export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyE
 export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
   const { log } = opts;
   const redact = opts.redact ?? ((text: string) => text);
-  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const { peerModeOf, startModelProxy } = await import("@parcha/agentrun-kernel/host");
   const stops: (() => Promise<void>)[] = [];
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
@@ -412,6 +412,10 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
         redact,
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`pi-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        // The key from pi's process alone, never from another process that read it (the proxy's peer check): admitted as
+        // it starts, below. Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every
+        // adapter's proxy.
+        peers: { mode: peerModeOf(process.env), session: opts.runId },
       },
       proxyKey,
     );
@@ -466,6 +470,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
       stdio: ["pipe", "pipe", "pipe"],
     });
     piPid = pi.pid;
+    if (pi.pid !== undefined) proxy.admitProcess(pi.pid);
     stops.push(async () => {
       if (pi.exitCode !== null || pi.signalCode !== null) return;
       const gone = new Promise<void>((resolve) => pi.once("exit", () => resolve()));
