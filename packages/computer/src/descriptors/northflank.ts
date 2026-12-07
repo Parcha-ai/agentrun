@@ -18,7 +18,7 @@ export const NORTHFLANK = defineProvider({
 	],
 	metered: true,
 	// Its plans, which its create picks by the CPUs and memory asked (northflank.ts create: planOf). Source:
-	// northflank.com/docs/v1/application/billing/resource-plans-and-quotas (size catalog 12-07).
+	// Northflank's resource plans (cited at PLANS in src/northflank.ts).
 	sizes: {
 		sandbox: {
 			types: [
