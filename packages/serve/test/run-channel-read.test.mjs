@@ -1,9 +1,12 @@
 // A frame that comes in many chunks: the channel gathers it once it is whole, so the bytes it copies stay about the
 // frame's size, never the frame's size times its chunks (a copy of all that came before at each chunk). And however the
-// chunks split the frames, heads included, each message reads whole and in order.
+// chunks split the frames, heads included, each message reads whole and in order. And what it holds of a frame not yet
+// whole is that frame's bytes, never one object per chunk it came in: a frame trickled a byte at a time holds no more.
 import assert from "node:assert/strict";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 const { Channel, ChannelBroken } = await import("../dist/runner/run-channel.js");
 
@@ -47,19 +50,26 @@ function chunked(bytes, size) {
   return chunks;
 }
 
-/** The bytes Buffer.concat makes while `run` runs. */
+/** The bytes Buffer.concat makes and Buffer#copy copies while `run` runs. */
 function concatBytes(run) {
   const concat = Buffer.concat;
+  const copy = Buffer.prototype.copy;
   let bytes = 0;
   Buffer.concat = function (list, length) {
     const out = concat.call(this, list, length);
     bytes += out.length;
     return out;
   };
+  Buffer.prototype.copy = function (...args) {
+    const copied = copy.apply(this, args);
+    bytes += copied;
+    return copied;
+  };
   try {
     run();
   } finally {
     Buffer.concat = concat;
+    Buffer.prototype.copy = copy;
   }
   return bytes;
 }
@@ -113,4 +123,41 @@ test("a head that says a frame past the channel's cap closes it, though the head
   assert.ok(closed[0] instanceof ChannelBroken, String(closed[0]));
   assert.match(closed[0].message, /a frame of 1025 bytes is past the channel's 1024/);
   assert.equal(got.length, 0);
+});
+
+/** A frame whose body is `size` bytes or a little more, as the channel's writer frames a post of a payload. */
+function frameOfAbout(size) {
+  return framesOf([["sink", "put", [Buffer.alloc(size, 7)]]]);
+}
+
+test("a frame of the channel's largest size, fed one byte per chunk, reads whole", () => {
+  const frame = frameOfAbout(256 * 1024);
+  const { got, closed, feed } = receiver({ maxFrame: frame.length - 4 });
+  for (let at = 0; at < frame.length; at++) feed(frame.subarray(at, at + 1));
+  assert.deepEqual(closed, []);
+  assert.equal(got.length, 1);
+  assert.ok(Buffer.from(got[0].args[0]).equals(Buffer.alloc(256 * 1024, 7)), "the frame reads whole");
+});
+
+test("a frame trickled in one byte at a time: the channel keeps none of the chunks it came in", async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc");
+  const frame = frameOfAbout(64 * 1024);
+  const { got, closed, feed } = receiver();
+  // Half the frame, a fresh object per byte, each one watched.
+  const watched = [];
+  const half = Math.floor(frame.length / 2);
+  for (let at = 0; at < half; at++) {
+    const chunk = Buffer.from(frame.subarray(at, at + 1));
+    watched.push(new WeakRef(chunk));
+    feed(chunk);
+  }
+  // A WeakRef holds its target until the job that made it ends.
+  await new Promise((resolve) => setImmediate(resolve));
+  gc();
+  const kept = watched.filter((ref) => ref.deref() !== undefined).length;
+  assert.ok(kept <= 2, `the channel kept ${kept} of the ${watched.length} chunks the frame came in so far`);
+  feed(frame.subarray(half));
+  assert.deepEqual(closed, []);
+  assert.equal(got.length, 1);
 });
