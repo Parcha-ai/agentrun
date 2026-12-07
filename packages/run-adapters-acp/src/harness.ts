@@ -1177,17 +1177,20 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const pastLimit = new Promise<"past limit">((resolve) =>
         turn.stop.signal.addEventListener("abort", () => void (turn.limitHit && (limitTimer = setTimeout(() => resolve("past limit"), LIMIT_STOP_MS))), { once: true }),
       );
+      const refusedBeforePrompt = tripped;
       try {
-        const asked = agent.agent.connection.agent.request("session/prompt", { sessionId: agent.sessionId, prompt });
-        asked.catch(() => {});
-        const result = await unlessAborted(Promise.race([asked, pastLimit]), ctx.signal);
-        if (result === "past limit") {
-          log("acp: the agent went on past the plan's limit after session/cancel; its process is ended", { waitedMs: LIMIT_STOP_MS });
-          // Its store is taken before its process ends: a recipe with a credential loses its HOME with it.
-          mirrorInto(agent, journal);
-          await agent.dispose();
-          if (runtime === agent) runtime = undefined;
-        } else answer = result;
+        if (!refusedBeforePrompt) {
+          const asked = agent.agent.connection.agent.request("session/prompt", { sessionId: agent.sessionId, prompt });
+          asked.catch(() => {});
+          const result = await unlessAborted(Promise.race([asked, pastLimit]), ctx.signal);
+          if (result === "past limit") {
+            log("acp: the agent went on past the plan's limit after session/cancel; its process is ended", { waitedMs: LIMIT_STOP_MS });
+            // Its store is taken before its process ends: a recipe with a credential loses its HOME with it.
+            mirrorInto(agent, journal);
+            await agent.dispose();
+            if (runtime === agent) runtime = undefined;
+          } else answer = result;
+        }
       } catch (error) {
         failure = error;
       } finally {
@@ -1207,7 +1210,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         return { status: "interrupted" };
       }
       let outcome: Outcome;
-      if (turn.limitHit) outcome = { status: "failed", error: turn.limitHit };
+      const refusal = turn.limitHit ?? refusedBeforePrompt;
+      if (refusal) outcome = { status: "failed", error: refusal };
       else if (failure !== undefined) {
         // An agent that says why on its way out: its stderr is read once it has ended.
         await stderrRead(agent.agent);
