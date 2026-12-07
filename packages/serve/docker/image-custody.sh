@@ -102,7 +102,7 @@ for n in $names; do
     AGENTRUN_TOKENS) value="custody:$canary-tokens-0123456789abcdef0123456789" ;;
     AGENTRUN_SEAL_KEY) [ -n "$seal" ] || continue; value=$seal ;;
     AGENTRUN_STORE_URL) [ -n "$store" ] || continue; value=$store ;;
-    # None: the server takes only an Ed25519 PEM, which has spaces and newlines this word list cannot carry, and starts
+    # None: the server takes only an Ed25519 or ML-DSA-65 PEM, which has spaces and newlines this word list cannot carry, and starts
     # without one (no signed proofs). Its custody under the launcher is run-custody.test.mjs's and secret-custody.test.mjs's.
     AGENTRUN_RELAY_SIGNING_KEY) continue ;;
     # A whsec_ secret the server takes (a 32-byte key: 43 base64url characters) that still holds its canary, and the hook's

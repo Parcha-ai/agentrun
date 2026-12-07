@@ -466,16 +466,19 @@ test("the runner's attach listener answers nothing without the server's proof, o
   assert.equal(await tried(`00${proof}`), 401, "the same proof with two leading zeros on its time opens no second socket");
 });
 
-test("a server with the relay signing key relays a machine's dial to a runner that holds the public key alone, which refuses the HMAC proof a holder of the seal key could make", { timeout: 60_000 }, async (t) => {
+// Ed25519, and ML-DSA-65 (a 3309-byte signature: a header of 6.6 KB, under Node's 16 KB) to a runner that holds the
+// Ed25519 key it replaces beside it, as while the server's key changes.
+for (const [type, beside] of [["ed25519", undefined], ["ml-dsa-65", "ed25519"]]) test(`a server with the relay signing key (${type}) relays a machine's dial to a runner that holds its public keys alone${beside ? ` (an ${beside} one beside it)` : ""}, which refuses the HMAC proof a holder of the seal key could make`, { timeout: 60_000 }, async (t) => {
   const { RELAY_SIGNING_KEY_ENV, RELAY_PUBLIC_KEY_ENV, relayProof, relayKeyOf } = await proofs();
-  const pair = generateKeyPairSync("ed25519");
+  const pair = generateKeyPairSync(type);
+  const publicKeys = [...(beside ? [generateKeyPairSync(beside).publicKey] : []), pair.publicKey].map((key) => key.export({ type: "spki", format: "pem" })).join("\n");
   // The server reads its signing key at its start, as the launcher hands it over (secrets.ts secret).
   process.env[RELAY_SIGNING_KEY_ENV] = pair.privateKey.export({ type: "pkcs8", format: "pem" });
   t.after(() => delete process.env[RELAY_SIGNING_KEY_ENV]);
   const { data, address } = await relayServer(t);
   delete process.env[RELAY_SIGNING_KEY_ENV];
   const side = await runnerSide(t, data);
-  const { relay } = await relayOf(t, side, address, "runner-a", { [RELAY_PUBLIC_KEY_ENV]: pair.publicKey.export({ type: "spki", format: "pem" }) });
+  const { relay } = await relayOf(t, side, address, "runner-a", { [RELAY_PUBLIC_KEY_ENV]: publicKeys });
   const relayed = machine(address, await relay.dial.tokens.mint("m-signed", MINT()));
   assert.equal(await relayed.opened, true, "the server's signed proof opens the runner's listener");
   await until(async () => relay.dial.hub.online("m-signed"), Boolean, "the runner's hub takes the machine");

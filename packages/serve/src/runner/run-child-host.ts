@@ -1317,8 +1317,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const live = runnerLiveOf(deps.env ?? {}, sealKey);
       if (!live) return undefined;
       const own = liveForRun(live, claim.runId);
-      return own.publicKey
-        ? { host: own.host, bind: own.bind, publicKey: own.publicKey.export({ type: "spki", format: "pem" }).toString() }
+      return own.publicKeys
+        ? { host: own.host, bind: own.bind, publicKeys: own.publicKeys.map((key) => key.export({ type: "spki", format: "pem" }).toString()) }
         : { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
     },
   };

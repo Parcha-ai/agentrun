@@ -29,7 +29,7 @@ import { GATEWAY_IDS_ENV } from "../model-gateway.js";
 import { HARNESS_MODEL_ENV } from "../harness.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { DOCKER_IMAGE_ENV } from "../box-image.js";
-import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
+import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, relayKeyWords, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
 import { durationMs } from "../print.js";
@@ -299,13 +299,15 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
   return rows;
 }
 
-/** AGENTRUN_RELAY_PUBLIC_KEY's row, where it is set: ok where it is an Ed25519 public key (this runner then takes the
- *  server's signed proofs alone), bad where it is not, or is a private key (live-reach.ts relayCheckOf). Never the key. */
+/** AGENTRUN_RELAY_PUBLIC_KEY's row, where it is set: ok, with how many keys and their types, where it holds Ed25519 or
+ *  ML-DSA-65 public keys (this runner then takes the server's signed proofs alone), bad where live-reach.ts relayCheckOf
+ *  refuses it (a private key among them, text outside the PEM blocks, a key held twice, too many). Never a key. */
 function relayPublicKeyRow(env: NodeJS.ProcessEnv): CheckRow | undefined {
   if (!env[RELAY_PUBLIC_KEY_ENV]?.trim()) return undefined;
   try {
-    relayCheckOf(env, Buffer.alloc(32));
-    return { state: "ok", name: RELAY_PUBLIC_KEY_ENV, why: "an Ed25519 public key: this runner takes the server's signed proofs alone, and refuses an HMAC proof" };
+    const keys = relayCheckOf(env, Buffer.alloc(32)).publicKeys ?? [];
+    const held = `${keys.length} public key${keys.length === 1 ? "" : "s"} (${keys.map(relayKeyWords).join(", ")})`;
+    return { state: "ok", name: RELAY_PUBLIC_KEY_ENV, why: `${held}: this runner takes the server's signed proofs under ${keys.length === 1 ? "it" : "any of them"} alone, and refuses an HMAC proof` };
   } catch (error) {
     if (error instanceof RelayKeyRefused) return { state: "bad", name: RELAY_PUBLIC_KEY_ENV, why: error.message };
     throw error;

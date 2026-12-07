@@ -952,7 +952,7 @@ test("a run's process on a runner with the server's public key is handed that ke
   const given = await held.liveAt();
   assert.equal(given.host, "127.0.0.2");
   assert.equal(given.key, undefined, "no HMAC key crosses to the run's process");
-  assert.equal(given.publicKey, publicPem);
+  assert.deepEqual(given.publicKeys, [publicPem]);
   // As in the run's own process: no seal key, its runner's seam (held.ts) set.
   const { setHeld } = await import("../dist/runner/held.js");
   const { claimLiveAt } = await import("../dist/runner/adapter-run-spec.js");
@@ -960,12 +960,39 @@ test("a run's process on a runner with the server's public key is handed that ke
   t.after(() => setHeld(undefined));
   const own = await claimLiveAt({ env: {} }, "run-own");
   assert.equal(own.key, undefined, "the run's process holds no proof key");
-  assert.equal(own.publicKey.type, "public");
+  assert.deepEqual(own.publicKeys.map((key) => key.type), ["public"]);
   const reach = live.liveReachOf({ AGENTRUN_RUNNER_HOSTS: "127.0.0.2", [live.RELAY_SIGNING_KEY_ENV]: pair.privateKey.export({ type: "pkcs8", format: "pem" }) }, KEY);
   const req = (headers) => ({ headers });
   assert.equal(live.provenFor(req(live.liveProofHeaders(live.reachForRun(reach, "run-own"), "viewer-1")), own, "viewer-1"), true, "the server's signed proof for this run's viewer");
   assert.equal(live.provenFor(req(live.liveProofHeaders(live.reachForRun(reach, "run-other"), "viewer-1")), own, "viewer-1"), false, "another run's");
   assert.equal(live.provenFor(req({ [live.LIVE_PROOF_HEADER]: live.liveProof(live.reachForRun(reach, "run-own"), "viewer-1") }), own, "viewer-1"), false, "an HMAC proof alone");
+});
+
+test("a run's process on a runner holding two public keys (a change of the server's key) is handed both, each as its SPKI PEM, and takes the server's proof signed with either", async (t) => {
+  const { store } = await storeOn(t);
+  const old = generateKeyPairSync("ed25519");
+  const next = generateKeyPairSync("ml-dsa-65");
+  const pems = [old, next].map((pair) => pair.publicKey.export({ type: "spki", format: "pem" }));
+  const held = heldOf(store, { env: { AGENTRUN_RUNNER_LIVE_HOST: "127.0.0.2", [live.RELAY_PUBLIC_KEY_ENV]: pems.join("\n") } });
+  // Across the channel, as the run's own process reads it.
+  const [runnerEnd, childEnd] = duplexPair();
+  const runner = new Channel(runnerEnd);
+  runner.expose("held", (method, args) => held[method](...args));
+  const child = new Channel(childEnd);
+  const { setHeld } = await import("../dist/runner/held.js");
+  const { claimLiveAt } = await import("../dist/runner/adapter-run-spec.js");
+  setHeld(child.remote("held"));
+  t.after(() => { setHeld(undefined); child.close(); runner.close(); });
+  const given = await child.remote("held").liveAt();
+  assert.deepEqual(given.publicKeys, pems, "both keys, in their order, as SPKI PEM");
+  const own = await claimLiveAt({ env: {} }, "run-own");
+  assert.equal(own.key, undefined, "the run's process holds no proof key");
+  assert.deepEqual(own.publicKeys.map((key) => key.asymmetricKeyType), ["ed25519", "ml-dsa-65"]);
+  const req = (headers) => ({ headers });
+  for (const pair of [old, next]) {
+    const reach = live.reachForRun(live.liveReachOf({ AGENTRUN_RUNNER_HOSTS: "127.0.0.2", [live.RELAY_SIGNING_KEY_ENV]: pair.privateKey.export({ type: "pkcs8", format: "pem" }) }, KEY), "run-own");
+    assert.equal(live.provenFor(req(live.liveProofHeaders(reach, "viewer-1")), own, "viewer-1"), true, `the server's proof signed with its ${pair.privateKey.asymmetricKeyType} key`);
+  }
 });
 
 test("a function handed across the channel is let go by its sender once the receiver's stand-in for it is gone", async () => {

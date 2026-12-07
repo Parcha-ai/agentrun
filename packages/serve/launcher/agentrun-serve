@@ -20,9 +20,9 @@
 # server keeps its own in seal/seal.key in its data directory, beside the store, made at its first start: this launcher
 # neither makes nor reads one.
 #
-# AGENTRUN_RELAY_SIGNING_KEY, the Ed25519 private key the server signs its proofs to its runners with (src/live-reach.ts),
-# is one too: only the server reads it, and neither a runner nor a run is handed it. A runner holds the public key
-# (AGENTRUN_RELAY_PUBLIC_KEY), which is no secret.
+# AGENTRUN_RELAY_SIGNING_KEY, the Ed25519 or ML-DSA-65 private key the server signs its proofs to its runners with
+# (src/live-reach.ts), is one too: only the server reads it, and neither a runner nor a run is handed it. A runner holds
+# the public keys (AGENTRUN_RELAY_PUBLIC_KEY), which are no secret.
 #
 # AGENTRUN_STORE_URL, the store's connection, is one too: its URL may hold the database's password. The server and the
 # runner each read it from what they were handed (secrets.ts secret), and no run is handed it.

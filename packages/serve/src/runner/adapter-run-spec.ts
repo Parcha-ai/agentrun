@@ -1666,9 +1666,9 @@ export function buildToolHost(opts: {
 }
 
 /** Where the claim's viewers answer on a runner on another host than its server (live-reach.ts runnerLiveOf), under the
- *  claim's run's own proof key (liveForRun), or the server's public key for that run's proofs alone; none on the
+ *  claim's run's own proof key (liveForRun), or the server's public keys for that run's proofs alone; none on the
  *  server's machine. In a run's own process its runner's (held.ts liveAt): the process holds its run's key or the public
- *  key, never the runners' shared one. */
+ *  keys, never the runners' shared one. */
 export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">, runId: string): Promise<RunnerLive | undefined> {
   if (deps.sealKey) {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
@@ -1676,8 +1676,8 @@ export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">
   }
   const given = await runnerSeam()?.liveAt();
   if (!given) return undefined;
-  return "publicKey" in given
-    ? { host: given.host, bind: given.bind, run: runId, publicKey: createPublicKey(given.publicKey) }
+  return "publicKeys" in given
+    ? { host: given.host, bind: given.bind, run: runId, publicKeys: given.publicKeys.map((pem) => createPublicKey(pem)) }
     : { host: given.host, bind: given.bind, run: runId, key: Buffer.from(given.key) };
 }
 

@@ -197,9 +197,9 @@ export interface Held {
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
   /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
-   *  (liveForRun): the claim's own HMAC proof key, or the server's public key (SPKI PEM) where the runner has it, and
-   *  then no HMAC key. None on a runner on its server's machine. */
-  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKey: string })) | undefined>;
+   *  (liveForRun): the claim's own HMAC proof key, or the server's public keys (each SPKI PEM) where the runner has
+   *  them, and then no HMAC key. None on a runner on its server's machine. */
+  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKeys: readonly string[] })) | undefined>;
 }
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
