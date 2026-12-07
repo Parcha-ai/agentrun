@@ -123,9 +123,12 @@ test("the five tools are listed with their hints, and computers_providers ranks 
   const every = (await mcp.tool("computers_providers", {})).structuredContent;
   assert.deepEqual(every.kinds.map((one) => one.kind), ["sandbox", "desktop", "phone"], "no kind: each held kind");
   const sandbox = every.kinds[0];
-  assert.deepEqual(sandbox.picks.map((one) => [one.provider, one.unmeasured, one.measured_from]), [["faux-broken", true, null]], "a provider with no row is offered, unmeasured");
-  assert.deepEqual(sandbox.skipped.map((one) => one.provider), ["faux-sandbox"]);
-  assert.match(sandbox.skipped[0].reason, /FAUX_SANDBOX_KEY/, "skipped for its key, in Settings' words");
+  // Ready as a held computer's start reads it (the run's start check, with no run folder), not Settings' ready: faux-broken
+  // binds a folder of this machine and is no box here, so its start would be refused, and it is skipped in those words.
+  assert.deepEqual(sandbox.picks, [], JSON.stringify(sandbox));
+  assert.deepEqual(sandbox.skipped.map((one) => one.provider), ["faux-sandbox", "faux-broken"]);
+  assert.match(sandbox.skipped[0].reason, /FAUX_SANDBOX_KEY/, "skipped for its key");
+  assert.equal(sandbox.skipped[1].reason, "This agent's computer is a Faux broken sandbox, and this server cannot run it: faux-broken is not a box this server has.");
   assert.deepEqual(every.kinds[2].picks, [], "no faux provider gives a phone");
 
   const refused = await mcp.tool("computers_providers", { kind: "browser" }, { ok: false });

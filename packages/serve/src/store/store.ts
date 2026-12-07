@@ -1353,9 +1353,10 @@ export interface Runs {
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
    *  neither); `status` on the row's status (`list_status`: a settled run's from its row, in the write that settled it;
-   *  another's from its listing); `going` keeps only runs still going whose listing is behind. A built-in learning run and
-   *  an audit's shadow run are never listed. */
-  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean }>;
+   *  another's from its listing); `going` keeps only runs still going whose listing is behind. With `status`, `stale`
+   *  tells whether any run still going in the filter's scope has a behind listing in the same read, even outside the
+   *  page. A built-in learning run and an audit's shadow run are never listed. */
+  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean; readonly stale: boolean }>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
@@ -2327,11 +2328,12 @@ export interface Store {
   claim(runId: string, runner: string, options?: { leaseMs?: number }): Promise<Claim | null>;
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
-  /** Renews every claim in one transaction, each to now + `leaseMs`: a runner's renew of all it holds. Each answer is the
-   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). A claim whose lease
-   *  ran out is Fenced too, unless `revive`: then it is renewed while its epoch and runner still hold the run and the run is
-   *  running (fence.ts "revive"), the renew a runner sends once when its loss deadline fired late (runner.ts). */
-  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean }): Promise<(Claim | Fenced)[]>;
+  /** Renews available claims together, answering in input order. A normal Postgres renew retries skipped rows up to
+   *  three times within the first second. Each retry runs in its own transaction after the first pass commits.
+   *  Busy leaves a row still locked alone. Fenced marks a claim that no longer holds the run. With `revive`, an
+   *  expired lease can renew while its epoch and runner still hold a running run. `deadlineMs` can further bound
+   *  this call during a late revival. */
+  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). */
@@ -2390,10 +2392,16 @@ export interface Store {
   close(): Promise<void>;
 }
 
+export type Renewed = Claim & { readonly kind: "renewed" };
+/** A Postgres run row was skipped while another transaction held its lock. SQLite never returns Busy. */
+export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
+export type RenewResult = Renewed | Fenced | Busy;
+
 /** A write under a claim whose epoch is no longer the run's: refused, and nothing written. */
 export class Fenced extends Error {
   readonly runId: string;
   readonly epoch: number;
+  get kind(): "fenced" { return "fenced"; }
   constructor(runId: string, epoch: number) {
     super(`run ${runId}: the claim at epoch ${epoch} is no longer the run's, so nothing was written`);
     this.name = "Fenced";

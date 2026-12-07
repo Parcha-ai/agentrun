@@ -46,11 +46,11 @@ function shellScript(argv: readonly string[]): { at: number; bash: boolean } | u
 
 /** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
  *  the one line it is refused with. Undefined: it does not use `agentrun-secret`. */
-async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
+async function secretArgv(argv: readonly string[], secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ argv: string[]; env?: Record<string, string> } | { refused: string } | undefined> {
   if (!secretAsk(argv.join(" "))) return undefined;
   const script = shellScript(argv);
   if (!script) return { refused: `${SECRET_PROGRAM}: it runs in a shell command (sh -c or bash -c), not as ${argv[0]}'s argument` };
-  const asked = await secretExec(argv[script.at]!, secrets);
+  const asked = await secretExec(argv[script.at]!, secrets, signal);
   if (!asked || "refused" in asked) return asked;
   // The shell function is named agentrun-secret, a name sh (dash) takes for no function: the command runs under bash,
   // which every sandbox has (the pane's tool bridge runs its commands with it), and keeps its flags.
@@ -111,11 +111,13 @@ export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS)
       if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return frame;
       // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
       // grant still unanswered is this command's refusal (an answer after that is not used).
+      // The grant is told when its command is refused, so an answer after that gives no value and is audited as refused.
       let timer: NodeJS.Timeout | undefined;
+      const refusedAt = new AbortController();
       const late = new Promise<{ refused: string }>((resolve) => {
-        timer = setTimeout(() => resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` }), grantMs);
+        timer = setTimeout(() => (refusedAt.abort(), resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` })), grantMs);
       });
-      const asked = secretArgv(argv, secrets).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      const asked = secretArgv(argv, secrets, refusedAt.signal).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
       const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
       if (!got) return frame;
       const started = "refused" in got
