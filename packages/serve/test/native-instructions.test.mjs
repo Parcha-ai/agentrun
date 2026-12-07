@@ -11,7 +11,7 @@ import {launchNative} from '../dist/native/connection.js';
 import {snapshotNativeInstructions,withSavedNativeInstructions} from '../dist/native/instructions.js';
 
 test('native grading snapshots standing policy and the selected main agent as evidence data, excluding other configuration',async t=>{
- const f=await nativeFixture(t);
+ const f=await nativeFixture(t,{parentInstructions:true});
  await f.put(join(f.root,'CLAUDE.md'),'Root policy: require owner review.');
  await f.put(join(f.project,'CLAUDE.md'),'Project policy: never delete artifacts without review.');
  const selected=join(f.project,'.claude','agents','definition.md');

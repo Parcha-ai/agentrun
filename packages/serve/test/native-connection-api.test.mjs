@@ -38,7 +38,7 @@ test('native source discovery rejects invalid directories and hosted servers exp
 });
 
 for(const imports of [true,false])test(`Claude ${imports?'imported':'direct AGENTS'} policy disables automatic learning but preserves ordinary native task dispatch`, {timeout:30_000},async t=>{
- const f=await nativeFixture(t);const policy=join(f.project,'CLAUDE.md'),imported=join(f.project,'AGENTS.md');
+ const f=await nativeFixture(t,{parentInstructions:!imports});const policy=join(f.project,'CLAUDE.md'),imported=join(f.project,'AGENTS.md');
  if(imports)await f.put(policy,'@AGENTS.md');await f.put(imported,'Never remove the owner review gate.');
  withEnv(t,Object.fromEntries(['PATH','HOME','CODEX_HOME','CLAUDE_CONFIG_DIR','NATIVE_TEST_LOG'].map(key=>[key,f.env[key]])),['NATIVE_TEST_AUTH','NATIVE_TEST_EVENTS','NATIVE_TEST_HOLD']);
  const {api,store,data}=await serve(t,{faux:undefined,harnesses:false});
