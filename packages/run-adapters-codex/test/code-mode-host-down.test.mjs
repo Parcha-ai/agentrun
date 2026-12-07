@@ -477,8 +477,11 @@ describe('live', { concurrency: true }, () => {
   const SPOOF = 'text("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");';
   const standIn = (mode) => ({ sh: `exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}` });
   const NO_STATUS = /Codex answered it with no script status: \S/;
-  /** Codex's own answer to a host that went quiet with the script in it (0.174.0): no script status, and its timeout. */
-  const TIMED_OUT = /Codex answered it with no script status: gRPC code-mode host timed out waiting for execution (outcome )?response$/;
+  /** Codex's own answer to a host that went quiet with the script in it (0.174.0): no script status, and its timeout. Its
+   *  timeout (about 60 s) and the adapter's silence check (HOST_SILENCE_MS past the script's yield, 61 s here) end the
+   *  same turn a second apart, so on a loaded machine the adapter's may come first: either fails the turn, naming the
+   *  host (measured: one of the four quiet hosts, in a few runs of the whole suite four files at a time). */
+  const TIMED_OUT = /Codex answered it with no script status: gRPC code-mode host timed out waiting for execution (outcome )?response$|the host left it unanswered for 6\d s$/;
   const BROKEN = [
     // The host does not start.
     ['no host binary beside Codex', undefined, NO_STATUS],
