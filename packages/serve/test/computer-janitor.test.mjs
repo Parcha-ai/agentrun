@@ -14,6 +14,7 @@ import { allowed, container, fakeDocker, idOf, proxyReport } from "../../compute
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
 import { releaseOlder, runHash } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
+import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
@@ -138,6 +139,14 @@ test("server-scoped janitor leaves the other store's expired computer on a share
   await sweepServerComputers({ store: here, computers: configured, now: () => NOW });
   assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
   assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+});
+
+test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
+  const server = await sweptStore(t);
+  const account = provider("orgo", [{ name: "legacy", labels: labels("run-mine", 1), deadline: PAST }]);
+  await sweepServerComputers({ store: over(server, { agents: undefined, runs: store().runs }), computers: computers([account], { ORGO_KEY: "k" }), now: () => NOW });
+  assert.deepEqual(account.released, [["legacy", "delete"]]);
+  assert.equal(await server.settings.get(SERVER_ID_KEY), undefined);
 });
 
 for (const hasAgents of [false, true]) {
