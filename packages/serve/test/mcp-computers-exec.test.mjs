@@ -2,7 +2,7 @@
 // /v2/computers/held/{id}/exec. A client that declares the Tasks extension (io.modelcontextprotocol/tasks, 2026-07-28)
 // gets it as a task, `exec:<computer id>:<process id>`, which tasks/get follows to its exit through the computer's call
 // route (computer-exec.ts readExec) and tasks/cancel kills; any other client gets the process's id and a poll line whose
-// waits stay under the 300 s a client such as Claude Code cuts a silent tool call at. Every tasks/* result is checked
+// waits stay under the 60 s a stock Claude Code cuts a silent tool call at. Every tasks/* result is checked
 // against the extension's vendored JSON schema (mcp-tasks.test.mjs says where it is from).
 //
 // The served case runs on --faux's desktops, claimed through the runner's seam (computers-held-fixture.mjs), so nothing is
@@ -95,7 +95,7 @@ test("computers_exec is one call of POST /computers/held/{id}/exec, its argv, cw
   assert.deepEqual([refused.isError, refused.structuredContent], [true, refusal], "the route's 422, its field the tool's argument of the same name");
 });
 
-test("served: computers_exec answers a client without tasks the process's id and a poll line under 300 s a wait; a Tasks client a task that tasks/get follows to its exit and tasks/cancel kills; once the computer is let go, the task is over", { timeout: 240_000 }, async (t) => {
+test("served: computers_exec answers a client without tasks the process's id and a poll line under 60 s a wait; a Tasks client a task that tasks/get follows to its exit and tasks/cancel kills; once the computer is let go, the task is over", { timeout: 240_000 }, async (t) => {
   const seam = claimSeam(await scratch(t));
   const { server } = await heldServer(t, { seam });
   const mcp = caller(server);
@@ -111,8 +111,8 @@ test("served: computers_exec answers a client without tasks the process's id and
   assert.equal(plain.resultType, "complete");
   assert.deepEqual([plain.structuredContent.id, plain.structuredContent.process_id, plain.structuredContent.pid], [got.id, "p7", 77], JSON.stringify(plain.structuredContent));
   const poll = plain.structuredContent.poll;
-  for (const how of [`process.wait", params: {id: "p7", timeoutMs: ${WAIT_MS}}}`, "Claude Code's is 300 s", `process.read {id: "p7"`, `process.signal {id: "p7"`, `computers_call {id: "${got.id}", method:`, "stays held while it does"]) assert.ok(poll.includes(how), `its poll says ${how}: ${poll}`);
-  assert.ok(WAIT_MS <= 240_000, "a wait the poll line names is 240 s or less");
+  for (const how of [`process.wait", params: {id: "p7", timeoutMs: ${WAIT_MS}}}`, "Claude Code's is 60 s unless MCP_TOOL_TIMEOUT raises it", `process.read {id: "p7"`, `process.signal {id: "p7"`, `computers_call {id: "${got.id}", method:`, "stays held while it does"]) assert.ok(poll.includes(how), `its poll says ${how}: ${poll}`);
+  assert.ok(WAIT_MS <= 50_000, "a wait the poll line names is 50 s or less: under the 60 s a stock Claude Code cuts a silent tool call at");
 
   // A Tasks client: a task at once, followed to its exit.
   const exec = await mcp.tool("computers_exec", { id: got.id, argv: ["make", "test"], cwd: "/workspace", env: { CI: "1" } });
