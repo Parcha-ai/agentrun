@@ -54,16 +54,20 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
     lockRows: async (tx: LockExecutor, table: string, column: string, values: readonly string[]) => {
       if (values.length === 0) return new Map();
       const keys = values.map(() => "?").join(", ");
-      const rows = await tx.all<{ id: string; held: boolean }>(
-        `WITH locked AS MATERIALIZED (
-          SELECT ${column} AS id FROM ${table} WHERE ${column} IN (${keys}) ORDER BY ${column} FOR NO KEY UPDATE SKIP LOCKED
-        )
-        SELECT candidate.${column} AS id, locked.id IS NOT NULL AS held
-        FROM ${table} AS candidate LEFT JOIN locked ON locked.id = candidate.${column}
-        WHERE candidate.${column} IN (${keys})`,
-        ...values, ...values,
+      const held = await tx.all<{ id: string }>(
+        `SELECT ${column} AS id FROM ${table} WHERE ${column} IN (${keys}) ORDER BY ${column} FOR NO KEY UPDATE SKIP LOCKED`,
+        ...values,
       );
-      return new Map(rows.map(({ id, held }) => [id, held]));
+      const locks = new Map<string, boolean>(held.map(({ id }) => [id, true]));
+      const missing = values.filter((id) => !locks.has(id));
+      if (missing.length > 0) {
+        const skipped = await tx.all<{ id: string }>(
+          `SELECT ${column} AS id FROM ${table} WHERE ${column} IN (${missing.map(() => "?").join(", ")})`,
+          ...missing,
+        );
+        for (const { id } of skipped) locks.set(id, false);
+      }
+      return locks;
     },
     lockKey: async (tx: LockExecutor, key: string) => {
       await tx.run("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", schema, key);

@@ -2333,10 +2333,11 @@ export interface Store {
   claim(runId: string, runner: string, options?: { leaseMs?: number }): Promise<Claim | null>;
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
-  /** Renews available claims together, answering in input order. A normal renew briefly retries rows skipped by
-   *  Postgres. Busy leaves a row still locked alone. Fenced marks a
-   *  claim that no longer holds the run. With `revive`, an expired lease can renew while its epoch and runner still
-   *  hold a running run. `deadlineMs` can further bound this call during a late revival. */
+  /** Renews available claims together, answering in input order. A normal Postgres renew retries skipped rows up to
+   *  three times within the first second. Each retry runs in its own transaction after the first pass commits.
+   *  Busy leaves a row still locked alone. Fenced marks a claim that no longer holds the run. With `revive`, an
+   *  expired lease can renew while its epoch and runner still hold a running run. `deadlineMs` can further bound
+   *  this call during a late revival. */
   renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write

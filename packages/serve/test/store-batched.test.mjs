@@ -68,7 +68,7 @@ test("renewMany renews the other claims while a run row is locked", postgresOnly
   const { store, file, clock } = await storeOn(t);
   const schema = schemaOf(file);
   const runner = await storeOn(t, { file, clock, role: "runner" });
-  await Promise.all(["run-1", "run-2", "run-3", "run-4"].map((id) => queued(store, id)));
+  for (const id of ["run-1", "run-2", "run-3", "run-4"]) await queued(store, id);
   const [first, held, last, stale] = await runner.store.runs.claimMany("runner-a", 4, { leaseMs: 10_000 });
   await store.release(stale);
   assert.ok(await store.claim(stale.runId, "runner-b"));

@@ -807,8 +807,10 @@ export function startRunner(options: RunnerOptions): Runner {
     void revive(held, lateMs);
   };
 
-  /** A late deadline can renew an expired lease while the epoch and runner still hold the run. Commits wait for a
-   *  confirmed renewal. Busy retries within the same window. A refused, failed or expired revival loses the claim. */
+  /** Another runner's claim in the gap wins because the revive fence requires this claim's epoch and runner.
+   *  For a lease on the database clock, the runner arms the deadline from the send time of the renew that landed.
+   *  Commits wait for a confirmed renewal. Busy retries within the same window. A refused, failed or expired revival
+   *  loses the claim. */
   const revive = async (held: Held, lateMs: number) => {
     let answered!: () => void;
     held.fence.reviving = new Promise<void>((resolve) => (answered = resolve));
