@@ -1702,7 +1702,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -2058,12 +2058,12 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch }: { mount: ArchilMount; run: string; epoch: number }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
 		return archilMount({
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			// Every computer this provider lists recording a mount of the same folder, with or without the view at /ws (a

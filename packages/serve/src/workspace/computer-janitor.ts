@@ -40,7 +40,7 @@
 // An agent's own computer (a persistent setting, agent-computer.ts) is this server's when its owner names this server's
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
-import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, type Result, runHash, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, type Result, runHash, runServerMatches, sweep, type Swept } from "@parcha/agentrun-computer";
 import { loadArchilSettings, providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
@@ -126,6 +126,7 @@ async function runOf(labels: ComputerInfo["labels"], byHash: RunsByHash): Promis
  *  run: the sweep's ownerGone then decides. */
 async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, byHash: RunsByHash, serverId: string | undefined): Promise<boolean | "over"> {
   const { labels } = info;
+  if (!runServerMatches(labels, serverId)) return false;
   const label = ownerOf(labels);
   const owner = info.owner ?? (label.ok ? label.value : undefined);
   if (info.owned === true || owner !== undefined || !label.ok) return serverId !== undefined && owner?.server === serverId;
@@ -159,6 +160,7 @@ type LeftoverContext = Parameters<NonNullable<ComputerProvider["sweepLeftovers"]
  *  and that read is final: a computer is made only under a held claim, its name is its claim's (runId#epoch), so once
  *  none holds the run, no create at that claim is left, and a later claim's computer has another name. */
 async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, string>, byHash: RunsByHash, serverId: string | undefined): Promise<boolean> {
+  if (!runServerMatches(labels, serverId)) return false;
   const label = ownerOf(labels);
   if (!label.ok || label.value !== undefined) return label.ok && serverId !== undefined && label.value?.server === serverId;
   const named = labels[RUN_LABEL];
@@ -283,7 +285,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   // its ttl judged on the store's clock, as the kept pass judges it. Without the runs' environment, its row is left
   // ending for the kept pass.
   const revokeMount = settings && deps.env ? keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
-  const serverId = settings && agents ? await serverIdOf({ settings }) : undefined;
+  const serverId = settings?.putIfAbsent ? await serverIdOf({ settings }) : undefined;
   // Archil's sandboxes in Mode 2's region, as the claim that made them had it.
   const providerSettings = await providerSettingsNow(computers.settings, store, deps.env);
   const out: ProviderSweep[] = [];
