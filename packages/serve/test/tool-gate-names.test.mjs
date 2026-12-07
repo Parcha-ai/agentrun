@@ -5,9 +5,9 @@
 // closed: ask, never allow.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_TOOLS } from "@parcha/agentrun-kernel/kernel";
 import { BROWSER_TOOL_NAMES } from "@parcha/pi-browser";
 import { wireName } from "../dist/catalog.js";
-import { BACKGROUND_TOOLS } from "../dist/background.js";
 import { hostToolNames, isTableTool } from "../dist/tool-list.js";
 import * as gate from "../dist/tool-gate.js";
 import { permissionsOf, SERVE_OWN_TOOLS } from "../dist/tool-plane.js";
@@ -20,7 +20,7 @@ const isKey = (key) => typeof key === "string" && (isTableTool(key) || SERVE_OWN
 /** A monid endpoint as the gate is asked about it: by its catalog name, on every harness. */
 const MONID = "monid:faux/person/enrich";
 /** A host tool's settings key: its own name, or for a legacy name the capability the tool plane folds it into; a
- *  background tool (background.ts) is held to bash's. */
+ *  background tool is held to bash's. */
 const folded = (name) => (BACKGROUND_TOOLS.includes(name) ? "bash" : name);
 
 /** Every name a call reaches the gate by, on each harness, and the key it must map to. */

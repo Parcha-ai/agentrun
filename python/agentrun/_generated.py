@@ -1201,6 +1201,7 @@ __all__ = [
     "RunPending6",
     "RunPlace1",
     "RunPlace2",
+    "RunQueuedFor",
     "RunRecordingsItem",
     "RunResult",
     "RunResultCut",
@@ -1237,6 +1238,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryQueuedFor",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -3687,6 +3689,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    queued_for: RunSummaryQueuedFor | None
     effort: Effort
     error: RunError | None
     learning: RunSummaryLearning | None
@@ -3930,6 +3933,12 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
+
+
+class RunSummaryQueuedFor(TypedDict):
+    kind: Literal["usage_limit"]
+    since: str
+    retry_at: str
 
 
 Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
@@ -6624,6 +6633,7 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    queued_for: RunQueuedFor | None
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
@@ -6796,6 +6806,12 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
+
+
+class RunQueuedFor(TypedDict):
+    kind: Literal["usage_limit"]
+    since: str
+    retry_at: str
 
 
 class _RunToolQuotasItemRequired(TypedDict):

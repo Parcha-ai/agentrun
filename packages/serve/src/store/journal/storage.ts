@@ -353,9 +353,9 @@ export class RunStorage implements Journal {
     // only its own statements, never a model or a tool.
     await this.#transaction(async (tx) => {
       // The claim's fence (store/fence.ts): its epoch, and its lease not run out on the store's clock, read here inside the
-      // transaction so the check and the commit are one, once the run's row is held (a no-op on SQLite's one writer). Held
-      // shared (dialect shareLock): a claim, a release or the run's end, which move the epoch, waits for this commit; a
-      // renew, which moves only the lease, never does. A commit whose staged patch moves the run's state (an end, a park)
+      // transaction so the check and the commit are one, once the run's row is held (a no-op on SQLite's one writer). A
+      // claim, release or end waits for a commit holding the shared lock. A batch renew skips a row if the commit's
+      // state or list mark write holds a conflicting lock. A state-moving commit (an end, a park)
       // holds the row as every other state or epoch move does (lockRow "update"): a command's or a put's insert, which
       // holds it shared, waits for it and reads the run as it leaves it, never lands beside an end.
       if (staged?.run?.state !== undefined) await this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update");
