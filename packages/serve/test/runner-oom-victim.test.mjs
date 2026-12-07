@@ -112,11 +112,7 @@ test("a run's process and every process it starts score above the runner for the
 /** Whether this host runs a command in a transient user scope with a memory limit of its own (systemd-run --user). */
 const scopes = LINUX && spawnSync("systemd-run", ["--user", "--scope", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
 
-// Skipped while it flakes: on main's CI (run 47864806010) all four runs ended as OOM kills, where its sizes leave room
-// for exactly one to go on. A fix that finds why, and takes this skip back out, follows.
-const OOM_VICTIM_FLAKE = "flaky on CI (main run 47864806010: all four runs ended as OOM kills against a design of three); skipped until the fix that follows";
-
-test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: OOM_VICTIM_FLAKE || (!scopes && "needs systemd-run --user scopes with a memory limit"), timeout: 90_000 }, async (t) => {
+test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 90_000 }, async (t) => {
   if (scoreOf("self") > 500) return t.skip("this process scores over 500: a run's process can't be raised the whole 500 above it, which the sizes below count on");
   const undo = undoing(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-runner-"));
@@ -172,6 +168,7 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   const killed = ends.filter((line) => /OOM kill/.test(line.error ?? ""));
   assert.ok(killed.length >= 1, `the OOM kill took a run's process, and its run ended in the machine's words: ${told}`);
   assert.ok(killed.every((line) => /^PlatformEnded: ended by the platform: this run's machine ran out of memory/.test(line.error)), `in the platform's words, for good: ${told}`);
+  assert.ok(killed.length <= lines.find((line) => line.alive).oomKills, `each run said OOM-killed is one the kernel's count has (memory.events oom_kill): ${told}`);
   const rest = ends.filter((line) => !killed.includes(line));
   assert.ok(rest.length >= 1, `a run the kill did not take went on: ${told}`);
   assert.ok(rest.every((line) => line.error === "PlatformEnded: the test is over"), `the runs it did not take ran until the runner ended them: ${told}`);
