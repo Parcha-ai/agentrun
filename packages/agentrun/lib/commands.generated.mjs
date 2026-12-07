@@ -253,26 +253,6 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
-      "ensure-workspace-disk"
-    ],
-    "operationId": "ensureWorkspaceDisk",
-    "method": "POST",
-    "path": "/workspace/disk",
-    "pathParams": [],
-    "multiSegment": [],
-    "query": [],
-    "headers": [],
-    "bodyFlags": [],
-    "hasBody": false,
-    "bodyRequired": false,
-    "bodyTypes": [],
-    "secretBody": false,
-    "raw": false,
-    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
-  },
-  {
-    "command": [
-      "agents",
       "forget-sign-in"
     ],
     "operationId": "forgetSignIn",
@@ -402,26 +382,6 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Read source sync and managed Move readiness"
-  },
-  {
-    "command": [
-      "agents",
-      "get-workspace-disk"
-    ],
-    "operationId": "getWorkspaceDisk",
-    "method": "GET",
-    "path": "/workspace/disk",
-    "pathParams": [],
-    "multiSegment": [],
-    "query": [],
-    "headers": [],
-    "bodyFlags": [],
-    "hasBody": false,
-    "bodyRequired": false,
-    "bodyTypes": [],
-    "secretBody": false,
-    "raw": false,
-    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
   },
   {
     "command": [
@@ -2007,6 +1967,140 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Send a reserved file's bytes"
+  },
+  {
+    "command": [
+      "fs",
+      "cat"
+    ],
+    "operationId": "readWorkspaceDiskFile",
+    "method": "GET",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [
+      {
+        "name": "download",
+        "type": "integer",
+        "required": false,
+        "description": "`1` forces a download."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "EXPERIMENTAL: one file of the workspace's own disk, raw"
+  },
+  {
+    "command": [
+      "fs",
+      "disk"
+    ],
+    "operationId": "getWorkspaceDisk",
+    "method": "GET",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
+  },
+  {
+    "command": [
+      "fs",
+      "ls"
+    ],
+    "operationId": "listWorkspaceDiskFiles",
+    "method": "GET",
+    "path": "/workspace/disk/files",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "under",
+        "type": "string",
+        "required": false,
+        "description": "A folder of the disk to list instead of `desk/` and `agents/`, from its root."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "setup"
+    ],
+    "operationId": "ensureWorkspaceDisk",
+    "method": "POST",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
+  },
+  {
+    "command": [
+      "fs",
+      "write"
+    ],
+    "operationId": "writeWorkspaceDiskFile",
+    "method": "PUT",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json",
+      "application/octet-stream",
+      "*/*"
+    ],
+    "rawBody": true,
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder"
   },
   {
     "command": [

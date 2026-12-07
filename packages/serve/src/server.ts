@@ -267,6 +267,7 @@ import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJ
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
+import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
@@ -926,6 +927,9 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
   { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
   { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
+  { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
+  { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
+  { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
   { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
   { method: "GET", pattern: /^\/files$/, name: "listFiles" },
@@ -2824,7 +2828,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // no box relay here — a runner (its own process, sharing only this store) claims and runs every run. The leaves a start
   // needs that live in this request layer are gathered once as StartDeps; the run's model is resolved once, now (the runner
   // reads launch.model alone).
-  const modelOf = (_entry: AgentEntry, revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
+  const launchModelOf = (revision: Revision) => (nativeOf(revision.body) || cliLearningOf(revision.body)) ? Promise.resolve(undefined) : runModelRef(env, revision);
+  const modelOf = (_entry: AgentEntry, revision: Revision) => launchModelOf(revision);
   // Why no runner here can take a run, while every runner there refused to claim (runner/presence.ts): read from the
   // store at each start, capabilities and health answer, so a runner in another process (or on another host over one
   // Postgres) counts as the one beside this server does, and a runner that can claim, once there, clears it at once.
@@ -2947,13 +2952,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
-    shareShort: async (revision, capUsd, limits, input, rateOf) => {
+    shareShort: async (revision, capUsd, limits, input, rateOf, pane) => {
       if (revision.kind !== "agentic") return undefined;
       const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
       const [{ shareShortOf }, { modelKeyUsdOf }, { offKeyProviders }] = await Promise.all([import("./cap-short.js"), import("./run-limits.js"), import("./prices.js")]);
       const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, offKeyProviders(env))) : capUsd;
       // On a run with rates, its budget and the request's price are both the host's dollars.
-      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf);
+      // A pane's driver runs its launch's model (runner/pane-drivers.ts), resolved as the launch resolves it (modelOf): a pi
+      // agent's in an agy pane is its own harness's default, not agy's. One that cannot be resolved is refused by the
+      // run's other checks, in their words.
+      let launched: Awaited<ReturnType<typeof launchModelOf>>;
+      try {
+        launched = pane === undefined ? undefined : await launchModelOf(revision);
+      } catch {
+        return undefined;
+      }
+      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
     pinFirst: (revision, agent) => pinFirst(revision, agent),
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
@@ -3750,12 +3764,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return Buffer.concat(chunks);
   }
 
+  /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
+  const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
+
   async function bodyOf(req: IncomingMessage, max = MAX_BODY): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
-    const type = String(req.headers["content-type"] ?? "");
-    if (!type.startsWith("application/json")) throw new ApiError("unsupported_media_type", "the body must be application/json");
+    if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
     const bytes = await bytesOf(req, max);
     let value: unknown;
     try {
@@ -7208,6 +7224,53 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           return ids;
         };
         return send(res, 200, await archilRoute(archil, found.name, { workspace: { name: workspace, agents: agentsOf }, signal: controller.signal }), { "cache-control": "no-store" });
+      }
+      case "listWorkspaceDiskFiles": {
+        // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
+        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
+        const under = url.searchParams.get("under");
+        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
+        const files: { path: string }[] = [];
+        let deep = false;
+        for (const root of roots) {
+          const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
+          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })));
+          deep ||= walked.deep;
+        }
+        files.sort((a, b) => a.path.localeCompare(b.path));
+        return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
+      }
+      case "readWorkspaceDiskFile": {
+        // A Workspace over the path's first folder (an Archil workspace's root is a folder, never the disk's root): a file
+        // at the root itself is none, since the root holds its folders only.
+        const rel = diskFilePath(first!, false);
+        const cut = rel.indexOf("/");
+        if (cut < 0) throw new ApiError("not_found", "no such file");
+        return sendWorkspaceFile(req, res, url, await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
+      }
+      case "writeWorkspaceDiskFile": {
+        // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
+        // last one wins.
+        // A workspace with no disk is 404 before the path's rules are said, as a read's is.
+        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
+        const rel = diskFilePath(first!, true);
+        const cut = rel.indexOf("/");
+        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
+        // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
+        let bytes: Buffer;
+        if (jsonBody(req)) {
+          const body = await bodyOf(req);
+          const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
+          if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
+          if (issues.length) throw invalid(issues);
+          bytes = Buffer.from((body as { content: string }).content, "utf8");
+        } else bytes = await bytesOf(req);
+        await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
+          throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        });
+        const written = await entryAt(disk, rel.slice(cut + 1));
+        if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
+        return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
       }
       case "listRunFiles": {
         await needRun(id);

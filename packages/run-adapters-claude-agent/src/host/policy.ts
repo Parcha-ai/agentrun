@@ -419,6 +419,30 @@ export function anthropicUsage(text: string): AnthropicUsage | undefined {
   return bookedUsage({ ...startUsage, ...(isPlain(lastDelta) ? lastDelta : {}) });
 }
 
+/** The input a Messages stream reported at its start (its `message_start` usage: uncached input, cache reads and cache
+ *  writes), for a stop's price before its end came, or undefined when it reported none (a translation's own start says
+ *  0 of each). Read by parsing each SSE `data:` line on its own, as anthropicUsage reads them. */
+export function anthropicInputRead(text: string): { input: number; cacheRead: number; cacheWrite: number } | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    let event: unknown;
+    try { event = JSON.parse(line.slice(5)); } catch { continue; }
+    if (!isPlain(event) || event.type !== "message_start") continue;
+    const usage = isPlain(event.message) && isPlain(event.message.usage) ? event.message.usage : undefined;
+    if (!usage) return undefined;
+    const input = tokenCount(usage.input_tokens);
+    if (input === undefined) return undefined;
+    // A cache count it names that is not a count (a fraction, below 0, a string) makes the whole reading none: read as 0,
+    // the cached tokens would be left out of the stop's price. Absent (or null): none read from or written to the cache.
+    const cacheRead = usage.cache_read_input_tokens === undefined || usage.cache_read_input_tokens === null ? 0 : tokenCount(usage.cache_read_input_tokens);
+    const cacheWrite = usage.cache_creation_input_tokens === undefined || usage.cache_creation_input_tokens === null ? 0 : tokenCount(usage.cache_creation_input_tokens);
+    if (cacheRead === undefined || cacheWrite === undefined) return undefined;
+    const read = { input, cacheRead, cacheWrite };
+    return read.input + read.cacheRead + read.cacheWrite > 0 ? read : undefined;
+  }
+  return undefined;
+}
+
 /** Whether a Messages answer ended on the provider's refusal (`stop_reason: "refusal"`, its content filter): a whole body's
  *  `stop_reason`, or a stream's last `message_delta` stop. Read by parsing, never by matching text, each SSE `data:` line
  *  on its own, as anthropicUsage reads them. */
@@ -575,6 +599,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     contentBytesOf: anthropicContentBytes,
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
+    inputReadOf: anthropicInputRead,
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
   };

@@ -28,6 +28,7 @@ const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
 export const BODY_FIELDS = {
   createAgent: DEFINITION_BODY_FIELDS,
+  writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.

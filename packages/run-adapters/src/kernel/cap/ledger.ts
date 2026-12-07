@@ -4,11 +4,12 @@
 // its hold when it said none. A step books once: a settle retried answers the first booking. An id may be used again once
 // its step has settled: each use holds and books on its own. A settle of an id the ledger never held is refused.
 import { bookRequest } from "../../booking.js";
+import type { InputRead } from "../../booking.js";
 import type { Settled } from "./types.js";
 
 /** A step under way: what it is held at (null with no cap: nothing held, an unknown figure if it never says its cost),
  *  and for a model request what it counts at if stopped having streamed that many. */
-export type Hold = { readonly usd: number | null; readonly stoppedPrice?: (streamedTokens: number) => number };
+export type Hold = { readonly usd: number | null; readonly stoppedPrice?: (streamedTokens: number, input?: InputRead) => number };
 export type Booking = { readonly usd: number | null; readonly rule: string };
 
 /** A settle of an id the ledger never held: refused, nothing booked. */

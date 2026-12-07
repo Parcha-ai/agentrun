@@ -16,8 +16,11 @@
     "readRunFile": "path",
     "readHomeFile": "path",
     "writeHomeFile": "path",
-    "deleteHomeFile": "path"
+    "deleteHomeFile": "path",
+    "readWorkspaceDiskFile": "path",
+    "writeWorkspaceDiskFile": "path"
   },
+  "rawBody": ["writeWorkspaceDiskFile"],
   "emit": ["customer", "owner"],
   "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {
@@ -90,6 +93,11 @@
     "getFile": ["files", "get"],
     "uploadFile": ["files", "upload"],
     "deleteFile": ["files", "delete"],
+    "getWorkspaceDisk": ["fs", "disk"],
+    "ensureWorkspaceDisk": ["fs", "setup"],
+    "listWorkspaceDiskFiles": ["fs", "ls"],
+    "readWorkspaceDiskFile": ["fs", "cat"],
+    "writeWorkspaceDiskFile": ["fs", "write"],
     "listHomeFiles": ["home", "list"],
     "readHomeFile": ["home", "read"],
     "writeHomeFile": ["home", "write"],

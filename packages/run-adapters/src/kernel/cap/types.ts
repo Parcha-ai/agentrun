@@ -1,6 +1,7 @@
 // The kernel cap's requests and answers: one door (Cap.admit) for every paid step a run takes, a model request on any
 // harness, a priced tool, a decision; the same rule and the same words for each. Not exported from the package until the
 // cutover.
+import type { InputRead } from "../../booking.js";
 import type { Ended } from "../../booking.js";
 import type { InputShape } from "../../host/overhead.js";
 import type { CapMarks } from "./marks.js";
@@ -123,7 +124,7 @@ export interface Admission {
   readonly fitUsd?: number;
   readonly outputTokensMax?: number;
   readonly thinkingBudget?: number;
-  stoppedUsd(streamedTokens: number): number;
+  stoppedUsd(streamedTokens: number, input?: InputRead): number;
 }
 
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,

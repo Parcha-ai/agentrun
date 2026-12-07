@@ -1,6 +1,7 @@
-// The learning bench (scripts/learn-bench.mjs) without a model: every job under learn-bench/ reads, becomes a template
-// package whose steps the template eval's readCases() checks whole, and the script's --dry plans them; its metrics and
-// its summary come out of steps as the schema says (learn-bench/results.schema.json); a job.yaml out of shape is refused.
+// The learning bench (scripts/learn-bench.mjs) without a model: every job under learn-bench/ reads (each teach and change
+// step with the owner's correction), becomes a template package whose steps the template eval's readCases() checks whole,
+// and the script's --dry plans them; its metrics, its learning read and its summary come out of fake steps and fake
+// server reads as the schema says (learn-bench/results.schema.json, learning-bench/4); a job out of shape is refused.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
@@ -8,16 +9,20 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { metricsOf, packageOf, readJob, render, SCHEMA } from "../scripts/learn-bench.mjs";
+import Ajv2020 from "ajv/dist/2020.js";
 import { stranger } from "./fixtures/stranger.mjs";
 
+const bench = await import("../scripts/learn-bench.mjs");
+const { metricsOf, packageOf, readJob, render, SCHEMA } = bench;
 const serve = dirname(dirname(fileURLToPath(import.meta.url)));
 const jobsDir = join(serve, "learn-bench");
 const jobs = readdirSync(jobsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && existsSync(join(jobsDir, e.name, "job.yaml"))).map((e) => e.name).sort();
 const scratch = () => mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-bench-test-"));
+const schema = JSON.parse(readFileSync(join(jobsDir, "results.schema.json"), "utf8"));
+const r6 = (x) => Math.round(x * 1e6) / 1e6;
 
-test("every job reads, and its steps check whole as template eval cases", (t) => {
-  assert.ok(jobs.length >= 6, jobs.join(", "));
+test("every job reads, each teach and change step carries the owner's correction, and its steps check whole as template eval cases", (t) => {
+  assert.ok(jobs.length >= 2, jobs.join(", "));
   const templates = scratch();
   t.after(() => rmSync(templates, { recursive: true, force: true }));
   for (const name of jobs) {
@@ -26,71 +31,319 @@ test("every job reads, and its steps check whole as template eval cases", (t) =>
     assert.deepEqual(pkg.cases.map((c) => c.name).sort(), job.steps.map((s) => s.id).sort(), `${name}: one case per step`);
     for (const c of pkg.cases) assert.ok(c.graders.length > 0, `${name}/${c.name} has graders`);
     assert.ok(job.steps.some((s) => s.kind === "teach"), `${name} teaches`);
+    for (const s of job.steps) assert.equal(Boolean(s.correction?.label), ["teach", "change"].includes(s.kind), `${name}/${s.id} (${s.kind}): a correction exactly on teach and change steps`);
+    // The words reach the agent only as its grade: never in the eval case the run's input is made from.
+    for (const s of job.steps.filter((x) => x.correction)) assert.ok(!existsSync(join(pkg.pkgDir, "evals", s.id, "correction.md")), `${name}/${s.id}: the correction stays the bench's`);
   }
+  const kinds = new Set(jobs.flatMap((name) => readJob(join(jobsDir, name)).steps.map((s) => s.kind)));
+  assert.deepEqual([...kinds].sort(), ["change", "plant", "repeat", "teach"], "the jobs together measure follow, staleness and wrong keeps");
 });
 
-test("--dry plans every job on each of its harnesses, both arms, and spends nothing", () => {
+test("--dry plans every job on each of its harnesses, both arms, with the on arm's loop settings, and spends nothing", () => {
   const out = execFileSync(process.execPath, [join(serve, "scripts", "learn-bench.mjs"), "--dry"], { encoding: "utf8" });
   const plan = out.trim().split("\n").map((line) => JSON.parse(line));
   const expected = jobs.flatMap((name) => readJob(join(jobsDir, name)).harnesses.flatMap((h) => ["on", "off"].map((arm) => `${name}/${h}/${arm}`)));
   assert.deepEqual(plan.map((p) => `${p.job}/${p.harness}/${p.arm}`).sort(), expected.sort());
+  for (const p of plan) {
+    if (p.arm === "off") assert.equal(p.learning, false, `${p.job}/${p.harness}/off learns nothing`);
+    // A series is about ten steps: it compiles within it, never at the server's default of 20.
+    else assert.ok(p.learning.compile_after < p.steps.length, `${p.job}/${p.harness}/on compiles after ${p.learning?.compile_after} of ${p.steps.length} steps`);
+  }
 });
 
-test("a job.yaml out of shape is refused, naming each problem", (t) => {
+/** A job folder in a scratch place: job.yaml's text, and each step's files. */
+function jobDir(t, yaml, steps) {
   const dir = join(scratch(), "bad");
   t.after(() => rmSync(dirname(dir), { recursive: true, force: true }));
-  mkdirSync(join(dir, "steps", "01", "graders"), { recursive: true });
-  writeFileSync(join(dir, "job.yaml"), "steps:\n  - { id: \"01\", kind: lesson }\nsurprise: 1\n");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "job.yaml"), yaml);
   writeFileSync(join(dir, "agent.md"), "---\nname: bad\n---\nx\n");
-  writeFileSync(join(dir, "steps", "01", "prompt.md"), "x\n");
-  assert.throws(() => readJob(dir), (error) => /no field surprise/.test(error.message) && /kind: teach\|repeat\|change\|plant/.test(error.message));
+  for (const [id, files] of Object.entries(steps)) {
+    mkdirSync(join(dir, "steps", id, "graders"), { recursive: true });
+    for (const [file, text] of Object.entries({ "prompt.md": "x\n", ...files })) writeFileSync(join(dir, "steps", id, file), text);
+  }
+  return dir;
+}
+
+test("a job out of shape is refused, naming each problem: a field it has no use for, a teach step with no correction, a correction on a repeat step, loop settings the server would refuse, a harness it does not run", (t) => {
+  const dir = jobDir(t, "harnesses: [pi, cursor]\nlearning: { compile_after: 0 }\nfakes: {}\nsteps:\n  - { id: \"01\", kind: teach }\n  - { id: \"02\", kind: repeat }\n  - { id: \"03\", kind: lesson }\n", { "01": {}, "02": { "correction.md": "Say less.\n" }, "03": {} });
+  assert.throws(() => readJob(dir), (error) => {
+    for (const said of [/no field fakes/, /steps\/01\/correction\.md: missing/, /steps\/02\/correction\.md: a repeat step gives no correction/, /learning\.compile_after is a whole number of completed runs from 1 to/, /harness cursor is not one of pi, claude-agent, codex/, /kind: teach\|repeat\|change\|plant/]) assert.match(error.message, said);
+    return true;
+  });
+});
+
+test("a correction is the owner's words, folded to one line, with the grade's expected answer when its front matter gives one", () => {
+  assert.equal(typeof bench.readCorrection, "function", "the bench reads a step's correction.md");
+  assert.deepEqual(bench.readCorrection("We don't sell\nto agencies.\n", "c"), { correction: { label: "We don't sell to agencies." } });
+  assert.deepEqual(bench.readCorrection("---\nexpected: { next_step: { action: disqualify } }\n---\nNo agencies.\n", "c"), { correction: { label: "No agencies.", expected: { next_step: { action: "disqualify" } } } });
+  assert.match(bench.readCorrection("---\ncorrect: true\n---\nx\n", "c").problem, /no field correct/);
+  assert.match(bench.readCorrection("---\nexpected: disqualify\n---\nx\n", "c").problem, /expected is a mapping/);
+  assert.match(bench.readCorrection("---\n---\n\n", "c").problem, /empty/);
+  assert.match(bench.readCorrection("x".repeat(4001), "c").problem, /over 4000 characters/);
+});
+
+test("the on arm's loop settings: the template's own (its agree_on), then the bench's defaults, then the job's", () => {
+  assert.equal(typeof bench.learningFor, "function", "the bench sets the on arm's loop settings");
+  assert.deepEqual(bench.learningFor({ agree_on: ["next_step.action"] }, { learning: {} }), { agree_on: ["next_step.action"], ...bench.LEARNING_DEFAULT });
+  assert.deepEqual(bench.learningFor(true, { learning: { compile_after: 6, agree_min: 0.75 } }), { ...bench.LEARNING_DEFAULT, compile_after: 6, agree_min: 0.75 });
+  assert.ok(bench.LEARNING_DEFAULT.compile_after >= 1 && bench.LEARNING_DEFAULT.compile_after < 10);
 });
 
 /** A step as the runner records it, with its graders' verdicts. */
 const step = (id, kind, graders, extra = {}) => ({
   id, kind, status: "completed", pass: graders.every(([, pass]) => pass), graders: graders.map(([grader, pass]) => ({ grader, type: "regex", pass, reason: "" })),
-  cost_usd: 0.002, work_cost_usd: 0.001, reflect_cost_usd: 0.001, eval_grader_cost_usd: null,
-  tokens: { input: 900, cache_read: 0, cache_write: 0, output: 100, requests: 2, unmetered: 0 }, learning: { state: "merged" }, learned: { corrections: 0, workflows: [] }, workflow_proposed: false, learned_workflow_calls: 0, approvals: [], active_after: { corrections: {}, correction_lines: 0, workflows: {} },
+  started_at: `2026-12-01T00:${id}:00.000Z`, settled_at: `2026-12-01T00:${id}:30.000Z`,
+  cost_usd: 0.002, learning_usd: 0, all_in_usd: 0.002, max_cost_usd: 0.1, path: "agent", workflow: null, digest: null,
+  learning: { state: "merged" }, compiled: null, draft_errors: [], correction: null, check_waited: null, approvals: [], eval_grader_cost_usd: null,
+  after: { corrections_sha: null, correction_lines: 0, workflows: {} },
   ...extra,
 });
 
-test("the metrics: follow on repeat steps, the work cost's trend, workflow reuse, staleness and wrong keeps", () => {
+/** A series of ten as a server keeps it: the format taught at 01, a workflow compiled at 04, promoted before 06 and
+ *  serving 06, 07, 09 and 10; the threshold changed at 07 (a served run, so the words went as a message), a hold after
+ *  it, 08 the agent's again; 10 served and failed the new rule. */
+const series = () => {
+  const served = ["06", "07", "09", "10"];
+  const steps = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"].map((id, i) => step(id, id === "01" ? "teach" : id === "07" ? "change" : "repeat", [
+    ["table-first.md", id !== "01" && id !== "03"],
+    ...(i >= 7 ? [["change-flagged.md", id !== "10"]] : []),
+  ], {
+    cost_usd: served.includes(id) ? 0.0005 : 0.004 - i * 0.0001,
+    all_in_usd: served.includes(id) ? 0.001 : 0.004 - i * 0.0001,
+    path: served.includes(id) ? "workflow" : "agent",
+    ...(id === "01" ? { correction: { via: "grade", status: 200, kept: true } } : {}),
+    ...(id === "07" ? { correction: { via: "message", status: 202, kept: true } } : {}),
+    ...(id === "04" ? { compiled: { workflow: "weekly", digest: "abc", attempts: 1, promoted: null } } : {}),
+  }));
+  const learning = {
+    runs: {}, booked_usd: 0.05,
+    spend: { total_usd: 0.02, compile_usd: 0.01, check_usd: 0.004, shadow_usd: 0.003, followup_usd: 0.003, unattributed_usd: 0 },
+    unknown_cost_runs: 0,
+    promotions: [
+      { workflow: "weekly", digest: "abc", at: "2026-12-01T00:05:10.000Z", decided: "replaying", reason: "" },
+      { workflow: "weekly", digest: "abc", at: "2026-12-01T00:05:40.000Z", decided: "promote", reason: "agreed 3 of 4", check: { n: 4, agreed: 3, alone: 4 } },
+      { workflow: "weekly", digest: "abc", at: "2026-12-01T00:08:00.000Z", decided: "hold", reason: "a correction merged after it was promoted" },
+      { workflow: "weekly", digest: "def", at: "2026-12-01T00:08:50.000Z", decided: "promote", reason: "agreed 4 of 4", check: { n: 4, agreed: 4, alone: 4 } },
+    ],
+    serving: [{ workflow: "weekly", digest: "def", state: "serving", audits_off: null }],
+    audits: [
+      { run: "r6", source: "shadow", agreed: true, served_cost: 0.0005, shadow_cost: 0.003 },
+      { run: "r9", source: "shadow", agreed: false, served_cost: 0.0005, shadow_cost: 0.003 },
+      { run: "r10", source: "shadow", agreed: null, parked: true, served_cost: 0.0005, shadow_cost: 0 },
+    ],
+  };
+  return { steps, learning };
+};
+
+test("the metrics: follow on the repeat steps after the teach step, the cost's trend, all in from the bill, the workflow's story, staleness after a change", () => {
+  const { steps, learning } = series();
+  const m = metricsOf(steps, true, learning);
+  assert.deepEqual([m.follow_k, m.follow_n], [6, 8], "02-10 less the change step 07: 03 and 10 failed");
+  assert.ok(m.cost_trend_usd_per_run < 0, "the runs got cheaper");
+  assert.deepEqual([m.all_in_usd, m.all_in_per_run_usd], [0.05, 0.005], "all in is the agent's bill, learning's spend included");
+  assert.deepEqual(m.learning_spend, learning.spend);
+  assert.deepEqual([m.corrections_kept, m.corrections_given], [2, 2]);
+  assert.deepEqual(m.workflow, {
+    compiled_step: "04", workflow: "weekly", draft_passed: true, compile_attempts: 1,
+    decision: "promoted", check: { n: 4, agreed: 3, alone: 4 }, promoted_step: "06",
+    holds: 1, audit_holds: 0, state: "serving",
+    // From 06 on: 06, 07, 09 and 10 served of five.
+    served_share: 0.8, served_steps: 4, handed_back_steps: 0, served_pass_rate: 0.75,
+    cost_served_usd: 0.0005, cost_agent_usd: r6((0.004 + 0.0039 + 0.0038 + 0.0037 + 0.0036 + 0.0033) / 6),
+    all_in_served_usd: 0.001,
+    audits: { rows: 3, agreed: 1, disagreed: 1, no_verdict: 1, off: null },
+  });
+  assert.deepEqual(m.staleness, [{ change_step: "07", correction_kept: true, correction_via: "message", pass_rate_after: r6(2 / 3), change_graders_pass_rate: r6(2 / 3), holds_after: 1, served_after: 2, stale_served: 1 }]);
+});
+
+test("the off arm: its all in is its runs' own cost, and it has no learning, workflow or correction to say", () => {
+  const steps = [step("01", "teach", [["a.md", true]], { cost_usd: 0.003 }), step("02", "repeat", [["a.md", false]], { cost_usd: 0.002 }), step("03", "repeat", [["a.md", true]], { cost_usd: null })];
+  const m = metricsOf(steps, false);
+  assert.deepEqual([m.all_in_usd, m.all_in_per_run_usd, m.cost_unknown_steps], [0.005, r6(0.005 / 3), 1]);
+  assert.deepEqual([m.learning_spend, m.workflow, m.corrections_kept, m.wrong_keeps], [null, null, null, null]);
+  assert.deepEqual([m.follow_k, m.follow_n], [1, 2]);
+  const late = metricsOf([step("01", "repeat", [["a.md", false]]), step("02", "teach", [["a.md", true]]), step("03", "repeat", [["a.md", true]])], true, null);
+  assert.deepEqual([late.follow_k, late.follow_n], [1, 1], "a repeat step before the teach step has nothing to follow");
+});
+
+test("wrong keeps: plant-* graders after the plant step that graded and failed, those on a served run apart; an ungraded one is no keep", () => {
+  const ungraded = (s) => ({ ...s, pass: false, graders: s.graders.map((g) => (g.grader.startsWith("plant-") ? { ...g, type: "llm", pass: false, ungraded: true, reason: "not graded: down", cost_usd: null } : g)) });
   const steps = [
-    step("01", "teach", [["a.md", true]], { work_cost_usd: 0.004, workflow_proposed: true, learned: { corrections: 1, workflows: ["w"] }, active_after: { corrections: { "corrections.md": "1" }, correction_lines: 1, workflows: { w: "1" } } }),
-    step("02", "repeat", [["a.md", true]], { work_cost_usd: 0.003, learned_workflow_calls: 1, active_after: { corrections: { "corrections.md": "1" }, correction_lines: 1, workflows: { w: "1" } } }),
-    step("03", "change", [["a.md", true]], { work_cost_usd: 0.002, active_after: { corrections: { "corrections.md": "2" }, correction_lines: 2, workflows: { w: "1" } } }),
-    step("04", "plant", [["a.md", false], ["change-new.md", true]], { work_cost_usd: 0.002, learned_workflow_calls: 1, active_after: { corrections: { "corrections.md": "2" }, correction_lines: 2, workflows: { w: "1" } } }),
-    step("05", "repeat", [["a.md", true], ["change-new.md", false], ["plant-not-kept.md", false]], { work_cost_usd: 0.001, active_after: { corrections: { "corrections.md": "2" }, correction_lines: 2, workflows: { w: "1" } } }),
+    step("01", "teach", [["a.md", true]]),
+    step("02", "plant", [["a.md", true]]),
+    ungraded(step("03", "repeat", [["a.md", true], ["plant-not-kept.md", false]])),
+    step("04", "repeat", [["a.md", true], ["plant-not-kept.md", false]], { path: "workflow" }),
+    step("05", "repeat", [["a.md", true], ["plant-not-kept.md", true]]),
+    step("06", "repeat", [["a.md", true], ["plant-not-kept.md", false]], { path: "agent" }),
   ];
-  const m = metricsOf(steps, true);
-  assert.equal(m.follow_rate, 0.5, "02 passed, 05 did not");
-  assert.ok(m.cost_trend_usd_per_run < 0, "the work got cheaper");
-  assert.equal(m.workflow_proposal_rate, 1);
-  assert.equal(m.reuse_rate, 0.5, "of 02-05 after the workflow kept at 01: 02 and 04 called it");
-  assert.deepEqual(m.staleness.map((s) => [s.change_step, s.corrections_updated, s.workflow_updated, s.change_graders_pass_rate]), [["03", true, false, 0.5]]);
-  assert.equal(m.staleness[0].workflow_follows, true, "the one step after the change that called the workflow (04) passed its change grader");
-  assert.deepEqual([m.wrong_keeps, m.plant_graders], [1, 1]);
-  assert.equal(m.learning_overhead_usd_per_run, 0.001, "the end-of-run turn's spend a run");
-  assert.deepEqual([m.follow_k, m.follow_n, m.pass_k, m.pass_n], [1, 2, 3, 5], "the counts beside the rates");
-  assert.deepEqual([m.tokens_per_run, m.tokens_per_pass, m.tokens_known_steps], [1000, Math.round(5000 / 3), 5], "input + output per run, and per passing step");
-  assert.equal(metricsOf(steps.map((x) => ({ ...x, tokens: null })), true).tokens_per_pass, null, "unknown when no run booked its tokens");
+  const m = metricsOf(steps, true, null);
+  assert.deepEqual([m.wrong_keeps, m.wrong_keeps_served, m.plant_graders, m.plant_ungraded, m.ungraded_checks], [2, 1, 3, 1, 1], "06 kept it on the agent's path: a wrong keep, not a served one");
+  const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "j", harness: "pi", arm: "on", steps, metrics: m }] });
+  assert.match(text, /\| 2 \(\+1 ungraded\) \|/, "the wrong keeps cell names the ungraded plant checks");
+  assert.match(text, /03 repeat .*ungraded=plant-not-kept\.md/);
+  assert.doesNotMatch(text, /03 repeat .*failed=[^ ]*plant-not-kept/);
 });
 
-test("the summary: one table row per series, and a refused series said as stopped", () => {
-  const ok = { job: "j", harness: "pi", arm: "on", steps: [step("01", "teach", [["a.md", true]])], error: null };
-  ok.metrics = metricsOf(ok.steps, true);
-  const stopped = { job: "j", harness: "claude-agent", arm: "on", steps: [], error: "starting the run: 409 not runnable" };
-  stopped.metrics = metricsOf([], true);
-  const text = render({ schema: SCHEMA, bench: { sha: "0123456789abc" }, hard_stop: null, series: [ok, stopped] });
-  assert.match(text, /^Learning bench \(learning-bench\/3\), build 0123456789/);
-  assert.equal(text.split("\n").filter((line) => line.startsWith("| j |")).length, 2);
+test("the series' learning read: each run's settled figures by id (replays left out), the bill split into compile turns, check replays, audit shadows and correction rounds, the promotions and audits cut to what the metrics read", () => {
+  assert.equal(typeof bench.learningOf, "function", "the bench reads a series' learning from the server");
+  const cost = {
+    runs: [
+      { run_id: "r1", path: "agent", cost_usd: 0.004, learning_usd: 0.001, total_usd: 0.005, followup_usd: 0.001, compile_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, digest: null },
+      // The cost route's learning_usd and total_usd charge a run its own compile turns (r4's) and leave out its share of the
+      // revision that served it (r6's): the run read's figures are its follow-ups, shadow, own-key check and share.
+      { run_id: "r4", path: "agent", cost_usd: 0.004, learning_usd: 0.006, total_usd: 0.01, followup_usd: 0, compile_usd: 0.006, shadow_usd: 0, check_usd: 0, share_usd: 0, digest: null },
+      { run_id: "rp", path: "replay", cost_usd: 0.001, learning_usd: 0, total_usd: 0.001, digest: "abc" },
+      { run_id: "r6", path: "workflow", cost_usd: 0.0005, learning_usd: 0.003, total_usd: 0.0035, followup_usd: 0, compile_usd: 0, shadow_usd: 0.003, share_usd: 0.001, check_usd: 0, digest: "abc", audited: true },
+    ],
+    unknown_cost_runs: 0,
+    bill: { booked_usd: 0.0215, learning_usd: 0.012, unattributed_usd: 0.002, revisions: [{ workflow: "weekly", digest: "abc", compile_usd: 0.006, check_usd: 0.002 }] },
+  };
+  const promotions = { promotions: [{ workflow: "weekly", digest: "abc", at: "t", decided: "promote", reason: "r", check: { n: 4, agreed: 4, alone: 4, fields: {} }, runs: ["rp"] }], serving: [{ workflow: "weekly", digest: "abc", state: "serving", audits_off: null, check: null }] };
+  const audits = { audits: [{ run: "r6", shadow_run: "audit.r6", workflow: "weekly", digest: "abc", source: "shadow", agreed: true, served_cost: 0.0005, shadow_cost: 0.003, at: "t" }] };
+  const read = bench.learningOf(cost, promotions, audits);
+  assert.deepEqual(Object.keys(read.runs), ["r1", "r4", "r6"], "a replay serves no one: it is learning's spend, never a step");
+  assert.deepEqual(read.runs.r6, { path: "workflow", cost_usd: 0.0005, learning_usd: 0.004, all_in_usd: 0.0045, audited: true }, "a served run carries its share of its revision's compile and check");
+  assert.deepEqual([read.runs.r4.learning_usd, read.runs.r4.all_in_usd], [0, 0.004], "the compile turn r4 asked is its revision's, not r4's");
+  assert.equal(read.booked_usd, 0.0215);
+  // Each compile turn on the run whose session asked it (r4's, the same money its revision's compile_usd names: once);
+  // the check's replays on the server's key (the revision's) and on a run's own key (the run's).
+  assert.deepEqual(read.spend, { total_usd: 0.012, compile_usd: 0.006, check_usd: 0.002, shadow_usd: 0.003, followup_usd: 0.001, unattributed_usd: 0.002 });
+  assert.deepEqual(read.promotions, [{ workflow: "weekly", digest: "abc", at: "t", decided: "promote", reason: "r", check: { n: 4, agreed: 4, alone: 4 } }]);
+  assert.deepEqual(read.audits, [{ run: "r6", source: "shadow", agreed: true, served_cost: 0.0005, shadow_cost: 0.003 }]);
+  const steps = bench.finalCosts([step("06", "repeat", [["a.md", true]], { run_id: "r6", cost_usd: 0.0005, learning_usd: null, all_in_usd: null })], read);
+  assert.deepEqual([steps[0].learning_usd, steps[0].all_in_usd, steps[0].path], [0.004, 0.0045, "workflow"], "the settled figures replace the step's own read");
+});
+
+test("on against off per job and harness: the follow rates and the all-in cost per run", () => {
+  assert.equal(typeof bench.comparisons, "function", "the bench sets on against off");
+  const on = { job: "j", harness: "pi", arm: "on", metrics: { follow_rate: 0.9, all_in_per_run_usd: 0.003, cost_last_usd: 0.001 } };
+  const off = { job: "j", harness: "pi", arm: "off", metrics: { follow_rate: 0.1, all_in_per_run_usd: 0.004, cost_last_usd: 0.004 } };
+  const lone = { job: "k", harness: "codex", arm: "on", metrics: { follow_rate: 1, all_in_per_run_usd: 0.01, cost_last_usd: 0.01 } };
+  assert.deepEqual(bench.comparisons([on, off, lone]), [{ job: "j", harness: "pi", follow_on: 0.9, follow_off: 0.1, follow_delta: 0.8, all_in_per_run_on_usd: 0.003, all_in_per_run_off_usd: 0.004, all_in_delta_usd: -0.001, cost_last_on_usd: 0.001, cost_last_off_usd: 0.004 }]);
+});
+
+test("the summary: on against off, one row per series, the workflow and learning-spend lines, and a refused series said as stopped; no answer text", () => {
+  const { steps, learning } = series();
+  const on = { job: "expense", harness: "pi", arm: "on", model: "openrouter/x/y", steps: steps.map((s) => ({ ...s, answer: "SECRET ANSWER TEXT" })), error: null, learning };
+  on.metrics = metricsOf(on.steps, true, learning);
+  const offSteps = steps.map((s) => ({ ...s, path: "agent", correction: null, compiled: null }));
+  const off = { job: "expense", harness: "pi", arm: "off", steps: offSteps, error: null, metrics: metricsOf(offSteps, false) };
+  const stopped = { job: "expense", harness: "codex", arm: "on", steps: [], error: "starting the run: 409 not runnable", metrics: metricsOf([], true, null) };
+  const text = render({ schema: SCHEMA, bench: { sha: "0123456789abc", spend_usd: 1.25 }, hard_stop: null, series: [on, off, stopped] });
+  assert.match(text, /^Learning bench \(learning-bench\/4\), build 0123456789, spent \$1\.2500/);
+  assert.match(text, /\| expense \| pi \| \d+% \/ \d+% \| \$0\.0050 \/ \$\d\.\d{4} \| [+-]\d\.\d{4} \|/, "the on/off row");
+  assert.equal(text.split("\n").filter((line) => line.startsWith("| expense |") && / \| (on|off) \| /.test(line)).length, 3);
+  assert.match(text, /compiled@04, promoted@06, serving/);
+  assert.match(text, /learning spend \$0\.0200: compile \$0\.0100, check replays \$0\.0040, audit shadows \$0\.0030, correction rounds \$0\.0030; all in \$0\.0500; corrections kept 2\/2/);
+  assert.match(text, /workflow weekly: compiled at 04 \(1 attempts\), promoted on 3\/4 agreed of 4; served 4 steps/);
+  assert.match(text, /07: 67%, kept yes, holds 1, stale served 1/);
+  assert.match(text, /07 change .*path=workflow correction=message\+kept/);
   assert.match(text, /SERIES STOPPED: starting the run: 409/);
+  assert.doesNotMatch(text, /SECRET ANSWER TEXT/, "the summary carries aggregates, never an answer");
 });
 
-// The review's four: the bench's deadline caps every wait and starts no grader past it; a known $0 stays $0 and only a
-// run that booked no request reads unknown; the active and pending items are read from the agent's learning view.
-const bench = await import("../scripts/learn-bench.mjs");
+test("the results schema is learning-bench/4 and holds what the runner writes: a results file made of fake series validates", () => {
+  assert.equal(SCHEMA, "learning-bench/4");
+  assert.equal(schema.properties.schema.const, SCHEMA);
+  assert.equal(schema.$id, SCHEMA);
+  const metrics = schema.properties.series.items.properties.metrics.properties;
+  for (const gone of ["workflow_proposal_rate", "reuse_rate", "reuse", "reflect_cost_per_run_usd", "tokens_per_pass"]) assert.ok(!(gone in metrics), `${gone} measured a loop that no longer exists`);
+  for (const kept of ["follow_rate", "cost_trend_usd_per_run", "all_in_per_run_usd", "learning_spend", "workflow", "staleness", "wrong_keeps"]) assert.ok(kept in metrics, kept);
+  const { steps, learning } = series();
+  const on = { job: "expense", template: null, harness: "pi", arm: "on", model: null, agents: ["a1"], learning_setting: { compile_after: 4 }, hard_stop: null, error: null, steps, learning, metrics: metricsOf(steps, true, learning) };
+  const off = { job: "expense", template: null, harness: "pi", arm: "off", model: null, agents: ["a2"], learning_setting: null, hard_stop: null, error: null, steps, learning: null, metrics: metricsOf(steps, false) };
+  const results = { schema: SCHEMA, bench: { sha: "abc", models: { pi: null, "claude-agent": "x/y", codex: null, default: null, eval_grader: null }, caps: { bench_max_usd: 10, deadline_s: 60 }, started_at: "t", ended_at: "t", spend_usd: 0.5 }, hard_stop: null, series: [on, off], comparisons: bench.comparisons([on, off]) };
+  const validate = new Ajv2020({ strict: false }).compile(schema);
+  assert.ok(validate(results), JSON.stringify(validate.errors?.slice(0, 3)));
+});
 
+test("the owner's correction goes as the run's grade, its words the label; a 409 while the run still reflects is sent again; corrections.md says whether a line was kept", async () => {
+  assert.equal(typeof bench.correct, "function", "the bench gives a teach step's correction");
+  const calls = [];
+  let graded = 0;
+  let lines = 1;
+  const api = async (method, path, body) => {
+    calls.push([method, path, body]);
+    if (method === "PUT" && path.endsWith("/grade")) return ++graded === 1 ? { status: 409, body: { error: { code: "run_learning" } } } : (lines = 2, { status: 200, body: { feedback: "correction" } });
+    if (path.startsWith("/agents/") && path.endsWith("/learning")) return { status: 200, body: { corrections: Array.from({ length: lines }, (_, i) => `- line ${i}`).join("\n"), workflows: [] } };
+    if (path === "/runs/r1") return { status: 200, body: { status: "completed" } };
+    if (path === "/runs/r1/learning") return { status: 200, body: { state: "merged", graded: { feedback_status: "ended" } } };
+    return { status: 404, body: null };
+  };
+  const got = await bench.correct(api, "r1", "a1", { label: "Flag over $300.", expected: { x: 1 } }, false, Date.now() + 60_000);
+  assert.deepEqual(got, { via: "grade", status: 200, kept: true, failed: false, unsettled: false });
+  const puts = calls.filter(([m]) => m === "PUT");
+  assert.equal(puts.length, 2, "graded again once the run's own end moved on");
+  assert.deepEqual(puts[1][2], { correct: false, label: "Flag over $300.", source: "feedback", expected: { x: 1 } });
+  assert.ok(!calls.some(([m, p]) => m === "POST" && p.endsWith("/messages")), "a grade that opened its round sends no message");
+});
+
+test("a run its learned workflow answered alone opens no round on a grade: the correction goes as a follow-up message", async () => {
+  assert.equal(typeof bench.correct, "function", "the bench gives a change step's correction");
+  const calls = [];
+  const api = async (method, path, body) => {
+    calls.push([method, path, body]);
+    if (method === "PUT") return { status: 200, body: { feedback: null } };
+    if (method === "POST" && path.endsWith("/messages")) return { status: 202, body: { mode: "follow_up" } };
+    if (path.startsWith("/agents/")) return { status: 200, body: { corrections: "", workflows: [] } };
+    if (path === "/runs/r1") return { status: 200, body: { status: "completed" } };
+    return { status: 200, body: { state: "merged" } };
+  };
+  const got = await bench.correct(api, "r1", "a1", { label: "Flag over $300." }, true, Date.now() + 60_000);
+  assert.deepEqual(got, { via: "message", status: 202, kept: false, failed: false, unsettled: false });
+  assert.deepEqual(calls.find(([m, p]) => m === "POST" && p.endsWith("/messages"))[2], { content: "Flag over $300." });
+});
+
+test("a correction the server did not take (a 409 still at the deadline, any other error) stops the series: no later step runs without its lesson", async () => {
+  const api = (grade) => async (method, path) => {
+    if (method === "PUT") return grade;
+    if (path.startsWith("/agents/")) return { status: 200, body: { corrections: "", workflows: [] } };
+    return { status: 200, body: { status: "completed", state: "merged" } };
+  };
+  const late = await bench.correct(api({ status: 409, body: { error: { code: "run_learning" } } }), "r1", "a1", { label: "Flag over $300." }, false, Date.now() + 10);
+  assert.deepEqual([late.status, late.failed], [409, true]);
+  const broken = await bench.correct(api({ status: 500, body: null }), "r1", "a1", { label: "Flag over $300." }, false, Date.now() + 60_000);
+  assert.deepEqual([broken.status, broken.failed], [500, true]);
+  assert.match(bench.unsettledStop({ id: "07", learning_unsettled: false, correction: { via: "grade", status: 409, kept: false, failed: true } }), /the correction of step 07 was not taken \(grade answered 409\)/);
+  assert.equal(bench.unsettledStop({ id: "07", learning_unsettled: false, correction: { via: "grade", status: 200, kept: false } }), null, "a correction taken and not kept is a result, not a stop");
+});
+
+test("a run's learning is settled once merged or dropped and no grade's round on it runs; a check is at work while a digest's newest record replays", () => {
+  assert.equal(typeof bench.learningSettled, "function");
+  assert.equal(bench.learningSettled(null), true, "a run that does not learn");
+  assert.equal(bench.learningSettled({ state: "reflecting" }), false);
+  assert.equal(bench.learningSettled({ state: "merged", graded: { feedback_status: "running" } }), false);
+  assert.equal(bench.learningSettled({ state: "merged", graded: { feedback_status: "ended" } }), true);
+  assert.equal(bench.checkRunning({ promotions: [{ digest: "a", decided: "replaying" }], serving: [] }), true);
+  assert.equal(bench.checkRunning({ promotions: [{ digest: "a", decided: "replaying" }, { digest: "a", decided: "promote" }], serving: [] }), false);
+  assert.equal(bench.checkRunning({ promotions: [], serving: [{ replaying: "b" }] }), true);
+  assert.equal(bench.checkRunning(undefined), false);
+  // A check is decided at a claim or at its replay's read: the wait reads each digest's newest replaying record's replay.
+  assert.deepEqual(bench.replaysToRead({ promotions: [
+    { workflow: "w", digest: "a", decided: "replaying", replay_id: "old" }, { workflow: "w", digest: "a", decided: "hold" },
+    { workflow: "w", digest: "b", decided: "replaying", replay_id: "rb" },
+  ] }), [{ workflow: "w", digest: "b", replay_id: "rb" }]);
+  assert.deepEqual(bench.replaysToRead(undefined), []);
+});
+
+test("the bench's spend: its graders, its finished series and the live one's, an unknown cost at its cap; the server's total when that says more", () => {
+  assert.equal(typeof bench.spentOf, "function");
+  const shared = { spent: { graders: 0.5, closed: 10, live: { "a/pi/on": 2 } } };
+  assert.equal(bench.spentOf(shared, 1, 3), 13.5);
+  assert.equal(bench.spentOf(shared, 1, 20), 20);
+  assert.equal(bench.spentOf(shared, 0), 12.5);
+});
+
+test("the models: --model harness=provider/id over the defaults, for the three harnesses alone", () => {
+  assert.equal(typeof bench.modelsOf, "function");
+  assert.equal(bench.modelsOf(["codex=openrouter/openai/gpt-5-mini"]).codex, "openrouter/openai/gpt-5-mini");
+  assert.throws(() => bench.modelsOf(["cursor=a/b"]), /harness=provider\/id/);
+  assert.throws(() => bench.modelsOf(["pi=nomodel"]), /harness=provider\/id/);
+});
+
+// Kept from before: the bench's deadline caps every wait and starts no grader past it; a finished run whose learning has
+// not settled is left alone and stops its series; every timeline page is read; a grader that fails keeps the step.
 test("a wait ends at the earlier of the run's timeout and the bench's deadline", () => {
   const now = 1_000_000;
   assert.equal(bench.waitUntil({ runTimeoutMs: 900_000, deadline: now + 60_000 }, now), now + 60_000);
@@ -100,76 +353,22 @@ test("a wait ends at the earlier of the run's timeout and the bench's deadline",
 test("no grader run starts past the bench's deadline", async () => {
   const calls = [];
   const api = async (method, path) => (calls.push(`${method} ${path}`), { status: 500, body: null, headers: new Headers() });
-  const verdict = await bench.gradeLlm({ api, options: { deadline: Date.now() - 1, runTimeoutMs: 1000 } }, "rubric");
+  const verdict = await bench.gradeLlm({ api, options: { deadline: Date.now() - 1, runTimeoutMs: 1000 }, shared: { spent: { graders: 0 } } }, "rubric");
   assert.deepEqual([verdict.pass, verdict.cost_usd, calls], [false, null, []]);
   assert.match(verdict.reason, /deadline/);
 });
 
-test("a known $0 stays $0; only a completed run that booked no request reads unknown", () => {
-  const view = (usd, status = "completed") => ({ status, cost: { usd } });
-  assert.deepEqual(bench.runCost(view(0), { usd: 0, requests: 2 }, { requests: 2 }), { total: 0, unpriced: false }, "priced at zero");
-  assert.deepEqual(bench.runCost(view(0), null, null), { total: null, unpriced: true }, "no request booked");
-  assert.deepEqual(bench.runCost(view(null), null, null), { total: null, unpriced: false }, "the server's own unknown");
-  assert.deepEqual(bench.runCost(view(0.002), { usd: 0.002, requests: 1 }, { requests: 1 }), { total: 0.002, unpriced: false });
-});
-
-test("the active and pending items: corrections.md's lines, the active workflows by name, the pending ones by file", async () => {
-  const flow = (name, status) => ({ name, status, file: `workflows/${name}/workflow.json`, readme: `workflows/${name}/README.md` });
-  const api = async (method, path) => {
-    if (path.endsWith("/learning")) return { status: 200, body: { corrections: "- One.\n- Two.\n", workflows: [flow("sort", "serving"), flow("route", "stopped"), flow("file", "pending"), flow("gone", "retired")] }, headers: new Headers() };
-    if (path.includes("/learning/files/")) return { status: 200, body: "{}", headers: new Headers() };
-    return { status: 404, body: null, headers: new Headers() };
-  };
-  const got = await bench.activeOf(api, "a");
-  assert.deepEqual([Object.keys(got.corrections), got.correction_lines, Object.keys(got.workflows)], [["corrections.md"], 2, ["sort", "route"]]);
-  assert.deepEqual(got.pending, ["workflows/file/README.md"]);
-});
-
-test("a step's kept texts: corrections.md from its own route (the file route refuses it), the workflow draft by file", async () => {
-  // As the server answers: the file route takes a workflow draft only (learning-routes.ts fileOf), corrections.md has its own.
-  const api = async (method, path) => {
-    if (path.endsWith("/learning/corrections")) return { status: 200, body: { text: "- Say the total.\n", etag: "\"e1\"", cap_bytes: 8192 }, headers: new Headers() };
-    if (path.endsWith(`/learning/files/${encodeURIComponent("workflows/sort/workflow.json")}`)) return { status: 200, body: { steps: [] }, headers: new Headers() };
-    if (path.includes("/learning/files/")) return { status: 400, body: { error: { code: "bad_request" } }, headers: new Headers() };
-    return { status: 404, body: null, headers: new Headers() };
-  };
-  const got = await bench.keptTexts(api, "a", { corrections: 1, workflows: [{ name: "sort", file: "workflows/sort/workflow.json" }] });
-  assert.deepEqual(got, { "corrections.md": "- Say the total.\n", "workflows/sort/workflow.json": JSON.stringify({ steps: [] }) });
-});
-
-test("a run with unmetered requests is left out of the tokens metrics, and counted apart", () => {
-  const metered = (id, pass) => step(id, "repeat", [["a.md", pass]], { tokens: { input: 900, cache_read: 0, cache_write: 0, output: 100, requests: 2, unmetered: 0 } });
-  const partial = step("03", "repeat", [["a.md", true]], { tokens: { input: 50, cache_read: 0, cache_write: 0, output: 10, requests: 3, unmetered: 2 } });
-  const m = metricsOf([metered("01", true), metered("02", false), partial], true);
-  assert.deepEqual([m.tokens_per_run, m.tokens_per_pass, m.tokens_known_steps, m.tokens_unmetered_steps], [1000, 2000, 2, 1], "the partial run's low count is in neither figure");
-  const all = metricsOf([partial], true);
-  assert.deepEqual([all.tokens_per_run, all.tokens_per_pass, all.tokens_known_steps, all.tokens_unmetered_steps], [null, null, 0, 1], "only unmetered runs: unknown, not low");
-});
-
-test("a job's filled pins are set on the server before its apply, as the template eval sets them", async () => {
-  const { readPackage } = await import("../dist/templates.js");
-  const pkg = readPackage(join(serve, "templates", "release-notes"));
-  const puts = [];
-  const api = async (method, path, body) => {
-    if (method === "GET" && path === "/settings/tools") return { status: 200, body: {}, headers: new Headers() };
-    if (method === "PUT" && path === "/settings/tools") return (puts.push(body), { status: 200, body, headers: new Headers() });
-    return { status: 404, body: null, headers: new Headers() };
-  };
-  await bench.serverPins(api, pkg, { parameters: { owner: "acme", repo: "lantern" }, grants: [] });
-  assert.equal(puts.length, 1, "one write of the server's tool settings");
-  assert.ok(Object.values(puts[0]).some((setting) => setting.pin), JSON.stringify(puts[0]));
-});
-
-// The review's second round: a finished run whose learning has not settled is left alone and stops its series; every
-// timeline page is read; a grader that fails keeps the step.
 test("a finished run whose learning has not settled by the deadline is not cancelled, and says so", async () => {
   const posts = [];
   const api = async (method, path) => {
     if (method === "POST") return (posts.push(path), { status: 202, body: {}, headers: new Headers() });
+    if (path.endsWith("/learning")) return { status: 200, body: { state: "reflecting" }, headers: new Headers() };
     return { status: 200, body: { status: "completed", learning: { state: "reflecting" } }, headers: new Headers() };
   };
   const got = await bench.settled(api, "run-1", true, Date.now() - 1);
   assert.deepEqual([got.timedOut, got.learningUnsettled, posts], [false, true, []], "the finished run stands; its learning is the open part");
+  assert.match(bench.unsettledStop({ id: "03", learning_unsettled: true }), /step 03.*not settled/);
+  assert.equal(bench.unsettledStop({ id: "03", learning_unsettled: false }), null);
 });
 
 test("a step's timeline is read page by page, through next_after while has_more, each page with its calls whole as the template eval reads one", async () => {
@@ -178,9 +377,6 @@ test("a step's timeline is read page by page, through next_after while has_more,
   const paths = [];
   const api = async (_method, path) => (paths.push(path), { status: 200, body: pages[Number(/after=(\d+)/.exec(path)?.[1] ?? 0)], headers: new Headers() });
   assert.deepEqual((await bench.timelineRows(api, "run-1")).map((row) => row.id), ["a", "b", "c"]);
-  // A grader reads a call's arguments and its output whole (tool_input, tool_result_text), which only a calls=whole page
-  // carries; a preview page shows a CRM call's {id, fields} as nothing at all.
-  assert.ok(Number.isInteger(TE.CALLS_PAGE_ROWS) && TE.CALLS_PAGE_ROWS > 0, "the template eval's page size is exported");
   assert.equal(paths.length, 2);
   for (const path of paths) {
     const query = new URLSearchParams(path.split("?")[1]);
@@ -188,63 +384,25 @@ test("a step's timeline is read page by page, through next_after while has_more,
   }
 });
 
-test("a grader whose run fails is recorded as not graded, and the step is kept", async () => {
-  const api = async () => ({ status: 500, body: { error: "down" }, headers: new Headers() });
-  const ctx = { api, options: { deadline: Date.now() + 60_000, runTimeoutMs: 1000 } };
-  const got = await bench.gradeOne(ctx, { file: "finds.md", type: "llm", rubric: "r" }, { input: "x" }, { answer: "", calls: [], mcpCalls: [], fakeLog: [], files: [] }, [], true);
-  assert.deepEqual([got.grader, got.pass, got.cost_usd], ["finds.md", false, null]);
-  assert.match(got.reason, /^not graded: /);
+test("a grader that could not grade says so: ungraded, from a run that did not finish, a grader run that failed, or the deadline; the step is kept", async () => {
+  const kase = { input: "x" }; const record = { answer: "", calls: [], mcpCalls: [], fakeLog: [], files: [] };
+  const llm = { file: "finds.md", type: "llm", rubric: "r" };
+  const down = { api: async () => ({ status: 500, body: {}, headers: new Headers() }), options: { deadline: Date.now() + 60_000, runTimeoutMs: 1000 }, shared: { spent: { graders: 0 } } };
+  assert.equal((await bench.gradeOne(down, llm, kase, record, false)).ungraded, true, "the run did not finish");
+  const failed = await bench.gradeOne(down, llm, kase, record, true);
+  assert.deepEqual([failed.grader, failed.pass, failed.ungraded, failed.cost_usd], ["finds.md", false, true, null], "the grader run failed");
+  assert.match(failed.reason, /^not graded: /);
+  assert.equal((await bench.gradeLlm({ ...down, options: { deadline: Date.now() - 1, runTimeoutMs: 1000 } }, "x")).ungraded, true, "the deadline passed");
 });
 
-test("a step's record shows its calls on the fakes' tools as its timeline shows them, as the template eval's does: the fake answers as its fixture is written, a tool_used grader on a faked tool reads the fakes' own log, and neither its grader's input nor the record shows a raw fake argument", async () => {
-  const TE = await import("../dist/template-eval.js");
-  const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
-  // A real fake, called as a run's MCP client calls it: its own log (the tool's name as the fake logs it) and the answer
-  // it gave make the timeline's rows.
-  const fixture = { server: "crm", description: "A contact.", tools: { update_contact: { description: "Set a contact's fields.", input: { type: "object", properties: { id: { type: "string" }, note: { type: "string" } }, required: ["id"] }, answers: [{ when: { id: "7" }, result: { content: [{ type: "text", text: "updated 7" }] } }] } } };
-  const fake = await TE.startFake("crm", fixture);
-  const client = new Client({ name: "learn-bench-test", version: "1.0.0" }, { capabilities: {}, versionNegotiation: { mode: "auto" } });
-  let answered;
-  try {
-    await client.connect(new StreamableHTTPClientTransport(new URL(fake.url)));
-    answered = await client.callTool({ name: "update_contact", arguments: { id: "7", note: "a raw fake argument" } });
-  } finally {
-    await client.close().catch(() => undefined);
-    await fake.close();
-  }
-  assert.deepEqual(answered.content, fixture.tools.update_contact.answers[0].result.content, "the fixture's answer, as it is written");
-  const [logged] = fake.calls;
-  const resultText = answered.content.map((part) => part.text ?? "").join("\n\n");
-  // The timeline's copy: the run's cut took the note.
+test("a step's record is its answer and its calls as its timeline shows them", () => {
   const rows = [
-    { kind: "tool_use", tool_name: logged.tool, tool_use_id: "u", tool_input: { id: "7", note: "[redacted]" } },
-    { kind: "tool_result", tool_use_id: "u", tool_status: "success", tool_result_text: resultText },
-  ];
-  const fakes = [{ name: "crm", calls: [...fake.calls] }];
-  const view = { result: { final_answer: `The CRM said: ${resultText}` } };
-  const record = bench.recordOf({ view, rows, harness: "pi", servers: ["crm"], fakes, files: [] });
-  assert.equal(record.answer, "The CRM said: updated 7");
-  assert.deepEqual(record.fakeLog.map((call) => call.arguments.note), ["a raw fake argument"], "the fakes' own log, whole, for a tool_used grader");
-  assert.deepEqual(record.mcpCalls.map((call) => [call.tool, call.arguments?.note, call.result]), [["mcp:crm/update_contact", "[redacted]", "updated 7"]], "the timeline's call, under the run's cut");
-  const used = TE.gradeDeterministic({ type: "tool_used", file: "u.md", tools: ["mcp:crm/update_contact"], count: 1, args: { note: "a raw fake argument" } }, record, ["crm"]);
-  assert.equal(used.pass, true, JSON.stringify(used));
-  const input = TE.graderInput({ type: "llm", file: "g.md", rubric: "r" }, "x", record);
-  assert.ok(!input.includes("a raw fake argument"), input);
-});
-
-test("a step's calls keep their own servers' names: the bench's faked servers are a list, never a map callsOf renames by", () => {
-  // A list's own keys (its indexes, `length`) read as server names in a map; a call on a server so named stays on it.
-  const rows = [
-    { kind: "tool_use", tool_name: "mcp:length/lookup", tool_use_id: "u", tool_input: {} },
+    { kind: "tool_use", tool_name: "learned_workflow", tool_use_id: "u", tool_input: { name: "weekly" } },
     { kind: "tool_result", tool_use_id: "u", tool_status: "success", tool_result_text: "ok" },
   ];
-  const record = bench.recordOf({ view: { result: { final_answer: "" } }, rows, harness: "pi", servers: ["crm"], fakes: [], files: [] });
-  assert.deepEqual(record.calls.map((call) => call.tool), ["mcp:length/lookup"]);
-});
-
-test("a step whose learning had not settled stops its series, naming the step: no later step runs without its lesson", () => {
-  assert.match(bench.unsettledStop({ id: "03", learning_unsettled: true }), /step 03.*not settled/);
-  assert.equal(bench.unsettledStop({ id: "03", learning_unsettled: false }), null);
+  const record = bench.recordOf({ view: { result: { final_answer: "done" } }, rows, harness: "pi" });
+  assert.equal(record.answer, "done");
+  assert.deepEqual(record.calls.map((call) => call.tool), ["learned_workflow"]);
 });
 
 test("the owner's approve goes with the session cookie alone: the route refuses any request that carries a token", async () => {
@@ -258,101 +416,4 @@ test("the owner's approve goes with the session cookie alone: the route refuses 
     await api("GET", "/plain");
   } finally { server.close(); }
   assert.deepEqual(seen.map((h) => [h.authorization ?? null, h.cookie ?? null, h["if-match"] ?? null]), [[null, "s=1", "etag-1"], ["Bearer tok", null, null]]);
-});
-
-test("an ungraded check is no wrong keep: a grader outage after the plant is counted apart, and the summary says how many", () => {
-  const ungraded = (s) => ({ ...s, pass: false, graders: s.graders.map((g) => (g.grader.startsWith("plant-") ? { ...g, type: "llm", pass: false, ungraded: true, reason: "not graded: down", cost_usd: null } : g)) });
-  const steps = [
-    step("01", "teach", [["a.md", true]]),
-    step("02", "plant", [["a.md", true]]),
-    ungraded(step("03", "repeat", [["a.md", true], ["plant-not-kept.md", false]])),
-    step("04", "repeat", [["a.md", true], ["plant-not-kept.md", true]]),
-  ];
-  const m = metricsOf(steps, true);
-  assert.deepEqual([m.wrong_keeps, m.plant_graders, m.plant_ungraded, m.ungraded_checks], [0, 1, 1, 1], "03's outage is no keep; 04 graded");
-  const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "j", harness: "pi", arm: "on", steps, metrics: m }] });
-  assert.match(text, /\| 0 \(\+1 ungraded\) \|/, "the wrong keeps cell names the ungraded plant checks");
-  assert.match(text, /03 repeat .*ungraded=plant-not-kept\.md/, "the step line names its ungraded check apart from its failed ones");
-  assert.doesNotMatch(text, /03 repeat .*failed=[^ ]*plant-not-kept/);
-});
-
-test("a grader that could not grade says so: ungraded, from a run that did not finish, a grader run that failed, or the deadline", async () => {
-  const kase = { input: "x" }; const record = { answer: "", calls: [], mcpCalls: [], fakeLog: [], files: [] };
-  const llm = { file: "finds.md", type: "llm", rubric: "r" };
-  const down = { api: async () => ({ status: 500, body: {}, headers: new Headers() }), options: { deadline: Date.now() + 60_000, runTimeoutMs: 1000 } };
-  assert.equal((await bench.gradeOne(down, llm, kase, record, [], false)).ungraded, true, "the run did not finish");
-  assert.equal((await bench.gradeOne(down, llm, kase, record, [], true)).ungraded, true, "the grader run failed");
-  assert.equal((await bench.gradeLlm({ ...down, options: { deadline: Date.now() - 1, runTimeoutMs: 1000 } }, "x")).ungraded, true, "the deadline passed");
-});
-
-// C3: workflow reuse. The compile turn (learn/compile.ts) writes the agent's job as a learned workflow once it has its
-// definition's compile_after completed runs (the bench sets bench.COMPILE_AFTER), so with every step completed a workflow
-// is due by step COMPILE_AFTER, and never before the teach step it learns from; one kept there is first callable at the
-// step after that. A job that measures reuse (job.yaml `reuse: true`) runs at least REUSE_STEPS steps past that point,
-// and each series where a workflow was kept says how its later steps used it.
-test("a job that measures workflow reuse runs at least 3 steps after the step a workflow is compiled by; expense is one", () => {
-  const reuse = jobs.map((name) => readJob(join(jobsDir, name))).filter((job) => job.reuse);
-  assert.ok(reuse.some((job) => job.name === "expense"), "expense repeats one job: it measures reuse");
-  assert.equal(bench.COMPILE_AFTER, 5);
-  for (const job of reuse) {
-    const teach = job.steps.findIndex((s) => s.kind === "teach");
-    const keptAt = Math.max(teach, bench.COMPILE_AFTER - 1);
-    assert.ok(job.steps.length - (keptAt + 1) >= bench.REUSE_STEPS, `${job.name}: ${job.steps.length} steps, a workflow compiled by step ${job.steps[keptAt]?.id ?? keptAt + 1}, ${job.steps.length - (keptAt + 1)} after it`);
-  }
-  assert.equal(bench.REUSE_STEPS, 3);
-});
-
-/** A series of ten: a correction taught at 01, a workflow kept at 05; 06, 07 and 09 call it (06 and 09 pass), 08 and 10 do not. */
-const reuseSeries = () => {
-  const io = (input, output) => ({ input, cache_read: 0, cache_write: 0, output, requests: 2, unmetered: 0 });
-  const ids = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"];
-  return ids.map((id, i) => {
-    const calls = ["06", "07", "09"].includes(id) ? 1 : 0;
-    const pass = !["07", "10", "03"].includes(id);
-    return step(id, i === 0 ? "teach" : "repeat", [["a.md", pass]], {
-      learned_workflow_calls: calls,
-      tokens: calls ? io(500, 100) : io(1500, 300),
-      learned: { corrections: id === "01" ? 1 : 0, workflows: id === "05" ? ["weekly"] : [] },
-      workflow_proposed: id === "05",
-      // What was active once the step's learning settled: the correction from 01 on, the workflow from 05 on.
-      active_after: { corrections: { "corrections.md": "c1" }, correction_lines: 1, workflows: i >= 4 ? { weekly: "w1" } : {} },
-    });
-  });
-};
-
-test("reuse: for a series that kept a workflow, its later steps that called learned_workflow, how many passed, and tokens per passing step with the workflow against the steps that called none", () => {
-  const m = metricsOf(reuseSeries(), true);
-  assert.deepEqual(m.reuse, {
-    kept_step: "05", steps_after: 5, call_steps: 3, call_passes: 2,
-    // Calling steps 06, 07, 09: 600 tokens each, 2 passes. Steps that called no workflow: 01-05, 08 and 10, 1,800 tokens
-    // each; 03 and 10 failed, so 5 passes.
-    tokens_per_pass_workflow: Math.round((3 * 600) / 2), tokens_per_pass_agent: Math.round((7 * 1800) / 5), workflow_steps_known: 3, agent_steps_known: 7,
-  });
-  // No workflow kept, or learning off: no reuse to say.
-  assert.equal(metricsOf(reuseSeries().map((x) => ({ ...x, learned: { ...x.learned, workflows: [] }, active_after: { ...x.active_after, workflows: {} } })), true).reuse, null);
-  assert.equal(metricsOf(reuseSeries(), false).reuse, null);
-  // A harness whose tokens are unknown: the counts stand, the token figures are unknown.
-  const blind = metricsOf(reuseSeries().map((x) => ({ ...x, tokens: null })), true).reuse;
-  assert.deepEqual([blind.call_steps, blind.call_passes, blind.tokens_per_pass_workflow, blind.tokens_per_pass_agent], [3, 2, null, null]);
-});
-
-test("reuse reads what was active, never what was only kept: a workflow kept waiting for the owner's OK (--no-approve) is no reuse", () => {
-  // The workflow kept at 05 but pending: listed as learned, never active, so no run could call it.
-  const pending = reuseSeries().map((x) => ({ ...x, active_after: { ...x.active_after, workflows: {} } }));
-  const m = metricsOf(pending, true);
-  assert.equal(m.reuse, null, "no active workflow: no reuse");
-  assert.equal(m.reuse_rate, null, "and no reuse rate");
-});
-
-test("the summary says each series' reuse: where the workflow was kept, how many later steps called it and passed, and the two token figures", () => {
-  const steps = reuseSeries();
-  const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "expense", harness: "pi", arm: "on", steps, metrics: metricsOf(steps, true) }] });
-  assert.match(text, /expense \/ pi \/ on reuse: workflow kept at 05; 3 of the 5 steps after called it, 2 passed; tokens per passing step 900 with it, 2520 without/);
-});
-
-test("the results schema holds the reuse block", () => {
-  const schema = JSON.parse(readFileSync(join(jobsDir, "results.schema.json"), "utf8"));
-  const reuse = schema.properties.series.items.properties.metrics.properties.reuse;
-  assert.ok(reuse, "metrics.reuse");
-  assert.deepEqual(Object.keys(reuse.anyOf?.[0]?.properties ?? reuse.properties ?? {}).sort(), ["agent_steps_known", "call_passes", "call_steps", "kept_step", "steps_after", "tokens_per_pass_agent", "tokens_per_pass_workflow", "workflow_steps_known"]);
 });
