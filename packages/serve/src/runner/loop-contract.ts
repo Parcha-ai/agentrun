@@ -5,7 +5,7 @@
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
-import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
+import type { AlsoRow, AttemptDeath, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
@@ -102,8 +102,10 @@ export type EndOfRunTurn = (input: {
 /** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. */
 export type LoopEnd =
   | { readonly state: "ended" | "stopped" }
-  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. */
-  | { readonly state: "interrupted" }
+  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
+   *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
+   *  (store AttemptDeath), so the next claim counts it. */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath }
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked

@@ -4,82 +4,14 @@
 // that stops answering is held hung, killed and resumed; and at the end of its runner's close no run's process is left.
 // The model is scripted (faux) and runs in the run's own process, so it is the one that dies.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, test } from "node:test";
-import { agent, serve, whenFree } from "./support.mjs";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { ended, model, scratchDir, sleep, started } from "./run-death-support.mjs";
+import { serve } from "./support.mjs";
 
 // Read apart from the runs below, so a build without it still runs them (each unit test below fails on its own then).
 const { deathOf, deathWords, killTreeNow, oomKillCount, RunDeaths, treeNow } = await import("../dist/runner/run-death.js").catch(() => ({}));
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const scratch = [];
-after(() => Promise.all(scratch.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 5 }))));
-const scratchDir = (prefix) => {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), prefix));
-  scratch.push(dir);
-  return dir;
-};
-
-/** A faux model that writes one line per call to `calls` (its process, the last message's role and tool) and, at the
- *  turn's step `at` ("first": the opening ask; "result": once the write tool's result is in), does `death` while fewer
- *  than `times` of its processes have done it (counted by files in `marks`): "kill" SIGKILLs itself, "exit" exits 7,
- *  "stop" SIGSTOPs itself. Else it asks for one write, then answers with what the write's result said. */
-function model(dir, { death, at, times }) {
-  const file = join(dir, "model.mjs");
-  const calls = join(dir, "calls.jsonl");
-  const marks = join(dir, "marks");
-  writeFileSync(file, `import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
-const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
-export default function reply(context, faux) {
-  const last = context.messages.at(-1);
-  appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ pid: process.pid, role: last?.role, tool: last?.toolName ?? null, results: context.messages.filter((m) => m.role === "toolResult").length }) + "\\n");
-  const step = last?.role === "toolResult" ? "result" : "first";
-  mkdirSync(${JSON.stringify(marks)}, { recursive: true });
-  if (step === ${JSON.stringify(at)} && readdirSync(${JSON.stringify(marks)}).length < ${times}) {
-    writeFileSync(${JSON.stringify(marks)} + "/" + process.pid, "");
-    if (${JSON.stringify(death)} === "kill") process.kill(process.pid, "SIGKILL");
-    if (${JSON.stringify(death)} === "exit") process.exit(7);
-    if (${JSON.stringify(death)} === "stop") process.kill(process.pid, "SIGSTOP");
-  }
-  if (step === "result") return faux.message("Wrote it: " + textOf(last));
-  return faux.message(faux.toolCall("write", { path: "note.txt", content: "written once" }), { stopReason: "toolUse" });
-}
-`);
-  const rows = () => {
-    try {
-      return readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    } catch {
-      return [];
-    }
-  };
-  const marked = () => {
-    try {
-      return readdirSync(marks).map(Number);
-    } catch {
-      return [];
-    }
-  };
-  return { file, rows, marked };
-}
-
-async function ended(api, runId, deadlineMs = 90_000) {
-  let view;
-  for (const end = Date.now() + deadlineMs; !["completed", "failed", "cancelled"].includes((view = (await api("GET", `/runs/${runId}`)).body).status); await sleep(200)) {
-    assert.ok(Date.now() < end, `the run never ended: ${JSON.stringify(view)}`);
-  }
-  return view;
-}
-
-async function started(api, id) {
-  const made = await whenFree(() => api("POST", "/agents", agent(id, { tools: ["write"], learning: false })));
-  assert.equal(made.status, 201, JSON.stringify(made.body));
-  const run = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Write the note." } }));
-  assert.equal(run.status, 202, JSON.stringify(run.body));
-  return run.body.run_id;
-}
 
 test("a run whose process is SIGKILLed after its tool call is resumed from its journal and completes; the call is never made again", { timeout: 180_000 }, async (t) => {
   const dir = scratchDir("child-death-kill-");
@@ -108,7 +40,7 @@ test("a run whose process crashes every time ends failed after its runner's two 
   const runId = await started(server.api, "crashing");
   const view = await ended(server.api, runId);
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.match(view.error?.message ?? "", /the run's process died 3 times on its runner, the last by a crash: the run's process exited with code 7/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died 3 times, the last by a crash: the run's process exited with code 7/, JSON.stringify(view));
   assert.match(view.error?.message ?? "", /resumed from its journal after each of the first 2/, JSON.stringify(view));
   assert.equal(faux.marked().length, 3, "three processes, then no more: it never loops");
   assert.equal(lines.filter((line) => /handed back to resume from its journal/.test(line)).length, 2, lines.join("\n").slice(-3000));
@@ -122,7 +54,7 @@ test("a run whose process the OOM kill ends is said so: SIGKILL while the cgroup
   const runId = await started(server.api, "oom");
   const view = await ended(server.api, runId);
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.match(view.error?.message ?? "", /the run's process died once on its runner, the last by an OOM kill: its machine ran out of memory/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died once, the last by an OOM kill: its machine ran out of memory/, JSON.stringify(view));
 });
 
 test("a run whose process stops answering is held hung, killed, and resumed from its journal", { timeout: 180_000 }, async (t) => {

@@ -1346,8 +1346,11 @@ export function startRunner(options: RunnerOptions): Runner {
       if (inARow > 0) interruptedInARow.set(claim.runId, inARow);
       else interruptedInARow.delete(claim.runId);
       // A run let go unfinished says why on its claim's attempt (run_attempts cut): a runner's close drained it, or its
-      // loop ended interrupted on its own and the run is tried again. The next claim works its turn again.
-      const cut = end.state !== "interrupted" ? undefined : closedItself ? "retry" as const : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      // loop ended interrupted on its own and the run is tried again. The next claim works its turn again. A loop whose
+      // run's process died (LoopEnd `died`) is a retry whatever was asked of it meanwhile: a close that stopped it after
+      // the death still has the death counted (a lost claim's release is fenced and writes nothing).
+      const died = end.state === "interrupted" ? end.died : undefined;
+      const cut = end.state !== "interrupted" ? undefined : closedItself || died !== undefined ? "retry" as const : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {
@@ -1357,6 +1360,9 @@ export function startRunner(options: RunnerOptions): Runner {
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
         ...(cut ? { cut } : {}),
+        // Its process died (run-child-host.ts): said on the claim's attempt in this release's own write, for the next
+        // claim's count of the run's deaths across every runner (Claim.deaths).
+        ...(died !== undefined ? { died } : {}),
       }).catch((error: unknown) => {
         if (!held.landed || !isFenced(error)) throw error;
       });

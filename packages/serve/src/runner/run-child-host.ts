@@ -2165,19 +2165,23 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Its process died under it (a signal, the kernel's OOM kill, a crash) or hung and was killed for it, with no
             // stop asked of it: the run is handed back, interrupted, and its next claim resumes it from its journal by the
             // journal's own recovery rule, as a drain's hand-back does (a call with an intent and no outcome is never run
-            // again). RUN_DEATH_RESUMES times at most on this runner; the death after ends it failed, naming the cause. A
-            // channel its process broke (a frame no channel sends) is no death, nor a process that ended itself (exit code
-            // 0): the run fails in those words, as before.
+            // again). RUN_DEATH_RESUMES times at most a run, across every runner: the deaths before this claim are the
+            // store's count (Claim.deaths, read in the claim's transaction), and this one is said on the claim's attempt by
+            // the hand-back's release, in its own write (LoopEnd `died`), so a run that hops runners, or outlives a
+            // runner's restart, keeps its count. The death after ends it failed, naming the cause. This runner's own count
+            // (RunDeaths) stands in only where the store keeps no attempts. A channel its process broke (a frame no channel
+            // sends) is no death, nor a process that ended itself (exit code 0): the run fails in those words, as before.
             const unasked = gone && stopping === undefined && !unstarted && !(broke instanceof ChannelBroken);
             const how = unasked ? await exitWithin(DEATH_EXIT_WAIT_MS) : undefined;
             if (unasked && (hungFor !== undefined || how?.code !== 0)) {
               const death = deathOf(how, oomAtSpawn, oomKills(), hungFor);
-              const count = deaths.died(claim.runId);
+              const here = deaths.died(claim.runId);
+              const count = claim.deaths === undefined ? here : Math.max(claim.deaths + 1, here);
               if (count <= deaths.resumes) {
                 log(`run ${claim.runId}: its process died (${deathWords(death)}): handed back to resume from its journal (resume ${count} of ${deaths.resumes})`);
-                return { state: "interrupted" };
+                return { state: "interrupted", died: death.kind };
               }
-              log(`run ${claim.runId}: its process died (${deathWords(death)}), its death ${count} on this runner, past its ${deaths.resumes} resumes: the run ends`);
+              log(`run ${claim.runId}: its process died (${deathWords(death)}), the run's death ${count}, past its ${deaths.resumes} resumes: the run ends`);
               throw new RunProcessDied(headCut(cut, diedForGood(death, count, deaths.resumes), SHOWN_HEAD_CHARS));
             }
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed

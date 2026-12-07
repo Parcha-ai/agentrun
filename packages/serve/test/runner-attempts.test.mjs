@@ -603,6 +603,57 @@ test("runs a deploy hands back (drain) are resumed however often: only lost runn
   assert.equal(loops.claims.length, 5);
 });
 
+// A death's hand-back (LoopEnd `died`: run-child-host.ts, its run's process died) is said on its claim's attempt in the
+// release's own write (run_attempts.died), and each claim counts the run's (Claim.deaths) in its own transaction: so the
+// count follows the run from runner to runner, and a release whose claim was fenced writes nothing of it.
+test("a death's hand-back is counted on the run's attempts: each claim reads the run's deaths so far on any runner, and a fenced release counts none", async (t) => {
+  const { server, runners: [a, b] } = await stores({ runners: 2 });
+  await queue(server, RUN);
+  const seen = [];
+  // Each claim notes the deaths its claim read, then ends as a run whose process died does (interrupted, died), but the
+  // fourth, which ends the run.
+  const createLoop = (deps) => ({
+    async start(claim) {
+      seen.push({ runner: claim.runner, deaths: claim.deaths });
+      if (seen.length < 4) return { state: "interrupted", died: seen.length === 2 ? "oom-kill" : "signal" };
+      const journal = deps.journal(claim);
+      const id = await journal.mintId();
+      journal.stage({ run: { state: "ended" }, effect: id });
+      await commitWrites(journal, [{ type: "entry", value: { id, conversationId: ROOT, kind: "message" } }], BACKGROUND_CONTEXT);
+      return { state: "ended" };
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop() {},
+  });
+  // Runner a takes the first claim, then closes inside the hand-back's backoff (so it never claims the run again); runner
+  // b (a new runner: no memory of the run) takes every claim after it.
+  const first = runnerOn(t, a, { createLoop }, "runner-a", { interruptBackoffMs: 3_000 });
+  await until(async () => (await server.runAttempts.forRun(RUN)).some((row) => row.cut === "retry"), "runner a handed the run back");
+  await first.close();
+  const second = runnerOn(t, b, { createLoop }, "runner-b", { interruptBackoffMs: 10 });
+  await rested(server);
+  await second.close();
+  assert.deepEqual(seen.map((claim) => [claim.runner, claim.deaths]), [["runner-a", 0], ["runner-b", 1], ["runner-b", 2], ["runner-b", 3]], "each claim counts every death before it, on either runner");
+  const rows = (await server.runAttempts.forRun(RUN)).sort((x, y) => x.epoch - y.epoch);
+  assert.deepEqual(rows.map((row) => [row.cut, row.cause]), [["retry", null], ["retry", "retry"], ["retry", "retry"], [null, "retry"]]);
+
+  // A claim another runner took over once its lease ran out (its epoch moved on) releases with a death: Fenced, and
+  // nothing of it counts for the run's next claim.
+  await queue(server, "run-2");
+  const [stale] = await a.runs.claimMany("runner-x", 1, { leaseMs: 1 });
+  assert.equal(stale?.runId, "run-2");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const [taker] = await b.runs.claimMany("runner-y", 1, { leaseMs: 60_000 });
+  assert.equal(taker?.runId, "run-2", "the lapsed claim's run taken over");
+  await assert.rejects(a.release(stale, { cut: "retry", died: "signal" }), (error) => error instanceof Fenced);
+  await b.release(taker, {});
+  const [next] = await a.runs.claimMany("runner-x", 1, { leaseMs: 60_000 });
+  assert.equal(next?.deaths, 0, "the fenced release counted no death");
+  await a.release(next, {});
+});
+
 test("lostInARow counts the claims, ending with the claim's own, that took its turn over from a lost runner (crash or lease_lapse)", () => {
   const row = (epoch, turn, cause) => ({ runId: RUN, epoch, turn, attempt: 1, cause, cut: null, runner: "r", from: "running", journalFrom: 1, claimedAt: 0 });
   const rows = [row(1, 1, null), row(2, 1, "crash"), row(3, 1, "lease_lapse"), row(4, 1, "crash")];
