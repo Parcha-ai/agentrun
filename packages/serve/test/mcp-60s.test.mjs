@@ -185,20 +185,20 @@ test("ui.act's steps, its settle and its expect run one after the other: counted
     return one.message;
   };
   const drag = { drag: [[0, 0], [10, 10]], ms: 20_000 };
-  // A 20 s drag, then an expect of 50 s: 73 s with the settle.
+  // A 20 s drag and its 400 ms wait for a sign, then an expect of 50 s: 73.4 s with the settle.
   const words = await refusedAs({ state: "s1", steps: [drag], expect: { text: "Done", timeoutMs: 50_000 } }, "params.expect.timeoutMs");
-  assert.ok(words.includes("expect.timeoutMs 27000 or less"), words);
+  assert.ok(words.includes("expect.timeoutMs 26600 or less"), words);
   // An expect of 50 s alone: 53 s with the settle; one of 60 s too.
   await refusedAs({ steps: [], expect: { text: "Done", timeoutMs: 50_000 } }, "params.expect.timeoutMs");
   await refusedAs({ steps: [], expect: { text: "Done", timeoutMs: 60_000 } }, "params.expect.timeoutMs");
   // Drags of 45 s and an expect left out (5 s): the default counts.
   const defaulted = await refusedAs({ state: "s1", steps: [{ ...drag, ms: 45_000 }], expect: { text: "Done" } }, "params.expect.timeoutMs");
-  assert.ok(defaulted.includes("its default") && defaulted.includes("expect.timeoutMs 2000 or less"), defaulted);
+  assert.ok(defaulted.includes("its default") && defaulted.includes("expect.timeoutMs 1600 or less"), defaulted);
   // Drags that leave no room for the settle: the steps are split.
   await refusedAs({ state: "s1", steps: [{ ...drag, ms: 48_000 }] }, "params.steps");
 
   // What fits is sent as given, nothing capped, no note.
-  for (const params of [{ state: "s1", steps: [drag], expect: { text: "Done", timeoutMs: 27_000 } }, { steps: [], expect: { text: "Done", timeoutMs: 47_000 } }, { state: "s1", steps: [{ ...drag, ms: 42_000 }], expect: { text: "Done" } }]) {
+  for (const params of [{ state: "s1", steps: [drag], expect: { text: "Done", timeoutMs: 26_600 } }, { steps: [], expect: { text: "Done", timeoutMs: 47_000 } }, { state: "s1", steps: [{ ...drag, ms: 41_600 }], expect: { text: "Done" } }]) {
     const act = scripted(() => ({ ok: true, value: {} }));
     const answer = await act.run({ id: "run-1", method: "ui.act", params });
     assert.equal(answer.isError, undefined, JSON.stringify(answer));
@@ -240,12 +240,12 @@ test("input.actions counts the durations a driver takes when ms is left out (a l
 test("ui.act counts a drag step's default ms (300 on a phone) when it names none: drags and an expect over 50 s that way are refused, nothing sent", async () => {
   const act = scripted(() => assert.fail("nothing is sent"));
   const drags = Array.from({ length: 10 }, () => ({ drag: [[0, 0], [10, 10]] }));
-  // Ten drags of 300 ms, the 3 s settle and a 45 s expect: 51 s.
-  const answer = await act.run({ id: "run-1", method: "ui.act", params: { state: "s1", steps: drags, expect: { text: "Done", timeoutMs: 45_000 } } });
+  // Ten drags of 300 ms, each with its 400 ms wait for a sign, the 3 s settle and a 41 s expect: 51 s.
+  const answer = await act.run({ id: "run-1", method: "ui.act", params: { state: "s1", steps: drags, expect: { text: "Done", timeoutMs: 41_000 } } });
   assert.equal(answer.isError, true, JSON.stringify(answer));
   const [one] = answer.structuredContent.error.fields;
   assert.equal(one.field, "params.expect.timeoutMs");
-  assert.ok(one.message.includes("steps 3000 ms") && one.message.includes("expect.timeoutMs 44000 or less"), one.message);
+  assert.ok(one.message.includes("steps 7000 ms") && one.message.includes("expect.timeoutMs 40000 or less"), one.message);
   assert.equal(act.sent.length, 0);
 });
 
@@ -265,26 +265,32 @@ test("ui.act with foreground counts what its steps hold the phone for: a right c
     assert.equal(answer.isError, undefined, `${JSON.stringify(params).slice(0, 120)}: ${JSON.stringify(answer)}`);
     assert.deepEqual(act.sent[0].body.params, params);
   };
+  // Each step then waits up to 400 ms for the screen to show it landed (Settle.SIGN_MS), foreground or not.
   const right = { click: [5, 5], button: "right" };
-  // Greptile's act: 70 right clicks in the foreground, 56 s of touches, then the 3 s settle.
+  // Greptile's act: 70 right clicks in the foreground, 84 s of touches and sign waits, then the 3 s settle.
   const words = await refusedAs({ state: "s1", foreground: true, steps: Array.from({ length: 70 }, () => right) }, "params.steps");
-  for (const said of ["steps 56000 ms", "800", "50000", "Nothing was sent"]) assert.ok(words.includes(said), `it says ${said}: ${words}`);
-  // 58 of them fit: 46.4 s and the settle.
-  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 58 }, () => right) });
-  // Without foreground a right click is the app's long-click action, never a held touch: 70 are sent.
+  for (const said of ["steps 84000 ms", "800", "400", "50000", "Nothing was sent"]) assert.ok(words.includes(said), `it says ${said}: ${words}`);
+  // 39 of them fit: 46.8 s and the settle.
+  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 39 }, () => right) });
+  // Without foreground a right click is the app's long-click action, never a held touch: 70 are sent (28 s of sign waits).
   await sent({ state: "s1", steps: Array.from({ length: 70 }, () => ({ click: "e3", button: "right" })) });
-  // A triple click's two 60 ms gaps: 100 of them (12 s), the settle and a 36 s expect make 51 s.
-  const triple = Array.from({ length: 100 }, () => ({ click: [5, 5], count: 3 }));
-  await refusedAs({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 36_000 } }, "params.expect.timeoutMs");
-  await sent({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 35_000 } });
-  // A scroll of 2000 swipes for 2030 ms at least: 24 of them and the settle pass 50 s, 23 fit.
+  // Greptile's next act: 40 presses whose screen stays the same (16 s of sign waits), the settle and a 47 s expect.
+  const presses = Array.from({ length: 40 }, () => ({ press: "e1" }));
+  await refusedAs({ state: "s1", steps: presses, expect: { text: "Done", timeoutMs: 47_000 } }, "params.expect.timeoutMs");
+  await sent({ state: "s1", steps: presses, expect: { text: "Done", timeoutMs: 31_000 } });
+  // A triple click's two 60 ms gaps and its sign wait: 60 of them (31.2 s), the settle and a 15.9 s expect pass 50 s.
+  const triple = Array.from({ length: 60 }, () => ({ click: [5, 5], count: 3 }));
+  await refusedAs({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 15_900 } }, "params.expect.timeoutMs");
+  await sent({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 15_800 } });
+  // A scroll of 2000 swipes for 2030 ms at least, then its sign wait: 20 of them and the settle pass 50 s, 19 fit.
   const scroll = { scroll: [5, 5], dy: 2000 };
-  await refusedAs({ state: "s1", foreground: true, steps: Array.from({ length: 24 }, () => scroll) }, "params.steps");
-  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 23 }, () => scroll) });
-  // A short scroll's swipe is 300 ms at least, plus 30: 100 of them (33 s), the settle and a 14.1 s expect pass 50 s.
-  const short = Array.from({ length: 100 }, () => ({ scroll: [5, 5], dx: -40 }));
-  await refusedAs({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 14_100 } }, "params.expect.timeoutMs");
-  await sent({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 14_000 } });
+  await refusedAs({ state: "s1", foreground: true, steps: Array.from({ length: 20 }, () => scroll) }, "params.steps");
+  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 19 }, () => scroll) });
+  // A short scroll's swipe is 300 ms at least, plus 30 and the sign wait: 60 of them (43.8 s), the settle and a 3.3 s
+  // expect pass 50 s.
+  const short = Array.from({ length: 60 }, () => ({ scroll: [5, 5], dx: -40 }));
+  await refusedAs({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 3_300 } }, "params.expect.timeoutMs");
+  await sent({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 3_200 } });
 });
 
 /** An attempt of walk `first` on the plan daytona then docker, its k-th (0 the first), as GET /runs lists it. */
