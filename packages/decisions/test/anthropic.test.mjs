@@ -162,3 +162,15 @@ test('a 402 (the account is out of credit) is payment_required, sent once and wi
   await assert.rejects(anthropicProvider({ ...settings, fetch }).decide(request, ctx()), (error) => code('payment_required')(error) && error.costUsd === undefined);
   assert.equal(calls, 1, 'a 402 is not sent again');
 });
+
+test('the deadline starts before the catalog read: a request cancelled or out of time there is aborted or timeout, unsent, and nothing is sent', async () => {
+  const sent = [];
+  const fetch = async (url) => (sent.push(String(url)), json(message(JSON.stringify({ holds: 0.9, pick: { first: 0.7, second: 0.3 } }))));
+  const provider = anthropicProvider({ ...settings, fetch });
+  const cancel = new AbortController(); cancel.abort();
+  await assert.rejects(provider.decide(request, ctx({ signal: cancel.signal })), (error) => error instanceof DecisionProviderError && error.code === 'aborted' && error.unsent === true && error.attempts === 0);
+  await assert.rejects(provider.decide(request, ctx({ signal: AbortSignal.abort(new DOMException('cut', 'TimeoutError')) })), (error) => error.code === 'timeout' && error.unsent === true);
+  assert.deepEqual(sent, [], 'nothing was sent');
+  await provider.decide(request, ctx());
+  assert.equal(sent.length, 1, 'the shared catalog read was never cut: the next request reads it and is sent');
+});

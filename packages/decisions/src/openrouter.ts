@@ -160,7 +160,7 @@ function readResponse(body: unknown, questions: DecisionRequest["questions"], at
 
 /** `promise`, or `signal`'s reason once it aborts first. The promise itself runs on: the catalog read is shared by every
  *  request, so one request's cut does not end it for the others. */
-function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+export function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) { promise.catch(() => {}); return Promise.reject(signal.reason); }
   return new Promise<T>((resolve, reject) => {
     const stop = () => reject(signal.reason);

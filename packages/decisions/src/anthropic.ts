@@ -4,6 +4,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { checkCapabilities, DecisionProviderError } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
+import { raced } from "./openrouter.js";
 import { claudeFacts, takesEffort, temperatureFor, type TemperatureRecord, temperatureRecord } from "./claude-models.js";
 
 const KEY_VARIABLE = "ANTHROPIC_API_KEY";
@@ -148,7 +149,22 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
       const root = (options.baseURL ?? process.env[BASE_VARIABLE] ?? BASE_URL).replace(/\/+$/, "");
       const model = request.model ?? options.model ?? MODEL;
       const price = ANTHROPIC_PUBLISHED_PRICING[model] ?? options.pricing;
-      const facts = await claudeFacts(model);
+      // The deadline starts here, before the catalog read (claudeFacts), and that read ends on a cancel or the deadline
+      // like the request: it is shared, so it runs on for the next one.
+      const budgetMs = Math.min(timeoutMs, ctx.deadlineMs ?? Infinity);
+      const deadlineAt = Date.now() + budgetMs;
+      const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetMs)]);
+      const stopped = (attempts: number) => new DecisionProviderError("aborted", "The Anthropic request was cancelled.", { attempts });
+      let facts: Awaited<ReturnType<typeof claudeFacts>>;
+      try { facts = await raced(claudeFacts(model), signal); }
+      catch (error) {
+        if (!signal.aborted) throw error;
+        // Nothing was sent, and the error says so (unsent). A cancel is aborted; a deadline is timeout.
+        const cancelled = ctx.signal.aborted && (ctx.signal.reason as { name?: unknown } | null)?.name !== "TimeoutError";
+        throw cancelled
+          ? new DecisionProviderError("aborted", "The Anthropic request was cancelled before it was sent.", { attempts: 0, unsent: true })
+          : new DecisionProviderError("timeout", `What the Claude model ${model} takes was not known before the deadline; nothing was sent.`, { attempts: 0, unsent: true });
+      }
       const temperature = temperatureFor(model, facts);
       const format = { type: "json_schema", schema: schemaOf(request.questions) };
       const body = JSON.stringify({
@@ -161,10 +177,6 @@ export function anthropicProvider(options: AnthropicOptions = {}): AnthropicProv
       });
       const sampled = temperatureRecord(temperature, root === BASE_URL);
       const headers = { "content-type": "application/json", "anthropic-version": API_VERSION, "x-api-key": key };
-      const budgetMs = Math.min(timeoutMs, ctx.deadlineMs ?? Infinity);
-      const deadlineAt = Date.now() + budgetMs;
-      const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(budgetMs)]);
-      const stopped = (attempts: number) => new DecisionProviderError("aborted", "The Anthropic request was cancelled.", { attempts });
       // Sent and lost: it may have been answered and billed, so it is never sent again, at an unknown cost.
       const lost = (attempts: number, what: string, status?: number) => new DecisionProviderError("outcome_unknown", `Anthropic ${what} after the request was sent; it may have been answered, and is not sent again.`, { attempts, ...(status === undefined ? {} : { status }), costUsd: null, costBasis: "unknown" });
       for (let attempt = 1; ; attempt++) {

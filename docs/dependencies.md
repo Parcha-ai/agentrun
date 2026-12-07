@@ -51,29 +51,29 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @anthropic-ai/claude-agent-sdk-win32-arm64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
 | @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
 | @anthropic-ai/claude-agent-sdk | 0.3.286 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
-| @anthropic-ai/sdk | 0.129.0 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| @anthropic-ai/sdk | 0.129.0 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | @archildata/api-types | 0.0.98 | MIT | agentrun, computer, serve | no | 1 |
-| @aws-sdk/client-bedrock-runtime | 3.1127.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/core | 3.978.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-env | 3.972.71 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-http | 3.972.73 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-ini | 3.973.16 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-login | 3.972.78 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-node | 3.972.82 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-process | 3.972.71 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-sso | 3.973.15 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/credential-provider-web-identity | 3.972.77 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/eventstream-handler-node | 3.972.34 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/middleware-eventstream | 3.972.29 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/middleware-websocket | 3.972.53 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/nested-clients | 3.997.45 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/signature-v4-multi-region | 3.996.46 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/token-providers | 3.1127.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/token-providers | 3.1129.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/types | 3.974.5 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws-sdk/xml-builder | 3.972.40 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @aws/lambda-invoke-store | 0.3.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @babel/runtime | 7.29.7 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| @aws-sdk/client-bedrock-runtime | 3.1127.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/core | 3.978.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-env | 3.972.71 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-http | 3.972.73 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-ini | 3.973.16 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-login | 3.972.78 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-node | 3.972.82 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-process | 3.972.71 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-sso | 3.973.15 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/credential-provider-web-identity | 3.972.77 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/eventstream-handler-node | 3.972.34 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/middleware-eventstream | 3.972.29 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/middleware-websocket | 3.972.53 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/nested-clients | 3.997.45 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/signature-v4-multi-region | 3.996.46 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/token-providers | 3.1127.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/token-providers | 3.1129.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/types | 3.974.5 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws-sdk/xml-builder | 3.972.40 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @aws/lambda-invoke-store | 0.3.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @babel/runtime | 7.29.7 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | @boxd-sh/sdk | 0.3.1 | MIT | agentrun, computer, serve | no | 1 |
 | @browserbasehq/sdk | 2.21.0 | Apache-2.0 | agentrun, pi-browser, serve | no | 1 |
 | @browserbasehq/stagehand | 4.4.0 | MIT | agentrun, pi-browser, serve | no | 1 |
@@ -94,14 +94,14 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @e2b/dockerfile-utils | 0.1.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @earendil-works/chord | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-agent-core | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-ai | 1.8.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-ai | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | @earendil-works/pi-codemode | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-coding-agent | 1.8.0 | MIT | agentrun, serve | no | 1 |
 | @earendil-works/pi-durable | 1.8.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-images | 0.1.1 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @earendil-works/pi-mcp | 1.8.0 | MIT | agentrun, serve | no | 1 |
-| @earendil-works/pi-schema | 1.8.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| @earendil-works/pi-telemetry | 1.8.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-schema | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @earendil-works/pi-telemetry | 1.8.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | @earendil-works/pi-tui | 1.8.0 | MIT | agentrun, serve | no | 1 |
 | @emnapi/core | 2.0.0-beta.2 | MIT | eve | yes | 1 |
 | @emnapi/runtime | 2.0.0-beta.2 | MIT | eve | yes | 1 |
@@ -111,7 +111,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @floating-ui/react-dom | 2.1.9 | MIT | workflow-ui | no | 1 |
 | @floating-ui/react | 0.26.28 | MIT | workflow-ui | no | 1 |
 | @floating-ui/utils | 0.2.12 | MIT | workflow-ui | no | 1 |
-| @google/genai | 3.6.1 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
+| @google/genai | 3.6.1 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | @grpc/grpc-js | 1.14.7 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @grpc/proto-loader | 0.8.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
 | @headlessui/react | 2.2.10 | MIT | workflow-ui | no | 1 |
@@ -156,15 +156,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @opentelemetry/semantic-conventions | 1.43.0 | Apache-2.0 | agentrun, pi-browser, serve | no | 1 |
 | @oxc-project/types | 0.158.0 | MIT | eve | no | 1 |
 | @pinojs/redact | 0.4.0 | MIT | agentrun, serve | no | 1 |
-| @protobufjs/aspromise | 1.1.2 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/base64 | 1.1.2 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/codegen | 2.0.5 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/eventemitter | 1.1.1 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/fetch | 1.1.1 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/float | 1.0.2 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/path | 1.1.2 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/pool | 1.1.0 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
-| @protobufjs/utf8 | 1.1.2 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
+| @protobufjs/aspromise | 1.1.2 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/base64 | 1.1.2 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/codegen | 2.0.5 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/eventemitter | 1.1.1 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/fetch | 1.1.1 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/float | 1.0.2 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/path | 1.1.2 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/pool | 1.1.0 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
+| @protobufjs/utf8 | 1.1.2 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
 | @pydantic/monty-darwin-arm64 | 1.6.0 | MIT | agentrun, serve | yes | 1 |
 | @pydantic/monty-darwin-x64 | 1.6.0 | MIT | agentrun, serve | yes | 1 |
 | @pydantic/monty-linux-arm64-gnu | 1.6.0 | MIT | agentrun, serve | yes | 1 |
@@ -203,13 +203,13 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @slack/socket-mode | 2.0.7 | MIT | slack | no | 1 |
 | @slack/types | 2.22.0 | MIT | slack | no | 1 |
 | @slack/web-api | 7.19.0 | MIT | slack | no | 1 |
-| @smithy/core | 3.34.1 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @smithy/credential-provider-imds | 4.5.2 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @smithy/fetch-http-handler | 5.8.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @smithy/node-http-handler | 4.12.1 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @smithy/signature-v4 | 5.7.3 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @smithy/types | 4.18.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| @stablelib/base64 | 1.0.1 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| @smithy/core | 3.34.1 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @smithy/credential-provider-imds | 4.5.2 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @smithy/fetch-http-handler | 5.8.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @smithy/node-http-handler | 4.12.1 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @smithy/signature-v4 | 5.7.3 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @smithy/types | 4.18.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| @stablelib/base64 | 1.0.1 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | @standard-schema/spec | 1.1.0 | MIT | eve | no | 1 |
 | @swc/helpers | 0.5.24 | Apache-2.0 | workflow-ui | no | 1 |
 | @tanstack/react-virtual | 3.14.32 | MIT | workflow-ui | no | 1 |
@@ -221,9 +221,9 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | @types/ms | 2.1.0 | MIT | slack | no | 1 |
 | @types/node-fetch | 2.6.13 | MIT | agentrun, pi-browser, serve | no | 1 |
 | @types/node | 18.19.130 | MIT | agentrun, pi-browser, serve | no | 2 |
-| @types/node | 22.20.4 | MIT | agentrun, computer, import, pi-browser, serve | no | 1 |
+| @types/node | 22.20.4 | MIT | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
 | @types/node | 24.13.6 | MIT | slack | no | 4 |
-| @types/retry | 0.12.0 | MIT | agentrun, import, pi-browser, serve, slack | no | 1 |
+| @types/retry | 0.12.0 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | @types/unist | 3.0.3 | MIT | slack | no | 1 |
 | @types/ws | 8.18.2 | MIT | slack | no | 1 |
 | @typesafe-ai/sdk | 0.7.0 | MIT | agentrun, jev, serve | no | 1 |
@@ -237,8 +237,8 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | abort-controller | 3.0.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | accepts | 2.0.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | agent-base | 6.0.2 | MIT | slack | no | 1 |
-| agent-base | 7.1.4 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| agent-base | 9.0.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| agent-base | 7.1.4 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| agent-base | 9.0.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | agentkeepalive | 4.6.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | ai | 7.0.176 | Apache-2.0 | eve | no | 1 |
 | ajv-formats | 3.0.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -252,15 +252,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | axios | 1.22.0 | MIT | slack | no | 1 |
 | bail | 2.0.2 | MIT | slack | no | 1 |
 | balanced-match | 4.0.4 | MIT | agentrun, computer, serve | no | 1 |
-| base64-js | 1.5.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| base64-js | 1.5.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | bcrypt-pbkdf | 1.0.2 | BSD-3-Clause | agentrun, computer, serve | no | 1 |
-| bignumber.js | 9.3.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| bignumber.js | 9.3.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | body-parser | 2.4.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | boolbase | 1.0.0 | ISC | agentrun, pi-browser, serve | no | 1 |
 | boundary | 2.0.0 | BSD-2-Clause | agentrun, serve | no | 1 |
-| bowser | 2.14.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| bowser | 2.14.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | brace-expansion | 5.0.12 | MIT | agentrun, computer, serve | no | 1 |
-| buffer-equal-constant-time | 1.0.1 | BSD-3-Clause | agentrun, import, pi-browser, serve | no | 1 |
+| buffer-equal-constant-time | 1.0.1 | BSD-3-Clause | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | buildcheck | 0.0.7 | MIT | agentrun, computer, serve | yes | 1 |
 | bytes | 3.1.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | call-bind-apply-helpers | 1.0.2 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -291,8 +291,8 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | crossws | 0.4.17 | MIT | eve | no | 1 |
 | css-select | 5.2.2 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
 | css-what | 6.2.2 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
-| data-uri-to-buffer | 4.0.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| debug | 4.4.3 | MIT | agentrun, client, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
+| data-uri-to-buffer | 4.0.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| debug | 4.4.3 | MIT | agentrun, client, decisions, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | decode-named-character-reference | 1.3.0 | MIT | slack | no | 1 |
 | deepmerge-ts | 8.0.2 | BSD-3-Clause | agentrun, serve | no | 1 |
 | delayed-stream | 1.0.0 | MIT | agentrun, pi-browser, serve, slack | no | 1 |
@@ -308,7 +308,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | domutils | 3.2.2 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
 | dunder-proto | 1.0.1 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | e2b | 2.63.0 | MIT | agentrun, computer, serve | no | 1 |
-| ecdsa-sig-formatter | 1.0.11 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
+| ecdsa-sig-formatter | 1.0.11 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | ee-first | 1.1.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | emoji-regex | 8.0.0 | MIT | agentrun, computer, serve | no | 1 |
 | encodeurl | 2.0.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -332,30 +332,30 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | eventsource | 3.0.7 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | express-rate-limit | 8.7.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | express | 5.3.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| extend | 3.0.2 | MIT | agentrun, import, pi-browser, serve, slack | no | 1 |
+| extend | 3.0.2 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | fast-deep-equal | 3.1.3 | MIT | agentrun, client, eve, run-adapters, run-adapters-acp, run-adapters-claude-agent, run-adapters-codex, serve, slack | no | 1 |
-| fast-sha256 | 1.3.0 | Unlicense | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| fast-sha256 | 1.3.0 | Unlicense | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | fast-uri | 3.1.8 | BSD-3-Clause | agentrun, client, eve, run-adapters, run-adapters-acp, run-adapters-claude-agent, run-adapters-codex, serve, slack | no | 1 |
 | fast-xml-parser | 4.5.7 | MIT | agentrun, serve | no | 1 |
-| fetch-blob | 3.2.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| fetch-blob | 3.2.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | finalhandler | 2.1.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | follow-redirects | 1.16.3 | MIT | slack | no | 1 |
 | form-data-encoder | 1.7.2 | MIT | agentrun, pi-browser, serve | no | 1 |
 | form-data | 4.0.6 | MIT | agentrun, pi-browser, serve, slack | no | 1 |
 | formdata-node | 4.4.1 | MIT | agentrun, pi-browser, serve | no | 1 |
-| formdata-polyfill | 4.0.10 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| formdata-polyfill | 4.0.10 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | forwarded | 0.2.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | fresh | 2.0.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | function-bind | 1.1.2 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
-| gaxios | 7.3.1 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| gcp-metadata | 8.1.2 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
+| gaxios | 7.3.1 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| gcp-metadata | 8.1.2 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | get-caller-file | 2.0.5 | ISC | agentrun, computer, serve | no | 1 |
 | get-east-asian-width | 1.6.0 | MIT | agentrun, serve | no | 1 |
 | get-intrinsic | 1.3.0 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | get-proto | 1.0.1 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | glob | 14.0.4 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
-| google-auth-library | 10.9.1 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
-| google-logging-utils | 1.1.3 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
+| google-auth-library | 10.9.1 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| google-logging-utils | 1.1.3 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | gopd | 1.2.0 | MIT | agentrun, client, eve, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | graceful-fs | 4.2.11 | ISC | agentrun, serve | no | 1 |
 | h3 | 2.0.8 | MIT | eve | no | 1 |
@@ -369,10 +369,10 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | html-to-text | 10.0.1 | MIT | agentrun, serve | no | 1 |
 | htmlparser2 | 10.1.0 | MIT | agentrun, serve | no | 1 |
 | http-errors | 2.0.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| http-proxy-agent | 9.1.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| http-proxy-agent | 9.1.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | https-proxy-agent | 5.0.1 | MIT | slack | no | 1 |
-| https-proxy-agent | 7.0.6 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| https-proxy-agent | 9.1.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| https-proxy-agent | 7.0.6 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| https-proxy-agent | 9.1.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | humanize-ms | 1.2.1 | MIT | agentrun, pi-browser, serve | no | 1 |
 | ical.js | 2.2.1 | MPL-2.0 | agentrun, serve | no | 1 |
 | iconv-lite | 0.7.3 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -391,20 +391,20 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | jiti | 2.7.0 | MIT | agentrun, serve | no | 1 |
 | jose | 6.2.13 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | js-tokens | 4.0.0 | MIT | workflow-ui | no | 1 |
-| json-bigint | 1.0.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| json-schema-to-ts | 3.1.1 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| json-bigint | 1.0.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| json-schema-to-ts | 3.1.1 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | json-schema-traverse | 1.0.0 | MIT | agentrun, client, eve, run-adapters, run-adapters-acp, run-adapters-claude-agent, run-adapters-codex, serve, slack | no | 1 |
 | json-schema-typed | 8.0.2 | BSD-2-Clause | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | json-schema | 0.4.0 | (AFL-2.1 OR BSD-3-Clause) | eve | no | 1 |
-| jwa | 2.0.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
-| jws | 4.0.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| jwa | 2.0.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
+| jws | 4.0.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | leac | 0.7.0 | MIT | agentrun, serve | no | 1 |
 | libbase64 | 1.4.1 | MIT | agentrun, serve | no | 1 |
 | libmime | 5.6.4 | MIT | agentrun, serve | no | 1 |
 | libqp | 3.0.1 | MIT | agentrun, serve | no | 1 |
 | linkify-it | 5.0.2 | MIT | agentrun, serve | no | 1 |
 | lodash.camelcase | 4.3.0 | MIT | agentrun, computer, serve | no | 1 |
-| long | 5.3.2 | Apache-2.0 | agentrun, computer, import, pi-browser, serve | no | 1 |
+| long | 5.3.2 | Apache-2.0 | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
 | longest-streak | 3.1.0 | MIT | slack | no | 1 |
 | loose-envify | 1.4.0 | MIT | workflow-ui | no | 1 |
 | lovely-mermaid | 0.3.3 | Apache-2.0 | agentrun, serve | no | 1 |
@@ -465,15 +465,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | minimatch | 11.0.9 | BlueOak-1.0.0 | agentrun, serve | no | 1 |
 | minipass | 7.1.3 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | modal | 0.11.1 | Apache-2.0 | agentrun, computer, serve | no | 1 |
-| ms | 2.1.3 | MIT | agentrun, client, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
+| ms | 2.1.3 | MIT | agentrun, client, decisions, eve, import, pi-browser, run-adapters-claude-agent, serve, slack | no | 1 |
 | nan | 2.30.0 | MIT | agentrun, computer, serve | yes | 1 |
 | negotiator | 1.1.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | nice-grpc-common | 2.0.4 | MIT | agentrun, computer, serve | no | 1 |
 | nice-grpc | 2.1.18 | MIT | agentrun, computer, serve | no | 1 |
 | nitro | 3.0.261103-rc | MIT | eve | no | 1 |
-| node-domexception | 1.0.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| node-domexception | 1.0.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | node-fetch | 2.7.0 | MIT | agentrun, pi-browser, serve | no | 1 |
-| node-fetch | 3.3.2 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| node-fetch | 3.3.2 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | node-gyp-build-optional-packages | 5.1.1 | MIT | agentrun, computer, serve | yes | 1 |
 | node-html-markdown | 2.0.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | node-html-parser | 6.1.13 | MIT | agentrun, pi-browser, serve | no | 1 |
@@ -485,7 +485,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | on-exit-leak-free | 2.1.2 | MIT | agentrun, serve | no | 1 |
 | on-finished | 2.4.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | once | 1.4.0 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| openai | 7.59.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
+| openai | 7.59.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | openapi-fetch | 0.17.0 | MIT | agentrun, computer, serve | no | 1 |
 | openapi-typescript-helpers | 0.1.0 | MIT | agentrun, computer, serve | no | 1 |
 | opencode-ai | 1.19.5 | MIT | agentrun, serve | no | 1 |
@@ -503,11 +503,11 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | opencode-windows-x64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
 | p-finally | 1.0.0 | MIT | slack | no | 1 |
 | p-queue | 6.6.2 | MIT | slack | no | 1 |
-| p-retry | 4.6.2 | MIT | agentrun, import, pi-browser, serve, slack | no | 1 |
+| p-retry | 4.6.2 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | p-timeout | 3.2.0 | MIT | slack | no | 1 |
 | parseley | 0.13.1 | MIT | agentrun, serve | no | 1 |
 | parseurl | 1.3.3 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| partial-json | 0.1.7 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| partial-json | 0.1.7 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | path-key | 3.1.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | path-scurry | 3.0.0 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
 | path-to-regexp | 8.4.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
@@ -532,9 +532,9 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | postgres-interval | 1.2.0 | MIT | agentrun, serve | no | 1 |
 | process-warning | 5.1.1 | MIT | agentrun, serve | no | 1 |
 | proper-lockfile | 4.1.2 | MIT | agentrun, serve | no | 1 |
-| protobufjs | 7.6.6 | BSD-3-Clause | agentrun, computer, import, pi-browser, serve | no | 1 |
+| protobufjs | 7.6.6 | BSD-3-Clause | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
 | proxy-addr | 2.0.8 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| proxy-agent-negotiate | 1.1.0 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| proxy-agent-negotiate | 1.1.0 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | punycode.js | 2.3.1 | MIT | agentrun, serve | no | 1 |
 | qs | 6.17.0 | BSD-3-Clause | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | quick-format-unescaped | 4.0.4 | MIT | agentrun, serve | no | 1 |
@@ -554,11 +554,11 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | require-directory | 2.1.1 | MIT | agentrun, computer, serve | no | 1 |
 | require-from-string | 2.0.2 | MIT | agentrun, client, eve, run-adapters, run-adapters-acp, run-adapters-claude-agent, run-adapters-codex, serve, slack | no | 1 |
 | retry | 0.12.0 | MIT | agentrun, serve | no | 1 |
-| retry | 0.13.1 | MIT | agentrun, import, pi-browser, serve, slack | no | 1 |
+| retry | 0.13.1 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | rolldown | 1.3.2 | MIT | eve | no | 1 |
 | rou3 | 1.0.0 | MIT | eve | no | 1 |
 | router | 2.2.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| safe-buffer | 5.2.1 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| safe-buffer | 5.2.1 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | safe-stable-stringify | 2.5.0 | MIT | agentrun, serve | no | 1 |
 | safer-buffer | 2.1.2 | MIT | agentrun, client, computer, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | scheduler | 0.23.2 | MIT | workflow-ui | no | 1 |
@@ -581,7 +581,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | split2 | 4.2.0 | ISC | agentrun, serve | no | 1 |
 | srvx | 1.0.8 | MIT | eve | no | 1 |
 | ssh2 | 1.17.0 | MIT | agentrun, computer, serve | no | 1 |
-| standardwebhooks | 1.1.1 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| standardwebhooks | 1.1.1 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | statuses | 2.0.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | string-width | 4.2.3 | MIT | agentrun, computer, serve | no | 1 |
 | strip-ansi | 6.0.1 | MIT | agentrun, computer, serve | no | 2 |
@@ -595,15 +595,15 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | toidentifier | 1.0.1 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | tr46 | 0.0.3 | MIT | agentrun, pi-browser, serve | no | 1 |
 | trough | 2.2.0 | MIT | slack | no | 1 |
-| ts-algebra | 2.0.0 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
+| ts-algebra | 2.0.0 | MIT | agentrun, decisions, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
 | ts-error | 1.0.6 | MIT | agentrun, computer, serve | no | 1 |
-| tslib | 2.8.1 | 0BSD | agentrun, eve, import, pi-browser, serve, workflow-ui | no | 1 |
+| tslib | 2.8.1 | 0BSD | agentrun, decisions, eve, import, pi-browser, serve, workflow-ui | no | 1 |
 | tweetnacl | 0.14.5 | Unlicense | agentrun, computer, serve | no | 1 |
 | type-is | 2.1.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | typebox | 1.3.27 | MIT | agentrun, decisions, dsl, eve, jev, pi-browser, run-adapters, run-adapters-acp, run-adapters-claude-agent, run-adapters-codex, serve, workflow-ui | no | 1 |
 | uc.micro | 2.1.0 | MIT | agentrun, serve | no | 1 |
 | undici-types | 5.26.5 | MIT | agentrun, pi-browser, serve | no | 2 |
-| undici-types | 6.21.0 | MIT | agentrun, computer, import, pi-browser, serve | no | 1 |
+| undici-types | 6.21.0 | MIT | agentrun, computer, decisions, import, pi-browser, serve | no | 1 |
 | undici-types | 7.18.2 | MIT | slack | no | 1 |
 | undici | 6.29.1 | MIT | agentrun, pi-browser, serve | no | 1 |
 | undici | 8.14.0 | MIT | agentrun, computer, eve, serve, web | no | 1 |
@@ -618,14 +618,14 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | vary | 1.1.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | vfile-message | 4.0.4 | MIT | slack | no | 1 |
 | vfile | 6.0.3 | MIT | slack | no | 1 |
-| web-streams-polyfill | 3.3.3 | MIT | agentrun, import, pi-browser, serve | no | 1 |
+| web-streams-polyfill | 3.3.3 | MIT | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | web-streams-polyfill | 4.0.0-beta.3 | MIT | agentrun, pi-browser, serve | no | 1 |
 | webidl-conversions | 3.0.1 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
 | whatwg-url | 5.0.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | which | 2.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | wrap-ansi | 7.0.0 | MIT | agentrun, computer, serve | no | 1 |
 | wrappy | 1.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| ws | 8.23.1 | MIT | agentrun, import, pi-browser, serve, slack | no | 1 |
+| ws | 8.23.1 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | xtend | 4.0.2 | MIT | agentrun, serve | no | 1 |
 | y18n | 5.0.8 | ISC | agentrun, computer, serve | no | 1 |
 | yaml | 2.9.0 | ISC | agentrun, run-adapters-claude-agent, serve | no | 1 |
