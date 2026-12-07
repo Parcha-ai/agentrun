@@ -1,0 +1,82 @@
+// What a journal commit waits for on Postgres. A commit of journal rows alone is lazy (synchronous_commit off: the run's
+// own at once, seen by every session, on the disk at the next durable commit), as SQLite's every commit is at
+// synchronous=NORMAL; one that lands a staged run patch or takes a command stays durable, and so does the store's flush.
+// A lazy commit is fenced as every commit is: under a claim whose epoch moved on it is Fenced and writes nothing.
+// Observed through a test-only trigger in the test's schema that logs each writing transaction's synchronous_commit.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { commandRow, runRow, scratchConnection } from "./store-support.mjs";
+import { onPostgres, postgresOnly } from "./store-target.mjs";
+
+const { Fenced, RunStorage } = await import("../dist/store/index.js");
+const context = BACKGROUND_CONTEXT;
+const ROOT = 1;
+const PG = postgresOnly("synchronous_commit is Postgres's");
+
+/** The journal's commits and the flush, each transaction's synchronous_commit as it ran (`[table, sync]`, in order). */
+async function logged(db) {
+  await db.exec(
+    "CREATE TABLE test_commit_log (n bigserial PRIMARY KEY, xid text NOT NULL, sync text NOT NULL, tbl text NOT NULL)",
+    "CREATE FUNCTION test_commit_logged() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO test_commit_log (xid, sync, tbl) VALUES (pg_current_xact_id()::text, current_setting('synchronous_commit'), TG_TABLE_NAME); RETURN NULL; END $$",
+    "CREATE TRIGGER test_commit_logged AFTER INSERT OR UPDATE ON pi_metadata FOR EACH STATEMENT EXECUTE FUNCTION test_commit_logged()",
+    "CREATE TRIGGER test_commit_logged AFTER UPDATE ON store_meta FOR EACH STATEMENT EXECUTE FUNCTION test_commit_logged()",
+  );
+  // One row per transaction (an upsert fires both its INSERT and its UPDATE trigger).
+  return async () => {
+    const seen = new Map();
+    for (const row of await db.all("SELECT xid, tbl, sync FROM test_commit_log ORDER BY n")) if (!seen.has(row.xid)) seen.set(row.xid, [row.tbl, row.sync]);
+    return [...seen.values()];
+  };
+}
+
+test("a journal commit of journal rows alone is lazy; one that lands a run patch or takes a command is durable, and so is the flush", PG, async (t) => {
+  const db = await scratchConnection(t);
+  const log = await logged(db);
+  const claim = await runRow(db, "run-lazy", 1);
+  await commandRow(db, 7, "run-lazy");
+  const storage = await RunStorage.open(db.connection, claim);
+  await commitWrites(storage, [{ type: "conversation", value: { id: ROOT } }], context);
+  await commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context);
+  // The store's flush (Store.flush): a durable commit.
+  await db.connection.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true });
+  // A command taken with its effect.
+  const effect = await storage.mintId();
+  storage.stage({ take: [{ command: 7, effect }] });
+  await commitWrites(storage, [{ type: "entry", value: { id: effect, conversationId: ROOT, kind: "message" } }], context);
+  // A run patch landing with its effect.
+  const ended = await storage.mintId();
+  storage.stage({ run: { summary: "done" }, effect: ended });
+  await commitWrites(storage, [{ type: "entry", value: { id: ended, conversationId: ROOT, kind: "message" } }], context);
+  // Nothing staged again: lazy again.
+  await commitWrites(storage, [{ type: "entry", value: { id: await storage.mintId(), conversationId: ROOT, kind: "message" } }], context);
+  assert.deepEqual(await log(), [
+    ["pi_metadata", "off"],
+    ["pi_metadata", "off"],
+    ["store_meta", "on"],
+    ["pi_metadata", "on"],
+    ["pi_metadata", "on"],
+    ["pi_metadata", "off"],
+  ]);
+  assert.equal(Number((await db.get("SELECT taken_at IS NOT NULL AS taken FROM commands WHERE id = 7")).taken), 1, "the command was taken");
+  assert.equal((await db.get("SELECT summary FROM runs WHERE id = ?", "run-lazy")).summary, "done", "the patch landed");
+});
+
+test("a lazy journal commit under a claim whose epoch moved on is refused with Fenced and writes nothing", async (t) => {
+  const db = await scratchConnection(t);
+  const log = onPostgres ? await logged(db) : undefined;
+  const claim = await runRow(db, "run-fenced", 1);
+  const storage = await RunStorage.open(db.connection, claim);
+  await commitWrites(storage, [{ type: "conversation", value: { id: ROOT } }], context);
+  const before = { ...(await db.get("SELECT next_id, next_seq FROM pi_metadata WHERE run_id = ?", "run-fenced")) };
+  // Another runner claims the run: its epoch moves on. The old claim's next commit stages nothing: a lazy one.
+  await db.run("UPDATE runs SET epoch = 2 WHERE id = ?", "run-fenced");
+  const listed = { ...(await db.get("SELECT list_mark, epoch FROM runs WHERE id = ?", "run-fenced")) };
+  const entryId = await storage.mintId();
+  await assert.rejects(commitWrites(storage, [{ type: "entry", value: { id: entryId, conversationId: ROOT, kind: "message" } }], context), (error) => error instanceof Fenced && error.runId === "run-fenced" && error.epoch === 1, "the stale claim's commit is Fenced");
+  assert.equal(await db.get("SELECT 1 AS found FROM pi_entries WHERE run_id = ? AND id = ?", "run-fenced", entryId), undefined, "no journal row");
+  assert.deepEqual({ ...(await db.get("SELECT next_id, next_seq FROM pi_metadata WHERE run_id = ?", "run-fenced")) }, before, "no id or seq taken");
+  assert.deepEqual({ ...(await db.get("SELECT list_mark, epoch FROM runs WHERE id = ?", "run-fenced")) }, listed, "the run row as the new claim left it");
+  if (log) assert.deepEqual(await log(), [["pi_metadata", "off"]], "only the first commit, lazy, landed");
+});
