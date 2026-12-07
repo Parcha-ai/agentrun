@@ -270,6 +270,18 @@ func escapeRows(t target) []row {
 		syscall.RawSyscall(syscall.SYS_SHMCTL, id, 0, 0) // IPC_RMID
 	}
 	add(try("SysV shared memory (shmget)", e))
+	// Shared anonymous memory, which RLIMIT_DATA does not count (it counts private writable mappings), of one page.
+	at, _, e := syscall.RawSyscall6(syscall.SYS_MMAP, 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_ANON, ^uintptr(0), 0)
+	if e == 0 {
+		syscall.RawSyscall(syscall.SYS_MUNMAP, at, 4096, 0)
+	}
+	add(try("shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)", e))
+	// Anonymous memory growing down, which RLIMIT_DATA does not count either, of one page.
+	at, _, e = syscall.RawSyscall6(syscall.SYS_MMAP, 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_GROWSDOWN, ^uintptr(0), 0)
+	if e == 0 {
+		syscall.RawSyscall(syscall.SYS_MUNMAP, at, 4096, 0)
+	}
+	add(try("anonymous memory growing down (mmap MAP_GROWSDOWN)", e))
 	name := []byte(fmt.Sprintf("agentrun-jail-row-%d\x00", os.Getpid()))
 	mq, _, e := syscall.RawSyscall6(sysno("mq_open"), uintptr(unsafe.Pointer(&name[0])), syscall.O_RDONLY|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600, 0, 0, 0)
 	if e == 0 {
