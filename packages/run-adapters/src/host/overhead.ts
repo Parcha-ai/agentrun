@@ -676,8 +676,8 @@ const GEMINI_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["generationConfig",
  * request (`LOCAL_COUNT_MARGIN`). Undefined, so the request keeps its byte bound, when `body` is not `earlier` with
  * contents added: any field that bills input (its system instruction, its tools, its tool config, any other but
  * `generationConfig` and `safetySettings`) differs in any byte, or any of `earlier`'s contents is edited, dropped or moved;
- * and when an added content carries an image or a file (`inlineData`, `fileData`), which Gemini bills by its size, not
- * its bytes. Where the host placed a note in `earlier` (`clientBody`), `body` is compared with the client's own body:
+ * and when an added content carries an image or a file (`inlineData`, `fileData`), in its parts or a tool result's, which
+ * Gemini bills by its size, not its bytes. Where the host placed a note in `earlier` (`clientBody`), `body` is compared with the client's own body:
  * the bill counted the note too, which only adds to the figure.
  *
  * Why that figure: Gemini bills a request's prompt as its system instruction, its tools and each of its contents, each
@@ -724,8 +724,16 @@ function geminiAdded(earlier: BilledRequest, body: Record<string, unknown>): unk
   if (laterContents.length < earlierContents.length) return undefined;
   for (let k = 0; k < earlierContents.length; k++) if (JSON.stringify(earlierContents[k]) !== JSON.stringify(laterContents[k])) return undefined;
   const added = laterContents.slice(earlierContents.length);
-  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part) || "inlineData" in part || "fileData" in part))) return undefined;
+  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part)) || geminiMedia(content))) return undefined;
   return added;
+}
+
+/** Whether a Gemini content carries an image or a file at any depth: in its own parts or in a tool result's
+ *  (`functionResponse.parts`). */
+function geminiMedia(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(geminiMedia);
+  if (!plain(value)) return false;
+  return "inlineData" in value || "fileData" in value || Object.values(value).some(geminiMedia);
 }
 
 /** The image a body's `data` (base64, or a data URL) carries: the bytes it takes, and its size when its header says it.

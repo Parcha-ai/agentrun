@@ -57,12 +57,18 @@ test('a later request that differs from the earlier one in anything that bills i
   for (const [what, later] of Object.entries(cases)) assert.equal(geminiInputAfter(earlier, later), undefined, what);
 });
 
-test('an added content with an image or a file keeps the byte bound (Gemini bills it by its size), as do an earlier figure that is no count and a body that is no Gemini body', () => {
+test('an added content with an image or a file, in its parts or a tool result\'s, keeps the byte bound (Gemini bills it by its size), as do an earlier figure that is no count and a body that is no Gemini body', () => {
   const earlier = { body: step2, inputTokens: 8_100 };
   const image = { role: 'user', parts: [{ text: 'And this one?' }, { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] };
   const file = { role: 'user', parts: [{ fileData: { mimeType: 'application/pdf', fileUri: 'https://files.invalid/f' } }] };
   assert.equal(geminiInputAfter(earlier, body([...step2.contents, image])), undefined);
   assert.equal(geminiInputAfter(earlier, body([...step2.contents, file])), undefined);
+  // An image a tool returns, inside its result's own parts.
+  const shot = { role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_files_read', response: { output: 'shot.png' }, parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] } }] };
+  const linked = { role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_files_read', response: { output: 'f.pdf' }, parts: [{ fileData: { mimeType: 'application/pdf', fileUri: 'https://files.invalid/f' } }] } }] };
+  assert.equal(geminiInputAfter(earlier, body([...step2.contents, call(2), shot])), undefined, 'an image in a tool result');
+  assert.equal(geminiInputAfter(earlier, body([...step2.contents, call(2), linked])), undefined, 'a file in a tool result');
+  assert.equal(geminiAfterParts(earlier, body([...step2.contents, call(2), shot])), undefined);
   for (const inputTokens of [0, -1, 1.5, Number.NaN, undefined]) assert.equal(geminiInputAfter({ body: step2, inputTokens }, step3), undefined, String(inputTokens));
   assert.equal(geminiInputAfter({ body: { ...step2, contents: 'x' }, inputTokens: 8_100 }, step3), undefined);
   assert.equal(geminiInputAfter({ body: step2, inputTokens: 8_100 }, { ...step3, contents: undefined }), undefined);
