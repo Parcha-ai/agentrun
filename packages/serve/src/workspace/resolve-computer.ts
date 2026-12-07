@@ -409,6 +409,14 @@ const SETTINGS = "Settings → Computers";
 const FOLDER_PORTS: readonly Port[] = ["files", "exec", "processes"];
 
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
+
+/** A start's failure where the run's synced folder was being pushed into a new computer and the computer itself went
+ *  away or stopped answering (its provider's failure of class machine or down). The folder is whole on the run's disk,
+ *  so a new computer can be pushed it again (computer-for-claim.ts lazyLaunch). Code computer_unavailable, as any
+ *  start's failure. */
+export class SandboxFailedInPush extends Error {
+  readonly code = "computer_unavailable";
+}
 const nothing = async (): Promise<void> => {};
 
 /**
@@ -703,7 +711,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           mark("computer.folder", at, { vendor: entry.id });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
-          throw diskSaid === undefined ? failure(error, lead, "claim-sync") : unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          // A kept computer's pull is never let go for a new one: its copy may be newer than the disk's.
+          if (again || isOwnWords(error)) throw failure(error, lead, "claim-sync");
+          // A new computer gone or not answering under the push: the folder is whole on the disk, so another can take it.
+          const said = providerFailed(error, { provider: entry.label, kind, site: "claim-sync" }, told);
+          throw said.class === "machine" || said.class === "down" ? new SandboxFailedInPush(`${lead}: ${said.words}`) : unavailable(`${lead}: ${said.words}`);
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.

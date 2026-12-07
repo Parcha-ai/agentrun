@@ -78,7 +78,7 @@ import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterO
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, registryHere, resolveComputer, runShellOf, SandboxFailedInPush, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
@@ -764,6 +764,14 @@ const NO_LAUNCH_RETRY: LaunchRetry = { pausesMs: [], withinMs: 0, totalMs: 0 };
  *  bound) makes the new one, and never under the failed try's name. */
 export const retryRequestId = (claim: { readonly runId: string; readonly epoch: number }, times: number) => `${claimRequestId(claim)}#retry-${times}`;
 
+/** The create request of a claim's `start`th start of its first sandbox, where the one before failed under the push of
+ *  the run's synced folder (lazyLaunch): never the first start's, so a provider never hands back the one let go. */
+export const startRequestId = (claim: { readonly runId: string; readonly epoch: number }, start: number) => `${claimRequestId(claim)}#start-${start}`;
+
+/** How many sandboxes a claim's first start makes at most, each after one that failed under the push of the run's
+ *  synced folder (lazyLaunch). */
+const FIRST_STARTS = 2;
+
 /** Whether a launch's failure `error` is its provider not reached: no answer within its bound (code timeout), a vendor not
  *  reached (unreachable), or the vendor's own failure that reads as down (a 5xx, a connection refused or reset;
  *  provider-error-words.ts). Never a refused key, quota or capacity, a 4xx, a machine refused or gone, or an abort. */
@@ -803,7 +811,7 @@ async function providerLaunch(
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
   log: (line: string) => void,
   stop: (words: string) => Promise<void>,
-  { retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, serverId }: { readonly serverId?: string | undefined; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver } = {},
+  { retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, serverId, start = 1 }: { readonly serverId?: string | undefined; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly start?: number } = {},
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
@@ -860,7 +868,7 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await provider.create(spec, { requestId: times === 0 ? claimRequestId(claim) : retryRequestId(claim, times), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
+    const created = await provider.create(spec, { requestId: start === 1 ? (times === 0 ? claimRequestId(claim) : retryRequestId(claim, times)) : times === 0 ? startRequestId(claim, start) : `${startRequestId(claim, start)}#retry-${times}`, mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
     mark("computer.create", at, vendor);
     if (!created.ok) {
       void ahead?.drop();
@@ -1601,7 +1609,9 @@ export async function computerForClaim(
    * run's folder made ready for it (`lazy.mount`), its spec read (its image prepared), the Timeline's starting line, the
    * provider's launch (providerLaunch), its connected line, the folder held in it (`lazy.hold`), then the claim's own
    * (its kind made, keepable at a park) and the run's journal told (ComputerForClaimDeps.onMade). A failure is the start's
-   * (`lazy.failure`'s words), and its cleanup the claim's (startFailed). A loss of it after that is any made sandbox's.
+   * (`lazy.failure`'s words), and its cleanup the claim's (startFailed). A sandbox that fails under the push of the run's
+   * synced folder (SandboxFailedInPush) is let go and one more started in its place (FIRST_STARTS, startRequestId) before
+   * the start fails. A loss of it after that is any made sandbox's.
    */
   const lazyLaunch = async (entry: ProviderEntry, provider: ComputerProvider, { keys, configuration, gpu, signal, lazy }: { readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal; readonly lazy: LazyStart }): Promise<ProviderComputer> => {
     reach = reachSpec(entry, provider, "sandbox", configuration);
@@ -1628,33 +1638,42 @@ export async function computerForClaim(
           const mount = await lazy.mount();
           let fresh: ProviderComputer;
           let spec: ComputerSpec;
-          try {
-            spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
-            deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            fresh = await providerLaunch(provider, launch, { ...spec, labels: await createLabelsOf(provider) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { serverId, ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
-          } catch (error) {
-            throw await lazy.failure(error);
-          }
-          const { os, osVersion, arch } = fresh.hello;
-          deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced } : {}) });
-          try {
-            await lazy.hold(own(fresh));
-            // The run's own steps on it (its folder attached and read back, its scratch folder made): a failure is the
-            // start's, said as one at the claim is (code computer_unavailable), never a tool's error on a sandbox kept.
-            // Its calls cut by the claim's signal, as the create's are: a daemon that never answers holds no runner's close.
-            const cut = signal ? claimCutClient(fresh.client, signal) : undefined;
-            const cutFresh: ProviderComputer = cut ? { ...fresh, client: cut.client, readBack: (options) => fresh.readBack({ ...options, signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : fresh;
+          // A sandbox that fails under the push of the run's synced folder (SandboxFailedInPush) is let go and one more
+          // is started in its place, under a request of its own (startRequestId); a second such failure ends the start.
+          for (let start = 1; ; start++) {
             try {
-              await setUp(cutFresh);
+              spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
+              deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
+              fresh = await providerLaunch(provider, launch, { ...spec, labels: await createLabelsOf(provider) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { serverId, start, ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
             } catch (error) {
-              throw unavailable(`${entry.label} could not start a sandbox computer: ${error instanceof Error ? error.message : String(error)}`);
-            } finally {
-              cut?.release();
+              throw await lazy.failure(error);
             }
-            await deps.onMade?.("sandbox");
-          } catch (error) {
-            await fresh.release().catch(() => undefined);
-            throw error;
+            const { os, osVersion, arch } = fresh.hello;
+            deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced } : {}) });
+            try {
+              await lazy.hold(own(fresh));
+              // The run's own steps on it (its folder attached and read back, its scratch folder made): a failure is the
+              // start's, said as one at the claim is (code computer_unavailable), never a tool's error on a sandbox kept.
+              // Its calls cut by the claim's signal, as the create's are: a daemon that never answers holds no runner's close.
+              const cut = signal ? claimCutClient(fresh.client, signal) : undefined;
+              const cutFresh: ProviderComputer = cut ? { ...fresh, client: cut.client, readBack: (options) => fresh.readBack({ ...options, signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : fresh;
+              try {
+                await setUp(cutFresh);
+              } catch (error) {
+                throw unavailable(`${entry.label} could not start a sandbox computer: ${error instanceof Error ? error.message : String(error)}`);
+              } finally {
+                cut?.release();
+              }
+              await deps.onMade?.("sandbox");
+            } catch (error) {
+              await fresh.release().catch(() => undefined);
+              if (error instanceof SandboxFailedInPush && start < FIRST_STARTS && signal?.aborted !== true) {
+                (deps.log ?? stderrLog)(`run ${launch.runId}: ${entry.id}'s sandbox ${fresh.ref.name} failed while the run's folder was pushed into it, and was let go; starting a new one in its place: ${error.message}`);
+                continue;
+              }
+              throw error;
+            }
+            break;
           }
           madeWith = spec;
           ownKind = "sandbox";

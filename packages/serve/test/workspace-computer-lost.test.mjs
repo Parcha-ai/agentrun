@@ -559,6 +559,39 @@ test("a sandbox never made holding an Archil mount or a synced folder: its relea
   }
 });
 
+test("a first start whose sandbox fails under the push of the run's synced folder lets it go and starts one more in its place, under a request of its own, which serves the call; the run goes on", async () => {
+  const disk = new FakeArchilDisk();
+  for (const name of ["a.txt", "b.txt"]) disk.files.set(`${SYNCED}/${name}`, Buffer.from(name));
+  const { record, answer, inCall, paused, store } = await claim({ synced: disk, lazy: true });
+  // The first sandbox's daemon stops answering while the folder is pushed into it.
+  record.lose = (id, method) => id === "c1" && method.startsWith("tar.push.");
+  const served = await inCall(...STAT);
+  assert.equal(served.ok, true, JSON.stringify(served));
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#start-2"], "the second its own request: a retry of the first never finds it");
+  assert.deepEqual(record.released, [["c1", "delete"]], "the failed one let go");
+  assert.deepEqual(paused, [], "the run is not stopped");
+  assert.equal(record.lines.filter((line) => line.includes("starting a new one in its place")).length, 1, record.lines.join("\n"));
+  assert.deepEqual(await intervalsOf(store), [["c1", true], ["c2", false]]);
+  assert.equal((await inCall(...STAT)).ok, true, "a later call goes to the new one");
+  assert.equal(record.created.length, 2);
+  await answer.release();
+});
+
+test("a first start whose second sandbox fails under the push too ends the run in the start's words, making no third", async () => {
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${SYNCED}/a.txt`, Buffer.from("a"));
+  const { record, answer, inCall, paused } = await claim({ synced: disk, lazy: true });
+  record.lose = (id, method) => method.startsWith("tar.push.");
+  const refused = await inCall(...STAT);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error.message, /could not start a sandbox computer/, refused.error.message);
+  assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#start-2"], "no third");
+  assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+  assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
+  await answer.release();
+});
+
 test("the first call inside a tool call makes it once, as a start at the claim does: its starting and ready lines inside that call, its mount minted then, the run's journal told; concurrent first calls share the one start", async () => {
   const { record, answer, client, inTool, store } = await claim({ lazy: true });
   const answers = await inTool(async () => {
