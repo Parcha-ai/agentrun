@@ -53,3 +53,12 @@ test("serve has one set of wire run statuses, with only the named copies awaitin
   for (const file of remaining.keys()) problems.push(`${file} no longer repeats its status set. Remove its allowance.`);
   assert.deepEqual(problems.sort(), []);
 });
+
+test("the wire statuses keep the order of the OpenAPI contract with serve's paused extension", async () => {
+  const { STATUSES } = await import("../dist/run-status.js");
+  const { openapiDocument } = await import("../dist/openapi.js");
+  const contract = JSON.parse(await readFile(join(src, "openapi", "agentrun-v2.openapi.json"), "utf8"));
+  const values = contract.components.schemas.RunStatus.enum;
+  assert.deepEqual(STATUSES, values.toSpliced(values.indexOf("working") + 1, 0, "paused"));
+  assert.deepEqual(STATUSES, openapiDocument(() => undefined).components.schemas.RunStatus.enum);
+});
