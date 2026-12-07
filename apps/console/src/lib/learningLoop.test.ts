@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileAfterOf, kindOf, markersOf, proofOf, proven, replayLine, standingOf, stoppedOf, storyOf, withheldWords } from "./learningLoop";
+import { compileAfterOf, kindOf, markersOf, proofOf, proven, replayLine, serveAfterOf, standingOf, stoppedOf, storyOf, withheldWords } from "./learningLoop";
 import { timesOf } from "./costPerRun";
 import { EMPTY_BILL } from "./learningBill.fixture";
 import type { CostRun, LearningCost, LearningLoop, Promotion } from "./v2";
@@ -145,6 +145,14 @@ describe("the story", () => {
     const stages = storyOf({ ...base, corrections: 7, runs: 3, compileAfter: compileAfterOf({ compile_after: 5 }) });
     expect([stages[1]!.state, stages[1]!.detail]).toEqual(["now", "3 of 5 completed runs: a workflow compiles at 5, then is checked once on those runs' inputs against the agent's own answers"]);
     expect([compileAfterOf(true), compileAfterOf({ agree_min: 0.9 })]).toEqual([20, 20]);
+  });
+  it("the compile stage counts to serve_after (compile_after its old name), or to an opt-in draft_after under it, and says when that draft is checked", () => {
+    expect([compileAfterOf({ serve_after: 5 }), compileAfterOf({ serve_after: 5, compile_after: 9 }), compileAfterOf({ draft_after: 3, serve_after: 6 }), compileAfterOf({ draft_after: 6, serve_after: 6 })]).toEqual([5, 5, 3, 6]);
+    expect([serveAfterOf({ draft_after: 3, serve_after: 6 }), serveAfterOf({ compile_after: 9 }), serveAfterOf(true)]).toEqual([6, 9, 20]);
+    const early = storyOf({ ...base, runs: 2, compileAfter: 3, checkAfter: 6 });
+    expect(early[1]!.detail).toBe("2 of 3 completed runs: a draft compiles at 3 and is offered to the agent as a tool; it is checked once the agent has 6 runs of its own");
+    const same = storyOf({ ...base, runs: 2, compileAfter: 5, checkAfter: 5 });
+    expect(same[1]!.detail).toBe("2 of 5 completed runs: a workflow compiles at 5, then is checked once on those runs' inputs against the agent's own answers");
   });
   it("the corrections stage counts the owner's lines, and says how one is given when there is none", () => {
     expect(storyOf({ ...base, corrections: 1 })[0]).toMatchObject({ key: "corrections", value: "1 correction", detail: "yours, given whole to every later run", state: "done" });

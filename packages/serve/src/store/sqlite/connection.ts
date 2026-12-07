@@ -74,6 +74,12 @@ export interface SqliteDatabase extends SqliteExecutor {
  *  `expect` (a fence, a final run) rolls the transaction back when it changes no row. */
 export interface Tx extends SqliteExecutor {
   step(statement: Statement): Promise<StatementResult>;
+  /** Postgres only: sends a statement whose answer the transaction needs only to have succeeded (no `expect`: refused).
+   *  The callback may return before it is answered: the COMMIT is sent behind it (one round trip for both), and the
+   *  transaction resolves only once it and the COMMIT have answered. If it failed, nothing of the transaction landed and
+   *  the transaction rejects with its error. Its own promise settles with its answer. SQLite has none: there each
+   *  statement is awaited (its worker is in this process). */
+  later?(statement: Statement): Promise<StatementResult>;
   /** What this database's SQL says differently, and its locks (store/dialect.ts). */
   readonly dialect: Dialect;
 }

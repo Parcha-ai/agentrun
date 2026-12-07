@@ -143,13 +143,12 @@ describe("the run box on a phone", () => {
     expect(classes([...files.querySelectorAll("span")].find((s) => s.textContent?.startsWith("or drop them here")))).toContain("max-sm:hidden");
   });
 
-  it("Run with your coding agent is beside the files from 640 px up, and not in a phone's one-line run row", () => {
+  it("renders the run handoff group beside the files control", () => {
     const host = bar();
-    const row = host.querySelector('section[aria-label="Start a run"] [data-phone-row]')!;
-    const handoff = [...row.querySelectorAll("button")].find((b) => b.textContent?.includes("Run with your coding agent"))!;
-    expect(handoff).toBeDefined();
-    expect(classes(handoff)).toContain("max-sm:hidden");
-    expect(handoff.parentElement!.contains(row.querySelector('[role="group"][aria-label="Files for the run"]'))).toBe(true);
+    const run = host.querySelector('section[aria-label="Start a run"]')!;
+    const files = run.querySelector('[role="group"][aria-label="Files for the run"]')!;
+    const handoff = run.querySelector('[role="group"][aria-label="Run with your coding agent options"]')!;
+    expect(files.compareDocumentPosition(handoff) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("a workflow's JSON input keeps its height", () => {

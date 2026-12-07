@@ -160,7 +160,7 @@ import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { watchRun } from "./live/stream.js";
+import { timelineWake } from "./live/timeline-wake.js";
 import { stats as statsOverStore } from "./store-reads/stats.js";
 import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -5836,36 +5836,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     let cursor = last !== undefined ? Number(last) : after;
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
     const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    let open = true;
-    res.once("close", () => void (open = false));
-    // The live wake: watchRun (live/stream.ts) signals a new journal commit or the run's end, so the page is re-read at
-    // once instead of only on a poll. A run with no watch (gone, or a store with no live) falls back to a 1s re-read; the
-    // page it serves is byte-identical either way.
-    const stream = await watchRun(store, runId).catch(() => undefined);
-    let notify: (() => void) | undefined;
-    stream?.start(() => notify?.());
-    const nextChange = (ms: number): Promise<void> =>
-      new Promise<void>((resolve) => {
-        const t = setTimeout(() => ((notify = undefined), resolve()), ms);
-        t.unref?.();
-        notify = () => (clearTimeout(t), (notify = undefined), resolve());
-      });
+    const controller = new AbortController();
+    const { signal } = controller;
+    res.once("close", () => controller.abort());
+    const wake = timelineWake(store, runId, signal);
     try {
-      for (let first = true; open; first = false) {
+      let seen = await wake.mark();
+      for (let first = true; !signal.aborted; first = false) {
         const page = await timelines.page(store, runId, cursor, 0, limit, calls);
-        if (!open) break;
+        if (signal.aborted) break;
         if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
         cursor = page.next_after;
         if (page.final && !page.has_more) {
           res.write(`event: end\ndata: ${JSON.stringify({ reason: "terminal" })}\n\n`);
           break;
         }
-        // Until the next commit, the run's end, or 15s (the keepalive cadence; a run with no watch re-reads every 1s).
-        await Promise.race([nextChange(stream ? 15_000 : 1_000), ...(stream ? [stream.closed] : [])]);
+        // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
+        if (!page.final) seen = await wake.wait(seen);
       }
     } finally {
       clearInterval(beat);
-      await stream?.stop().catch(() => {});
+      controller.abort();
       res.end();
     }
   }

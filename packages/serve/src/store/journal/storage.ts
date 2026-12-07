@@ -41,7 +41,7 @@ import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import type { StoreConnection } from "../sqlite/connection.js";
+import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
@@ -67,13 +67,40 @@ export type JournalConnection = Pick<StoreConnection, "get" | "all" | "transacti
 /** A value a statement binds. */
 type SqliteValue = null | number | bigint | string | Uint8Array;
 
-/** The calls the journal's queries make (pi's SqliteStorage shape): inside a transaction, steps of it; outside, reads. */
+/** The calls the journal's queries make (pi's SqliteStorage shape): inside a transaction, steps of it; outside, reads.
+ *  `later`: a Postgres transaction's (Tx.later), a statement sent with the COMMIT behind it. */
 interface SqliteExecutor {
   run(sql: string, ...params: SqliteValue[]): Promise<void>;
   runCounted(sql: string, ...params: SqliteValue[]): Promise<number>;
   get<R extends object>(sql: string, ...params: SqliteValue[]): Promise<R | undefined>;
   all<R extends object>(sql: string, ...params: SqliteValue[]): Promise<R[]>;
+  later?(statement: { readonly sql: string; readonly params?: readonly SqliteValue[] }): Promise<unknown>;
 }
+
+/** `tx` for a commit's writes, whose answers decide nothing (an insert, an upsert, a delete): on Postgres each is sent with
+ *  Tx.later and not awaited (its failure still rolls the whole commit back: the transaction rejects with it), so the
+ *  batch's writes and the COMMIT behind them are one round trip; on SQLite each is awaited, as before. Reads and counted
+ *  writes are tx's own, awaited. */
+function writesOf(tx: SqliteExecutor): SqliteExecutor {
+  const later = tx.later;
+  if (later === undefined) return tx;
+  return { ...tx, run: async (sql, ...params) => void later.call(tx, { sql, params }) };
+}
+
+/** `promise`, its rejection handled where it is made: a read sent ahead of the one awaited first is never an unhandled
+ *  rejection when that one throws (a Fenced commit's checks). */
+function ahead<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => undefined);
+  return promise;
+}
+
+/** What a batch's checks read, sent together before any of it is awaited (#readChecks): each id's record type, and per
+ *  document of the batch its stored record, its last revision's version (a delta), and the current incarnation at its
+ *  address. */
+type CheckReads = {
+  readonly types: Map<number, string>;
+  readonly documents: Map<number, { readonly row: Row | undefined; readonly version: { version: number } | undefined; readonly current: number | undefined }>;
+};
 
 /** Reads on `db` outside a transaction, as the journal's executor (a read writes nothing, so it has no run or runCounted). */
 function readsOf(db: JournalConnection): Pick<SqliteExecutor, "get" | "all"> {
@@ -86,6 +113,8 @@ function readsOf(db: JournalConnection): Pick<SqliteExecutor, "get" | "all"> {
 /** A run's first id to mint: pi's root conversation is 1. */
 export const JOURNAL_FIRST_ID = 2;
 const FIRST_ID = JOURNAL_FIRST_ID;
+/** The most ids one statement of a batch's id check reads (#readChecks): far under what SQLite or Postgres binds. */
+const ID_READ_GROUP = 1000;
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 
@@ -238,6 +267,12 @@ export class RunStorage implements Journal {
   readonly #where: string | undefined;
   /** Ids this journal minted and has not yet written: the only ones a staged take may name as its effect. */
   readonly #minted = new Set<number>();
+  /** The run's conversations this journal has read, as stored (their record's JSON text). A conversation is written once
+   *  (pi's id check refuses a second write of its id) and never changed, so a read of one is never stale: each step's
+   *  head-marker and entry reads, which walk a conversation's fork chain, read the row once per journal, not each time.
+   *  Kept by a claimed journal only (the runner's): a run is purged only once it is final, never under its claim. A reader
+   *  (readJournal, epoch 0) holds no claim, so its run can be purged while it is open: it reads the row each time. */
+  readonly #conversations = new Map<number, string>();
   #closed = false;
   /** What this claim's journal was told it stored (JournalLanding): the store hands the same one to the claim's journal
    *  when it is reopened, so a loss found before a close still fences the claim after it. */
@@ -380,19 +415,29 @@ export class RunStorage implements Journal {
       // state or list mark write holds a conflicting lock. A state-moving commit (an end, a park)
       // holds the row as every other state or epoch move does (lockRow "update"): a command's or a put's insert, which
       // holds it shared, waits for it and reads the run as it leaves it, never lands beside an end.
-      if (staged?.run?.state !== undefined) await this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update");
-      else await tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId);
+      //
+      // Sent together, then awaited in this order (on Postgres one round trip with the BEGIN before them, its pipeline
+      // running them in order): the row's lock, the journal's key lock, the fence, the namespace, and the first batch's
+      // checks. Every decision is still made from its own read's answer before any write of the commit is sent.
+      const rowLock = ahead(staged?.run?.state !== undefined ? this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update") : tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId));
       // The journal's ids and seqs are read and moved on by one commit of the run at a time (the run's journal key, never
       // its row, so a renew stays free): two commits in flight never take one seq.
-      await this.#dialect.lockKey(tx, `journal:${this.#runId}`);
+      const keyLock = ahead(this.#dialect.lockKey(tx, `journal:${this.#runId}`));
       const fence = claimFence({ runId: this.#runId, epoch: this.#epoch }, storeNow(this.#dialect, this.#now));
-      if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) {
-        throw new Fenced(this.#runId, this.#epoch);
-      }
-      const metadata = await this.#readMetadata(tx);
+      const held = ahead(tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params));
+      const metadataRead = ahead(this.#readMetadata(tx));
+      // Whether a database call of a batch's checks failed: then the failure is an unknown outcome, not a refusal.
+      const calls = { failed: false };
+      const checked = watchCalls(tx, calls);
+      const firstChecks = batches.length > 0 ? this.#sendChecks(checked, batches[0]!) : undefined;
+      await rowLock;
+      await keyLock;
+      if ((await held) === undefined) throw new Fenced(this.#runId, this.#epoch);
+      const metadata = await metadataRead;
       // A seq this journal was told it stored is gone: the database crashed and lost lazy commits of it (it is the claim's
       // alone, under the journal key). What the run's process holds is ahead of the store, so the claim writes no more:
-      // the run goes on from what the store holds, on its next claim, as after a crash of SQLite's host.
+      // the run goes on from what the store holds, on its next claim, as after a crash of SQLite's host. Decided from the
+      // namespace read of this transaction, before any write of it is sent.
       if (this.#landing.lost || (this.#landing.seq !== undefined && Number(metadata.next_seq) < this.#landing.seq)) {
         this.#landing.lost = true;
         throw new Fenced(this.#runId, this.#epoch);
@@ -400,26 +445,31 @@ export class RunStorage implements Journal {
       if (Number.isNaN(this.#nextId)) this.#nextId = Number(metadata.next_id);
       candidateNextId = this.#nextId;
       let next = Number(metadata.next_seq);
-      // Whether a database call of a batch's checks failed: then the failure is an unknown outcome, not a refusal.
-      const calls = { failed: false };
-      const checked = watchCalls(tx, calls);
-      for (const writes of batches) {
+      // The commit's writes: on Postgres sent with the COMMIT behind them, never awaited one by one (writesOf).
+      const writer = writesOf(tx);
+      for (const [index, writes] of batches.entries()) {
         let documentActions: Map<number, DocumentAction>;
-        calls.failed = false;
+        let read: CheckReads;
+        // A later batch's checks are sent once the batch before it is written (they read what it wrote).
+        if (index > 0) calls.failed = false;
+        const sent = index === 0 ? firstChecks! : this.#sendChecks(checked, writes);
         try {
-          documentActions = this.#prepareDocumentActions(writes);
-          await this.#checkBatch(checked, writes, documentActions);
+          if ("refused" in sent) throw sent.refused;
+          documentActions = sent.actions;
+          read = await sent.reads;
+          this.#checkBatch(writes, documentActions, read);
+          await this.#resolveCopies(checked, documentActions);
         } catch (error) {
           if (calls.failed) throw error;
           refused = { error };
           break;
         }
         const seq = seqOf(next++);
-        // The ids this batch newly allocates, read before it writes: a take's effect is matched only to one of them, a
-        // record that no other path can have written (an update of an existing task, or a document's change or retire,
-        // takes nothing: the command's runner puts a marker entry, freshly minted, in that batch).
-        const fresh = await this.#freshIds(tx, writes);
-        await this.#applyBatch(tx, writes, documentActions, seq);
+        // The ids this batch newly allocates, as its checks read them before it writes: a take's effect is matched only to
+        // one of them, a record that no other path can have written (an update of an existing task, or a document's change
+        // or retire, takes nothing: the command's runner puts a marker entry, freshly minted, in that batch).
+        const fresh = this.#freshIds(writes, read.types);
+        await this.#applyBatch(writer, writes, documentActions, seq, read);
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         // A take whose effect this stored batch newly writes is this commit's, and so is the staged patch.
@@ -428,13 +478,13 @@ export class RunStorage implements Journal {
       }
       landedSeq = next;
       if (seqs.length > 0) {
-        await tx.run(
+        await writer.run(
           `INSERT INTO ${T.metadata} (run_id, next_id, next_seq) VALUES (?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET next_id = excluded.next_id, next_seq = excluded.next_seq`,
           this.#runId, String(Math.max(Number(metadata.next_id), candidateNextId)), next,
         );
         // What the run's list shows may have moved with what this commit stored (a turn, an ask, a request's cost): its
         // listing is behind from this commit on (store/schema.ts RUN_LISTING_COLUMNS), in this commit's transaction.
-        await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", this.#runId);
+        await writer.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", this.#runId);
         // The run patch's fenced UPDATE (0 rows: Fenced), then its rows (store/sqlite/run-patch.ts, as runs.update writes
         // them), then the takes.
         const now = this.#now();
@@ -480,23 +530,32 @@ export class RunStorage implements Journal {
   }
 
   /**
-   * `flush` (the store's durable commit), then the proof that the store holds every lazy commit this journal was told it
-   * stored before it: they are on the disk then, since the flush's commit came after them. A database that crashed in
-   * between lost some, and then this claim writes no more (Fenced, here and at every commit after), so no call that must
-   * not run twice runs on an intent the store does not hold. One read more, only when a lazy commit returned since the
-   * last proof.
+   * `flush` (the store's durable commit) with the proof that the store holds every lazy commit this journal was told it
+   * stored before it: `prove`, given when a lazy commit returned since the last proof, which the flush runs in its own
+   * transaction before its write. The proof reads the stored seq: it was taken after those commits returned (a write
+   * transaction's statement sees every commit that returned before it ran, lazy or not), on the server the flush commits
+   * on (the same transaction). If the flush's durable COMMIT then returns, the WAL is on the disk up to its commit record,
+   * which comes after every one of theirs: they are on the disk too. A database that crashed and lost some before the
+   * flush shows a seq behind: Fenced, the flush rolled back (it commits nothing), and this claim writes no more (here and
+   * at every commit after), so no call that must not run twice runs on an intent the store does not hold. One that
+   * crashes after the read never answers the COMMIT: the flush fails, and the next one proves them again.
    */
-  async landed(flush: () => Promise<void>): Promise<void> {
+  async landed(flush: (prove: ((tx: Tx) => Promise<void>) | undefined) => Promise<void>): Promise<void> {
     const landing = this.#landing;
     if (landing.lost) throw new Fenced(this.#runId, this.#epoch);
     const expected = landing.unproven ? landing.seq : undefined;
-    await flush();
-    if (expected === undefined) return;
-    const metadata = await this.#read.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
-    if (metadata === undefined || Number(metadata.next_seq) < expected) {
-      landing.lost = true;
-      throw new Fenced(this.#runId, this.#epoch);
-    }
+    if (expected === undefined) return flush(undefined);
+    let proved = false;
+    await flush(async (tx) => {
+      const metadata = await tx.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
+      if (metadata === undefined || Number(metadata.next_seq) < expected) {
+        landing.lost = true;
+        throw new Fenced(this.#runId, this.#epoch);
+      }
+      proved = true;
+    });
+    // A flush that never ran the proof proved nothing: the call after it must not go on as if it had.
+    if (!proved) throw new TypeError("the flush did not run its proof that the journal's lazy commits held");
     // Proven up to `expected`; a lazy commit that returned meanwhile is proven by the next flush.
     if (landing.seq === expected) landing.unproven = false;
   }
@@ -531,9 +590,11 @@ export class RunStorage implements Journal {
     const seqs: Seq[] = [];
     for (const writes of batches) {
       const documentActions = this.#prepareDocumentActions(writes);
-      await this.#checkBatch(tx, writes, documentActions);
+      const read = await this.#readChecks(tx, writes, documentActions);
+      this.#checkBatch(writes, documentActions, read);
+      await this.#resolveCopies(tx, documentActions);
       const seq = seqOf(next++);
-      await this.#applyBatch(tx, writes, documentActions, seq);
+      await this.#applyBatch(tx, writes, documentActions, seq, read);
       seqs.push(seq);
       candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
     }
@@ -553,60 +614,104 @@ export class RunStorage implements Journal {
     return metadata ?? { next_id: String(FIRST_ID), next_seq: 1 };
   }
 
-  async #checkBatch(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>): Promise<void> {
-    await this.#checkGlobalIds(executor, writes);
-    await this.#checkDocumentActions(executor, documentActions);
-    await this.#resolveCopies(executor, documentActions);
+  /** A batch's documents prepared and its checks' reads sent (#readChecks), none of them awaited yet: `refused` when the
+   *  batch is refused before it reads anything (its document commands do not fit together). */
+  #sendChecks(executor: SqliteExecutor, writes: readonly StorageWrite[]): { readonly actions: Map<number, DocumentAction>; readonly reads: Promise<CheckReads> } | { readonly refused: unknown } {
+    let actions: Map<number, DocumentAction>;
+    try {
+      actions = this.#prepareDocumentActions(writes);
+    } catch (error) {
+      return { refused: error };
+    }
+    return { actions, reads: ahead(this.#readChecks(executor, writes, actions)) };
+  }
+
+  /**
+   * What a batch's checks read, every read sent before any is awaited (on Postgres one round trip): the record type of each
+   * id the batch writes (pi's id checks, and which ids it newly allocates: #freshIds), in one statement; and for each of its
+   * documents its stored record, its last revision's version when the batch writes a delta, and the current incarnation at
+   * its address (a created document's address is the one it creates; a changed or retired one's is its stored record's,
+   * read by joining its own row's address columns, which were written from that record).
+   */
+  async #readChecks(executor: SqliteExecutor, writes: readonly StorageWrite[], actions: Map<number, DocumentAction>): Promise<CheckReads> {
+    const ids = [...new Set(writes.flatMap((write) => {
+      if (write.type === "document.change" || write.type === "document.retire") return [];
+      const id = write.type === "document.create" || write.type === "document.copy" ? write.record.id : write.value.id;
+      return [id as unknown as number];
+    }))];
+    // In groups of ID_READ_GROUP, all sent before any is awaited: a batch can hold a whole imported conversation (import.ts
+    // transcriptOf), more ids than one statement may bind (SQLite: 32,766 parameters; Postgres: 65,535).
+    const groups: Promise<{ id: number; record_type: string }[]>[] = [];
+    for (let at = 0; at < ids.length; at += ID_READ_GROUP) {
+      const group = ids.slice(at, at + ID_READ_GROUP);
+      groups.push(ahead(executor.all<{ id: number; record_type: string }>(`SELECT id, record_type FROM ${T.recordIds} WHERE run_id = ? AND id IN (${group.map(() => "?").join(", ")})`, this.#runId, ...group)));
+    }
+    const types = Promise.all(groups).then((rows) => rows.flat());
+    const documents = [...actions].map(([id, action]) => {
+      const row = executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, this.#runId, id);
+      const version = action.content?.kind === "delta" ? executor.get<{ version: number }>(`SELECT version FROM ${T.documentRevisions} WHERE run_id = ? AND document_id = ? ORDER BY seq DESC LIMIT 1`, this.#runId, id) : Promise.resolve(undefined);
+      const current = action.create !== undefined
+        ? this.#currentDocumentId(executor, action.create)
+        : executor.get<{ id: number }>(
+            `SELECT c.id FROM ${T.documents} d JOIN ${T.documents} c ON c.run_id = d.run_id AND c.kind = d.kind AND c.scope_kind = d.scope_kind AND c.owner_id = d.owner_id
+              AND c.family = d.family AND c.key_value = d.key_value AND c.retired_at IS NULL
+              WHERE d.run_id = ? AND d.id = ? LIMIT 1`,
+            this.#runId, id,
+          ).then((found) => found?.id);
+      return { id, row: ahead(row), version: ahead(version), current: ahead(current) };
+    });
+    const read: CheckReads = { types: new Map(), documents: new Map() };
+    for (const row of await ahead(types)) read.types.set(Number(row.id), row.record_type);
+    for (const document of documents) read.documents.set(document.id, { row: await document.row, version: await document.version, current: await document.current });
+    return read;
+  }
+
+  /** pi's checks of a batch, on what #readChecks read: its ids (#checkGlobalIds), then its documents (#checkDocumentActions),
+   *  each refusal thrown as pi's own words. */
+  #checkBatch(writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, read: CheckReads): void {
+    this.#checkGlobalIds(writes, read.types);
+    this.#checkDocumentActions(documentActions, read);
   }
 
   /** The ids `writes` newly allocate in this run: an entry's and a created or copied document's always (pi's checks refuse
-   *  a reused id), a conversation's, task's or submission's when no record holds that id yet (else it is an update). */
-  async #freshIds(executor: SqliteExecutor, writes: readonly StorageWrite[]): Promise<Set<number>> {
+   *  a reused id), a conversation's, task's or submission's when no record held that id before the batch (else it is an
+   *  update): `types`, the batch's check read of its ids (#readChecks), made before it wrote anything. */
+  #freshIds(writes: readonly StorageWrite[], types: ReadonlyMap<number, string>): Set<number> {
     const fresh = new Set<number>();
-    const upserts: number[] = [];
     for (const write of writes) {
       const id = writeId(write);
       if (id === undefined) continue;
-      if (write.type === "entry" || write.type === "document.create" || write.type === "document.copy") fresh.add(id);
-      else upserts.push(id);
-    }
-    if (upserts.length > 0) {
-      const known = new Set((await executor.all<{ id: number }>(`SELECT id FROM ${T.recordIds} WHERE run_id = ? AND id IN (${upserts.map(() => "?").join(", ")})`, this.#runId, ...upserts)).map((row) => Number(row.id)));
-      for (const id of upserts) if (!known.has(id)) fresh.add(id);
+      if (write.type === "entry" || write.type === "document.create" || write.type === "document.copy" || !types.has(id)) fresh.add(id);
     }
     return fresh;
   }
 
-  async #applyBatch(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, seq: Seq): Promise<void> {
+  async #applyBatch(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, seq: Seq, read: CheckReads): Promise<void> {
     for (const write of writes) await this.#applyTableWrite(executor, write, seq);
-    await this.#applyDocumentActions(executor, documentActions, seq);
-    await this.#logWrites(executor, writes, documentActions, seq);
+    const records = await this.#applyDocumentActions(executor, documentActions, seq, read);
+    await this.#logWrites(executor, writes, documentActions, seq, records);
   }
 
-  /** This commit's own writes of the rows kept only as they are now (tasks, submissions, latest-only documents), as it
-   *  wrote them, in its transaction (pi_commit_writes): the last write of a row within the commit is the one kept. The
-   *  log is the live view's alone (commitsAfter, live/translate.ts), so it keeps what that view reads:
-   *  - a task with each string over LOG_STRING_MAX cut, a failed one's outcome aside (taskForLog: the view reads its
-   *    kind, state, call id and why it failed; its input and result are whole in its own row and in the call's entries).
-   *    Whole, a call with a big argument was copied at each of its task's writes;
-   *  - no pi.live: the view takes what runs now from the run's live row, never from here. pi stores pi.live as deltas
-   *    while a call runs, but its whole value here at each commit held every running nested call's arguments again, so a
-   *    script that wrote n big files logged each of them about n times;
-   *  - submissions whole: the view sends them as they are. */
-  async #logWrites(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, seq: Seq): Promise<void> {
+  async #logWrites(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, seq: Seq, records: ReadonlyMap<number, DocumentRecord>): Promise<void> {
     const log = (kind: string, id: number, value: unknown) =>
       executor.run(`INSERT INTO ${T.commitWrites} (run_id, seq, kind, id, value) VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id, seq, kind, id) DO UPDATE SET value = excluded.value`, this.#runId, seq as unknown as number, kind, id, encodeJson(value as JsonValue));
     for (const write of writes) {
       if (write.type === "task") await log(write.type, write.value.id as unknown as number, taskForLog(write.value as StoredTask));
       else if (write.type === "submission") await log(write.type, write.value.id as unknown as number, write.value);
     }
-    for (const id of documentActions.keys()) {
-      const row = await executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, this.#runId, id);
-      if (row === undefined) continue;
-      const record = parseJson<DocumentRecord & { retiredAt?: number }>(row.record!);
+    for (const [id, action] of documentActions) {
+      // The document as this batch left it (#applyDocumentActions), never read back.
+      const record = records.get(id) as (DocumentRecord & { retiredAt?: number }) | undefined;
+      if (record === undefined) continue;
       if (!isCurrentOnly(record) || record.kind === LiveDoc.definition.kind) continue;
       if (record.retiredAt === (seq as unknown as number)) {
         await log("document", id, { retired: true });
+        continue;
+      }
+      // A latest-only document given a base keeps that base alone (#applyDocumentActions removed its revisions before
+      // it): its value now is the content just written, as a read of it would parse it. A delta is read back.
+      if (action.content?.kind === "base") {
+        await log("document", id, { value: parseJson<JsonValue>(encodeJson(action.content.value)) });
         continue;
       }
       const stored = await this.#materializeDocument(executor, id, "current");
@@ -931,8 +1036,16 @@ export class RunStorage implements Journal {
   }
 
   async #readConversation(id: ConversationId): Promise<ConversationRecord | undefined> {
-    const row = await this.#read.get<Row>(`SELECT record FROM ${T.conversations} WHERE run_id = ? AND id = ?`, this.#runId, id as unknown as number);
-    return row === undefined ? undefined : parseJson<ConversationRecord>(row.record!);
+    const key = id as unknown as number;
+    let text = this.#conversations.get(key);
+    if (text === undefined) {
+      const row = await this.#read.get<Row>(`SELECT record FROM ${T.conversations} WHERE run_id = ? AND id = ?`, this.#runId, key);
+      if (row === undefined) return undefined;
+      text = String(row.record);
+      if (this.#epoch > 0) this.#conversations.set(key, text);
+    }
+    // A fresh value at each read, as a read of the row gives: a caller that changes it changes no one else's.
+    return parseJson<ConversationRecord>(text);
   }
 
   async #materializeDocument(executor: SqliteExecutor, id: number, at: DocumentPoint): Promise<StoredDocument | undefined> {
@@ -975,14 +1088,15 @@ export class RunStorage implements Journal {
     return nextId;
   }
 
-  async #checkGlobalIds(executor: SqliteExecutor, writes: readonly StorageWrite[]): Promise<void> {
+  /** pi's id checks of a batch, on `types` (each id's record type before the batch: #readChecks). */
+  #checkGlobalIds(writes: readonly StorageWrite[], types: ReadonlyMap<number, string>): void {
     const claimed = new Map<number, string>();
     for (const write of writes) {
       if (write.type === "document.change" || write.type === "document.retire") continue;
       const document = write.type === "document.create" || write.type === "document.copy";
       const table = document ? "document" : write.type;
       const id = (document ? write.record.id : write.value.id) as unknown as number;
-      const existing = (await executor.get<{ record_type: string }>(`SELECT record_type FROM ${T.recordIds} WHERE run_id = ? AND id = ?`, this.#runId, id))?.record_type;
+      const existing = types.get(id);
       const earlier = claimed.get(id);
       if (table === "conversation" || table === "entry" || table === "document") {
         if (existing !== undefined) throw new Error(`ID ${id} already belongs to ${existing}`);
@@ -1026,24 +1140,25 @@ export class RunStorage implements Journal {
     return actions;
   }
 
-  async #checkDocumentActions(executor: SqliteExecutor, actions: Map<number, DocumentAction>): Promise<void> {
+  /** pi's document checks of a batch, on what #readChecks read of each document before the batch. */
+  #checkDocumentActions(actions: Map<number, DocumentAction>, read: CheckReads): void {
     const liveCounts = new Map<string, number>();
     for (const [id, action] of actions) {
       if (action.copy !== undefined && actions.has(action.copy.id as unknown as number)) throw new Error(`Document copy ${id} source is changed in the copy batch`);
-      const row = await executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, this.#runId, id);
-      const existing = row === undefined ? undefined : parseJson<DocumentRecord>(row.record!);
+      const seen = read.documents.get(id)!;
+      const existing = seen.row === undefined ? undefined : parseJson<DocumentRecord>(seen.row.record!);
       if (action.create === undefined && existing === undefined) throw new Error(`Unknown document: ${id}`);
       if (action.create !== undefined && existing !== undefined) throw new Error(`Document ${id} already exists`);
       if ((existing as { retiredAt?: number } | undefined)?.retiredAt !== undefined) throw new Error(`Document ${id} is retired`);
       if (action.content?.kind === "delta") {
-        const previous = await executor.get<{ version: number }>(`SELECT version FROM ${T.documentRevisions} WHERE run_id = ? AND document_id = ? ORDER BY seq DESC LIMIT 1`, this.#runId, id);
+        const previous = seen.version;
         if (previous === undefined) throw new Error(`Document ${id} delta has no base`);
         if (previous.version !== action.content.version) throw new Error(`Document ${id} version transition requires a base`);
       }
       const record = (action.create ?? existing)!;
       const key = addressKey(record);
       let live = liveCounts.get(key);
-      if (live === undefined) live = (await this.#currentDocumentId(executor, record)) === undefined ? 0 : 1;
+      if (live === undefined) live = seen.current === undefined ? 0 : 1;
       if (action.retire && existing !== undefined) live--;
       if (action.create !== undefined && !action.retire) live++;
       liveCounts.set(key, live);
@@ -1155,9 +1270,13 @@ export class RunStorage implements Journal {
     }
   }
 
-  async #applyDocumentActions(executor: SqliteExecutor, actions: Map<number, DocumentAction>, seq: Seq): Promise<void> {
+  /** Writes the batch's documents; answers each as the batch leaves it (#logWrites reads them from here). A changed or
+   *  retired document's record is the one its check read in this transaction (#readChecks), under the journal's key lock:
+   *  no other commit of the run writes it meanwhile, and no earlier write of this batch touches its row. */
+  async #applyDocumentActions(executor: SqliteExecutor, actions: Map<number, DocumentAction>, seq: Seq, read: CheckReads): Promise<Map<number, DocumentRecord>> {
     const run = this.#runId;
     const at = seq as unknown as number;
+    const records = new Map<number, DocumentRecord>();
     for (const [id, action] of actions) {
       // Copies are resolved to their content by #resolveCopies.
       const content = action.content;
@@ -1182,8 +1301,7 @@ export class RunStorage implements Journal {
           encodeJson(record),
         );
       } else {
-        const row = (await executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, run, id))!;
-        record = parseJson<DocumentRecord>(row.record!);
+        record = parseJson<DocumentRecord>(read.documents.get(id)!.row!.record!);
       }
       if (content !== undefined) {
         if (content.kind === "base" && isCurrentOnly(record)) await executor.run(`DELETE FROM ${T.documentRevisions} WHERE run_id = ? AND document_id = ?`, run, id);
@@ -1197,7 +1315,9 @@ export class RunStorage implements Journal {
         }
         if (isCurrentOnly(record)) await executor.run(`DELETE FROM ${T.documentRevisions} WHERE run_id = ? AND document_id = ?`, run, id);
       }
+      records.set(id, record);
     }
+    return records;
   }
 
   #assertOpen(): void {

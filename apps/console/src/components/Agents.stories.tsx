@@ -2,12 +2,13 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { AgentEditor } from "@/components/AgentEditor";
 import { AgentPage } from "@/components/AgentPage";
 import { AgentsList } from "@/components/AgentsList";
-import { CodingAgentHandoff } from "@/components/CodingAgentHandoff";
+import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { Shell } from "@/components/Shell";
 import { agentFixture, agentsList, archivedAgents, editorCaps, recorded, revisionsOf, runFixture, runNames } from "@/fixtures";
 import { saveError } from "@/lib/agentForm";
 import { ANALYTICS, statsWith } from "@/components/AgentAnalytics.sample";
 import { ClientError } from "@/lib/client";
+import { buildAgentPrompt } from "@/lib/codingAgentPrompts";
 import type { McpServer } from "@/lib/mcp";
 
 // The agents surface on agents and refusals AgentRun Server returned (src/fixtures), in the shell.
@@ -41,7 +42,7 @@ const agentPage = (slug: string, { runs = true, tab }: { runs?: boolean; tab?: "
 };
 
 export const List: Story = { render: () => page(<AgentsList agents={agentsList()} actions={{ onOpen: noop, onEdit: noop, onNew: noop, onRuns: noop }}
-  handoff={<CodingAgentHandoff context={{ kind: "create" }} label="Build with your coding agent" size="sm" iconOnPhone className="max-sm:w-11" serverUrl="http://127.0.0.1:7340/v2" />} />) };
+  handoff={<CodingAgentAction label="Build with your coding agent" prompt={buildAgentPrompt("http://127.0.0.1:7340")} />} />) };
 export const ListArchived: Story = { render: () => page(<AgentsList agents={archivedAgents()} archived actions={{ onOpen: noop, onEdit: noop }} />) };
 export const ListEmpty: Story = { render: () => page(<AgentsList agents={[]} actions={{ onNew: noop }} />) };
 export const ListLoading: Story = { render: () => page(<AgentsList agents={null} />) };

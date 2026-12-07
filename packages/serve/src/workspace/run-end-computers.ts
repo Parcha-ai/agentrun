@@ -38,10 +38,8 @@
 // and again after it: a claim takes a row only after its claim, so one not yet there once the row reads ending, ended or
 // gone can no longer take a machine of this end's. A read that fails, or finds no run, can't tell whether a later claim
 // has the run, and a machine's old label can't either: the end lets nothing go then too (before the mark, it marks
-// nothing), said in the log. What is left goes at the run's next end or the computer janitor's sweep. That sweep skips a
-// provider whose vendor ends its own machines (its capabilities().lifetime is "vendor"; VENDOR_ENDS_ITS_OWN below names
-// them): there the janitor ends only a machine a park kept, by its row, and any other machine left runs until the
-// vendor's own lifetime ends it.
+// nothing), said in the log. A later end can try again. The janitor can recover a machine when it can verify that it
+// belongs to this server and that its run is terminal and unheld.
 // A machine kept on Archil has its park's mount credential removed before its row is marked ended
 // (computer-janitor.ts keptMountRevoke, as the janitor's kept pass removes it): an ended row is one no janitor pass
 // removes a credential for, so one marked ended first would leave it valid for its ttl with no machine. A remove that
@@ -51,8 +49,7 @@
 // The plane's browser sessions go here too (runner/plane-browser.ts): a run whose revision binds the browser and whose
 // claim had no browser computer had its runner open them at the plane's vendor (Browserbase, Kernel), on the keys the
 // runner reads for it, under the run's labels. A claim ends the ones it made at its release, but a runner that died
-// first ended none, and the janitor skips those vendors (they end their own: Kernel only once a session sits idle, which
-// a holder of its CDP URL can put off without end). So once the run is final, each such vendor whose keys this runner
+// first ended none. Once the run is final, each such vendor whose keys this runner
 // reads for the run lists the run's sessions by its label, and every one at or below the ending claim's epoch is deleted
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
@@ -75,12 +72,6 @@ import { endingDeletes, intervalWrites } from "./computer-intervals.js";
 export const RUN_END_COMPUTERS_MS = 120_000;
 /** The pause before a run's end asks a provider that did not answer again. */
 export const RUN_END_RETRY_MS = 5_000;
-
-/** The providers whose vendor ends its own machines at their lifetime (their capabilities().lifetime is "vendor"), by
- *  their labels: the janitor's provider sweep skips them (computer-janitor.ts sweepServerComputers), so there it ends
- *  only a machine a park kept (its kept pass, on any provider). Kept by hand, and held to the registry by
- *  run-end-computers-vendor-list.test.mjs: a provider added with lifetime "vendor" must be named here too. */
-const VENDOR_ENDS_ITS_OWN = "E2B, Daytona, Modal, Morph, Render, Vercel Sandbox, Browserbase, Kernel or the phone harness";
 
 /** Why a run's end can't have its provider here, which no later try changes: its keys or options. */
 class NoProviderHere extends Error {}
@@ -227,7 +218,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       (error: unknown) => ({ why: error instanceof Error ? error.message : String(error) }),
     );
     if ("why" in read) {
-      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or the computer janitor (on ${VENDOR_ENDS_ITS_OWN} it ends only a machine a park kept: any other there runs until the vendor's own lifetime ends it)`);
+      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or a janitor sweep that can verify they are eligible for recovery`);
       return true;
     }
     if (read.run.epoch <= epoch + 1) {
