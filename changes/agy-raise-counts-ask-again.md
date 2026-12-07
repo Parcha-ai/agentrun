@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-harness-acp
+kind: fix
+---
+Under a spend cap, the cap an agy pane names after a cut or a refusal now sends the step it names when the person asks again. agy keeps what it was answered in its history: the cut answer whole (its thought text, words and thought signature), or the refusal's words, and the prompt goes again after it. The figure counted none of that, so the next request needed more than it named. A cut answer whose 79,000-byte thought signature went into the next request named $0.95 and gave the step asked again 13,928 output tokens of the 34,816 it promised; it now names $1.30, which gives 35,140. A refusal that named $0.49 refused the prompt asked again at $0.49 and named $0.50, since its own words and the prompt sent again cost a fraction of a cent more; it now names $0.50 the first time, and the prompt asked again is sent there. A cut's figure for the step asked again prices it at the larger input with its price's tier read again.
