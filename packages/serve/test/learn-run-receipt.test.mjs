@@ -252,6 +252,20 @@ test("a compiled draft is said written only when its round saved it; one whose s
   assert.deepEqual(await receipt("unsaved-1"), { text: "Learning kept nothing from this run: a run it started from was deleted.", items: [{ kind: "dropped", reason: "purged_since_seed" }] });
 });
 
+test("learning's runaway bound is said: a round that kept nothing for it, and one that merged a correction while the bound stopped its workflow, never as a draft that failed its checks", async (t) => {
+  const { end, receipt } = await world(t, { compile_after: 5 });
+  const words = "Not kept: learning reached this run's safety bound for it (Not sent: this run has $0.00 left of its $3.00 cap).";
+  const compiled = { workflow: "(unnamed)", attempts: [{ ok: false, errors: [words] }], stopped: "learning_bound" };
+  // What it learned, never the count toward the next compile both carry after it.
+  const learned = (one) => ({ items: one.items.filter((item) => item.kind !== "runs_until") });
+  await end("bound-1", { kept: { state: "dropped", reason: "learning_bound", detail: words, compiled } });
+  assert.deepEqual(learned(await receipt("bound-1")).items, [{ kind: "dropped", reason: "learning_bound" }]);
+  assert.match((await receipt("bound-1")).text, /^Learning kept nothing from this run: learning reached its safety bound for this run\./);
+  await end("bound-2", { kept: { ...merged(1), compiled } });
+  assert.deepEqual(learned(await receipt("bound-2")).items, [{ kind: "corrections_added", count: 1 }, { kind: "learning_bound" }]);
+  assert.match((await receipt("bound-2")).text, /^Learned 1 correction\. Learning reached its safety bound for this run, so my workflow was not written\./);
+});
+
 test("money rule: a workflow stopped for costing as much as the agent by hand says both sides", async (t) => {
   const { end, receipt } = await world(t, true);
   await end("by-hand", { costUsd: 0.61 });

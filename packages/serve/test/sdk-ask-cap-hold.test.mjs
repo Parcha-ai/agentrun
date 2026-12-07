@@ -1,9 +1,11 @@
-// An SDK run's compile ask (runner/sdk-ask.ts bookedAsk) is a paid model request held to the run's cap as every other paid
-// step is (the kernel's runCap over the run's sessions, its backend's reported job spend beside them): one whose hold would
-// pass the cap is refused before it leaves, nothing sent and nothing booked for it, and the compile is skipped in the
-// cap's words (reflect-hook.ts CAP_REFUSAL: no_budget), the job's figures kept. Under the cap it is sent and booked. On a
-// free model, uncapped (the case an SDK start allows today), the run's free-request limit refuses it the same way, and the
-// agent's own max_requests binds it when it is the smaller.
+// An SDK run's compile ask (runner/sdk-ask.ts bookedAsk) is a paid model request held, as every other paid step is (the
+// kernel's runCap over the run's sessions, its backend's reported job spend beside them), to learning's bound: the run's
+// cap and learning's runaway bound past it (learning-work.ts learningCeilingOf). A run's cap bounds its job, never its
+// learning: an ask whose hold passes the cap but not that bound is sent and booked. One whose hold would pass the bound is
+// refused before it leaves, nothing sent and nothing booked for it, and the compile stops in the refusal's words
+// (reflect-hook.ts CAP_REFUSAL: learning_bound), the job's figures kept. On a free model, uncapped (the case an SDK start
+// allows today), the run's free-request limit is that runaway bound and refuses it the same way, and the agent's own
+// max_requests binds it when it is the smaller.
 // Real HTTP SDK receipts; only the provider is scripted, and nothing here reads a clock.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -97,20 +99,31 @@ async function endUnderCap(t, capUsd, { cost = COST, env = {}, before, definitio
   return { run, kept, requests, learning: (await server.api("GET", `/runs/${runId}/learning`)).body };
 }
 
-test("an SDK run's compile ask whose hold would pass the run's cap is refused unsent: nothing booked, the compile skipped in the cap's words, the job's figures kept", async t => {
+test("an SDK run's compile ask whose hold would pass the run's cap, but not learning's bound past it, is sent and booked: the cap bounds the job, not its learning", async t => {
   // $0.25 spent by the job leaves $0.05 under a $0.30 cap; the ask is held at its whole input and its 16,000-token output
-  // bound at $15 a million (over $0.24), so it cannot fit.
+  // bound at $15 a million (over $0.24): past the cap, well within its $2.30 learning bound.
   const { run, kept, requests, learning } = await endUnderCap(t, 0.30);
+  assert.ok(requests.filter(request => request.compile).length >= 1, "the compile ask reached the origin");
+  assert.equal(run.outcome, "completed", "the backend's completed job stays completed");
+  assert.equal(learning.compiled?.workflow, "release-status", JSON.stringify(learning));
+  assert.equal(kept.proposal.state, "merged", JSON.stringify(kept.proposal));
+  assert.equal(kept.proposal.job_cost_usd, JOB_USD);
+  assert.ok(Math.abs(kept.proposal.look_back_usd - requests.length * ASK_USD) < 1e-9, `the compile's spend is look-back spend (${kept.proposal.look_back_usd})`);
+});
+
+test("an SDK run's compile ask whose hold would pass learning's bound is refused unsent: nothing booked, the compile stopped at learning_bound in the refusal's words, the job's figures kept", async t => {
+  // The same ask at $150 a million output: its 16,000-token bound alone holds $2.40, past the $0.30 cap's $2.30 bound.
+  const { run, kept, requests, learning } = await endUnderCap(t, 0.30, { cost: { ...COST, output: 150 } });
   assert.equal(requests.length, 0, "the scripted origin got no request");
   assert.equal(run.state, "ended");
   assert.equal(run.outcome, "completed", "the backend's completed job stays completed");
   assert.equal(run.costUsd, JOB_USD, "the run's cost is the job's alone: nothing was booked for the refused ask");
   assert.equal(kept.proposal.state, "dropped");
-  assert.equal(kept.proposal.reason, "no_budget", JSON.stringify(kept.proposal));
-  assert.equal(kept.proposal.detail, said.noBudget);
+  assert.equal(kept.proposal.reason, "learning_bound", JSON.stringify(kept.proposal));
+  assert.match(kept.proposal.detail, /^Not kept: learning reached this run's safety bound for it \(.+\)\.$/, kept.proposal.detail);
   assert.equal(kept.proposal.job_cost_usd, JOB_USD);
   assert.equal(kept.proposal.look_back_usd, 0, "the compile spent nothing: it was never sent");
-  assert.equal(learning.compiled, null, "no compile ran");
+  assert.equal(learning.compiled?.stopped, "learning_bound", `the compile's record says the bound stopped it: ${JSON.stringify(learning.compiled)}`);
 });
 
 test("an SDK run's compile ask that fits under the run's cap is sent and booked on the run", async t => {
@@ -123,7 +136,7 @@ test("an SDK run's compile ask that fits under the run's cap is sent and booked 
   assert.ok(Math.abs(kept.proposal.look_back_usd - requests.length * ASK_USD) < 1e-9, `the compile's spend is look-back spend (${kept.proposal.look_back_usd})`);
 });
 
-test("an uncapped SDK run's compile ask on a free model is held to the run's free-request limit: past it, refused unsent and the compile skipped as no_budget", async t => {
+test("an uncapped SDK run's compile ask on a free model is held to the run's free-request limit: past it, refused unsent and the compile stopped as learning_bound", async t => {
   // No dollar cap (an SDK start refuses one today) and a free model: only AGENTRUN_FREE_MODEL_REQUESTS holds the ask.
   const env = { AGENTRUN_FREE_MODEL_REQUESTS: "1" };
   const { run, kept, requests, learning } = await endUnderCap(t, undefined, {
@@ -142,11 +155,11 @@ test("an uncapped SDK run's compile ask on a free model is held to the run's fre
   assert.equal(run.outcome, "completed", "the backend's completed job stays completed");
   assert.equal(run.costUsd, JOB_USD, "the job's spend, and $0 for the free ask");
   assert.equal(kept.proposal.state, "dropped");
-  assert.equal(kept.proposal.reason, "no_budget", JSON.stringify(kept.proposal));
-  assert.equal(kept.proposal.detail, said.noBudget);
+  assert.equal(kept.proposal.reason, "learning_bound", JSON.stringify(kept.proposal));
+  assert.equal(kept.proposal.detail, said.learningBound("Not sent: this run reached its 1-request limit for free models."));
   assert.equal(kept.proposal.job_cost_usd, JOB_USD);
   assert.equal(kept.proposal.look_back_usd, 0, "the refused compile spent nothing");
-  assert.equal(learning.compiled, null, "no compile ran");
+  assert.equal(learning.compiled?.stopped, "learning_bound", "the compile's record says the bound stopped it");
 });
 
 test("an SDK run's compile ask on a free model is held to the agent's own max_requests when it is under the server's limit", async t => {
@@ -161,5 +174,5 @@ test("an SDK run's compile ask on a free model is held to the agent's own max_re
   });
   assert.equal(requests.length, 1, "the compile ask was refused unsent at the agent's limit, not the server's 60");
   assert.equal(kept.proposal.state, "dropped");
-  assert.equal(kept.proposal.reason, "no_budget", JSON.stringify(kept.proposal));
+  assert.equal(kept.proposal.reason, "learning_bound", JSON.stringify(kept.proposal));
 });
