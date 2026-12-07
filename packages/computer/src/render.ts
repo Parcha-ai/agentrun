@@ -332,7 +332,7 @@ function explain({ status, bytes, what }: { status: number; bytes: Uint8Array; w
 /** The last words of a run's output, for a failure: its stderr, else its stdout. */
 const lastWords = ({ stdout, stderr }: RunAnswer) => (stderr.trim() || stdout.trim()).slice(-300);
 
-/** Render Sandboxes as a dial MachineHost (../host.ts): no exec, no upload. */
+/** Render Sandboxes as a dial MachineHost (./host.ts): no exec, no upload. */
 class RenderHost implements MachineHost {
 	readonly descriptor = RENDER;
 	readonly facts: HostFacts = {
