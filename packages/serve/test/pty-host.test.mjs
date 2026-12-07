@@ -108,6 +108,45 @@ test("a second viewer is sent the screen as it is in its first frame, then both 
   assert.equal(h.terminals().length, 1);
 });
 
+test("an attaching viewer receives output before and during its snapshot once, in order", { timeout: 30_000 }, async (t) => {
+  const { default: xterm } = await import("@xterm/headless");
+  const write = xterm.Terminal.prototype.write;
+  const delayed = [];
+  let hold = false;
+  t.mock.method(xterm.Terminal.prototype, "write", function (data, callback) {
+    if (hold) delayed.push(() => write.call(this, data, callback));
+    else write.call(this, data, callback);
+  });
+  const release = () => {
+    hold = false;
+    for (const pending of delayed.splice(0)) pending();
+  };
+  t.after(release);
+  let viewers = 0;
+  const second = Promise.withResolvers();
+  const { h } = await host(t, "stty -echo; printf 'START\\n'; exec cat", {
+    touch: { start: () => { if (++viewers === 2) second.resolve(); }, end: () => {} },
+  });
+  const a = await viewer(h);
+  await a.sees("START");
+  hold = true;
+  a.type("before-b\r");
+  await a.sees("before-b");
+
+  const b = await viewer(h);
+  await second.promise;
+  a.type("during-cut\r");
+  await a.sees("during-cut");
+  release();
+
+  await b.control("ready");
+  await b.sees("during-cut");
+  assert.deepEqual(b.screen.match(/before-b|during-cut/g), ["before-b", "during-cut"]);
+  a.type("after-cut\r");
+  await b.sees("after-cut");
+  assert.deepEqual(b.screen.match(/before-b|during-cut|after-cut/g), ["before-b", "during-cut", "after-cut"]);
+});
+
 test("the terminal takes the size of its latest active viewer, and the CLI is told", async (t) => {
   const { h } = await host(t, "while read line; do echo \"size=$(stty size)\"; done");
   const a = await viewer(h, { cols: 100, rows: 30 });
