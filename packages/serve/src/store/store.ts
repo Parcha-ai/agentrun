@@ -2243,10 +2243,16 @@ export interface SecureRewrite {
   readonly rewritten: number;
   readonly left?: "busy" | "failed" | "deferred";
 }
+
 /** secureRewrite's options: `vacuum: false` rewrites with secure_delete on and leaves the marker, with no VACUUM or
  *  checkpoint: for a server already serving, where a VACUUM would hold every store call (and another process's writes)
  *  while it rebuilds the whole file, and needs about its size again on disk. The next start's scrub runs it. */
 export type SecureRewriteOptions = { readonly vacuum?: boolean };
+
+export interface NativeCommands {
+  /** Count this connector's pending commands and insert the queued command in one transaction. */
+  admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
+}
 
 export interface Store {
   /** Where this store's data is, as an identity two instances over the same data share and two over different data never
@@ -2265,6 +2271,7 @@ export interface Store {
   readonly learning: Learning;
   /** The server's tool settings and any other server setting it keeps (design 2.1): one JSON value per key. */
   readonly settings: Settings;
+  readonly nativeCommands: NativeCommands;
   /** The model and provider keys the server holds, sealed (store/seal.ts): bytes the store never opens. */
   readonly sealedKeys: SealedKeys;
   /** The labels of the sessions a provider runs with none of its own (a phone provider's). */

@@ -341,10 +341,11 @@ export class RemoteConnectors {
   async request(binding: NativeBinding, type: RemoteCommandType, payload: unknown, options: { signal?: AbortSignal; sessionKey?: string; timeoutMs?: number; onEvent?: (event: NativeEvent)=>Promise<void>|void } = {}): Promise<any> {
     await this.assertReady(binding); options.signal?.throwIfAborted(); bounded(payload);
     const id = opaque('cmd'), now = this.now();
-    const command: Command = { command_id: id, connector_id: binding.remote!.connector_id, target_id: binding.remote!.target_id, type, payload, ...(options.sessionKey ? { session_key: options.sessionKey } : {}), created_at: now, deadline_at: now + Math.min(Math.max(options.timeoutMs ?? 180_000,1),600_000), state: 'queued', batches: [] };
-    const waiting=(await this.store.settings.all({prefix:keyOf('command',''),connectorId:command.connector_id})).filter(row=>['queued','leased'].includes((row.value as Command).state));
-    if(waiting.length>=32)throw new ApiError('home_busy','The source connector already has its maximum active requests.');
-    const key = keyOf('command', id); await this.store.settings.put(key, command);
+    const command = { command_id: id, connector_id: binding.remote!.connector_id, target_id: binding.remote!.target_id, type, payload, ...(options.sessionKey ? { session_key: options.sessionKey } : {}), created_at: now, deadline_at: now + Math.min(Math.max(options.timeoutMs ?? 180_000,1),600_000), state: 'queued', batches: [] } satisfies Command;
+    const admission = await this.store.nativeCommands.admit(command);
+    if (admission === 'full') throw new ApiError('home_busy', 'The source connector already has its maximum active requests.');
+    if (admission === 'collision') throw new ApiError('home_busy', 'The remote command ID is already in use. Retry the request.');
+    const key = keyOf('command', id);
     let seen = 0;
     try {
       while (true) {

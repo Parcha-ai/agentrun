@@ -8,7 +8,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmS
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
-import { backfillNativeCommandOwners, nativeCommandOwner, validConnectorId } from '../native-command-owner.js';
+import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
@@ -20,7 +20,7 @@ import {
   type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
-  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
+  type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
@@ -345,6 +345,34 @@ const mcpPinOf = (r: McpPinRecord): McpPinRow => ({ runId: r.run_id, body: JSON.
 
 type SettingRecord = { key: string; value: string; updated_at: number };
 const settingOf = (r: SettingRecord): SettingRow => ({ key: r.key, value: JSON.parse(r.value), updatedAt: r.updated_at });
+
+async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]> {
+  if (filter?.connectorId !== undefined && !validConnectorId(filter.connectorId)) return [];
+  const clauses: string[] = [], params: string[] = [];
+  if (filter) {
+    // Both stores order keys by bytes (Postgres settings.key is COLLATE C). The range enables namespace indexes.
+    const points = Array.from(filter.prefix);
+    clauses.push("key >= ?");
+    params.push(filter.prefix);
+    for (let i = points.length - 1; i >= 0; i--) {
+      const cp = points[i]!.codePointAt(0)!;
+      if (cp === 0x10ffff) continue;
+      clauses.push("key < ?");
+      params.push(points.slice(0, i).join("") + String.fromCodePoint(cp + 1));
+      break;
+    }
+    clauses.push("substr(key, 1, length(?)) = ?");
+    params.push(filter.prefix, filter.prefix);
+  }
+  const selection = `SELECT key, value, updated_at FROM settings${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`;
+  // Read the indexed and legacy rows in one snapshot. Verify ownership from the JSON in both branches.
+  const query = filter?.connectorId === undefined ? `${selection} ORDER BY key`
+    : `${selection} AND connector_id = ? UNION ALL ${selection} AND connector_id IS NULL ORDER BY key`;
+  const values = filter?.connectorId === undefined ? params : [...params, filter.connectorId, ...params];
+  const rows = await db.all<SettingRecord>(query, ...values);
+  return rows.filter(row => filter?.connectorId === undefined || nativeCommandOwner(row.key, row.value) === filter.connectorId).map(settingOf);
+}
+
 type SealedKeyRecord = { name: string; sealed: Uint8Array; updated_at: number };
 const sealedKeyOf = (r: SealedKeyRecord): SealedKeyRow => ({ name: r.name, sealed: Uint8Array.from(r.sealed), updatedAt: r.updated_at });
 type ComputerLedgerRecord = { provider: string; session_id: string; labels: string; detail: string; updated_at: number };
@@ -1006,6 +1034,7 @@ class SqliteStore implements Store {
   readonly agentAttaches: AgentAttaches;
   readonly learning: Learning;
   readonly settings: Settings;
+  readonly nativeCommands: NativeCommands;
   readonly sealedKeys: SealedKeys;
   readonly computerLedger: ComputerLedger;
   readonly computerIntervals: ComputerIntervals;
@@ -2735,24 +2764,27 @@ class SqliteStore implements Store {
       remove: async (key) => {
         await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [key] }]);
       },
-      all: async (filter) => {
-        const clauses:string[]=[],params:string[]=[];
-        if(filter?.connectorId!==undefined&&!validConnectorId(filter.connectorId))return [];
-        if(filter){
-          // Both stores order keys by bytes (Postgres settings.key is COLLATE C). This range also enables namespace indexes.
-          const points=Array.from(filter.prefix);let upper:string|undefined;
-          for(let i=points.length-1;i>=0;i--){const cp=points[i]!.codePointAt(0)!;if(cp<0x10ffff){upper=points.slice(0,i).join("")+String.fromCodePoint(cp+1);break;}}
-          clauses.push("key >= ?");params.push(filter.prefix);
-          if(upper!==undefined){clauses.push("key < ?");params.push(upper);}
-          clauses.push("substr(key, 1, length(?)) = ?");params.push(filter.prefix,filter.prefix);
-        }
-        const selection=`SELECT key, value, updated_at FROM settings${clauses.length?` WHERE ${clauses.join(" AND ")}`:""}`;
-        // Disjoint indexed branches: an OR lets SQLite choose a namespace scan over every connector's payload.
-        // Null metadata is a legacy write racing setup; strict JS verification below never widens its owner.
-        const query=filter?.connectorId===undefined?`${selection} ORDER BY key`:`${selection} AND connector_id = ? UNION ALL ${selection} AND connector_id IS NULL ORDER BY key`;
-        const values=filter?.connectorId===undefined?params:[...params,filter.connectorId,...params];
-        const rows=await db.all<SettingRecord>(query,...values);
-        return rows.filter(row=>filter?.connectorId===undefined||nativeCommandOwner(row.key,row.value)===filter.connectorId).map(settingOf);
+      all: (filter) => settingsRows(db, filter),
+    };
+
+    this.nativeCommands = {
+      admit: async (command) => {
+        const owner = command.connector_id;
+        if (!validConnectorId(owner) || !validConnectorId(command.command_id)) throw new TypeError("Invalid remote command or connector ID.");
+        return db.transaction(async (tx) => {
+          await d.lockKey(tx, `native.remote.admit:${owner}`);
+          const rows = await settingsRows(tx, { prefix: NATIVE_COMMAND_PREFIX, connectorId: owner });
+          let active = 0;
+          for (const { value } of rows) {
+            const state = (value as { state?: unknown }).state;
+            if ((state === "queued" || state === "leased") && ++active >= 32) return "full";
+          }
+          const added = await tx.runCounted(
+            "INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+            NATIVE_COMMAND_PREFIX + command.command_id, json(command), owner, now(),
+          );
+          return added === 1 ? "admitted" : "collision";
+        });
       },
     };
 

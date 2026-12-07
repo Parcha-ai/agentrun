@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RemoteConnectors } from "../dist/native/remote.js";
+import { Connection } from "../dist/store/sqlite/connection.js";
+import { PgConnection } from "../dist/store/postgres/connection.js";
 import { storeOn } from "./store-helpers.mjs";
 import { onPostgres, raw, schemaOf } from "./store-target.mjs";
 
@@ -23,8 +25,9 @@ async function fixture(t) {
     command_id: id, connector_id: owner, target_id: TARGET, type: "send", payload: "before\u0000after",
     deadline_at: clock.now - 1, created_at: clock.now - 100, state, batches: [],
   });
-  const active = async () => (await other.settings.all({ prefix: PREFIX, connectorId: CONNECTOR }))
-    .filter(({ value }) => value.state === "queued" || value.state === "leased").length;
+  const active = async () => (await sql.all("SELECT value FROM settings WHERE key >= ? AND key < ?", PREFIX, "native.remote.command/"))
+    .map(({ value }) => JSON.parse(value))
+    .filter(({ connector_id, state }) => connector_id === CONNECTOR && (state === "queued" || state === "leased")).length;
   return { store, other, file, sql, clock, seed, active };
 }
 
@@ -44,47 +47,62 @@ function requester(t, store, clock) {
   return { admission: reached.promise, done, stop: () => signal.abort() };
 }
 
-function pauseCount(t, stores) {
+function pauseCount(t) {
   const entered = Promise.withResolvers();
   const resume = Promise.withResolvers();
-  let remaining = stores.length;
-  for (const store of stores) {
-    const all = store.settings.all;
-    t.mock.method(store.settings, "all", async (filter) => {
-      const rows = await all(filter);
-      if (remaining && filter?.connectorId === CONNECTOR && filter.prefix === PREFIX) {
-        if (--remaining === 0) entered.resolve();
-        await resume.promise;
-      }
-      return rows;
-    });
-  }
+  const prototype = onPostgres ? PgConnection.prototype : Connection.prototype;
+  const transaction = prototype.transaction;
+  const all = prototype.all;
+  let paused = false;
+  const pauseAfter = (read) => async (sql, ...args) => {
+    const rows = await read(sql, ...args);
+    if (!paused && sql.startsWith("SELECT key, value, updated_at FROM settings") && args.includes(CONNECTOR)) {
+      paused = true;
+      entered.resolve();
+      await resume.promise;
+    }
+    return rows;
+  };
+  t.mock.method(prototype, "all", function (...args) {
+    return pauseAfter(all.bind(this))(...args);
+  });
+  t.mock.method(prototype, "transaction", function (apply, options) {
+    return transaction.call(this, (tx) => apply({ ...tx, all: pauseAfter(tx.all.bind(tx)) }), options);
+  });
   return { entered: entered.promise, resume: resume.resolve };
 }
 
 test("two requests crossing the capacity check admit only one command at 31", { timeout: 15_000 }, async (t) => {
   const { store, other, clock, seed, active } = await fixture(t);
   for (let i = 0; i < 31; i++) await seed(`queued-${i}`);
-  const gate = pauseCount(t, [store, other]);
+  const gate = pauseCount(t);
   const a = requester(t, store, clock);
-  const b = requester(t, other, clock);
+  const attempted = Promise.withResolvers();
+  const admit = other.nativeCommands.admit;
+  t.mock.method(other.nativeCommands, "admit", (command) => {
+    attempted.resolve();
+    return admit(command);
+  });
+  let b;
   try {
-    await Promise.race([gate.entered, a.done.then((error) => { throw error; }), b.done.then((error) => { throw error; })]);
+    await Promise.race([gate.entered, a.done.then((error) => { throw error; })]);
+    b = requester(t, other, clock);
+    await Promise.race([attempted.promise, b.done.then((error) => { throw error; })]);
     gate.resume();
     const admissions = await Promise.all([a.admission, b.admission]);
     assert.equal(await active(), 32, "both admissions together leave exactly 32 active commands");
     assert.deepEqual(admissions.sort(), ["The source connector already has its maximum active requests.", "admitted"]);
   } finally {
     a.stop();
-    b.stop();
+    b?.stop();
     gate.resume();
-    await Promise.all([a.done, b.done]);
+    await Promise.all([a.done, b?.done]);
   }
 });
 
 test("the active count holds the database admission lock until the insert", { timeout: 15_000 }, async (t) => {
   const { store, file, sql, clock } = await fixture(t);
-  const gate = pauseCount(t, [store]);
+  const gate = pauseCount(t);
   const a = requester(t, store, clock);
   try {
     await Promise.race([gate.entered, a.done.then((error) => { throw error; })]);
@@ -117,13 +135,24 @@ test("admission counts owned active legacy rows and leaves terminal and foreign 
   await sql.run("UPDATE settings SET connector_id = ? WHERE key = ?", CONNECTOR, PREFIX + "other-0");
 
   const a = requester(t, store, clock);
-  const b = () => new RemoteConnectors(other, () => clock.now).request(binding, "close", {}, { signal: AbortSignal.timeout(2_000) });
+  let b;
   try {
     assert.equal(await a.admission, "admitted");
     assert.equal(await active(), 32);
-    await assert.rejects(b(), { code: "home_busy", message: "The source connector already has its maximum active requests." });
+    b = requester(t, other, clock);
+    assert.equal(await b.admission, "The source connector already has its maximum active requests.");
   } finally {
     a.stop();
-    await a.done;
+    b?.stop();
+    await Promise.all([a.done, b?.done]);
   }
+});
+
+test("a command ID collision leaves the existing owner's row byte-identical", async (t) => {
+  const { store, sql, seed } = await fixture(t);
+  await seed("same", "queued", "other-source");
+  const read = () => sql.get("SELECT value, connector_id, updated_at FROM settings WHERE key = ?", PREFIX + "same");
+  const before = await read();
+  assert.equal(await store.nativeCommands.admit({ command_id: "same", connector_id: CONNECTOR, state: "queued" }), "collision");
+  assert.deepEqual(await read(), before);
 });
