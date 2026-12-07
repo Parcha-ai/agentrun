@@ -33,7 +33,7 @@ import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../s
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { storeFault, type StoreFaultKind } from "../store/fault.js";
+import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
@@ -787,16 +787,20 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (FaultSeen): pi fails its Session on a commit's and says so in words of its own, so only here is the store's own
    *  error seen. */
   const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, faults: FaultSeen): Journal => {
-    // A commit's fault: the first stands (pi's Session failed on it), over any read's before it.
+    // A commit's fault: the first stands (pi's Session failed on it), over any read's before it. Each is marked with its
+    // kind as it passes (markStoreFault), so a run's process, past which its class and cause do not cross, judges it so too.
     const noted = (error: unknown) => {
-      if (faults.seen !== undefined && faults.seen.read !== true) return;
       const kind = storeFault(error);
+      if (kind !== undefined) markStoreFault(error, kind);
+      if (faults.seen !== undefined && faults.seen.read !== true) return;
       if (kind !== undefined) faults.seen = { kind, error };
     };
     // A read's refusal fails that read alone, never pi's Session (its StorageRequestError): only a fault a retry can mend
     // is noted from one, for a loop that throws it on (adapter-loop.ts). Any other is the loop's to end in its own words.
     const notedRead = (error: unknown) => {
-      if (faults.seen === undefined && storeFault(error) === "transient") faults.seen = { kind: "transient", error, read: true };
+      if (storeFault(error) !== "transient") return;
+      markStoreFault(error, "transient");
+      if (faults.seen === undefined) faults.seen = { kind: "transient", error, read: true };
     };
     /** The effect of the final patch staged and not yet landed, as the store keeps it until a commit stores it. */
     let finalEffect: number | undefined;

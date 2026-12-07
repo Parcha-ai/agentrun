@@ -28,16 +28,35 @@ const FATAL: ReadonlySet<string> = new Set([StoreConstraint.name, CommandTaken.n
 const NETWORK: ReadonlySet<string> = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN"]);
 
 /** A Postgres SQLSTATE a retry can mend: 08 a connection exception, 53 insufficient resources (53300 too many
- *  connections), 57P01-57P03 an admin or crash shutdown or a database that cannot take connections now. */
-const pgTransient = (code: string): boolean => code.startsWith("08") || code.startsWith("53") || code === "57P01" || code === "57P02" || code === "57P03";
+ *  connections), 57014 a statement its statement_timeout cancelled (a single statement's path keeps it on the cause,
+ *  where a transaction's makes it StoreDeadline), 57P01-57P03 an admin or crash shutdown or a database that cannot take
+ *  connections now. */
+const pgTransient = (code: string): boolean => code.startsWith("08") || code.startsWith("53") || code === "57014" || code === "57P01" || code === "57P02" || code === "57P03";
 
 /** How deep `cause` is walked: a store's error is at most a few wrappers down. */
 const CAUSES = 8;
+
+/** The own field a runner's journal fence sets on a store fault it saw (markStoreFault): it crosses a run's channel with
+ *  the error, where the error's class and `cause` do not, so a run's process judges the fault as its runner did. */
+const MARK = "storeFault";
+
+/** Marks `error` (a store's, as the runner's journal fence saw it) with `kind`, an own enumerable field, so it crosses a
+ *  run's channel (run-channel.ts keeps an error's own fields). An error that takes no field is left as it is. */
+export function markStoreFault(error: unknown, kind: StoreFaultKind): void {
+  if (error === null || typeof error !== "object") return;
+  try {
+    Object.defineProperty(error, MARK, { value: kind, enumerable: true, configurable: true, writable: true });
+  } catch {
+    // Frozen, or a proxy that refuses it: judged by its class, name and code alone.
+  }
+}
 
 /** What `error` says of the store (above), or undefined when it is none of the store's to judge. */
 export function storeFault(error: unknown): StoreFaultKind | undefined {
   let at: unknown = error;
   for (let depth = 0; depth < CAUSES && at !== null && typeof at === "object"; depth++) {
+    const marked = (at as Record<string, unknown>)[MARK];
+    if (marked === "transient" || marked === "fatal") return marked;
     const name = (at as { name?: unknown }).name;
     if (typeof name === "string") {
       if (TRANSIENT.has(name)) return "transient";

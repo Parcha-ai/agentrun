@@ -23,6 +23,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { RUN_STORE_FAULT_RESUMES } = await import("../dist/runner/run-death.js");
 const { StoreConstraint, StoreDeadline } = await import("../dist/store/index.js");
+const { storeFault } = await import("../dist/store/fault.js");
 after(closeOpenSessions);
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -182,4 +183,30 @@ test("a turn's store faults are counted per turn across claims: one fault, then 
   assert.equal(handedBack, 1);
   assert.deepEqual(loops.starts.map((claim) => [claim.turn, claim.storeFaults]), [[1, 0], [1, 1]]);
   assert.deepEqual(attempts.map((row) => [row.cut, row.cause]), [["retry", null], [null, "retry"]]);
+});
+
+// A run in a process of its own sees the store's error only as it crossed the run's channel (run-channel.ts): its name,
+// message and own fields, not its class or its cause, where a Postgres SQLSTATE is. The runner's journal fence marks the
+// error with its judgment as it passes, so the run's own adapter loop (adapter-loop.ts, storeFault) judges it the same and
+// throws it on, never writing a failed end in pi's words. Red before the mark: what crossed was judged unknown, so fatal.
+test("the fence marks a store fault with its judgment, so what crosses a run's channel is judged the same in the run's process", { timeout: 60_000 }, async (t) => {
+  const crossed = (error) => Object.assign(new Error(error.message), { name: error.name }, Object.fromEntries(Object.entries(error).filter(([key]) => key !== "cause")));
+  const judged = [];
+  const createLoop = (deps) => ({
+    async start(claim) {
+      const journal = deps.journal(claim);
+      const id = await journal.mintId();
+      await commitWrites(journal, [{ type: "entry", value: { id, conversationId: 1, kind: "message" } }], BACKGROUND_CONTEXT).catch((error) => judged.push(storeFault(crossed(error))));
+      return { state: "interrupted" };
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop() {},
+  });
+  const sqlstate = (code, message) => new Error(`the store's Postgres: ${message}`, { cause: Object.assign(new Error(message), { code }) });
+  const faults = [() => sqlstate("57P01", "terminating connection due to administrator command"), () => sqlstate("23514", "new row violates check constraint")];
+  const { row } = await runOn(t, createLoop, () => true, () => faults[Math.min(judged.length, 1)]());
+  assert.equal(row.state, "failed", row.summary);
+  assert.deepEqual(judged, ["transient", "fatal"], "a SQLSTATE on the cause, judged in the run's process as the runner judged it");
 });
