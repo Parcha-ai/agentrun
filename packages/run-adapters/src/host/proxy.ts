@@ -1675,6 +1675,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ...(session !== undefined ? { session } : {}),
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
           holders: await Promise.all(verdict.holders.map(holderNote)),
+          ...(verdict.childChecks ? { childChecks: verdict.childChecks } : {}),
           ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
           ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
         });

@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { endianness } from 'node:os';
+import { test } from 'node:test';
+import { peerOf } from '../dist/host/peer.js';
+import { startModelProxy } from '../dist/host/proxy.js';
+
+const UID = 1000;
+const PIN = { pid: 101, start: '100' };
+const CHILD = 102;
+const LEGACY_CHILD = 103;
+const LINK = 'socket:[92]';
+const connection = {
+  socket: '91',
+  proxy: { address: '127.0.0.1', port: 4000 },
+  client: { address: '127.0.0.1', port: 5000 },
+};
+const loopback = endianness() === 'LE' ? '0100007F' : '7F000001';
+const tcp = `header
+0: ${loopback}:0FA0 ${loopback}:1388 01 0 0 0 ${UID} 0 91
+1: ${loopback}:1388 ${loopback}:0FA0 01 0 0 0 ${UID} 0 92
+`;
+
+function missing(code = 'ENOENT') {
+  throw Object.assign(new Error(code), { code });
+}
+
+// Each read of the process directory starts a scan.
+async function checked(t, scenario) {
+  let scans = 0;
+  const mixed = scenario === 'mixed';
+  const inExec = () => scenario === 'exec-window' && scans === 2;
+  const released = () => ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
+  const changed = () => scenario === 'changed' || inExec() || released();
+  const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
+  function owns(pid) {
+    if (pid === PIN.pid) return true;
+    if (pid === LEGACY_CHILD) return mixed && scans <= 6;
+    return pid === CHILD && !released();
+  }
+  function intercept(module, method, read) {
+    const original = module[method];
+    t.mock.method(module, method, (path, ...rest) => typeof path === 'string' && path.startsWith('/proc')
+      ? read(path) : original(path, ...rest));
+  }
+  function contents(path) {
+    if (path === '/proc/self/net/tcp') return tcp;
+    if (path === '/proc/self/net/tcp6') return 'header\n';
+    const [, , pid, entry] = path.split('/');
+    const child = Number(pid) === CHILD;
+    if (entry === 'stat') {
+      const fields = Array(50).fill('0');
+      fields[0] = 'S';
+      fields[1] = Number(pid) !== PIN.pid && scenario !== 'unrelated' ? PIN.pid : 1;
+      fields[19] = child ? 200 : PIN.start;
+      for (const field of [26, 27, 28, 48, 49, 50, 51]) {
+        fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
+      }
+      if (child && restarted()) fields[28 - 3] = '10100';
+      return `${pid} (fixture (cli)) ${fields.join(' ')}\n`;
+    }
+    if (entry === 'comm') return child && changed() ? 'fixture-tool\n' : 'fixture-cli\n';
+    if (entry === 'cmdline') {
+      if (child && inExec()) return '';
+      if (child && !restarted()) return 'fixture child\0';
+      return scenario === 'restarted' && child ? 'fixture restarted\0' : 'fixture parent\0';
+    }
+    if (entry === 'fdinfo') return 'flags:\t02000000\n';
+    return missing();
+  }
+  function executable(pid) {
+    if (pid === CHILD && scenario === 'unreadable') return missing('EACCES');
+    return pid === CHILD && changed() ? '/fixture/tool' : '/fixture/cli';
+  }
+  intercept(fsp, 'readFile', async (path) => contents(path));
+  intercept(fs, 'readFileSync', contents);
+  intercept(fs, 'readdirSync', (path) => {
+    if (path === '/proc') {
+      scans++;
+      const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+      return pids.map(String);
+    }
+    if (path.endsWith('/fd')) return owns(Number(path.split('/')[2])) ? ['8'] : [];
+    return missing();
+  });
+  intercept(fs, 'readlinkSync', (path) => {
+    const [, , pid, entry, fd] = path.split('/');
+    if (entry === 'exe') return executable(Number(pid));
+    if (entry === 'ns') return 'user:[fixture]';
+    if (entry === 'fd' && fd === '8' && owns(Number(pid))) return LINK;
+    return missing();
+  });
+  intercept(fsp, 'readlink', async (path) => executable(Number(path.split('/')[2])));
+  intercept(fs, 'statSync', (path) => {
+    const [, , pid, entry] = path.split('/');
+    if (entry === 'exe') return { dev: 1n, ino: executable(Number(pid)) === '/fixture/cli' ? 2n : 3n };
+    return { uid: UID };
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return peerOf(connection, [PIN], UID);
+}
+
+test('the pinned request is admitted after the child lets go', async (t) => {
+  const verdict = await checked(t, 'release');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 1);
+  assert.deepEqual(verdict.holders, [PIN]);
+});
+
+test('a child still holding the socket at the end of the short wait is refused', async (t) => {
+  const verdict = await checked(t, 'keep');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, 5);
+});
+
+for (const scenario of ['changed', 'unreadable', 'unrelated', 'restarted', 'unreadable-layout']) {
+  test(`the ${scenario} holder is refused on the first scan`, async (t) => {
+    const verdict = await checked(t, scenario);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.step, 'pid-chain');
+    assert.equal(verdict.rescans, undefined);
+  });
+}
+
+test('a holder with a changed layout on the next scan is refused', async (t) => {
+  const verdict = await checked(t, 'restart-on-rescan');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, 1);
+});
+
+test('a refused holder records the checks made during the scan', async (t) => {
+  const verdict = await checked(t, 'restart-on-rescan');
+  assert.deepEqual(verdict.childChecks, [{
+    pid: CHILD, start: '200', imageEqual: true, layoutReadable: true, layoutEqual: false,
+    cmdlineBytes: 'fixture parent\0'.length, allCloseOnExec: true, userNs: true, kept: true,
+  }]);
+});
+
+test('a request can settle while a child finishes starting its program', async (t) => {
+  const verdict = await checked(t, 'exec-window');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 2);
+  assert.equal(verdict.childChecks, undefined);
+});
+
+test('another child keeps its normal settle time after the first child lets go', async (t) => {
+  const verdict = await checked(t, 'mixed');
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.step, 'pinned');
+  assert.equal(verdict.rescans, 6);
+});
+
+// Measure the spawn call on the client side, including the time until the new program has started.
+const clientScript = `
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { request } from 'node:http';
+
+const [url, key] = process.argv.slice(1);
+await once(process.stdin, 'data');
+const samples = [];
+for (let turn = 0; turn < 20; turn++) {
+  const written = Promise.withResolvers();
+  const answer = new Promise((resolve, reject) => {
+    const req = request(url + '/v1/test', {
+      agent: false, method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end('{}', written.resolve);
+  });
+  await written.promise;
+  const at = performance.now();
+  const tool = spawn('/bin/true', [], { stdio: 'ignore' });
+  const ms = performance.now() - at;
+  process.send(turn);
+  const [status, [exit]] = await Promise.all([answer, once(tool, 'exit')]);
+  samples.push({ status, exit, ms });
+}
+process.stdout.write(JSON.stringify(samples));
+process.disconnect();
+`;
+
+test('a pinned client completes requests while it starts short-lived tools', { skip: process.platform !== 'linux', timeout: 60_000 }, async (t) => {
+  const key = 'fixture-key';
+  // Keep each response in flight until the client has started its tool.
+  const launched = Array.from({ length: 20 }, () => Promise.withResolvers());
+  let turn = 0;
+  const proxy = await startModelProxy({
+    policy: {
+      id: 'test', routes: [{ method: 'POST', path: '/v1/test' }],
+      keyOf: (headers) => String(headers.authorization ?? '').replace(/^Bearer /, ''),
+      authHeaders: () => ({}), apply: (body) => body, usageOf: () => undefined,
+    },
+    model: 'fixture-model', origin: 'https://provider.invalid', price: () => 0,
+    credential: () => 'fixture-provider-key',
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    peers: { mode: 'enforce' },
+    fetch: async () => {
+      await launched[turn++].promise;
+      return Response.json({ ok: true });
+    },
+  }, key);
+  const client = spawn(process.execPath, ['--input-type=module', '-e', clientScript, proxy.url, key], {
+    stdio: ['pipe', 'pipe', 'inherit', 'ipc'],
+  });
+  t.after(async () => {
+    client.kill();
+    for (const gate of launched) gate.resolve();
+    await proxy.close();
+  });
+  const closed = once(client, 'close');
+  let out = '';
+  client.stdout.setEncoding('utf8').on('data', (chunk) => { out += chunk; });
+  client.on('message', (index) => launched[index].resolve());
+  await once(client, 'spawn');
+  proxy.admitProcess(client.pid);
+  client.stdin.end('start');
+  assert.equal((await closed)[0], 0);
+
+  const samples = JSON.parse(out);
+  assert.equal(samples.length, 20);
+  t.diagnostic(`spawn durations ms: ${JSON.stringify(samples.map(({ ms }) => ms))}`);
+  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]));
+});
