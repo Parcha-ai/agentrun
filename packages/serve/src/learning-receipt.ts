@@ -182,15 +182,15 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   const shown = await shownOf();
   const name = (workflow: string) => shown.name(workflow);
   const items: ReceiptItem[] = [];
-  const reason = view.learning?.reason;
-  if ((RECEIPT_DROPPED as readonly unknown[]).includes(reason)) items.push({ kind: "dropped", reason: reason as ReceiptDropped });
 
-  // What its rounds kept: its owner's corrections (a count, never their words), and its compile turn's draft. A draft is
-  // written only when its round merged: a digest says the draft passed its checks, and a round whose save failed or was
-  // refused (dropped, its reason said above) keeps the record all the same, so that draft is said as nothing written.
+  // What its rounds kept (oldest first): its owner's corrections (a count, never their words), and its compile turns'
+  // drafts. A draft is written only when its round merged: a digest says the draft passed its checks, and a round whose
+  // save failed or was refused (dropped, its reason said above) keeps the record all the same, so that draft is said as
+  // nothing written. The newest draft a round saved is said; with none saved, the newest that failed its checks.
   const rounds = await roundsOf(store, runId).catch(() => []);
   let corrections = 0;
-  let compiled: ReceiptItem | undefined;
+  let saved: ReceiptItem | undefined;
+  let failed: ReceiptItem | undefined;
   let drafted = false;
   for (const round of rounds) {
     const kept = (round.proposal ?? {}) as { state?: unknown; corrections?: unknown; compiled?: unknown; draft_errors?: unknown };
@@ -198,14 +198,19 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     const record = kept.compiled as { workflow?: unknown; digest?: unknown } | undefined;
     if (record && typeof record === "object" && typeof record.workflow === "string") {
       drafted = true;
-      const passed = typeof record.digest === "string";
-      compiled = passed && kept.state !== "merged" ? undefined : { kind: "workflow_compiled", workflow: name(record.workflow), kept: passed };
+      if (typeof record.digest !== "string") failed = { kind: "workflow_compiled", workflow: name(record.workflow), kept: false };
+      else if (kept.state === "merged") saved = { kind: "workflow_compiled", workflow: name(record.workflow), kept: true };
     } else if (Array.isArray(kept.draft_errors) && kept.draft_errors.length) {
       drafted = true;
-      compiled = { kind: "workflow_compiled", workflow: null, kept: false };
+      failed = { kind: "workflow_compiled", workflow: null, kept: false };
     }
   }
+  // Its newest round's reason it kept nothing, said only when no round of it kept anything (a follow-up's round that
+  // was refused leaves what an earlier round kept).
+  const reason = view.learning?.reason;
+  if (!rounds.some((round) => (round.proposal as { state?: unknown } | null | undefined)?.state === "merged") && (RECEIPT_DROPPED as readonly unknown[]).includes(reason)) items.push({ kind: "dropped", reason: reason as ReceiptDropped });
   if (corrections > 0) items.push({ kind: "corrections_added", count: corrections });
+  const compiled = saved ?? failed;
   if (compiled) items.push(compiled);
 
   // What its learned workflows did on it: the platform's call first (served or handed back), the agent's own calls, and

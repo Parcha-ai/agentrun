@@ -49,7 +49,9 @@ async function world(t, learning, options = {}) {
       for (const { kind, data } of entries) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, data } });
       await commitWrites(journal, writes, BACKGROUND_CONTEXT);
     }
-    await store.runs.update(claim, { state, costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] } : undefined);
+    // `kept`: its one round's learning, or each round's in order (a follow-up's round after the first).
+    const rounds = kept ? [kept].flat() : [];
+    await store.runs.update(claim, { state, costUsd, metrics }, rounds.length ? { also: rounds.map((proposal, i) => ({ table: "learning_proposals", row: { round: i + 1, turn: {}, proposal } })) } : undefined);
     // Runs are told apart by their start: one millisecond is enough.
     await sleep(3);
   };
@@ -178,8 +180,14 @@ test("the agent's own call: a draft not checked yet says so, a checked one does 
 test("a compiled draft is said written only when its round saved it; one whose save was refused is not", async (t) => {
   const { end, receipt } = await world(t, { compile_after: 5 });
   const compiled = { workflow: "answer", digest: DIGEST };
-  await end("wrote-1", { kept: { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled } });
-  assert.deepEqual(await receipt("wrote-1"), { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] });
+  const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled };
+  await end("wrote-1", { kept: wrote });
+  const written = { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] };
+  assert.deepEqual(await receipt("wrote-1"), written);
+  // A follow-up's round drafted a revision that passed its checks, and its save was refused: the first round's workflow
+  // is still the one written, and the run did keep something.
+  await end("wrote-2", { kept: [wrote, { state: "dropped", reason: "checker", detail: "Nothing kept.", compiled: { workflow: "answer", digest: DRAFT } }] });
+  assert.deepEqual(await receipt("wrote-2"), written);
   // Its draft passed its checks, but a run it started from was purged before the save: nothing was written.
   await end("unsaved-1", { kept: { state: "dropped", reason: "purged_since_seed", detail: "Nothing kept.", compiled } });
   assert.deepEqual(await receipt("unsaved-1"), { text: "Learning kept nothing from this run: a run it started from was deleted.", items: [{ kind: "dropped", reason: "purged_since_seed" }] });
