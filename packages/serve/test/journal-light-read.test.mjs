@@ -147,17 +147,71 @@ test("a run's GET answer, its spend and its cost are the same from a light read 
   ], context);
   await journal.close(context);
   // What the run has spent and cost while it runs: the same from a light read (the money path's) as from a whole one.
-  const { spendOverStore } = await import("../dist/store-reads/cap.js");
+  const { spendOverStore, spendsRead } = await import("../dist/store-reads/cap.js");
   const { runCostOverStore } = await import("../dist/store-view.js");
   const money = async (store) => ({ spend: await spendOverStore(store, "run-view", context), cost: await runCostOverStore(store, "run-view", null) });
-  const running = await money(server);
-  assert.equal(running.spend.usd, 0.02, `two answers at $0.01 each: ${JSON.stringify(running)}`);
-  assert.deepEqual(running, await money(wholeReads(server)), "running: the same spend and cost");
-  await server.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0.02, endedAt: Date.now() });
-  assert.deepEqual(await money(server), await money(wholeReads(server)), "completed: the same spend and cost");
+  // Each read sums its own entries (spendsRead): a whole read that took the light read's kept figure compares nothing.
+  const sums = [];
+  spendsRead.seen = (runId) => sums.push(runId);
+  try {
+    const running = await money(server);
+    assert.equal(running.spend.usd, 0.02, `two answers at $0.01 each: ${JSON.stringify(running)}`);
+    assert.deepEqual(running, await money(wholeReads(server)), "running: the same spend and cost");
+    assert.equal(sums.length, 2, "running: the light read and the whole read each summed the run's spend");
+    await server.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0.02, endedAt: Date.now() });
+    assert.deepEqual(await money(server), await money(wholeReads(server)), "completed: the same spend and cost");
+  } finally {
+    spendsRead.seen = undefined;
+  }
   const deps = { origin: "https://run.test", serverSecrets: () => [] };
   const light = await viewOverStore(server, "run-view", deps);
   const whole = await viewOverStore(wholeReads(server), "run-view", deps);
   assert.equal(light.result?.final_answer, answer, "the answer whole");
   assert.deepEqual(light, whole);
+});
+
+/** A run whose journal holds `inputs`, each a call's input (KINDS.callStart, then its end), on the server's store. */
+async function runWithInputs(server, runId, inputs) {
+  await queue(server, runId);
+  const claim = await server.claim(runId, "runner-a", { leaseMs: 60_000 });
+  const journal = server.journal(claim);
+  const writes = [{ type: "conversation", value: { id: ROOT } }];
+  for (const [i, [tool, input]] of inputs.entries()) {
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: KINDS.callStart, data: { callId: `c${i}`, tool, input, replaySafe: false } } });
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: KINDS.callEnd, data: { callId: `c${i}`, status: "done", output: "ok" } } });
+  }
+  await commitWrites(journal, writes, context);
+  await journal.close(context);
+  await server.release(claim);
+}
+
+test("a held key of the longest length taken, written as \\uXXXX text in a call's long input, is cut from a light read's rows as from a whole read's: at a string's start, and split across two strings", async () => {
+  const { timelineOverStore } = await import("../dist/store-view.js");
+  const { MAX_KEY } = await import("../dist/run-keys.js");
+  const { server } = await stores({ runners: 0 });
+  const key = `kq${"Z7wP".repeat((MAX_KEY - 4) / 4)}xy`;
+  assert.equal(key.length, MAX_KEY);
+  // Each character as the six characters of its JSON escape, written as text: seven bytes each as stored.
+  const escaped = [...key].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const pad = "p".repeat(LIGHT_STRING_MAX + 100 * KIB);
+  await runWithInputs(server, "run-key", [
+    ["bash", { command: escaped + pad }],
+    ["run", { argv: [pad + escaped.slice(0, -6), escaped.slice(-6) + pad] }],
+  ]);
+  const deps = { origin: "https://run.test", serverSecrets: () => [key] };
+  const light = await timelineOverStore(server, "run-key", deps);
+  const whole = await timelineOverStore(wholeReads(server), "run-key", deps);
+  const previews = (rows) => rows.filter((row) => row.tool_name).map((row) => [row.tool_name, row.tool_input_preview]);
+  assert.deepEqual(previews(whole), [["bash", "[redacted]"], ["bash", null], ["run", "[redacted]"], ["run", null]], "a whole read: both inputs withheld");
+  assert.deepEqual(previews(light), previews(whole), "a light read: the same");
+  assert.ok(!JSON.stringify(light).includes(escaped.slice(0, 60).replaceAll("\\", "\\\\")), "no part of the key's text in a light read's rows");
+});
+
+test("what a light read keeps of each end of a string holds the longest key taken in its widest stored form past the widest text a row shows, and a string is cut only when its two ends leave a middle", async () => {
+  const { MAX_KEY } = await import("../dist/run-keys.js");
+  const { CAPS } = await import("../dist/timeline/index.js");
+  // A key's character written as \uXXXX text is seven bytes as stored (the backslash escaped); a shown character, six at
+  // most (a control character's escape). The redactor reads the shown text, the key's six-fold form and 16 more.
+  assert.ok(LIGHT_STRING_KEEP >= 7 * (MAX_KEY + CAPS.text + 16), `keep ${LIGHT_STRING_KEEP} bytes for a key of ${MAX_KEY} past ${CAPS.text} shown`);
+  assert.ok(LIGHT_STRING_MAX > 2 * LIGHT_STRING_KEEP, `cut past ${LIGHT_STRING_MAX} bytes, two ends of ${LIGHT_STRING_KEEP}`);
 });
