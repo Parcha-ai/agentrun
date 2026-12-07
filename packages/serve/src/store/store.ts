@@ -57,6 +57,12 @@ export interface Claim {
    *  store keeps failing ends after RUN_STORE_FAULT_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a
    *  turn. Absent where `turn` is. */
   readonly storeFaults?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its harness Session closed
+   *  itself (runner.ts selfClosed): released cut `retry` with neither `died` nor `fault`, the one hand-back the runner cuts
+   *  so (a busy runner's give-back is cut `drain`). Read in the same statement as `deaths`, so a turn whose Session keeps
+   *  closing ends after RUN_SELF_CLOSE_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a turn. Absent
+   *  where `turn` is. */
+  readonly selfCloses?: number;
 }
 
 /** How a run's own process died under its runner, said on the claim's attempt when its runner hands the run back to be
@@ -2372,7 +2378,8 @@ export interface Store {
    *  the run go because its own process died, said on its attempt (run_attempts.died) in the release's own transaction, so
    *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
    *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
-   *  (run_attempts.fault), written in that same statement. */
+   *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
+   *  which the next claim of the turn counts as such (Claim.selfCloses). */
   release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */

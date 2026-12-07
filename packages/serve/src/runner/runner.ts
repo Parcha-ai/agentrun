@@ -34,7 +34,7 @@ import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
-import { RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
+import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
@@ -157,7 +157,10 @@ const PROCESS_DIED = "process-died";
 /** A failed end's code when the store failed the run's step with a fault no retry mends, or with one a retry can mend once
  *  more than its runner resumes it (store/fault.ts, run-death.ts RUN_STORE_FAULT_RESUMES): it ends in the store's words. */
 const STORE_FAULT = "store-fault";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT]);
+/** A failed end's code when the run's harness Session closed itself once more than its runner resumes it (selfClosed,
+ *  run-death.ts RUN_SELF_CLOSE_RESUMES): resumed after each close before, it ends here rather than start again. */
+const SESSION_CLOSED = "session-closed";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT, SESSION_CLOSED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -210,8 +213,9 @@ const LOST_READ_BACKOFF_MS = 200;
 /** The release of a claim given back before its loop started (a closing runner's batch, a claim gate that closed, a
  *  give-back): cut `drain` when its turn has deaths (Claim.deaths), so the next claim works the same turn again and carries
  *  them. Released with nothing cut, the next claim would start a new turn at none, and a run whose process keeps dying
- *  would get the turn's resumes again from each give-back. So too when its turn has store faults (Claim.storeFaults). */
-const keepsDeaths = (claim: Claim): { cut?: "drain" } => ((claim.deaths ?? 0) > 0 || (claim.storeFaults ?? 0) > 0 ? { cut: "drain" } : {});
+ *  would get the turn's resumes again from each give-back. So too when its turn has store faults (Claim.storeFaults) or
+ *  self-closes (Claim.selfCloses). */
+const keepsDeaths = (claim: Claim): { cut?: "drain" } => ((claim.deaths ?? 0) > 0 || (claim.storeFaults ?? 0) > 0 || (claim.selfCloses ?? 0) > 0 ? { cut: "drain" } : {});
 
 /** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
  *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
@@ -483,6 +487,9 @@ interface Held {
   faults: FaultSeen;
   /** Its loop's end was a store fault's, handed back to resume (storeFaulted): its release says so (run_attempts.fault). */
   faultedBack?: boolean;
+  /** Its loop threw ReadsBusy and is handed back for its next claim to read again (READS_BUSY_TRIES): this runner's give-
+   *  back, cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
+  busyBack?: boolean;
   abort: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
@@ -660,6 +667,8 @@ export function startRunner(options: RunnerOptions): Runner {
   /** Each run's store faults on this runner, its resumes' budget only on a store that keeps no attempts (no
    *  Claim.storeFaults), as run-child-host.ts counts deaths there: where the store counts, its per-turn count alone decides. */
   const storeFaults = new RunDeaths(RUN_STORE_FAULT_RESUMES);
+  /** Each run's self-closed Sessions on this runner (selfClosed), the same way: only on a store that keeps no attempts. */
+  const selfCloses = new RunDeaths(RUN_SELF_CLOSE_RESUMES);
   /** Each run's claims in a row, on this runner, that ended on a read with no room for its answer (ReadsBusy). */
   const busyInARow = new Map<string, number>();
   let closed = false;
@@ -1456,6 +1465,27 @@ export function startRunner(options: RunnerOptions): Runner {
     return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES) } }, threw: true };
   };
 
+  /** A loop's end, after storeFaulted, as a Session that closed itself makes it: interrupted on its own, with no stop asked
+   *  of it, no death of its process (LoopEnd `died`, run-child-host.ts's budget), no store fault seen (storeFaulted's
+   *  budget) and no busy runner's give-back (ReadsBusy). Handed back cut retry with the interrupted backoff, as before,
+   *  RUN_SELF_CLOSE_RESUMES times a turn across every runner (Claim.selfCloses: the turn's hand-backs cut retry with
+   *  neither a death nor a store fault, counted in the statement that counts those); the next ends the run failed in
+   *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. */
+  const selfClosed = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
+    const { claim } = held;
+    if (threw || end.state !== "interrupted" || end.died !== undefined || held.faultedBack || held.busyBack || killed || held.fence.lost || held.stopping) {
+      if (end.state !== "interrupted") selfCloses.lived(claim.runId);
+      return { end, threw };
+    }
+    const count = turnCount(claim.selfCloses, selfCloses.died(claim.runId));
+    if (count <= RUN_SELF_CLOSE_RESUMES) {
+      emit({ type: "error", runId: claim.runId, step: "self close", message: `handed back to resume from its journal (resume ${count} of ${RUN_SELF_CLOSE_RESUMES} this turn): its harness session closed itself` });
+      return { end, threw };
+    }
+    emit({ type: "error", runId: claim.runId, step: "self close", message: `the turn's self-closed session ${count}, past its ${RUN_SELF_CLOSE_RESUMES} resumes, so the run ends` });
+    return { end: { state: "failed", error: { code: SESSION_CLOSED, message: closedForGood(count, RUN_SELF_CLOSE_RESUMES) } }, threw: true };
+  };
+
   const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
     // Whether the runner asked the loop to stop before it ended (only stopLoop sets this).
     const stoppedBefore = held.stopping;
@@ -1520,7 +1550,8 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       await store.flush();
       // A loop that ended interrupted with no stop asked of it (its Session closed itself) is released with a backoff that
-      // doubles each time in a row, so a Harness that keeps closing is not claimed again every poll. A stopped loop (a
+      // doubles each time in a row, so a Harness that keeps closing is not claimed again every poll, until the turn's
+      // budget ends it (selfClosed). A stopped loop (a
       // shutdown, a lost claim) is released at once, for another runner to take over.
       const closedItself = end.state === "interrupted" && !stoppedBefore;
       const inARow = closedItself ? (interruptedInARow.get(claim.runId) ?? 0) + 1 : 0;
@@ -1529,9 +1560,11 @@ export function startRunner(options: RunnerOptions): Runner {
       // A run let go unfinished says why on its claim's attempt (run_attempts cut): a runner's close drained it, or its
       // loop ended interrupted on its own and the run is tried again. The next claim works its turn again. A loop whose
       // run's process died (LoopEnd `died`) is a retry whatever was asked of it meanwhile: a close that stopped it after
-      // the death still has the death counted (a lost claim's release is fenced and writes nothing).
+      // the death still has the death counted (a lost claim's release is fenced and writes nothing). A claim handed back
+      // for a read with no room on this runner (busyBack) is the runner's give-back, cut drain: a retry with neither a
+      // death nor a store fault is a Session that closed itself alone, which the turn's next claim counts (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : closedItself || died !== undefined ? "retry" as const : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.busyBack ? "drain" as const : "retry" as const) : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {
@@ -1741,7 +1774,10 @@ export function startRunner(options: RunnerOptions): Runner {
         else busyInARow.delete(claim.runId);
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
-        if (busy > 0 && busy < readsBusyTries) threw = false;
+        if (busy > 0 && busy < readsBusyTries) {
+          threw = false;
+          held.busyBack = true;
+        }
         end = busy > 0 && busy < readsBusyTries
           ? { state: "interrupted" }
           : busy > 0
@@ -1769,6 +1805,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // comes, a runner's close after it included.
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
+      ({ end, threw } = selfClosed(held, end, threw));
       await finish(held, end, threw);
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row

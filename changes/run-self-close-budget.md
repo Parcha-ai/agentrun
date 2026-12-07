@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A run whose harness Session closes itself is no longer handed back for ever. Before, a loop that ended interrupted on its own (no stop asked of it, no death of its process, no store fault seen) was released to be claimed again with a doubling backoff and nothing else, so a Session that closed every time kept its run going indefinitely. Now such a run is resumed from its journal at most twice a turn (the death budget), counted in the store across every runner in the statement that already counts the turn's deaths and store faults: a hand-back cut `retry` with neither `died` nor `fault` is a self-close. The turn's third close ends the run failed, code `session-closed`, in words that say its harness session closed itself that many times. A close after a store fault still follows the store-fault budget, and a death its own. A claim handed back because its runner had no room for a read's answer (`ReadsBusy`) is now cut `drain`, as the runner's own give-back, so it never counts as a close. No migration.
