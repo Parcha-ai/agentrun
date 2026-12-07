@@ -208,8 +208,11 @@ export interface SessionSpec {
 /** A harness's output share (a model proxy's ProviderPolicy.outputShare): how many of a turn's requests on its session's
  *  model it may have in flight at once (`inFlight`), the least output each is sent with so a turn can still finish
  *  (`least`), and the most (`most`: its own clamp, which stands for its model's ceiling where the host lists a lower
- *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput). */
-export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number };
+ *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput).
+ *  `beside`: the output tokens a request keeps back, when it is the session's only request in flight, for one side
+ *  request its harness may send while it runs (agy's title, held at its own least): priced at the request's output
+ *  price, so the side request still fits under the cap after it. Absent: none kept back. */
+export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
 export interface ModelRequest {
   model: string;

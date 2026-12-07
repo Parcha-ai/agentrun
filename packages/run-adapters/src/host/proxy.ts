@@ -1470,6 +1470,14 @@ function baseOf(base: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+/** The output share of a side request on a session whose turn requests share what the run has left (a request on the
+ *  session's model that is no answer of the turn: agy's title): one request, sent with its own least (`least`, the
+ *  policy's outputLeast for its body, at least the share's) and no more, so it holds only that. */
+export function sideShareOf(share: OutputShare, least: number | undefined): OutputShare {
+  const own = Math.max(share.least, typeof least === "number" && Number.isSafeInteger(least) ? least : 0);
+  return { inFlight: 1, least: share.least, most: Math.min(own, share.most) };
+}
+
 /** A provider's endpoint that counts a request's input tokens (ProviderPolicy.countInput). */
 export interface InputCounter {
   /** The provider's own base (`https://api.anthropic.com`): counted only when the session's upstream is exactly it. */
@@ -2048,7 +2056,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(noted ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
-        ...(policy.outputShare && asked === model && host === undefined ? { outputShare: policy.outputShare } : {}),
+        // A turn's own request asks for its share of what the run has left; a side request beside it (a title: no answer
+        // of the turn) asks only its own least (sideShareOf), so it never holds a share the turn's next request needs.
+        ...(policy.outputShare && asked === model && host === undefined ? { outputShare: answering ? policy.outputShare : sideShareOf(policy.outputShare, outputTokensLeast) } : {}),
         ...(effort === undefined ? {} : { effort }),
         ...(feeUsd > 0 ? { feeUsd } : {}),
         ...(host === undefined ? {} : { host }),
