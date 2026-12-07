@@ -40,6 +40,7 @@ import {
 import { wakeCommands } from "../command-wake.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
+import { LIGHT_STRING_MAX, lightRecord } from "./light-record.js";
 import type { StoreConnection } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
@@ -233,10 +234,14 @@ export class RunStorage implements Journal {
   /** Commits asked for and not yet settled: close waits for them. */
   readonly #pending = new Set<Promise<CommitResult>>();
   #readsDrained: (() => void) | undefined;
+  /** Whether its scans of entries and tasks read each long string of a call's input cut (light-record.ts): a reader for a
+   *  view that shows no input whole (Store.readJournal's `light`). */
+  readonly light: boolean;
 
   /** The journal of `claim`'s run on `db` (the store's connection, its schema in place). Its id namespace is read, and made
-   *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). */
-  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string) {
+   *  on first use, by its first commit or mintId. `now`: the store's clock (epoch ms). `light`: see `light`. */
+  constructor(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now, onClose?: () => void, where?: string, { light = false }: { light?: boolean } = {}) {
+    this.light = light;
     this.#db = db;
     this.#where = where;
     this.#dialect = db.dialect ?? SQLITE;
@@ -249,6 +254,17 @@ export class RunStorage implements Journal {
 
   /** Told when this journal closes (the store drops it from the journals it hands out). */
   readonly #onClose: (() => void) | undefined;
+
+  /** The record column a scan of entries or tasks selects: as kept, or for a light reader as its bytes when it is long
+   *  enough to hold a string it cuts (#record). */
+  get #recordColumn(): string {
+    return this.light ? `${this.#dialect.textOrBytesOver("record", LIGHT_STRING_MAX)} AS record` : "record";
+  }
+
+  /** A record #recordColumn selected, parsed: a light reader's with each long string of a call's input cut. */
+  #record<T>(value: SqliteValue | undefined): T {
+    return this.light ? (JSON.parse(lightRecord(value as string | Uint8Array)) as T) : parseJson<T>(value!);
+  }
 
   /** The journal of `claim`'s run on `db`, its id namespace read (and made on first use). */
   static async open(db: JournalConnection, claim: JournalClaim, now: () => number = Date.now): Promise<RunStorage> {
@@ -655,8 +671,8 @@ export class RunStorage implements Journal {
       if (minEntryId !== undefined) (clauses.push("id >= ?"), params.push(minEntryId));
       if (upper !== undefined) (clauses.push("id <= ?"), params.push(upper));
       params.push(limit + 1 - values.length);
-      const rows = await this.#read.all<Row>(`SELECT record FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => parseJson<EntryRecord>(row.record!)));
+      const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...params);
+      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
       const parent: Parent | undefined = parentOf(conversation);
       if (values.length > limit || parent === undefined) break;
       const bound: number = upper === undefined ? parent.at : Math.min(upper, parent.at);
@@ -691,8 +707,8 @@ export class RunStorage implements Journal {
       if (lower !== undefined) (clauses.push("id >= ?"), params.push(lower));
       if (segment.upper !== undefined) (clauses.push("id <= ?"), params.push(segment.upper));
       params.push(limit + 1 - values.length);
-      const rows = await this.#read.all<Row>(`SELECT record FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
-      values.push(...rows.map((row) => parseJson<EntryRecord>(row.record!)));
+      const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.entries} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?`, ...params);
+      values.push(...rows.map((row) => this.#record<EntryRecord>(row.record)));
       if (values.length > limit) break;
     }
     return page(values, limit, "ascending");
@@ -716,8 +732,8 @@ export class RunStorage implements Journal {
     if (query.abortRequested !== undefined) (clauses.push("abort_requested = ?"), params.push(query.abortRequested ? 1 : 0));
     if (query.background !== undefined) (clauses.push("background = ?"), params.push(query.background ? 1 : 0));
     params.push(limit + 1);
-    const rows = await this.#read.all<Row>(`SELECT record FROM ${T.tasks} WHERE ${clauses.join(" AND ")} ORDER BY id ${scan.direction} LIMIT ?`, ...params);
-    return page(rows.map((row) => parseJson<StoredTask>(row.record!)), limit, start.order);
+    const rows = await this.#read.all<Row>(`SELECT ${this.#recordColumn} FROM ${T.tasks} WHERE ${clauses.join(" AND ")} ORDER BY id ${scan.direction} LIMIT ?`, ...params);
+    return page(rows.map((row) => this.#record<StoredTask>(row.record)), limit, start.order);
   }
 
   async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {

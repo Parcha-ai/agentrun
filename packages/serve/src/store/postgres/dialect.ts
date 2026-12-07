@@ -33,6 +33,8 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
     // decodes the whole document's strings, so a body holding a string jsonb refuses (an escaped NUL, a lone surrogate)
     // fails it: a computer call's params are written as one JSON text (computer-channel.ts), whose escapes jsonb keeps.
     jsonWithout: (column, key) => `(${column}::jsonb - '${key.replaceAll("'", "''")}')::text`,
+    // The text as it is: the reader cuts it (journal/light-record.ts), after it arrives.
+    textOrBytesOver: (column) => column,
     firingOrder: "ord",
     limitAll: "LIMIT ALL",
     nullSafeEquals: (column) => `${column} IS NOT DISTINCT FROM ?`,

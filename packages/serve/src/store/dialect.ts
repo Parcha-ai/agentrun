@@ -32,6 +32,10 @@ export interface Dialect {
   jsonArrayLength(column: string): string;
   /** The JSON object in TEXT column `column` without its top-level `key`. */
   jsonWithout(column: string, key: string): string;
+  /** TEXT column `column` as it is, or as its UTF-8 bytes (a BLOB) when it is longer than `bytes` bytes, for a reader
+   *  that cuts it before it is a string (journal/light-record.ts): where the database can say a value's length without
+   *  reading it. Elsewhere the column as it is. */
+  textOrBytesOver(column: string, bytes: number): string;
   /** trigger_firings' insertion order: the tie-break of rows written in the same ms. */
   readonly firingOrder: string;
   /** No row limit, before an OFFSET. */
@@ -96,6 +100,8 @@ export const SQLITE: Dialect = {
   jsonObjectHasKey: (column, path) => `EXISTS (SELECT 1 FROM json_each(${column}, ${jsonPath(path)}) AS entry WHERE entry.key = ?)`,
   jsonArrayLength: (column) => `json_array_length(${column})`,
   jsonWithout: (column, key) => `json_remove(${column}, ${jsonPath([key])})`,
+  // octet_length reads a TEXT value's size from its record header, not the value; a BLOB cast reaches the reader as bytes.
+  textOrBytesOver: (column, bytes) => `CASE WHEN octet_length(${column}) > ${Math.trunc(bytes)} THEN CAST(${column} AS BLOB) ELSE ${column} END`,
   firingOrder: "rowid",
   limitAll: "LIMIT -1",
   nullSafeEquals: (column) => `${column} IS ?`,

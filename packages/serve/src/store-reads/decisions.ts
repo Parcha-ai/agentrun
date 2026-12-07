@@ -44,9 +44,10 @@ export const booksDecisions = (entries: readonly { readonly kind: string; readon
   entries.some((e) => e.kind === RUNNER_RECORDS.request && String((e.data as { model?: unknown } | undefined)?.model ?? "").startsWith("decision:"));
 
 /** A run's decision receipts: the keyed `.count` and family rows in order, read through
- *  the one store's journal. */
-export async function decisionsOverStore(store: Store, runId: string, context: Context): Promise<Array<Record<string, unknown>>> {
-  return (await decisionsAfterOverStore(store, runId, undefined, context)).rows;
+ *  the one store's journal. `options`: Store.readJournal's, so a reader whose read-ahead read the journal light reads its
+ *  receipts through the same read (receipts are documents, which a light read reads whole). */
+export async function decisionsOverStore(store: Store, runId: string, context: Context, options?: { readonly light?: boolean }): Promise<Array<Record<string, unknown>>> {
+  return (await decisionsAfterOverStore(store, runId, undefined, context, options)).rows;
 }
 
 /** What a reader of a run's decision rows kept from its last read (decisionsAfterOverStore): the `.count` document it
@@ -58,8 +59,8 @@ export type DecisionsRead = { readonly countId: unknown; readonly next: number }
  *  `.count` document is the same incarnation. `from` is the place the rows start at: 0 when `known` read none or another
  *  incarnation, else `known.next`, or the count when that is lower (a read of an older snapshot). `whole`: every row from
  *  `from` to `next` was found. */
-export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
-  const reads = store.readJournal(runId);
+export async function decisionsAfterOverStore(store: Store, runId: string, known: DecisionsRead | undefined, context: Context, options?: { readonly light?: boolean }): Promise<DecisionsRead & { from: number; rows: Array<Record<string, unknown>>; whole: boolean }> {
+  const reads = options ? store.readJournal(runId, options) : store.readJournal(runId);
   try {
     const record = await reads.findDocument({ kind: "agentrun.decisions.count", scope: { kind: "session" } } as Address, "current", context);
     const count = record ? ((await reads.document(record.id, "current", context))?.value as { count?: unknown } | undefined)?.count : undefined;

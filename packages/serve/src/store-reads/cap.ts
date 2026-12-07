@@ -8,7 +8,7 @@ import type { PurgeKept, Store } from "../store/store.js";
 import { bookedDecisionsOf, bookedListSpend, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costIsBooked } from "../runner/metrics.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./decisions.js";
 import { ByteLru } from "../byte-lru.js";
-import { isCliRecord, journalRevisionOf, runEntries, withPaidCosts } from "./journal.js";
+import { isCliRecord, journalRevisionOf, LIGHT_JOURNAL, runEntries, withPaidCosts } from "./journal.js";
 
 /** A CLI run whose model answered or called a tool with no model request booked (metrics.ts cliModelWorked): what it
  *  spent no booking read, so its spend is unknown. */
@@ -22,9 +22,10 @@ export async function purgeKept(store: Store, runId: string): Promise<PurgeKept 
   return (row.metrics as { purged?: PurgeKept } | null)?.purged;
 }
 
-/** What a run has spent, as the cap reads it, from the one store's journal: its model requests and its paid tool calls. */
+/** What a run has spent, as the cap reads it, from the one store's journal: its model requests and its paid tool calls.
+ *  Read light (LIGHT_JOURNAL): no figure it sums is in a call's input. */
 export async function spentOverStore(store: Store, runId: string, context: Context): Promise<number | null> {
-  const entries = await runEntries(store, runId, context);
+  const entries = await runEntries(store, runId, context, LIGHT_JOURNAL);
   if (!entries.length) {
     const kept = await purgeKept(store, runId);
     if (kept) return kept.spend.usd;
@@ -35,7 +36,7 @@ export async function spentOverStore(store: Store, runId: string, context: Conte
 /** What a run has spent (spentOverStore) and how its model requests were priced so far (metrics.ts costBasisOf), from one
  *  read of its journal; `basis` undefined while it booked no model request. */
 export async function spendOverStore(store: Store, runId: string, context: Context): Promise<{ usd: number | null; basis: CostBasis | undefined }> {
-  const entries = await runEntries(store, runId, context);
+  const entries = await runEntries(store, runId, context, LIGHT_JOURNAL);
   if (!entries.length) {
     const kept = await purgeKept(store, runId);
     if (kept) return { usd: kept.spend.usd, basis: kept.spend.basis as CostBasis | undefined };
@@ -47,7 +48,7 @@ export async function spendOverStore(store: Store, runId: string, context: Conte
 /** The reads spendOverStore makes of run `runId`, made and nothing summed (its journal, and a purged run's tombstone when
  *  that reads empty): a read-ahead's (read-ahead.ts outsideSnapshot), so the spend is summed after its snapshot commits. */
 export async function spendReads(store: Store, runId: string, context: Context): Promise<void> {
-  if (!(await runEntries(store, runId, context)).length) await purgeKept(store, runId);
+  if (!(await runEntries(store, runId, context, LIGHT_JOURNAL)).length) await purgeKept(store, runId);
 }
 
 /** For tests: told each time spendOverStore sums a run's spend over its journal, with the run's id; never for a figure

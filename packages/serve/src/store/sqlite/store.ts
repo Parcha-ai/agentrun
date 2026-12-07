@@ -3505,8 +3505,8 @@ class SqliteStore implements Store {
    *  read never checks the epoch (only a commit's fence does), so the view carries epoch 0 and never writes; its type
    *  (JournalReads) hands out no commit, stage or mintId. The store keeps no reference to it — it holds no claim and two
    *  readers of one run never share ids, since neither mints any. A run with no journal yet reads as empty. */
-  readJournal(runId: string): JournalReads {
-    return new RunStorage(this.#db, { runId, epoch: 0 }, this.#now);
+  readJournal(runId: string, { light = false }: { readonly light?: boolean } = {}): JournalReads {
+    return new RunStorage(this.#db, { runId, epoch: 0 }, this.#now, undefined, undefined, { light });
   }
 
   async snapshot<T>(read: (store: Store) => Promise<T>): Promise<T> {

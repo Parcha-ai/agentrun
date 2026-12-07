@@ -38,6 +38,8 @@ export interface JournalRecords {
   readonly entries: readonly EntryRecord[];
   readonly tasks: readonly TaskRecord<unknown, unknown, unknown>[];
   readonly submissions?: readonly SubmissionRecord[];
+  /** Read by a light reader (Store.readJournal's `light`): each long string of a call's input is cut. */
+  readonly light?: true;
 }
 
 const PAGE = 500;
@@ -61,7 +63,7 @@ export async function journalRecords(journal: JournalReads, context: Context): P
   const entries = await journalEntries(journal, context);
   const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
   const submissions = await scanAll<SubmissionRecord>((cursor) => journal.scanSubmissions({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
-  return { entries, tasks, submissions };
+  return { entries, tasks, submissions, ...(journal.light ? { light: true as const } : {}) };
 }
 
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no

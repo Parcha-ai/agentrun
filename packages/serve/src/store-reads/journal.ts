@@ -25,10 +25,18 @@ import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 
+/** How a reader that never needs a call's input whole reads a run's journal (Store.readJournal): light, each string of a
+ *  call's input longer than 64 KiB read as its two ends (store/journal/light-record.ts). A run's view shows no input whole
+ *  (a row's preview, a question, a waiting call's summary are all far shorter; an answer, a message or a result is never
+ *  cut), and its spend reads no input at all. So a GET of a run whose tools wrote big files reads in time that follows its
+ *  calls, not the bytes they wrote. One object, so a read-ahead keys the reads it makes and the build's alike. */
+export const LIGHT_JOURNAL = { light: true } as const;
+
 /** A run's entries from the one store, in log order (by id across every conversation), as the old "SELECT record FROM
- *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. */
-export async function runEntries(store: Store, runId: string, context: Context): Promise<EntryLike[]> {
-  return inLogOrder(await journalEntries(store.readJournal(runId), context));
+ *  entries ORDER BY id" read them for a settled run. A run with no journal reads as none. `options`: Store.readJournal's
+ *  (LIGHT_JOURNAL for a reader that needs no call's input whole). */
+export async function runEntries(store: Store, runId: string, context: Context, options?: { readonly light?: boolean }): Promise<EntryLike[]> {
+  return inLogOrder(await journalEntries(options ? store.readJournal(runId, options) : store.readJournal(runId), context));
 }
 
 /** `entries` (a journal read's, conversation by conversation) in log order: by id across every conversation. */
@@ -44,7 +52,7 @@ export async function runReflect(store: Store, runId: string, context: Context):
 type Records = Awaited<ReturnType<typeof journalRecords>>;
 
 /** runReflect over records already read. */
-function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
+export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "earlier"> | undefined {
   const ranges = reflectRanges(records.submissions ?? [], records.entries);
   const newest = ranges.at(-1);
   if (newest === undefined) return undefined;
@@ -243,7 +251,8 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // its view's) takes the rows it rendered last, never renders them again.
   const render = async (catalog?: ReadonlyMap<string, string>) => {
     const asked = catalog ? { ...read, catalog } : read;
-    const slot = renderSlotOf(store, options, asked, cwd?.cwd);
+    // Rows rendered from a light read (a call's long input strings cut) are kept apart from a whole read's.
+    const slot = renderSlotOf(store, options, asked, cwd?.cwd, records.light === true);
     const at = slot && journalRevisionOf(entries);
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
@@ -658,7 +667,7 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
 
 /** The render memo's slot for a render with `asked` (runTimeline's options, `given` the caller's): its cut's set and
  *  options, or undefined when it is not kept (rendersKept). */
-function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined): { readonly key: string; readonly since: number } | undefined {
+function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, light: boolean): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
   if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
@@ -667,7 +676,7 @@ function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptio
   }
   if (servedSince(store) !== cut.since) return undefined;
   const plain = JSON.stringify(asked, (name, value: unknown) => (value instanceof Map ? [...value] : value));
-  return { key: `${cut.set}\0${cwd ?? ""}\0${plain}`, since: cut.since };
+  return { key: `${cut.set}\0${cwd ?? ""}\0${plain}${light ? "\0light" : ""}`, since: cut.since };
 }
 
 /** For tests: the render memo's slots for `store` now (rendersKept), each key's run first. */

@@ -111,7 +111,9 @@ function callOf(input: Record<string, unknown>, entries: ReadonlyMap<number, Jou
  * model called subagent itself or through tools_call or a script. A conversation another tool's task owns, however
  * its arguments read, is not an independent session. */
 export async function factoryChildren(store: Store, runId: string, records: JournalRecords, redact: (text: string) => string): Promise<FactoryChild[]> {
-  const journal = store.readJournal(runId);
+  // Read as `records` were (light, a run's view's: journalRecords' `light`), so a read-ahead that read them keeps this
+  // read too.
+  const journal = records.light ? store.readJournal(runId, { light: true }) : store.readJournal(runId);
   const conversations: ConversationRecord[] = [];
   let cursor: unknown;
   do {
