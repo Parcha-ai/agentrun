@@ -81,3 +81,13 @@ test("reading repeated credential prefixes stays within the work envelope", () =
   assert.equal(redactSecrets(`before ${repeated} after`, [], Number.POSITIVE_INFINITY), "before [redacted] after");
   assert.ok(scanned.chars <= 128 * repeated.length);
 });
+
+test("reading repeated format fragments stays within the work envelope", () => {
+  for (const fragment of ["ops_", "hvs.", "hvb.", "sntrys_", "SG.", "dp.pt."]) {
+    const text = fragment.repeat(30_000);
+    scanned.chars = 0;
+    assert.equal(redactSecrets(text, [], Number.POSITIVE_INFINITY), text);
+    const work = scanned.chars / text.length;
+    assert.ok(work <= 128, `credential fragment read ${work.toFixed(1)} characters per character`);
+  }
+});
