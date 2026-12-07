@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
+import { AttachHub, computerNameFor, readBackOf } from "@parcha/agentrun-computer";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
 import { putSealedKey } from "../dist/server-keys.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -61,6 +61,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
       return { ok: true, value: held.map((one) => ({ ref: one.ref, labels: one.labels, deadline: one.deadline, state: "running", network: "none" })) };
     },
     async create(spec, context) {
+      record.events?.push(["create", context.requestId]);
       record.created.push(spec);
       (record.requests ??= []).push(context?.requestId);
       return { ok: true, value: { id: "c1", name: "c1" } };
@@ -80,6 +81,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
       return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close: async () => {} } };
     },
     async release(ref, how) {
+      record.events?.push(["release", ref.id]);
       record.released.push([ref.id, how]);
       return { ok: true, value: undefined };
     },
@@ -110,14 +112,15 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, serverId, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false } = {}) {
   const root = scratch();
   const store = memoryStore();
+  if (serverId) store.settings = { get: async () => undefined, putIfAbsent: async () => ({ v: 1, id: serverId }) };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
+  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}), ...(serverId ? { events: [] } : {}) };
   const made = [];
-  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
+  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(serverId ? { capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 86_400_000 }) } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
@@ -380,6 +383,17 @@ test("the run's computer of an earlier claim is released before this claim's is 
   const answer = await run();
   assert.deepEqual(record.released, [["old", "delete"]], "epoch 2's released first");
   assert.equal(record.created.length, 1);
+  await answer.release();
+});
+
+test("a restarted runner releases the legacy computer before the new claim makes its own", async () => {
+  const name = computerNameFor("run-1#2");
+  const older = { ref: { id: name, name }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" } };
+  const serverId = "0123456789ab";
+  const { record, run } = await claim({ kind: "desktop", provider: "daytona" }, { existing: [older], serverId, keys: { DAYTONA_API_KEY: "test-key" }, groups: ["exec", "files", "processes", "screen", "input.pointer", "input.keys"] });
+  const answer = await run();
+  assert.deepEqual(record.events, [["release", name], ["create", "run-1#3"]]);
+  assert.equal(record.created[0].labels["agentrun.run.server"], serverId);
   await answer.release();
 });
 

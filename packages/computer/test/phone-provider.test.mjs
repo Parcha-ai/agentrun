@@ -205,6 +205,57 @@ test("release ends only a phone the ledger names: another session on the account
 	assert.deepEqual(fake.requests().filter((r) => r.method === "DELETE"), [], "no DELETE for an id the ledger does not name");
 });
 
+test("two servers can create a phone for the same run and epoch on one account", async () => {
+	const fake = fakePhoneHarness();
+	const fetch = (url, init) => {
+		if (init?.method === "POST" && new URL(url).pathname === "/sessions") {
+			const key = new Headers(init.headers).get("idempotency-key");
+			const held = [...fake.sessions.values()].find((row) => row.request_key === key);
+			if (held) return fake.fetch(new URL(`/sessions/${held.id}`, url), { headers: init.headers });
+		}
+		return fake.fetch(url, init);
+	};
+	const make = (ledger) => create({ apiKey: KEY, fetch, adb: fake.adb, ledger, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
+	const ledgers = [memoryLedger(), memoryLedger()];
+	const request = { requestId: "same-run#3" };
+	const servers = ["0123456789ab", "abcdef012345"];
+	const ids = [];
+	for (const [i, ledger] of ledgers.entries()) {
+		const labels = { "agentrun.run": "same-run", "agentrun.epoch": "3", "agentrun.run.server": servers[i] };
+		const made = await (await make(ledger)).create({ ...SPEC, labels }, request);
+		assert.equal(made.ok, true, JSON.stringify(made));
+		ids.push(made.value.id);
+		assert.deepEqual((await ledger.list()).map((row) => [row.id, row.labels]), [[made.value.id, labels]]);
+		assert.deepEqual(await (await make(ledger)).create({ ...SPEC, labels }, request), made);
+	}
+	assert.notEqual(...ids, "each store holds a different vendor session");
+	assert.equal(fake.sessions.size, 2);
+});
+
+test("a pending phone request keeps its recorded identity after a server upgrade", async () => {
+	for (const posted of [true, false]) {
+		const { provider, fake, ledger } = await setup();
+		const request = { requestId: "pending-run#3" };
+		const labels = { "agentrun.run": "pending-run", "agentrun.epoch": "3" };
+		const spec = { ...SPEC, labels };
+		const key = createHash("sha256").update(request.requestId).digest("hex");
+		const name = computerNameFor(request.requestId);
+		if (posted) {
+			const initial = await provider.create(spec, request);
+			assert.equal(initial.ok, true, JSON.stringify(initial));
+			await ledger.remove(initial.value.id);
+		}
+		await ledger.put({ id: `pending-${key}`, name, labels, image: SPEC.image, deadline: new Date(fake.clock.now() + 600_000).toISOString(), request: key });
+		const restarted = await create({ apiKey: KEY, fetch: fake.fetch, adb: fake.adb, ledger, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR });
+		const stamped = { ...SPEC, labels: { ...labels, "agentrun.run.server": "0123456789ab" } };
+		const found = await restarted.create(stamped, request);
+		assert.equal(found.ok, true, JSON.stringify(found));
+		assert.deepEqual(found.value, { id: "sess_0001", name });
+		assert.deepEqual(fake.requests().filter((r) => r.method === "POST").map((r) => r.headers["idempotency-key"]), [key]);
+		assert.deepEqual((await ledger.list()).map((row) => row.labels), [labels]);
+	}
+});
+
 test("create is once per request: a retry at once, once it is ready, and from another provider on the same ledger answers the phone the first rented; other labels or another image are exists", async () => {
 	const { provider, fake, ledger } = await setup({ readyAfter: 3 });
 	const spec = { ...SPEC, labels: { run: "r1" } };
