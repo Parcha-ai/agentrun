@@ -78,7 +78,7 @@ test("the copy survives a kill after fetch_group, restores the golden answers, a
 
   await (await openSqliteStore({ dataDir: dir })).close();
   assert.deepEqual(identity(backup), saved, "retry reuses the published copy");
-  assert.deepEqual(marker(file), { complete: version });
+  assert.deepEqual(marker(file), { complete: version, inode: String(identity(file).ino) });
 });
 
 test("the marker is pending at backfill and another release preserves its copy until retention runs", { ...sqlite, timeout: 20_000 }, async (t) => {
@@ -148,6 +148,9 @@ test("an in-place restore takes a new copy even when the completed marker names 
   const saved = identity(backup);
   await open();
   assert.deepEqual(identity(backup), saved, "a restart with the same store file reuses its copy");
+  writeFileSync(markerFile(file), JSON.stringify({ complete: version }));
+  await open();
+  assert.notEqual(identity(backup).ino, saved.ino, "a completion marker without an inode takes a copy");
 });
 
 test("a runner writes neither a marker nor a copy", sqlite, async (t) => {

@@ -5,8 +5,9 @@ import type { SqliteExecutor } from "./connection.js";
 
 const release = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/;
 const isRelease = (value: unknown): value is string => typeof value === "string" && release.test(value);
+const isInode = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
 const installedVersion = (): string => JSON.parse(readFileSync(serveFile("package.json"), "utf8")).version;
-type Marker = { complete?: string; pending?: { version: string; inode?: string } };
+type Marker = { complete?: string; inode?: string; pending?: { version: string; inode?: string } };
 
 function absent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -31,8 +32,9 @@ function readMarker(file: string): Marker {
     if (!marker || typeof marker !== "object" || Array.isArray(marker)
       || (marker.complete === undefined && marker.pending === undefined)
       || (marker.complete !== undefined && !isRelease(marker.complete))
+      || (marker.inode !== undefined && (marker.complete === undefined || !isInode(marker.inode)))
       || (marker.pending !== undefined && (!isRelease(marker.pending?.version)
-        || (marker.pending.inode !== undefined && (typeof marker.pending.inode !== "string" || !/^\d+$/.test(marker.pending.inode)))))) {
+        || (marker.pending.inode !== undefined && !isInode(marker.pending.inode))))) {
       throw new Error("invalid upgrade marker");
     }
     return marker;
@@ -83,12 +85,14 @@ export async function prepareUpgradeSnapshot(db: Pick<SqliteExecutor, "exec">, f
 ): Promise<() => void> {
   if (!isRelease(version)) throw new Error(`Invalid package version for the SQLite upgrade marker ${file}.upgrade.json`);
   const dbPath = realpathSync(file);
+  const source = lstatSync(dbPath, { bigint: true });
+  const sourceInode = String(source.ino);
   const markerFile = `${dbPath}.upgrade.json`;
   const dir = join(dirname(dbPath), basename(dbPath) === "store.sqlite" ? "backups" : `${basename(dbPath)}.backups`);
   const marker = readMarker(markerFile);
-  if (marker.complete === version && !marker.pending) return () => retainTwo(dir);
+  if (marker.complete === version && marker.inode === sourceInode && !marker.pending) return () => retainTwo(dir);
 
-  const attempt: Marker = { complete: marker.complete, pending: { version } };
+  const attempt: Marker = { complete: marker.complete, inode: marker.inode, pending: { version } };
   if (!existing) writeMarker(markerFile, attempt);
   else {
     const backup = join(dir, `pre-${version}.db`);
@@ -102,7 +106,7 @@ export async function prepareUpgradeSnapshot(db: Pick<SqliteExecutor, "exec">, f
       if (!published) writeMarker(markerFile, attempt);
       rmSync(temp, { force: true });
       if (!published) {
-        warn?.(`Backing up the store before upgrading… ${(lstatSync(dbPath).size / 2 ** 20).toFixed(1)} MiB`);
+        warn?.(`Backing up the store before upgrading… ${(Number(source.size) / 2 ** 20).toFixed(1)} MiB`);
         closeSync(openSync(temp, "wx", 0o600));
         await db.exec(`VACUUM INTO '${temp.replaceAll("'", "''")}'`);
         sync(temp);
@@ -118,7 +122,7 @@ export async function prepareUpgradeSnapshot(db: Pick<SqliteExecutor, "exec">, f
   }
 
   return () => {
-    writeMarker(markerFile, { complete: version });
+    writeMarker(markerFile, { complete: version, inode: sourceInode });
     retainTwo(dir);
   };
 }

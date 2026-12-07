@@ -773,6 +773,8 @@ with the same version counts as the same release.
 To restore a pre-upgrade database, stop the server and its runners. Use a clean data directory for the restored
 `store.sqlite`, together with the matching data files and seal key. Keep the pre-upgrade database unchanged so it can be
 restored again if needed.
+Restoring into a clean directory leaves the `<store>.upgrade.json` marker behind. For an offline in-place restore, remove
+the marker before restarting.
 
 **Losing the seal key loses every sealed secret.** Nothing opens them without it, and the server never makes a new key
 over them: a restore with the store and a missing or different key does not start. Missing, it says
