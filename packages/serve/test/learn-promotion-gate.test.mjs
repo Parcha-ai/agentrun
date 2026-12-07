@@ -53,9 +53,8 @@ function memorySettings() {
 /** A store of `graded` graded agent runs the workflow fits (each with its launch), runs created and commands sent kept, and
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
- *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`: by
- *  default its serve_after is `graded`, so a check starts once on them all (startCheck waits for serve_after runs). */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = { serve_after: Math.max(1, graded) }, sourceBinding } = {}) {
+ *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));
@@ -231,25 +230,17 @@ test("a revision with no record that is not the agent's newest starts no check",
 });
 
 // A check's label is the agent's own recorded answer: a run a learned workflow answered alone (path workflow) has none
-// of the agent's, so it is never a check input, nor one of the agent's own runs its check waits for (serve_after): with
-// only those, the draft stays a draft. A run whose agent answered through the draft itself, ungraded, is the agent's own
-// run but no input: with only those, the check has nothing to run on: it is never promoted unchecked (review on #3032: the
-// no-input promotion raced a newer revision's check), it stops, its record naming why; with the agent's own runs, each is
-// an input.
+// of the agent's, so it is never a check input. With only those, the check has nothing to run on: it is never promoted
+// unchecked (review on #3032: the no-input promotion raced a newer revision's check), it stops, its record naming why;
+// with the agent's own runs, each is an input.
 test("runs a workflow answered alone are no check input; the agent's own completed runs each get a check run", async () => {
   const text = flowOf();
   const digest = workflowDigest({ workflow: text });
   const served = await replayStoreOf({ path: "workflow" });
-  assert.equal(await served.gateOf()({ name: "answer", workflow: text }, digest), undefined, "no run of the agent's own: it never serves");
-  assert.deepEqual([await promotionsOf(served.learning, "a"), served.created], [[], []], "no check starts: it is still a draft");
-  assert.ok(served.logs.some((line) => line.includes("is a draft") && line.includes("0 of 6")), served.logs.join("\n"));
-  const called = (id) => ({ id, state: "ended", archivedAt: null, metrics: { path: "agent", workflow_calls: [{ workflow: "answer", digest, caller: "agent", outcome: "answered", usd: 0.001 }] },
-    launch: { input: { question: id }, title: id, place: { mode: "runner" }, caller: CALLER, learning: LEARNING } });
-  const selfAnswered = await replayStoreOf({ graded: 0, rows: Array.from({ length: 6 }, (_, i) => called(`called-${i}`)), learning: { serve_after: 6 } });
-  assert.equal(await selfAnswered.gateOf()({ name: "answer", workflow: text }, digest), undefined, "nothing to check it on: it never serves");
-  const stopped = (await promotionsOf(selfAnswered.learning, "a")).at(-1);
-  assert.deepEqual([stopped?.decided, stopped?.check?.n, stopped?.check?.stopped, selfAnswered.created], ["hold", 0, true, []], `${JSON.stringify(stopped)}\n${selfAnswered.logs.join("\n")}`);
-  assert.equal(stopped.reason, "nothing to check it on: none of the agent's last 6 completed runs has an input it takes (6 answered through this revision itself, never counted as the agent's own answer unless graded). It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
+  assert.equal(await served.gateOf()({ name: "answer", workflow: text }, digest), undefined, "nothing to check it on: it never serves");
+  const stopped = (await promotionsOf(served.learning, "a")).at(-1);
+  assert.deepEqual([stopped.decided, stopped.check?.n, stopped.check?.stopped, served.created], ["hold", 0, true, []], `${JSON.stringify(stopped)}\n${served.logs.join("\n")}`);
+  assert.equal(stopped.reason, "nothing to check it on: the agent has no completed run of its own to check it against. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
   const { learning, created, logs, gateOf } = await replayStoreOf({ path: "agent" });
   assert.equal(await gateOf()({ name: "answer", workflow: text }, digest), undefined, "it does not serve while it is checked");
   const record = (await promotionsOf(learning, "a")).at(-1);

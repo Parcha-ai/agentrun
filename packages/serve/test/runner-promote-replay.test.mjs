@@ -140,9 +140,8 @@ async function holdingProxy(t, origin, held) {
 /** An agent of `learning` whose `prior` earlier runs ("Question 0" … , oldest first) ended on its own path, answering
  *  `says`, before `flows` landed in its learning folder, and a runner claiming every run from its stored launch. The
  *  node submits `submit(requestText)` ({answer: 42, sure: true} by default). `hold`: a model request whose body it
- *  matches is held until its run is cancelled or `proxy.release()`. Its check waits for 6 completed runs of the agent's
- *  own (serve_after), the 6 prior runs by default. */
-async function world(t, { prior = 6, learning = { serve_after: 6 }, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false } = {}) {
+ *  matches is held until its run is cancelled or `proxy.release()`. */
+async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-promote-replay-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const opened = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -224,14 +223,13 @@ test("a new digest is checked before it serves: the agent takes the run meanwhil
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.state, "ended");
   assert.equal(first.metrics?.path, "agent", `the agent took the run while its workflow is checked: ${JSON.stringify(first.metrics)}`);
-  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 6 completed runs against its own answers before it serves`)), logs.join("\n"));
-  // Nothing of the workflow serves first while its only revision is checked. The agent's learned_workflow tool offers it
-  // as an unchecked draft (draft_after), the agent's to call or not; the check's inputs were read before this run, and a
-  // later check leaves out a run the agent answered through it (learn-draft-after.test.mjs).
+  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 20 completed runs against its own answers before it serves`)), logs.join("\n"));
+  // Nothing of the workflow serves while its only revision is checked: the agent's learned_workflow tool is not given it
+  // to run in the workflow's place either (chain14b: four runs ran a replaying draft through the tool).
   const asked = gw.requests.filter((request) => !isNode(request));
   assert.ok(asked.length > 0, "the agent took the run");
-  assert.ok(asked.some((request) => offers(request.body, "learned_workflow")), "the learned_workflow tool offers the draft");
-  assert.ok(logs.some((line) => line.includes(`the learned_workflow tool offers answer at ${DIGEST} as an unchecked draft: nothing serves it first until its check promotes it`)), logs.join("\n"));
+  assert.deepEqual(asked.filter((request) => offers(request.body, "learned_workflow")).length, 0, "no learned_workflow tool: no revision of it is promoted");
+  assert.ok(logs.some((line) => line.includes(`the learned_workflow tool leaves out answer: ${DIGEST} is not promoted, and no revision of it serves`)), logs.join("\n"));
   // One replay run an input, each the workflow alone: path replay, answered, at workflow cost, no end-of-run turn.
   const runs = await replaysEnded(6);
   for (const row of runs) {
@@ -251,7 +249,7 @@ test("a new digest is checked before it serves: the agent takes the run meanwhil
   const records = await promotionsOf(server.learning, "agent-1");
   assert.deepEqual(records.map(({ decided }) => [decided]), [["replaying"], ["promote"]]);
   const { fields, ...check } = records[1].check;
-  assert.deepEqual({ ...check, of: [...check.of].sort() }, { compile_after: 6, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6, agent_agreed: 6, joint: true, of: PRIORS, cost_usd: check.cost_usd, outcomes: { answered: 6, handed_back: 0, failed: 0, skipped_write: 0 } });
+  assert.deepEqual({ ...check, of: [...check.of].sort() }, { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6, agent_agreed: 6, joint: true, of: PRIORS, cost_usd: check.cost_usd, outcomes: { answered: 6, handed_back: 0, failed: 0, skipped_write: 0 } });
   assert.ok(check.cost_usd > 0, "what the check cost is on its record");
   assert.deepEqual(Object.entries(fields).map(([name, one]) => [name, one.n, one.workflow_right, one.known, one.pass]), [["answer", 6, 6, "agent", true]], "the whole answer, judged against the agent's own");
   assert.equal(records[1].digest, DIGEST);
@@ -319,19 +317,19 @@ test("a replay whose agent run is purged after the check read its input is never
 });
 
 // Review on #3032 (PRRT_kwDOUmdVMs64I-7l): a promotion with no input raced a newer revision's check. There is none now: a
-// draft is never promoted unchecked. With no completed run of the agent's own to check it on, its check waits for them
-// (serve_after) and records nothing; the draft never serves first meanwhile. (A check that starts and finds no input it
-// takes stops naming the cause: learn-promotion-gate.test.mjs.)
-test("nothing to check it on (no completed run of the agent's own): never promoted or served first; its check waits, and later runs check nothing until it has them", { timeout: 120_000 }, async (t) => {
-  const { server, start, replays, logs } = await world(t, { prior: 0 });
+// draft with nothing to check it on is never promoted. It stops with its cause on the record, and spends no recompile.
+test("nothing to check it on (no completed run of the agent's it takes): never promoted; it stops naming the cause, and later runs check nothing", { timeout: 120_000 }, async (t) => {
+  const { server, start, replays } = await world(t, { prior: 0 });
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.metrics?.path, "agent", `never served unchecked: ${JSON.stringify(first.metrics)}`);
   assert.deepEqual(await replays(), [], "no replay run");
-  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no check record: it is still a draft");
-  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is a draft: its check waits for 6 completed runs of the agent's own (serve_after; 0 of 6 so far)`)), logs.join("\n"));
+  const [record, ...more] = await promotionsOf(server.learning, "agent-1");
+  assert.deepEqual(more, []);
+  assert.deepEqual({ decided: record.decided, digest: record.digest, n: record.check.n, stopped: record.check.stopped, attempt: record.check.attempt }, { decided: "hold", digest: DIGEST, n: 0, stopped: true, attempt: 1 });
+  assert.equal(record.reason, "nothing to check it on: the agent has no completed run of its own to check it against. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
   const second = await start("run-2", "What is seven times six");
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
-  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "still waiting: nothing is promoted");
+  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [record], "stopped: no check starts again, nothing is promoted");
   assert.deepEqual(await replays(), []);
 });
 

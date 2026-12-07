@@ -601,8 +601,7 @@ const offers = (body, name) => (body?.tools ?? []).some((tool) => tool?.name ===
 const hasResult = (body) => (body?.messages ?? []).some((message) => Array.isArray(message.content) && message.content.some((block) => block?.type === "tool_result"));
 
 test("(b) a run whose claim started a check's replays, then ended: the reset cancels the replays and waits for them, and no promotion record is left, the replays' own ends included; the next run is the agent's and records none", { timeout: 180_000 }, async (t) => {
-  // Its check starts once the agent has 3 completed runs of its own (serve_after), the 3 below.
-  const w = await storeWorld(t, { instructions: "Answer.", tools: ["read"], learning: { serve_after: 3 } });
+  const w = await storeWorld(t, { instructions: "Answer.", tools: ["read"], learning: true });
   // Each replay's workflow node asks the model and is held there, in flight, until its run is cancelled.
   const gw = await startFauxGateway({
     hang: ({ body }) => offers(body, "submit"),

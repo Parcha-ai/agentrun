@@ -250,16 +250,14 @@ flowchart LR
 - **Corrections** are your words. A grade's words, or a message you send after a run's first answer, become one line
   of the agent's `corrections.md` at that run's end. Every later run is given the file whole, under `# Learned`.
 - **Learned workflows** run as one tool call on any harness, under the run's own cap and tool permissions. Once the
-  agent has 3 completed runs (`learning: { "draft_after": 3 }` is the default), one run's end compiles the job into
-  a workflow draft. Code checks the draft and dry-runs it (no model is asked and no tool runs). From the next run the
-  agent may call the draft itself, told it is unchecked. Once the agent has 20 completed runs (`"serve_after": 20`),
-  the draft is replayed once on the last 20 runs' inputs and runs first, before the agent, only when it answers enough
-  of them alone and agrees with the agent's answers.
+  agent has 20 completed runs (`learning: { "compile_after": 20 }` is the default), one run's end compiles the job into
+  a workflow draft. Code checks the draft and dry-runs it (no model is asked and no tool runs), then it is replayed
+  once on those runs' inputs and serves only when it answers enough of them alone and agrees with the agent's answers.
 
 The agent's **Learning** tab shows its corrections, its workflows and the log of changes. Edit the corrections there,
 or with `PUT /v2/agents/{id}/learning/corrections`. Git keeps the history. `DELETE /v2/agents/{id}/learning` resets
 it: everything the agent learned is deleted, history included, and the agent and its runs stay. Learning starts over
-from the runs after it: `draft_after` and `serve_after` count from the reset.
+from the runs after it: `compile_after` counts from the reset.
 
 <details>
 <summary>What gets kept, and what gets refused</summary>

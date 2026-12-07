@@ -551,11 +551,11 @@ test('shadow report is bound to one run, candidate, and immutable event sequence
   assert.equal((await sdk('POST', path, { sequence: 1, events: [report(first, { answer: 'different' })] })).status, 409);
 });
 
-test('server-native learned_workflow tool offers a draft without promotion records as an unchecked draft, its promoted revision as it is, and a held one not at all', async t => {
+test('server-native learned_workflow tool also withholds drafts without promotion records', async t => {
   const server = await setup(t, 'eve', false);
   const laid = [{ ...flow, workflow: JSON.stringify(flow.workflow) }];
   const deps = { store: server.store, agentId: server.id, log() {} };
-  assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), laid.map((one) => ({ ...one, draft: true })));
+  assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), []);
   await promoteChecked(server.store, server.id, [flow]);
   assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), laid);
   const record = championOf(await server.records(), flow.name);

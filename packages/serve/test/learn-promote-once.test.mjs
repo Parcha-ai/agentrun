@@ -196,8 +196,8 @@ const decisions = async (server) => (await promotionsOf(server.learning, "agent-
 
 // Compile once: a draft that fails its checks is the compile's attempt, on a promotion record (a hold naming the failed
 // check, nothing checked). The first earns the one recompile, as a check's hold does; the recompile's failure stops.
-test("(a, e) draft_after 5 on the definition: runs 1-4 compile nothing, run 5 is asked its one compile, run 6 its one recompile, then none", { timeout: 240_000 }, async (t) => {
-  const w = await world(t, { learning: { draft_after: 5, serve_after: 5 }, flows: [] });
+test("(a, e) compile_after 5 on the definition: runs 1-4 compile nothing, run 5 is asked its one compile, run 6 its one recompile, then none", { timeout: 240_000 }, async (t) => {
+  const w = await world(t, { learning: { compile_after: 5 }, flows: [] });
   const asked = [];
   for (let i = 1; i <= 8; i++) {
     const row = await w.start(`run-${i}`, `Question ${i}`);
@@ -232,16 +232,13 @@ test("a compile whose failed draft is named after a per-run credential: the cred
   }
 });
 
-test("(a) learning true: the default draft_after is 3, not an earlier count of notes or runs; compile_after alone drafts at min(3, it)", { timeout: 180_000 }, async (t) => {
-  const w = await world(t, { learning: true, prior: 1, flows: [] });
-  const second = await w.start("run-2", "Question 2");
-  assert.equal(second.state, "ended");
-  assert.deepEqual(w.asks.get("run-2"), [], "2 completed runs: not due");
-  await w.start("run-3", "Question 3");
-  assert.equal(w.asks.get("run-3").length > 0, true, "the 3rd completed run is asked its compile");
-  const old = await world(t, { learning: { compile_after: 2 }, prior: 1, flows: [] });
-  await old.start("run-2", "Question 2");
-  assert.equal(old.asks.get("run-2").length > 0, true, "compile_after 2 alone: the 2nd completed run is asked its compile");
+test("(a) learning true: the default compile_after is 20, not an earlier count of notes or runs", { timeout: 180_000 }, async (t) => {
+  const w = await world(t, { learning: true, prior: 18, flows: [] });
+  const nineteenth = await w.start("run-19", "Question 19");
+  assert.equal(nineteenth.state, "ended");
+  assert.deepEqual(w.asks.get("run-19"), [], "19 completed runs: not due");
+  await w.start("run-20", "Question 20");
+  assert.equal(w.asks.get("run-20").length > 0, true, "the 20th completed run is asked its compile");
 });
 
 test("(b) a draft that says what the agent said on its last runs, alone, is promoted by its check and serves the next fitting run first; it never queues, refits or replays again", { timeout: 180_000 }, async (t) => {

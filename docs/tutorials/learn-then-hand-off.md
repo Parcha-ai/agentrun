@@ -48,10 +48,9 @@ file whole before it starts. Cover every field you care about: the one you never
 
 ## 4. Watch it learn
 
-Open the agent's **Learning** tab. Your corrections show up first, one line each. Once the agent has 3 completed runs
-(`learning: { "draft_after": 3 }` is the default), one run's end compiles the job into a workflow draft, which the
-agent may call from its next run, told it is unchecked. Once it has 20 (`"serve_after": 20`), the draft is checked
-once on the last 20 runs' inputs before it serves. From then on every run reaches for the workflow first.
+Open the agent's **Learning** tab. Your corrections show up first, one line each. Once the agent has 20 completed runs
+(`learning: { "compile_after": 20 }` is the default), one run's end compiles the job into a workflow, which is checked
+once on those runs' inputs before it serves. From then on every run reaches for the workflow first.
 
 ## 5. Check the bill
 

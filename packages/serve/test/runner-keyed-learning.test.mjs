@@ -126,9 +126,8 @@ async function holdingFront(t, origin, held) {
  *  runner's lease timings, when not TIMING's. `call`: the gateway's tool call, when not the right submit. `wrap`: the
  *  store the runner is handed, made of its own (a spy, a fault). `restart(clock)` kills the runner (a crash: it writes nothing more, its
  *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock; the killed runner's
- *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. Its
- *  check waits for 6 completed runs of the agent's own (serve_after), as many as the tests that check give it. */
-async function world(t, { learning = { serve_after: 6 }, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap } = {}) {
+ *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. */
+async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-keyed-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });

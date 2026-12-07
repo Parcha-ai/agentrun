@@ -47,9 +47,7 @@ test("an agent's impact: null before any correction and until each side counts 2
   };
   const runOnce = async () => (await ended(api, await started(api, id))).view;
   assert.equal((await api("GET", "/agents/nobody/learning")).status, 404);
-  // Its first draft not due within these runs (default draft_after 3): each run here is about corrections alone.
-  const noDraft = { learning: { draft_after: 20 } };
-  await made(api, learner(id, noDraft));
+  await made(api, learner(id));
   assert.equal(await impact(), null, "no folder yet");
 
   // Two runs that learn nothing, then one its owner corrects, the agent's first learned item: all three started before it.
@@ -66,7 +64,7 @@ test("an agent's impact: null before any correction and until each side counts 2
   // A run with learning off started from nothing: on neither side.
   await define({ learning: false });
   assert.equal((await runOnce()).learning, null);
-  await define(noDraft);
+  await define({});
   after.push((await runOnce()).run_id);
   const both = await impact();
   assert.deepEqual(both, { before: await sideOf(store, data, before), after: await sideOf(store, data, after) });

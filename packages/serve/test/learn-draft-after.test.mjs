@@ -1,10 +1,13 @@
-// A first draft before the check (learning-setting.ts draft_after, serve_after): the job compiles once the agent has
-// draft_after completed runs of its own (3 by default), and the agent may call that unchecked draft through its
-// learned_workflow tool, told it is one (learned-workflow.ts learnedWorkflowDescription; runner/promotion.ts toolFlowsFor),
-// while nothing serves it first. The promotion check starts only once the agent has serve_after completed runs (20 by
-// default; compile_after its old name) and replays the last serve_after of them (runner/promotion.ts startCheck), never
-// counting a run whose agent answered through the very revision checked (it would agree with itself), unless graded. A
-// draft is off the tool once a correction merged after it was written, and while it is held, as today.
+// An opt-in first draft before the check (learning-setting.ts draft_after, serve_after): draft_after left out is
+// serve_after (20 by default; compile_after its old name), and nothing changes: the job compiles at serve_after and its
+// check starts on the next claim. Set under serve_after (draftsEarly), the job compiles once the agent has draft_after
+// completed runs of its own, and the agent may call that unchecked draft through its learned_workflow tool, told it is
+// one (learned-workflow.ts learnedWorkflowDescription; runner/promotion.ts toolFlowsFor), while nothing serves it first.
+// The promotion check starts only once the agent has serve_after completed runs and replays the last serve_after of them
+// (runner/promotion.ts startCheck), a run the agent's own call of the draft answered alone counted among them
+// (learn/compile.ts agentRun), never one the platform served first; never using as an input a run whose agent answered
+// through the very revision checked (it would agree with itself), unless graded. A draft is off the tool once a
+// correction merged after it was written, and while it is held, as today.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +19,9 @@ import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startRunner } from "../dist/runner/runner.js";
 import { openSqliteStore } from "../dist/store/index.js";
 
-const { draftAfterOf, learningSettingIssue, loopOf } = await import("../dist/learning-setting.js");
+const { draftAfterOf, draftsEarly, learningSettingIssue, loopOf, thresholdOf } = await import("../dist/learning-setting.js");
+const { agentRun, compilePrompt, DRAFT_LINE } = await import("../dist/learn/compile.js");
+const { workflowCallsOf } = await import("../dist/runner/workflow-calls.js");
 const { promotionGate, toolFlowsFor } = await import("../dist/runner/promotion.js");
 const { putGrade, promotionsOf, recordPromotion } = await import("../dist/learn/promote.js");
 const { secretsShown, seedOf } = await import("../dist/learning.js");
@@ -31,6 +36,8 @@ after(closeOpenSessions);
 
 const CALLER = "token:default";
 const LEARNING = { given: [], seed: "s", section: "" };
+/** A learning start that asks to learn with draft_after under serve_after (its `settings`, read before its revision's). */
+const EARLY = { ...LEARNING, settings: { draft_after: 3, serve_after: 6 } };
 const flowOf = (words = "Answer.") => JSON.stringify({ v: 2, name: "answer", schemas: { In: { type: "object", required: ["question"], properties: { question: { type: "string" } } } }, input: { schemaId: "In" }, output: { schemaId: "In", path: "question" },
   root: { node: "agent", label: "answer", instructions: words, out: "In", as: "answer", tools: [] } });
 
@@ -52,8 +59,14 @@ test("learning takes draft_after and serve_after; compile_after is serve_after's
   assert.equal(loopOf({ serve_after: 7 }).compile_after, 7);
   assert.equal(loopOf({ compile_after: 9 }).compile_after, 9);
   assert.equal(loopOf(true).compile_after, 20);
-  // The first draft: draft_after, else min(3, the check's window).
-  assert.deepEqual([true, { compile_after: 5 }, { compile_after: 2 }, { serve_after: 1 }, { draft_after: 7, serve_after: 9 }].map(draftAfterOf), [3, 3, 2, 1, 7]);
+  // The first draft: draft_after, else the check's window (serve_after, else compile_after, else 20).
+  const settings = [true, { compile_after: 5 }, { compile_after: 2 }, { serve_after: 1 }, { draft_after: 7, serve_after: 9 }, { draft_after: 3 }, { draft_after: 6, serve_after: 6 }];
+  assert.deepEqual(settings.map(draftAfterOf), [20, 5, 2, 1, 7, 3, 6]);
+  // Early only when draft_after is under the check's window.
+  assert.deepEqual(settings.map(draftsEarly), [false, false, false, false, true, true, false]);
+  // The receipt's count: one step left out, two when early.
+  assert.deepEqual([thresholdOf(true), thresholdOf(true, true)], [{ what: "compile", after: 20 }, undefined]);
+  assert.deepEqual([thresholdOf({ draft_after: 3 }), thresholdOf({ draft_after: 3 }, true)], [{ what: "draft", after: 3 }, { what: "check", after: 20 }]);
 });
 
 /** A store in a directory of its own, agent-1 of `body`, and run-1 launched as a learning start over its learning. */
@@ -94,14 +107,28 @@ async function world(t, body) {
 }
 const compileAskIn = (users) => users.find((text) => text.startsWith("One more turn: write this agent's job as a learned workflow.")) ?? "";
 
-test("the first draft is asked once the agent has draft_after completed runs, whatever serve_after says", async (t) => {
+test("the first draft is asked once the agent has draft_after completed runs, whatever serve_after says, told it is a draft offered as a tool", async (t) => {
   const users = await world(t, { instructions: "Answer.", tools: ["read"], learning: { draft_after: 1, serve_after: 5 } });
-  assert.notEqual(compileAskIn(users), "", `draft_after 1: its first completed run is asked the compile turn\n${users.join("\n---\n")}`);
+  const ask = compileAskIn(users);
+  assert.notEqual(ask, "", `draft_after 1: its first completed run is asked the compile turn\n${users.join("\n---\n")}`);
+  assert.ok(ask.includes(DRAFT_LINE), ask);
+  assert.doesNotMatch(ask, /on later runs it runs first/);
 });
 
-test("with serve_after alone, no draft before its first completed run when draft_after is left out at 3", async (t) => {
+test("with draft_after left out, the first draft waits for serve_after, told it runs first", async (t) => {
   const users = await world(t, { instructions: "Answer.", tools: ["read"], learning: { serve_after: 5 } });
-  assert.equal(compileAskIn(users), "", "draft_after left out is min(3, serve_after): not due on one run");
+  assert.equal(compileAskIn(users), "", "draft_after left out is serve_after: not due on one run");
+  const due = compileAskIn(await world(t, { instructions: "Answer.", tools: ["read"], learning: { serve_after: 1 } }));
+  assert.match(due, /on later runs it runs first, before you/);
+  assert.equal(due.includes(DRAFT_LINE), false);
+});
+
+test("the compile turn's words: a draft is offered as a tool until its check passes, never said to run first", () => {
+  const ask = { mode: "new", reference: "", traces: [], tools: [], judges: false };
+  const draft = compilePrompt({ ...ask, draft: true });
+  assert.match(draft, /until its check passes, it is a draft offered to you as a tool \(learned_workflow\) on later runs/);
+  assert.doesNotMatch(draft, /on later runs it runs first/);
+  assert.match(compilePrompt(ask), /on later runs it runs first, before you/);
 });
 
 /** The agent's learning records in memory, its saves (`saves`, newest first) and its workflow versions (`versions`). */
@@ -123,27 +150,36 @@ function learningRowsOf({ saves = [], versions = [] } = {}) {
 
 const versionOf = (name, text, save) => ({ name, kind: "workflow", body: JSON.stringify({ [`workflows/${name}/workflow.json`]: text, [`workflows/${name}/README.md`]: `---\nname: ${name}\ndescription: Answers\n---\n` }), save });
 
-test("the learned_workflow tool offers a draft no record names yet, marked a draft; held, or older than a correction, it does not", async () => {
+test("with draft_after under serve_after, the learned_workflow tool offers a draft no record names yet, marked a draft; held, or older than a correction, it does not; left out, never", async () => {
   const text = flowOf();
   const draft = { name: "answer", description: "Answers", workflow: text };
   const wrote = { id: "save-draft", at: 1_000, by: { run: "run-3" }, files: ["workflows/answer/workflow.json", "workflows/answer/README.md"] };
   const fresh = learningRowsOf({ saves: [wrote], versions: [versionOf("answer", text, wrote)] });
-  const offered = await toolFlowsFor({ store: { learning: fresh }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" });
+  const offered = await toolFlowsFor({ store: { learning: fresh }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" });
   assert.deepEqual(offered, [{ ...draft, draft: true }], "a draft is offered, marked");
+  // draft_after left out (or equal to serve_after): no draft is offered, as before draft_after; read off the start's
+  // settings, else the revision's definition.
+  for (const settings of [undefined, { serve_after: 6 }, { draft_after: 6, serve_after: 6 }]) {
+    const launch = { learning: { ...LEARNING, ...(settings ? { settings } : {}) } };
+    const revisions = { revision: async () => ({ body: { learning: true } }) };
+    assert.deepEqual(await toolFlowsFor({ store: { learning: fresh, agents: revisions }, agentId: "a", revisionId: "rev", log() {} }, launch, [draft], { reason: "not_promoted" }), [], JSON.stringify(settings));
+  }
+  const early = { revision: async () => ({ body: { learning: { draft_after: 2, serve_after: 4 } } }) };
+  assert.deepEqual(await toolFlowsFor({ store: { learning: fresh, agents: early }, agentId: "a", revisionId: "rev", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), [{ ...draft, draft: true }], "the revision's draft_after under its serve_after");
   // A correction merged after the draft was written: the draft does not follow it, and is off the tool.
   const corrected = { id: "save-fix", at: 2_000, by: { run: "run-4" }, files: ["corrections.md"] };
   const stale = learningRowsOf({ saves: [corrected, wrote], versions: [versionOf("answer", text, wrote)] });
-  assert.deepEqual(await toolFlowsFor({ store: { learning: stale }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), []);
+  assert.deepEqual(await toolFlowsFor({ store: { learning: stale }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
   // A later save that changed only its README (a retire and restore, say) leaves its text dated by the save that wrote it:
   // still older than the correction, still off the tool (review on #5182).
   const restored = { id: "save-restore", at: 3_000, by: { person: "owner" }, files: ["workflows/answer/README.md"] };
   const readme = { ...versionOf("answer", text, restored), body: JSON.stringify({ "workflows/answer/workflow.json": text, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers, restored\n---\n" }) };
   const relabeled = learningRowsOf({ saves: [restored, corrected, wrote], versions: [readme, versionOf("answer", text, wrote)] });
-  assert.deepEqual(await toolFlowsFor({ store: { learning: relabeled }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), []);
+  assert.deepEqual(await toolFlowsFor({ store: { learning: relabeled }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
   // Held at its check: off the tool, as today.
   const held = learningRowsOf({ saves: [wrote], versions: [versionOf("answer", text, wrote)] });
   await recordPromotion(held, "a", { workflow: "answer", digest: workflowDigest(draft), at: new Date().toISOString(), decided: "hold", reason: "held", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 4, agreed: 1, alone: 4 } }, () => true);
-  assert.deepEqual(await toolFlowsFor({ store: { learning: held }, agentId: "a", log() {} }, { learning: LEARNING }, [draft], { reason: "held" }), []);
+  assert.deepEqual(await toolFlowsFor({ store: { learning: held }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "held" }), []);
 });
 
 test("the tool's description tells the agent a draft is unchecked and to check its output before it uses it", () => {
@@ -165,14 +201,15 @@ function memorySettings() {
 }
 
 /** `runs` completed agent runs the workflow fits, graded but those in `ungraded`, each with `calls` (its metrics'
- *  workflow_calls) when given; the revision's definition says `learning`. */
-async function checkStoreOf({ runs, learning: setting, calls = {}, ungraded = [] }) {
+ *  workflow_calls) and its `paths` (metrics.path, `agent` when not given) when given; the revision's definition says
+ *  `learning`. */
+async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, ungraded = [] }) {
   const learning = learningRowsOf();
   const rows = new Map();
   const launches = new Map();
   for (let i = 0; i < runs; i++) {
     const id = `own-${i}`;
-    rows.set(id, { id, state: "ended", metrics: { path: "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null });
+    rows.set(id, { id, state: "ended", metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null });
     launches.set(id, { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
     if (!ungraded.includes(id)) await putGrade(learning, "a", { run: id, correct: true, expected: { question: `Question ${i}` }, source: "eval", at: `t${i}`, path: "agent" });
   }
@@ -235,4 +272,51 @@ test("a run whose agent answered through the revision checked is no input of its
   // another revision: the agent's own answers, kept.
   assert.deepEqual([...record.inputs].sort(), ["own-0", "own-2", "own-3", "own-4", "own-5"]);
   assert.ok(store.logs.some((line) => line.includes("1 answered through this revision")), store.logs.join("\n"));
+});
+
+// A draft the agent relies on must reach its check: a run where the agent called its unchecked draft and the draft's
+// answer came back alone (path `workflow`, its call marked `draft`) is one of the agent's own completed runs. A run the
+// platform served first stays the workflow's, uncounted, and so does one where the agent called a revision that was no
+// draft (as before draft_after).
+test("draft_after 3, serve_after 6, the agent calls its draft on every run after it: those runs count, and the check starts at 6", async () => {
+  const text = flowOf();
+  const flow = { name: "answer", workflow: text };
+  const digest = workflowDigest(flow);
+  const learning = { draft_after: 3, serve_after: 6 };
+  const after = ["own-3", "own-4", "own-5"];
+  const each = (calls) => Object.fromEntries(after.map((id) => [id, calls]));
+  const alone = each("workflow");
+  const viaDraft = [{ workflow: "answer", digest, caller: "agent", outcome: "answered", usd: 0.001, draft: true }];
+  const relied = await checkStoreOf({ runs: 6, learning, calls: each(viaDraft), paths: alone, ungraded: after });
+  assert.equal(await relied.gate(flow, digest), undefined, "a draft never serves first");
+  const [record] = await promotionsOf(relied.learning, "a");
+  assert.equal(record?.decided, "replaying", `6 own runs, 3 of them through the draft: its check starts\n${relied.logs.join("\n")}`);
+  assert.equal(record.check.compile_after, 6);
+  // Counted as the agent's own, never an input: the draft's own answer, ungraded, would agree with itself.
+  assert.deepEqual([...record.inputs].sort(), ["own-0", "own-1", "own-2"]);
+  // Served first by the platform: the workflow's, never the agent's own; the check waits.
+  const served = await checkStoreOf({ runs: 6, learning, calls: each([{ workflow: "answer", digest, caller: "platform", outcome: "answered", usd: null }]), paths: alone, ungraded: after });
+  await served.gate(flow, digest);
+  assert.deepEqual(await promotionsOf(served.learning, "a"), [], served.logs.join("\n"));
+  assert.ok(served.logs.some((line) => line.includes("3 of 6")), served.logs.join("\n"));
+  // The agent's call of a revision its tool gave as no draft: uncounted, as before.
+  const { draft: _, ...notDraft } = viaDraft[0];
+  const checked = await checkStoreOf({ runs: 6, learning, calls: each([notDraft]), paths: alone, ungraded: after });
+  await checked.gate(flow, digest);
+  assert.deepEqual(await promotionsOf(checked.learning, "a"), [], checked.logs.join("\n"));
+  assert.ok(checked.logs.some((line) => line.includes("3 of 6")), checked.logs.join("\n"));
+});
+
+test("a run its agent's draft call answered alone is the agent's own; one the platform served first, or a call that handed back after it, reads as before", () => {
+  const run = (path, calls) => ({ id: "r", state: "ended", outcome: "completed", metrics: { path, workflow_calls: calls } });
+  const call = { workflow: "answer", digest: "d", caller: "agent", outcome: "answered", usd: 0, draft: true };
+  assert.equal(agentRun(run("workflow", [call])), true, "its draft answered alone");
+  assert.equal(agentRun(run("workflow", [{ ...call, caller: "platform", draft: undefined }, call])), false, "the platform served it first");
+  assert.equal(agentRun(run("workflow", [{ ...call, draft: undefined }])), false, "a promoted revision's call, as before");
+  assert.equal(agentRun(run("workflow", [{ ...call, outcome: "failed" }])), false, "a failed draft call answered nothing");
+  assert.equal(agentRun(run("handed_back", [{ ...call, outcome: "handed_back" }])), true, "handed back: the agent's, as before");
+  // The tool's record of a draft's call keeps `draft` into the run's workflow_calls; a platform call never.
+  const entry = (data) => ({ kind: "agentrun.learned_nodes", data: { workflow: "answer", digest: "d", nodes: [{ label: "a", kind: "agent", status: "ok", duration_ms: 1 }], ended: "complete", ...data } });
+  const calls = workflowCallsOf([entry({ call: "c1", caller: "agent", draft: true }), entry({ call: "c2", caller: "agent" })]);
+  assert.deepEqual(calls.map((one) => [one.caller, one.outcome, one.draft]), [["agent", "answered", true], ["agent", "answered", undefined]]);
 });

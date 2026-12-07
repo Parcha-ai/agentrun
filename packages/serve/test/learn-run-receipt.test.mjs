@@ -3,9 +3,10 @@
 // (learning-receipt.ts), so it is the same on every harness:
 //   - null while the run is not ended, for a run of an agent that does not learn, and for an audit's shadow;
 //   - `off` for an agent whose definition turned learning off, and for one that learns on a server whose learning is off;
-//   - an agent with no learned workflow yet counts toward its draft_after: "N more runs until I write my draft workflow",
-//     and one with a draft not checked yet toward its serve_after: "N more runs until I check my workflow to run it
-//     first", each counted over its caller's completed runs up to the run read, so an older run reads the same later;
+//   - an agent with no learned workflow yet counts toward its serve_after (compile_after): "N more runs until I write my
+//     workflow", counted over its caller's completed runs up to the run read, so an older run reads the same later; with
+//     draft_after under serve_after, two steps: "N more runs until I write my draft workflow" (draft_after), then with a
+//     draft not checked yet "N more runs until I check my workflow to run it first" (serve_after);
 //   - a correction kept reads as a count ("Learned 1 correction."), never its words, and a purge leaves none of them;
 //   - a run its learned workflow served reads what it cost against the agent by hand, its audit's shadow on its learning
 //     cost (unknown while the shadow is at work, never $0);
@@ -30,8 +31,9 @@ const call = (caller, digest = DIGEST, usd = 0.04) => ({ workflow: "answer", dig
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ROOT = 1;
 
-/** A server with no runner and agent `source` (its definition's `learning`), each run ended in the store as a runner ends
- *  it: its cost, its record's metrics, and the learning its end kept (`kept`, a learning_proposals row). */
+/** A server with no runner and agent `source` (its definition's `learning`, and the rest of `definition`), each run ended
+ *  in the store as a runner ends it: its cost, its record's metrics, and the learning its end kept (`kept`, a
+ *  learning_proposals row). */
 async function world(t, learning, { definition = {}, ...options } = {}) {
   const server = await serve(t, { learning: "on", runner: false, ...options });
   const { api, store, baseUrl } = server;
@@ -94,75 +96,86 @@ test("off: an agent whose definition turned learning off reads it, so does one t
 });
 
 test("counting toward the threshold: each completed run of the caller's counts, read as of the run itself; a correction is a count, never its words", async (t) => {
-  const { end, receipt, store } = await world(t, { draft_after: 5, serve_after: 10 });
+  const { end, receipt, store } = await world(t, { compile_after: 5 });
   await end("count-1");
   await end("count-2");
-  assert.deepEqual(await receipt("count-2"), { text: "3 more runs until I write my draft workflow.", items: [{ kind: "runs_until", what: "compile", n: 3 }] });
+  assert.deepEqual(await receipt("count-2"), { text: "3 more runs until I write my workflow.", items: [{ kind: "runs_until", what: "compile", n: 3 }] });
   // The owner corrected the third run: its line is kept on the agent's learning, its receipt counts it.
   const words = "Always answer in roman numerals, the receipt-canary way.";
   await end("count-3", { kept: merged(1) });
   await putLearning(store, "source", { "corrections.md": `- ${words}\n` }, { runId: "count-3" });
   const third = await receipt("count-3");
-  assert.deepEqual(third, { text: "Learned 1 correction. 2 more runs until I write my draft workflow.", items: [{ kind: "corrections_added", count: 1 }, { kind: "runs_until", what: "compile", n: 2 }] });
+  assert.deepEqual(third, { text: "Learned 1 correction. 2 more runs until I write my workflow.", items: [{ kind: "corrections_added", count: 1 }, { kind: "runs_until", what: "compile", n: 2 }] });
   assert.ok(!JSON.stringify(third).includes("roman"), "a correction is counted, never quoted");
   // A failed run counts toward nothing; the earlier runs read as they did.
   await end("count-4", { state: "failed" });
-  assert.equal((await receipt("count-4")).text, "2 more runs until I write my draft workflow.");
-  assert.equal((await receipt("count-1")).text, "4 more runs until I write my draft workflow.", "the first run still reads its own count");
+  assert.equal((await receipt("count-4")).text, "2 more runs until I write my workflow.");
+  assert.equal((await receipt("count-1")).text, "4 more runs until I write my workflow.", "the first run still reads its own count");
 });
 
-test("compile_after alone drafts at min(3, it): its first draft is counted to 3 runs", async (t) => {
-  const { end, receipt } = await world(t, { compile_after: 5 });
-  await end("alias-1");
-  assert.deepEqual(await receipt("alias-1"), { text: "2 more runs until I write my draft workflow.", items: [{ kind: "runs_until", what: "compile", n: 2 }] });
+test("draft_after left out: a written draft is said written, counted toward nothing, and while it is checked it is said so", async (t) => {
+  const { end, receipt } = await world(t, { serve_after: 2 });
+  await end("plain-before-1");
+  const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", digest: DRAFT } };
+  await end("plain-wrote-1", { kept: wrote });
+  assert.deepEqual(await receipt("plain-wrote-1"), { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] });
+  await end("plain-offered-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "not_promoted" }, kept: null });
+  assert.deepEqual(await receipt("plain-offered-1"), { text: "My workflow `answer` is being checked; I answered this run myself.", items: [{ kind: "workflow_checking", workflow: "answer" }] });
 });
 
-test("a draft not checked yet counts toward its check: the run that wrote it, and a run it was offered on before any check record, never 'being checked'", async (t) => {
-  const { end, receipt } = await world(t, { draft_after: 2, serve_after: 5 });
+test("draft_after under serve_after: two steps, its first draft at draft_after, then its check at serve_after", async (t) => {
+  const { end, receipt } = await world(t, { draft_after: 5, serve_after: 10 });
+  await end("early-1");
+  await end("early-2");
+  assert.deepEqual(await receipt("early-2"), { text: "3 more runs until I write my draft workflow.", items: [{ kind: "runs_until", what: "draft", n: 3 }] });
+});
+
+test("a draft not checked yet counts toward its check: the run that wrote it, a run it was offered on before any check record, and a run its draft answered alone when the agent called it; never 'being checked'", async (t) => {
+  const { end, receipt } = await world(t, { draft_after: 2, serve_after: 6 });
   await end("before-1");
   const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", digest: DRAFT } };
   await end("wrote-1", { kept: wrote });
   assert.deepEqual(await receipt("wrote-1"), {
-    text: "Wrote my draft workflow `answer`; it serves once its check passes. 3 more runs until I check my workflow to run it first.",
-    items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }, { kind: "runs_until", what: "check", n: 3 }],
+    text: "Wrote my draft workflow `answer`; it serves once its check passes. 4 more runs until I check my workflow to run it first.",
+    items: [{ kind: "workflow_compiled", workflow: "answer", kept: true, draft: true }, { kind: "runs_until", what: "check", n: 4 }],
   });
   // Offered the draft, served none (no promotion: not_promoted), no record names it: its check waits, nothing is checked.
   await end("offered-1", { body: learns(["answer"]), metrics: { path: "agent", workflow_calls: [], first_choice: "not_promoted" }, kept: null });
-  assert.deepEqual(await receipt("offered-1"), { text: "2 more runs until I check my workflow to run it first.", items: [{ kind: "runs_until", what: "check", n: 2 }] });
-  // The agent called it and it answered alone: said a draft; a run the workflow answered is not the agent's own, so the
-  // count stands (learn/compile.ts lastOwnRuns).
-  await end("called-1", { body: learns(["answer"]), metrics: { path: "workflow", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [call("agent", DRAFT)], first_choice: "not_promoted" }, kept: null });
+  assert.deepEqual(await receipt("offered-1"), { text: "3 more runs until I check my workflow to run it first.", items: [{ kind: "runs_until", what: "check", n: 3 }] });
+  // The agent called its draft and the draft answered alone: one of the agent's own runs, counted (learn/compile.ts
+  // agentRun), so a draft the agent relies on still reaches its check.
+  await end("called-1", { body: learns(["answer"]), metrics: { path: "workflow", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [{ ...call("agent", DRAFT), draft: true }], first_choice: "not_promoted" }, kept: null });
   assert.deepEqual(await receipt("called-1"), {
     text: "Called my draft workflow `answer` (not checked yet). 2 more runs until I check my workflow to run it first.",
     items: [{ kind: "workflow_called", workflow: "answer", checked: false }, { kind: "runs_until", what: "check", n: 2 }],
   });
-  // It handed back and the agent went on: the agent's own run, counted.
-  await end("called-2", { body: learns(["answer"]), metrics: { path: "handed_back", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [{ ...call("agent", DRAFT), outcome: "handed_back" }], first_choice: "not_promoted" }, kept: null });
+  // It handed back and the agent went on: the agent's own run, counted, as before.
+  await end("called-2", { body: learns(["answer"]), metrics: { path: "handed_back", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [{ ...call("agent", DRAFT), outcome: "handed_back", draft: true }], first_choice: "not_promoted" }, kept: null });
   assert.equal((await receipt("called-2")).text, "Called my draft workflow `answer` (not checked yet). 1 more run until I check my workflow to run it first.");
 });
 
 // Review on #5182: a connected SDK agent's starts are given promoted workflows alone, and its draft is checked on its
 // native turns' shadow checks, never on this count: its receipt promises no call and counts toward no check.
-test("a connected SDK agent's draft: said written, it serves once its check passes; no count toward its check", async (t) => {
+test("a connected SDK agent's early draft: said written, it serves once its check passes; no count toward its check", async (t) => {
   const { end, receipt } = await world(t, { draft_after: 2, serve_after: 5 }, { definition: { sdk: { runtime: "eve" } } });
   await end("sdk-before-1");
   const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", digest: DRAFT } };
   await end("sdk-wrote-1", { kept: wrote });
-  assert.deepEqual(await receipt("sdk-wrote-1"), { text: "Wrote my draft workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] });
+  assert.deepEqual(await receipt("sdk-wrote-1"), { text: "Wrote my draft workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true, draft: true }] });
 });
 
 test("a purged run's words never come back through a receipt: its own read is gone, and a later run's receipt holds none of them", async (t) => {
-  const { api, end, receipt, store } = await world(t, { draft_after: 5, serve_after: 10 });
+  const { api, end, receipt, store } = await world(t, { compile_after: 5 });
   const words = "Never mention the purge-canary-7c1 project.";
   await end("taught", { kept: merged(1) });
   await putLearning(store, "source", { "corrections.md": `- ${words}\n` }, { runId: "taught" });
   await end("later", { body: { ...learns(), learning: { seed: "a".repeat(40), section: `- ${words}\n` } } });
-  assert.equal((await receipt("taught")).text, "Learned 1 correction. 4 more runs until I write my draft workflow.");
+  assert.equal((await receipt("taught")).text, "Learned 1 correction. 4 more runs until I write my workflow.");
   const deleted = await api("DELETE", "/runs/taught");
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
   assert.equal((await api("GET", "/runs/taught")).status, 410, "the purged run reads gone");
   const later = await receipt("later");
-  assert.equal(later.text, "4 more runs until I write my draft workflow.", "the purged run counts no more");
+  assert.equal(later.text, "4 more runs until I write my workflow.", "the purged run counts no more");
   assert.ok(!JSON.stringify(later).includes("purge-canary"), JSON.stringify(later));
 });
 
@@ -224,11 +237,11 @@ test("the agent's own call: a draft not checked yet says so, a checked one does 
 });
 
 test("a compiled draft is said written only when its round saved it; one whose save was refused is not", async (t) => {
-  const { end, receipt } = await world(t, { draft_after: 1, serve_after: 1 });
+  const { end, receipt } = await world(t, { compile_after: 5 });
   const compiled = { workflow: "answer", digest: DIGEST };
   const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled };
   await end("wrote-1", { kept: wrote });
-  const written = { text: "Wrote my draft workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] };
+  const written = { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] };
   assert.deepEqual(await receipt("wrote-1"), written);
   // A follow-up's round drafted a revision that passed its checks, and its save was refused: the first round's workflow
   // is still the one written, and the run did keep something.

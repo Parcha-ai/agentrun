@@ -180,8 +180,7 @@ test("a purge takes the purged run's workflow out of the learning: both its file
 test("a purge leaves the version another run wrote before the purged run's held revision: the learning holds it as that run wrote it, the view lists it, a run that fits it is served it, its champion is still read, no compile ask holds the purged text; a repeat DELETE changes nothing", { timeout: 300_000 }, async (t) => {
   const mark = `PURGED-HELD-${randomBytes(6).toString("hex")}`;
   const { api, data, store } = await serve(t, { learning: "on" });
-  // No compile turn of its own within these 4 runs (default draft_after 3): the test writes every revision itself.
-  const first = (await startRun(api, "holder", "What is two?", { learning: { draft_after: 20 }, instructions: "Answer the question." })).run_id;
+  const first = (await startRun(api, "holder", "What is two?", { learning: true, instructions: "Answer the question." })).run_id;
   await ended(api, first);
   const gone = await started(api, "holder", "What is three?");
   await ended(api, gone);
@@ -273,8 +272,7 @@ test("a purge of a run that put a workflow's earlier bytes back leaves the earli
 test("a purge of the champion's run leaves the version before it, and the earlier champion serves again: none of the purged text is served, and a later promotion still wins", { timeout: 300_000 }, async (t) => {
   const mark = `PURGED-CHAMPION-${randomBytes(6).toString("hex")}`;
   const { api, data, store } = await serve(t, { learning: "on" });
-  // No compile turn of its own within these 4 runs (default draft_after 3): the test writes every revision itself.
-  const first = (await startRun(api, "crowned", "What is two?", { learning: { draft_after: 20 }, instructions: "Answer the question." })).run_id;
+  const first = (await startRun(api, "crowned", "What is two?", { learning: true, instructions: "Answer the question." })).run_id;
   await ended(api, first);
   const gone = await started(api, "crowned", "What is three?");
   await ended(api, gone);
