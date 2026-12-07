@@ -942,8 +942,8 @@ export async function sealArchiveBake(id: string, at: string, programs: readonly
  *  build's for that archive; else why not, in words that name no path. Its files are held to the seal by
  *  archiveBakeChanged. */
 export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: string, platform: string, archive: string): { at: string } | { why: string } | undefined {
-  // A run's process that held the image's install to its runner's look without owners (heldOwnedLook, runner/harness-
-  // look.ts): the runner made every check here in the host's view, and this process can make none of them by owner.
+  // A run's process that held the image's install to its runner's look without owners (runner/harness-look.ts
+  // heldOwnedLook): the runner made every check here in the host's view, and this process can make none by owner.
   const namedRoot = rootNamedIn();
   const heldAt = namedRoot === undefined ? undefined : bakedDirOf(namedRoot, id, { version, platform });
   const looked = heldAt === undefined ? undefined : heldLookAt(heldAt);
