@@ -112,12 +112,6 @@ export type StoredKeys = (name: string) => string | undefined;
  *  password written PWD after a `_` (MYSQL_PWD). Never PWD alone or OLDPWD: the shell's working directories. */
 export const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASS)$|_PWD$|(?:APIKEY|PASSWORD|PASSWD)$/i;
 
-/** Whether `name`'s `value` is libpq's password the same as its user (PGPASSWORD as PGUSER), shorter than KEY_AS_USER:
- *  as known as the user, as a URL's password the same as its user is (urlCredentials), so neither is held nor counted
- *  short. */
-const knownAsUser = (name: string, value: string | undefined, env: NodeJS.ProcessEnv): boolean =>
-  name === "PGPASSWORD" && value !== undefined && value === env.PGUSER && value.length < KEY_AS_USER;
-
 /** This host's secrets, for a scan of what a run wrote: each one the launcher lists, as this process holds it (never in
  *  the environment once handed over, so a scan of process.env alone sees none of them), and beside it the key a person
  *  saved under that name on the server `stored` reads for (a run that names its tool is handed it), and the value of
@@ -133,7 +127,7 @@ export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string
 function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
-  const named = Object.entries(env).filter(([name, value]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name) && !knownAsUser(name, value, env)).map(([, value]) => value ?? "");
+  const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
   // The credentials each URL among them, and in every other variable of `env`, writes into itself (urlSeeds).
   const values = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")];
   const inUrls = urlSeeds(values);
@@ -199,7 +193,7 @@ export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[]
     urlShort(value) || (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) || schemelessPassword(value).some(tooShort);
   const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? ""));
   const others = Object.entries(env)
-    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && !knownAsUser(name, value, env) && tooShort(value ?? "")) || writesShort(value ?? "")))
+    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && tooShort(value ?? "")) || writesShort(value ?? "")))
     .map(([name]) => name);
   return [...new Set([...launcher, ...others])];
 };
@@ -477,21 +471,18 @@ const asParsed = (part: string): string => {
  *  (credentialNamed), the query split at `&` alone and again at `&` and `;`, as written and decoded; none when no URL
  *  starts at `start`. A query already in `queriesRead` (several URLs nested in one share it) is not read again, and
  *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. `users`: `keys` reads the
- *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out, a password the
- *  same as its user is left out with it below KEY_AS_USER, and a user with no password beside it is read only in its
+ *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out (its password
+ *  is read whatever it is, the user's own name included), and a user with no password beside it is read only in its
  *  forms KEY_AS_USER long or more. Its query is read the same either way. */
 const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "keys" = "all", wideFloor = true): string[] => {
   const url = urlParts(text, start, end);
   if (!url) return [];
   const forms = (part: string) => [part, decoded(part) ?? part, asParsed(part)];
-  // `keys`: a password the same as its user is as known as the user (a compose file's `agentrun:agentrun`), so it is
-  // left out like the user, unless it is KEY_AS_USER long or more, as a user alone is read.
-  const password = (user: string, pass: string): string[] => (users === "keys" && pass === user && pass.length < KEY_AS_USER ? [] : forms(pass));
   const userinfo = url.readings.flatMap((reading, at) => {
     const colon = reading.indexOf(":");
     const parts = colon < 0
       ? forms(reading).filter((form) => users === "all" || form.length >= KEY_AS_USER)
-      : [...(users === "all" ? forms(reading.slice(0, colon)) : []), ...password(reading.slice(0, colon), reading.slice(colon + 1))];
+      : [...(users === "all" ? forms(reading.slice(0, colon)) : []), ...forms(reading.slice(colon + 1))];
     return at === 0 ? parts : parts.filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET);
   });
   // libpq's wider reading (urlParts `wide`): its password alone, at MIN_SECRET or more, since a `?` or `#` before an `@`
@@ -501,7 +492,7 @@ const urlCredentials = (text: string, start = 0, end = text.length, queriesRead:
   // `mailto:ops@host` contact), never a password.
   const colon = url.wide?.indexOf(":") ?? -1;
   const mark = url.wide?.search(/[?#]/) ?? -1;
-  if (url.wide !== undefined && colon >= 0 && (mark < 0 || colon < mark)) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
+  if (url.wide !== undefined && colon >= 0 && (mark < 0 || colon < mark)) userinfo.push(...forms(url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
   return [...userinfo, ...[url.query, url.fragment].flatMap(([from, to]) => pairsRead(text, from, to, queriesRead))];
 };
 

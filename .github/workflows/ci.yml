@@ -341,17 +341,18 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     # The service container's own throwaway login, made for this job and gone with it; the test's URL is built from
-    # these in its step, so no connection string with a password is written anywhere.
+    # these in its step, so no connection string with a password is written anywhere. The password is random hex, never a
+    # word: the runner's redactor holds PGPASSWORD, so a word would be cut from every text that holds it (a path among them).
     env:
       PGUSER: agentrun
-      PGPASSWORD: agentrun
+      PGPASSWORD: 9a50f775d7af3efed4cfca35
       PGDATABASE: agentrun
     services:
       postgres:
         image: postgres:17-alpine
         env:
           POSTGRES_USER: agentrun
-          POSTGRES_PASSWORD: agentrun
+          POSTGRES_PASSWORD: 9a50f775d7af3efed4cfca35
           POSTGRES_DB: agentrun
         ports:
           - 5432:5432

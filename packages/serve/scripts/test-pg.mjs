@@ -27,6 +27,10 @@ if (shardArgs.length) {
   // A share with no file ran nothing: it fails, so a suite cut into more shares than it has files is seen.
   if (!files.length) { console.error(`test-pg: share ${shard.k} of ${shard.n} has no test file`); process.exit(1); }
 }
-const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || `postgres://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun` };
+// test/pg/compose.yaml's login: its user, and a password of random hex, never a word (the redactor holds a store URL's
+// password, and a word would be cut from every text that holds it). Put together here, so this file holds no URL with a
+// password written in it.
+const [PG_USER, PG_WORD] = ["agentrun", "9a50f775d7af3efed4cfca35"];
+const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || `postgres://${PG_USER}:${PG_WORD}@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun` };
 const run = spawnSync(process.execPath, ["--import=./test/fixtures/sqlite-guard-register.mjs", "--test", "--test-concurrency=4", "--test-timeout=180000", "--test-force-exit", ...args.filter((arg) => !shardArgs.includes(arg)), ...files], { cwd: root, env, stdio: "inherit" });
 process.exit(run.status ?? 1);

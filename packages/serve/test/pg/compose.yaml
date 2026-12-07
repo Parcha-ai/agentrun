@@ -1,6 +1,8 @@
 # A local Postgres for the store's tests on Postgres. Start it with `npm run test:pg:up` in packages/serve, then run
 # `npm run test:pg` (the store's tests, AGENTRUN_TEST_PG_URL set to this database), or any test file with
-#   AGENTRUN_TEST_PG_URL=postgres://agentrun:agentrun@127.0.0.1:55433/agentrun node --test test/<file>
+#   AGENTRUN_TEST_PG_URL=postgres://agentrun:9a50f775d7af3efed4cfca35@127.0.0.1:55433/agentrun node --test test/<file>
+# Its password is random hex, never a word: the redactor holds a store URL's password, and a word would be cut from every
+# text that holds it.
 # It listens on loopback only and keeps no volume: every start is an empty database. Each test opens its own schema.
 name: agentrun-store-pg
 services:
@@ -8,7 +10,7 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: agentrun
-      POSTGRES_PASSWORD: agentrun
+      POSTGRES_PASSWORD: 9a50f775d7af3efed4cfca35
       POSTGRES_DB: agentrun
     ports:
       - "127.0.0.1:${AGENTRUN_TEST_PG_PORT:-55433}:5432"
