@@ -34,6 +34,16 @@ test("a park of a claim whose desktop is on keeps it, as before: no tools' end, 
   assert.deepEqual(asked, ["park approval", "release"]);
 });
 
+test("a fulfilled computer release reports success even when it returns a value", async () => {
+  const holds = new SpecHolds();
+  const lines = [];
+  holds.logTo((line) => lines.push(line));
+  holds.hold({ computer: { release: async () => ({ kind: "failed", reason: "a fulfillment value" }) } });
+  const outcome = await holds.release();
+  holds.reportRelease(outcome);
+  assert.deepEqual({ outcome, lines }, { outcome: { kind: "released" }, lines: [] });
+});
+
 test("a failed computer release returns its outcome after other cleanup, and callers report it once", async () => {
   const holds = new SpecHolds();
   const done = [], lines = [];
