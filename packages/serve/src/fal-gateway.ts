@@ -503,6 +503,17 @@ export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<F
   });
 }
 
+/** The line a server says at its start where its fal jobs go through the model gateway and it holds no operator prices
+ *  that read (AGENT_FAL_PRICES): every fal job is then refused unsent, so a release taken before its config is loud, never
+ *  silent. Undefined where fal does not run on the gateway, or the prices read. */
+export function falStartWords(env: NodeJS.ProcessEnv): { line: string; level: "warn" } | undefined {
+  if (falRouteOf(env)?.route !== "gateway") return undefined;
+  const prices = falOperatorPrices(env);
+  if (prices && "prices" in prices) return undefined;
+  const why = prices === undefined ? `no operator prices (${FAL_PRICES_ENV} is not set)` : `the operator's prices do not read (${prices.issue})`;
+  return { line: `fal: ${why}; every fal job on the model gateway is refused unsent until ${FAL_PRICES_ENV} names each model's price`, level: "warn" };
+}
+
 /** A save's warnings on an agent's fal models (`toolSettings`, its definition's tool_settings), on a server whose `env`
  *  reaches fal as falRouteOf says: prices written beside the ids (the shape before), which are not used; and, on the
  *  gateway, each listed model the operator prices no job of (AGENT_FAL_PRICES), whose every job is refused unsent. Never

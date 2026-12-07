@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
 import { gatewayRunKeyOf } from "../dist/gateway-run-key.js";
-import { FAL_TOOL, falSaveWarnings } from "../dist/fal-gateway.js";
+import { FAL_TOOL, falSaveWarnings, falStartWords } from "../dist/fal-gateway.js";
 import { falModelsOf, falOperatorPrices } from "../dist/fal-gateway-models.js";
 import { TOOLS, toolsView } from "../dist/tools.js";
 import { isAskable, isHostTool, isTableTool, isWebHostTool, replayOf } from "../dist/tool-list.js";
@@ -127,4 +127,13 @@ test("POST /agents with the shape before and a $0 price: saved as written, never
   const listed = await api("POST", "/agents", { definition: { name: "Fal ids", description: "Makes images.", instructions: "Make it.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal: { models: ["fal-ai/flux/schnell"] } }, learning: false } });
   assert.equal(listed.status, 201, JSON.stringify(listed.body));
   assert.deepEqual((listed.body.warnings ?? []).filter((w) => w.field === "definition.tool_settings.fal.models"), [], "ids alone, priced by the operator: no warning");
+});
+
+test("a gateway server with no operator prices says at its start that every fal job is refused; one that holds them, or runs fal on its own key, says nothing", () => {
+  const unset = falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example" });
+  assert.deepEqual(unset, { level: "warn", line: "fal: no operator prices (AGENT_FAL_PRICES is not set); every fal job on the model gateway is refused unsent until AGENT_FAL_PRICES names each model's price" });
+  assert.match(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: "[]" }).line, /^fal: the operator's prices do not read \(AGENT_FAL_PRICES is an object/);
+  assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }), undefined);
+  assert.equal(falStartWords({ FAL_KEY: "fal-server-key-1" }), undefined, "direct: fal's own prices");
+  assert.equal(falStartWords({}), undefined);
 });

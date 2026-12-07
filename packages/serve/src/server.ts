@@ -194,7 +194,7 @@ import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusa
 import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
 import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, ClaudeLoginRefused, claudeLoginOf, claudeLoginRouteOff, claudeLoginServed, claudeLoginSwitchedOff, claudeLoginSetting, claudeLoginView, type ClaudeLoginDeps, dropRefusedLogin, envAtPlace, LOGIN_HARNESS, loginOf, loginOnRunnerOnly, loopback, signOutClaudeLogin, startLoginHere, turnOffClaudeLogin, turnOnClaudeLogin, withClaudeLogin, signInHereOff, type PublicUrlFrom } from "./claude-login.js";
-import { falSaveWarnings } from "./fal-gateway.js";
+import { falSaveWarnings, falStartWords } from "./fal-gateway.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
@@ -2392,6 +2392,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     log?.(logLine("boxes", boxesLog(offers, enabledBoxes(env))));
     return offers;
   };
+  // fal on the model gateway with no operator prices refuses every fal job (fal-gateway.ts falStartWords): said once here.
+  const falStart = falStartWords(env);
+  if (falStart) log?.(logLine("fal_prices", falStart));
   const hostAddresses = dockerUnrunnable === undefined && "paths" in dockerPaths && boxAllow !== "none" ? unionOf(await hostAddressesOnce(env), dockerHostAddressesOf(env)) : undefined;
   hostRead(hostAddresses);
   let boxOffers = boxesOf();
