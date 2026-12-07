@@ -94,13 +94,13 @@ const fakeSocket = () => Object.assign(new EventEmitter(), { readyState: 1, OPEN
 
 /** Codex's process/start for a shell command, as app-server 0.172 sends it (its exec_command): the command under
  *  `/bin/bash -lc`, its folder a file URI, the environment Codex adds and its policy for the rest. */
-const startFrame = (id, processId, command, folder) => ({
+const startFrame = (id, processId, command, folder, shell = ["/bin/bash", "-lc"]) => ({
   id,
   method: "process/start",
   params: {
     processId,
     metadata: { threadId: THREAD, toolCallId: `call-${id}` },
-    argv: ["/bin/bash", "-lc", command],
+    argv: [...shell, command],
     cwd: pathToFileURL(folder).href,
     env: { TERM: "dumb", CODEX_CI: "1", PAGER: "cat" },
     envPolicy: { inherit: "all", ignoreDefaultExcludes: true, exclude: ["CODEX_VERSION"], set: {}, includeOnly: [] },
@@ -135,9 +135,9 @@ async function relayed(t, secrets) {
   send({ id: ++id, method: "initialize", params: { clientName: "codex-test" } });
   await until((m) => m.id === id && m.result, "initialize");
   send({ method: "initialized" });
-  const run = async (command) => {
+  const run = async (command, shell) => {
     const processId = `proc-${++id}`;
-    send(startFrame(id, processId, command, folder));
+    send(startFrame(id, processId, command, folder, shell));
     await until((m) => m.method === "process/closed" && m.params.processId === processId, `${command}'s end`);
     const mine = frames().filter((m) => m.params?.processId === processId);
     const output = Buffer.concat(mine.filter((m) => m.method === "process/output").sort((a, b) => a.params.seq - b.params.seq).map((m) => Buffer.from(m.params.chunk, "base64"))).toString("utf8");
@@ -191,6 +191,23 @@ test("a Codex pane whose agent is granted nothing: ls lists nothing, and each wa
   assert.equal(existsSync(join(codex.folder, "f")), false);
   for (const misuse of ["agentrun-secret ls --keys X; touch ran", "agentrun-secret get X"]) assert.deepEqual(await codex.run(misuse).then((r) => [r.exitCode, r.output]), [2, `agentrun-secret: ${SECRET_USAGE}\n`], misuse);
   assert.equal(existsSync(join(codex.folder, "ran")), false);
+});
+
+test("in a sandbox whose shell is sh (a hosted box's is dash, which takes no function named agentrun-secret), a command that uses agentrun-secret runs under bash with what it asked for; every other command runs as Codex sent it", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
+  const { fx, secrets } = await paneKeys(t);
+  const codex = await relayed(t, secrets);
+  const sh = ["/bin/sh", "-c"];
+  const asked = await codex.run(`agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf %s "$GH_TOKEN" | wc -c'; echo "\${BASH_VERSION:-not bash}"`, sh);
+  assert.equal(asked.exitCode, 0, asked.output);
+  const [length, shell] = asked.output.trim().split("\n");
+  assert.equal(length, String(fx.values.github.length), "the process had the value");
+  assert.notEqual(shell, "not bash", "run under bash");
+  assert.deepEqual(await codex.run("agentrun-secret ls", sh).then((r) => [r.exitCode, r.output]), [0, "GH_TOKEN\nLINEAR_API_KEY\n"]);
+  const refused = await codex.run("agentrun-secret exec --keys OPS_KEY -- touch ran", sh);
+  assert.deepEqual([refused.exitCode, refused.output], [2, "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n"]);
+  assert.equal(existsSync(join(codex.folder, "ran")), false);
+  const other = await codex.run('echo "${BASH_VERSION:-not bash}"', sh);
+  assert.equal(other.output.trim(), "not bash", "a command that does not use it runs under sh, as sent");
 });
 
 test("a value granted to a Codex pane's agent is cut from what any of its commands print, from the claim's start: a file an earlier command saved, split across output chunks, and in a read of the process's output", { skip: LINUX !== true && LINUX, timeout: 300_000 }, async (t) => {
@@ -288,7 +305,7 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
   assert.deepEqual([unset.exitCode, unset.stdout.trim()], [0, String(fx.values.github.length)]);
   // Any other wrapper is refused, nothing run.
   const wrapped = await run({ argv: ["env", "X=1", "bash", "-lc", "agentrun-secret ls"], cwd: folder, timeoutMs: 10_000 });
-  assert.deepEqual([wrapped.exitCode, wrapped.stdout], [2, "agentrun-secret: it runs in a bash command (bash -c), not as env's argument\n"]);
+  assert.deepEqual([wrapped.exitCode, wrapped.stdout], [2, "agentrun-secret: it runs in a shell command (sh -c or bash -c), not as env's argument\n"]);
   const viewed = await run({ argv: ["cat", "held.txt"], cwd: folder, timeoutMs: 10_000 });
   assert.equal(viewed.stdout, stars(fx.values.github), "a view's command's output, cut");
   // The value went in the environment of the one command that asked, and in no command's text.
