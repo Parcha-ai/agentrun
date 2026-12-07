@@ -4614,6 +4614,18 @@ const RUN_FIELDS: Record<string, Json> = {
     description: "How many of the run's tool calls its spend cap's wrap-up refused, each call once: once what the run keeps back to answer no longer fits under `max_cost_usd`, every tool call its model makes is refused, unrun, and the model answers. 0 for a run with no cap or never near it. Its end-of-run learning turn's calls are not counted. Sent with `stopped_for`.",
     "x-agentrun-serve": "stoppedfor/1",
   },
+  queued_for: {
+    oneOf: [
+      closed({
+        kind: { const: "usage_limit", description: "The backend's usage limit holds the start: on the hosted API, the account's daily allowance of the checks a start's input is judged with." },
+        since: { type: "string", format: "date-time", description: "When the backend first held the start." },
+        retry_at: { type: "string", format: "date-time", description: "When the backend tries the start again on its own. A start it holds again then reads a later `retry_at`." },
+      }, "The backend holds the run's start until `retry_at`, then starts it on its own; nothing is held or charged for the run meanwhile, and a cancel ends it as any queued run's."),
+      { type: "null" },
+    ],
+    description: "Why a `queued` run has not started yet, told apart by `kind`: `usage_limit` when a backend's usage limit holds its start. Null or absent for every other run. This server holds no start for a usage limit, so it never sends it.",
+    "x-agentrun-serve": "queuedfor/1",
+  },
 };
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */

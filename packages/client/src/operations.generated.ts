@@ -509,6 +509,11 @@ export type RunSummary = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  queued_for?: {
+    kind: "usage_limit";
+    since: string;
+    retry_at: string;
+  } | null;
   effort?: Effort;
   error?: RunError | null;
   learning?: {
@@ -837,6 +842,11 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  queued_for?: {
+    kind: "usage_limit";
+    since: string;
+    retry_at: string;
+  } | null;
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;

@@ -1,9 +1,11 @@
-// The vendor SDKs a provider loads at run time (e2b, modal, @boxd-sh/sdk, ssh2, Archil's disk) are this package's
-// optionalDependencies, each pinned exactly at the version the workspace's lockfile (pnpm-lock.yaml) holds, so a plain `npm install` of
-// the package (or of serve, which depends on it) brings them, and `npm install --omit=optional` leaves them out. A
-// provider loads its SDK only through vendorSdk (src/vendor-sdk.ts), which names it as a literal argument, never an import
-// literal: so no type checker resolves the SDK's types, and with the SDK absent the error names the install step. The
-// SDKs are read from the source files themselves, so a new vendor's SDK is held to this with no line added here.
+// The vendor SDKs a provider loads at run time (e2b, modal, @boxd-sh/sdk, ssh2, Archil's disk) are each pinned exactly
+// in this package's package.json, at the version the workspace's lockfile (pnpm-lock.yaml) holds. Most are
+// optionalDependencies, so a plain `npm install` of the package (or of serve, which depends on it) brings them, and
+// `npm install --omit=optional` leaves them out. The ones OPTIONAL_PEERS names are optional peers instead, which npm never
+// installs: a consumer installs one for its provider. A provider loads its SDK only through vendorSdk (src/vendor-sdk.ts),
+// which names it as a literal argument, never an import literal: so no type checker resolves the SDK's types, and with
+// the SDK absent the error names the install step. The SDKs are read from the source files themselves, so a new vendor's
+// SDK is held to this with no line added here.
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -68,6 +70,11 @@ function scan(files = sources(SRC).sort().map((file) => [file, readFileSync(join
 
 const all = ({ loads, direct }) => [...loads, ...direct];
 
+/** The SDKs that are optional peers, not optional dependencies, each with why a plain install must not bring it. */
+const OPTIONAL_PEERS = {
+	e2b: "it requires tar ^7.5.22 through its latest release, and every advisory npm's audit names on tar 7 would reach a consumer that never asked for the E2B provider",
+};
+
 test("the SDK scan finds the providers' SDKs", () => {
 	// The built-in ones, so a scan that finds nothing fails here rather than passing the tests below on an empty list.
 	const names = all(scan()).map(({ name }) => name);
@@ -92,24 +99,37 @@ test("the scan catches a package imported by a literal or by a const, and leaves
 	assert.deepEqual(scan([["src/fixture.ts", fixture]]).direct.map(({ name }) => name), ["another-sdk", "@scope/template-sdk", "named-sdk"]);
 });
 
-test("each SDK a provider loads is one of the packed package's optionalDependencies, pinned exactly at the version the lockfile holds; it lists no other", () => {
+test("each SDK a provider loads is pinned exactly at the version the lockfile holds: an optional dependency, or an optional peer OPTIONAL_PEERS names; the package lists no other", () => {
 	// The manifest npm packs (verify-packages.mjs reads each package's package.json the same way): npm pack ships it as it is.
 	const computer = json("../package.json");
 	const root = json("../../../package.json");
 	const lock = readLock(fileURLToPath(new URL("../../../", import.meta.url)));
 	const versionOf = (dir, name) => { const ref = importerRef(lock, dir, name); return ref && parseKey(`${name}@${ref}`).version; };
+	const importer = lock.importers["packages/computer"] ?? {};
 	const names = [...new Set(all(scan()).map(({ name }) => name))].sort();
 	for (const name of names) {
-		const pin = computer.optionalDependencies?.[name];
-		assert.match(pin ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, `packages/computer/package.json pins ${name} exactly in optionalDependencies (no range), not ${pin}: a plain npm install then brings it`);
+		const peer = Object.hasOwn(OPTIONAL_PEERS, name);
+		const pin = peer ? computer.peerDependencies?.[name] : computer.optionalDependencies?.[name];
+		const where = peer ? "peerDependencies" : "optionalDependencies";
+		assert.match(pin ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, `packages/computer/package.json pins ${name} exactly in ${where} (no range), not ${pin}`);
 		assert.deepEqual(lockedVersions(lock, name), [pin], `pnpm-lock.yaml installs ${name} ${pin}, and no other version`);
-		assert.equal(lock.importers["packages/computer"]?.optionalDependencies?.[name] && versionOf("packages/computer", name), pin, `pnpm-lock.yaml records ${name} ${pin} as packages/computer's optional dependency: run pnpm install --lockfile-only`);
 		if (root.devDependencies?.[name] !== undefined) assert.equal(root.devDependencies[name], pin, `the root devDependency on ${name} is the same pin`);
-		for (const field of ["dependencies", "peerDependencies", "devDependencies"]) {
-			assert.equal(computer[field]?.[name], undefined, `packages/computer names ${name} only in optionalDependencies, not ${field}`);
+		assert.equal(computer.dependencies?.[name], undefined, `packages/computer does not name ${name} in dependencies`);
+		if (peer) {
+			// npm installs neither an optional peer nor a devDependency for a consumer: the workspace's own copy is the
+			// devDependency, at the same pin, which its tests and the images load.
+			assert.equal(computer.peerDependenciesMeta?.[name]?.optional, true, `packages/computer marks its peer ${name} optional in peerDependenciesMeta: npm then never installs it`);
+			assert.equal(computer.optionalDependencies?.[name], undefined, `packages/computer does not name ${name} in optionalDependencies: a plain npm install would bring it, and ${OPTIONAL_PEERS[name]}`);
+			assert.equal(computer.devDependencies?.[name], pin, `packages/computer's devDependency on ${name} is its peer pin`);
+			assert.equal(importer.devDependencies?.[name] && versionOf("packages/computer", name), pin, `pnpm-lock.yaml records ${name} ${pin} as packages/computer's devDependency: run pnpm install --lockfile-only`);
+		} else {
+			assert.equal(importer.optionalDependencies?.[name] && versionOf("packages/computer", name), pin, `pnpm-lock.yaml records ${name} ${pin} as packages/computer's optional dependency: run pnpm install --lockfile-only`);
+			for (const field of ["peerDependencies", "devDependencies"]) assert.equal(computer[field]?.[name], undefined, `packages/computer names ${name} only in optionalDependencies, not ${field}`);
 		}
 	}
-	assert.deepEqual(Object.keys(computer.optionalDependencies ?? {}).sort(), names, "every optional dependency is an SDK a provider loads");
+	assert.deepEqual(Object.keys(computer.optionalDependencies ?? {}).sort(), names.filter((name) => !Object.hasOwn(OPTIONAL_PEERS, name)), "every optional dependency is an SDK a provider loads");
+	assert.deepEqual(Object.keys(computer.peerDependencies ?? {}).sort(), Object.keys(OPTIONAL_PEERS).sort(), "every peer is an SDK OPTIONAL_PEERS names");
+	for (const name of Object.keys(OPTIONAL_PEERS)) assert.ok(names.includes(name), `${name} is an SDK a provider loads`);
 });
 
 test("the built provider modules import no vendor SDK at load, and the published types name none", () => {
@@ -149,7 +169,8 @@ function installedWithoutSdks(t, plant = {}) {
 
 test("with no SDK installed, each provider's create refuses naming its SDK and the npm install that brings it", async (t) => {
 	const { copy, load } = installedWithoutSdks(t);
-	const pins = JSON.parse(readFileSync(join(copy, "package.json"), "utf8")).optionalDependencies ?? {};
+	const manifest = JSON.parse(readFileSync(join(copy, "package.json"), "utf8"));
+	const pins = { ...manifest.peerDependencies, ...manifest.optionalDependencies };
 	const resolve = createRequire(join(copy, "package.json")).resolve;
 	for (const name of ["e2b", "modal", "@boxd-sh/sdk", "ssh2", "disk"]) assert.throws(() => resolve(name), { code: "MODULE_NOT_FOUND" }, `${name} does not resolve from the copy`);
 	const words = (vendor, name) => `${vendor} needs the ${name} package: npm install ${name}@${pins[name]}`;
