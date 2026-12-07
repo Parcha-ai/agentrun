@@ -223,3 +223,40 @@ test('with FAL_KEY set, the script runs the price check: serve, which it imports
   assert.match(bare.stdout, /Skipped \(no FAL_KEY\)\./);
   assert.doesNotMatch(bare.stderr, /pricing asked/);
 });
+
+test('a batch fal answers 404 (an id it does not know) is asked again in halves: each unknown id is unpriced, every other read, within the deadline', async () => {
+  const ids = Array.from({ length: 120 }, (_, i) => `fal-ai/m${i}`);
+  const unknown = new Set(['fal-ai/m7', 'fal-ai/m8', 'fal-ai/m99']);
+  let asked = 0;
+  const fal = async (url) => {
+    asked += 1;
+    const named = new URL(url).searchParams.getAll('endpoint_id');
+    if (named.some((id) => unknown.has(id))) return json({ detail: 'Not Found' }, 404);
+    return json({ prices: named.map((endpoint_id) => ({ endpoint_id, unit_price: 0.01, unit: 'images', currency: 'USD' })), has_more: false });
+  };
+  const unpriced = new Set();
+  const prices = await readPrices(ids, 'k', priceIn, { fetch: fal, ...clock(), unpriced });
+  assert.deepEqual([...unpriced].sort(), [...unknown].sort());
+  assert.equal(prices.size, 117);
+  assert.ok(!['fal-ai/m7', 'fal-ai/m8', 'fal-ai/m99'].some((id) => prices.has(id)));
+  assert.ok(asked < 40, `the halves ask a few times more, never once per id: ${asked}`);
+  // Each request, the halves' too, within the deadline: a clock each request moves past it ends the read in words.
+  let at = NOW;
+  await assert.rejects(readPrices(ids, 'k', priceIn, { fetch: async (url) => { at += 60_000; return fal(url); }, now: () => at, wait: async () => {}, deadlineMs: 5 * 60_000 }), /was not read within 5 minutes/);
+  // A 404 for every id alone is a wrong request, never all unpriced.
+  await assert.rejects(readPrices(ids.slice(0, 5), 'k', priceIn, { fetch: async () => json({}, 404), ...clock(), unpriced: new Set() }), /answered 404 for each of the 5 ids alone/);
+  // 404 on a later page is no unknown id: an error.
+  const paged = [json({ prices: [], has_more: true, next_cursor: 'p2' }), json({}, 404)];
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: async () => paged.shift(), ...clock() }), /answered 404/);
+});
+
+test('the report names an unpriced endpoint as unpriced, and counts the unpriced offers', () => {
+  const table = { endpoints: [{ endpoint: 'fal-ai/a', named: [] }, { endpoint: 'fal-ai/b', named: [] }], families: [], countedBefore: ['images'] };
+  const shape = priceShape(table, new Map([['fal-ai/b', { unit: 'images', unitPrice: 0.01 }]]), new Set(['fal-ai/a']));
+  assert.deepEqual(shape, [{ endpoint: 'fal-ai/a', unpriced: true }]);
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [{ id: 'fal-ai/x' }, { id: 'fal-ai/y' }] };
+  const { text, behind } = report({ table, diff, readAt: '2026-12-07T12:00:00.000Z', shape, priced: 1, unpricedOffers: 1 });
+  assert.equal(behind, true);
+  assert.match(text, /- `fal-ai\/a`: unpriced: fal's pricing API does not know it \(404 for it alone\)\./);
+  assert.match(text, /1 of them are unpriced: fal's pricing API does not know them \(404 for each alone\)\./);
+});
