@@ -36,12 +36,16 @@ async function* frames(server, runId, signal, { after, limit } = {}) {
   }
 }
 
-test("timeline SSE opens without replaying the journal and sends the final rows before one end", { timeout: 40_000 }, async (t) => {
+async function useTimelineStore(t) {
   if (PG_URL) {
     const schema = await freshSchema();
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
     atTestEnd(() => dropSchema(schema));
   }
+}
+
+test("timeline SSE resumes a live run and sends the final rows before one end without replaying the journal", { timeout: 40_000 }, async (t) => {
+  await useTimelineStore(t);
   const wakeJournals = [];
   const server = await serve(t, {
     runner: false, listerIdleMs: Infinity,
@@ -79,18 +83,27 @@ test("timeline SSE opens without replaying the journal and sends the final rows 
     stream = frames(server, runId, signal);
     const initial = (await stream.next()).value;
     assert.equal(initial.event, "rows");
+    assert.equal(initial.id, String(initial.data.next_after));
     assert.ok(initial.data.rows.some((row) => row.text === "First question."));
     assert.deepEqual(wakeJournals, [], "the SSE wake never opens a claim journal to replay history");
 
+    resumed = frames(server, runId, signal, { after: initial.id });
+    const caughtUp = (await resumed.next()).value;
+    assert.equal(caughtUp.event, "rows");
+    assert.equal(caughtUp.data.final, false);
+    assert.deepEqual(caughtUp.data.rows, [], "Last-Event-ID skips the rows already received");
+
     // An ordinary commit sends no command hint. The activity read still finds it.
-    const more = stream.next();
     await commitWrites(journal, [{ type: "entry", value: await entry("pi.user", "user", "Extra context.") }], BACKGROUND_CONTEXT);
-    const changed = (await more).value;
+    const [liveUpdate, resumedUpdate] = await Promise.all([stream.next(), resumed.next()]);
+    const changed = liveUpdate.value;
     assert.equal(changed.event, "rows");
     assert.equal(changed.data.final, false);
     assert.ok(changed.data.rows.some((row) => row.text === "Extra context."));
+    assert.deepEqual(resumedUpdate.value, changed, "both readers see the same committed rows and cursor");
+    await stream.return();
 
-    const next = stream.next();
+    const next = resumed.next();
     const answer = await entry("pi.assistant", "assistant", "The final answer.");
     journal.stage({ run: { state: "ended", summary: "The final answer." }, effect: Number(answer.id) });
     await commitWrites(journal, [{ type: "entry", value: answer }], BACKGROUND_CONTEXT);
@@ -98,8 +111,9 @@ test("timeline SSE opens without replaying the journal and sends the final rows 
     assert.equal(final.event, "rows");
     assert.ok(final.data.rows.some((row) => row.text === "The final answer."));
     assert.equal(final.data.final, true);
-    assert.deepEqual((await stream.next()).value, { event: "end", id: undefined, data: { reason: "terminal" } });
-    assert.equal((await stream.next()).done, true);
+    assert.deepEqual((await resumed.next()).value, { event: "end", id: undefined, data: { reason: "terminal" } });
+    assert.equal((await resumed.next()).done, true);
+    assert.deepEqual(wakeJournals, [], "the readers never open a wake journal");
 
     resumed = frames(server, runId, signal, { after: initial.id, limit: 1 });
     const replay = [];
@@ -107,7 +121,7 @@ test("timeline SSE opens without replaying the journal and sends the final rows 
     const pages = replay.slice(0, -1);
     assert.ok(pages.length > 1, "the replay takes multiple pages");
     assert.ok(pages.every((frame, i) => frame.event === "rows" && frame.data.has_more === (i < pages.length - 1)));
-    assert.equal(replay.at(-1).event, "end");
+    assert.deepEqual(replay.at(-1), { event: "end", id: undefined, data: { reason: "terminal" } });
     const expected = await server.api("GET", `/runs/${runId}/timeline?after=${initial.id}`);
     assert.equal(expected.status, 200);
     assert.deepEqual(pages.flatMap((frame) => frame.data.rows), expected.body.rows, "the reconnect drains the same rows as JSON");
@@ -116,6 +130,37 @@ test("timeline SSE opens without replaying the journal and sends the final rows 
     abort.abort();
     await stream?.return().catch(() => {});
     await resumed?.return().catch(() => {});
+  }
+});
+
+test("timeline SSE closes when a claim fails before any messages arrive", { timeout: 40_000 }, async (t) => {
+  await useTimelineStore(t);
+  const server = await serve(t, { runner: false, listerIdleMs: Infinity });
+  assert.equal((await server.api("POST", "/agents", agent("sse-fail"))).status, 201);
+  const started = await server.api("POST", "/agents/sse-fail/runs", { input: { content: "Start." } });
+  assert.equal(started.status, 202);
+  const runId = started.body.run_id;
+  const claim = await server.store.claim(runId, "writer", { leaseMs: 60_000 });
+  assert.ok(claim);
+  const abort = new AbortController();
+  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]);
+  const stream = frames(server, runId, signal);
+  try {
+    assert.equal((await stream.next()).value.data.final, false);
+    const journal = server.store.journal(claim);
+    const failure = { state: "failed", summary: "The harness could not open." };
+    const end = { id: await journal.mintId(), conversationId: 1, kind: "agentrun.end", data: failure };
+    journal.stage({ run: failure, effect: Number(end.id) });
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: end }], BACKGROUND_CONTEXT);
+    const final = (await stream.next()).value;
+    assert.equal(final.event, "rows");
+    assert.equal(final.data.status, "failed");
+    assert.equal(final.data.final, true);
+    assert.deepEqual((await stream.next()).value, { event: "end", id: undefined, data: { reason: "terminal" } });
+    assert.equal((await stream.next()).done, true);
+  } finally {
+    abort.abort();
+    await stream.return().catch(() => {});
   }
 });
 
