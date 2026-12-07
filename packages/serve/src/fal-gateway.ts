@@ -159,7 +159,8 @@ const money = (usd: number): string => `$${Number(usd.toFixed(4))}`;
 
 /** The agent's valid model ids, in its own order (an id that falModelIdIssue refuses left out). */
 function listed(models: FalJobDeps["models"]): string[] {
-  return (models ?? []).filter((id) => falModelIdIssue(id) === undefined);
+  // Anything but a list of ids (a caller still passing the shape before) lists none, so its jobs are refused unsent.
+  return Array.isArray(models) ? models.filter((id) => falModelIdIssue(id) === undefined) : [];
 }
 
 /** The operator's price of one `model` job on the gateway, or why there is none, in the refusal's words. */
