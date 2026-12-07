@@ -25,6 +25,7 @@ import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK, WALK_MS } from "./computers-held.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
+import { isTerminalStatus } from "./run-status.js";
 import { isObject, type Json } from "./validate.js";
 
 /** The longest computers_call asks the computer to wait, under the 60 s a stock Claude Code cuts a silent tool call at:
@@ -33,8 +34,8 @@ import { isObject, type Json } from "./validate.js";
 export const EXEC_MS = WAIT_MS;
 /** How long exec.run's guard waits after SIGTERM before SIGKILL (computerd's execrun.KillGrace). */
 const KILL_GRACE_S = 2;
-/** A run's statuses once it ended. */
-const ENDED: ReadonlySet<unknown> = new Set(["completed", "failed", "cancelled"]);
+/** Whether a run's status says it ended (run-status.ts). */
+const ended = (status: unknown): boolean => typeof status === "string" && isTerminalStatus(status);
 
 export const COMPUTER_INSTRUCTIONS =
   "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_release lets it go. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
@@ -145,8 +146,8 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
   const now = Date.now();
   return [...walks]
     .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > WALK_MS))
-    .filter(([, walk]) => !ENDED.has(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
-    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ENDED.has(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null }));
+    .filter(([, walk]) => !ended(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
+    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ended(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null }));
 }
 
 /** computers_list: the held computers (GET /computers/held), and each start still on its way, listed `starting` under
