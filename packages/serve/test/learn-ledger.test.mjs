@@ -59,17 +59,18 @@ test("record: one ledger row a run, and a spend row for each compile turn, check
 
 test("figuresOf: one formula; the series' learning is the look-back, the shadow and the own-key check, the run read's the follow-ups, the shadow, the own-key check and the share", () => {
   const figures = (over, parts) => figuresOf(row(over), { compile: 0, shadow: 0, check: 0, share: 0, ...parts });
-  assert.deepEqual(figures({ jobUsd: 1, lookBackUsd: 0.3 }, { compile: 0.3 }), { usd: 1, compile_usd: 0.3, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.3, series_total_usd: 1.3, learning_usd: 0, all_in_usd: 1 }, "its compile turn is its revision's, never its own learning");
-  assert.deepEqual(figures({ jobUsd: 0.5, lookBackUsd: 0.7 }, { compile: 0.3 }), { usd: 0.5, compile_usd: 0.3, followup_usd: 0.4, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.7, series_total_usd: 1.2, learning_usd: 0.4, all_in_usd: 0.9 }, "a follow-up's turns are its learning");
-  assert.deepEqual(figures({ path: "workflow", jobUsd: 0.1 }, { shadow: 0.05, share: 0.3 }), { usd: 0.1, compile_usd: 0, followup_usd: 0, shadow_usd: 0.05, check_usd: 0, share_usd: 0.3, series_learning_usd: 0.05, series_total_usd: 0.15, learning_usd: 0.35, all_in_usd: 0.45 }, "a served run carries its shadow and its share");
-  assert.deepEqual(figures({ path: "replay", jobUsd: 0.3 }, { share: 0.2 }), { usd: 0.3, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0, series_total_usd: 0.3, learning_usd: 0, all_in_usd: 0 }, "a replay carries none: its spend is on the runs it serves");
-  assert.deepEqual(figures({ jobUsd: 1 }, { check: 0.2 }), { usd: 1, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0.2, share_usd: 0, series_learning_usd: 0.2, series_total_usd: 1.2, learning_usd: 0.2, all_in_usd: 1.2 }, "a check on its own key is its learning, as its shadow is");
+  assert.deepEqual(figures({ jobUsd: 1, lookBackUsd: 0.3 }, { compile: 0.3 }), { usd: 1, compile_usd: 0.3, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.3, series_total_usd: 1.3, serving_usd: 1.3, learning_usd: 0, all_in_usd: 1 }, "its compile turn is its revision's, never its own learning");
+  assert.deepEqual(figures({ jobUsd: 0.5, lookBackUsd: 0.7 }, { compile: 0.3 }), { usd: 0.5, compile_usd: 0.3, followup_usd: 0.4, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.7, series_total_usd: 1.2, serving_usd: 1.2, learning_usd: 0.4, all_in_usd: 0.9 }, "a follow-up's turns are its learning");
+  assert.deepEqual(figures({ path: "workflow", jobUsd: 0.1 }, { shadow: 0.05, share: 0.3 }), { usd: 0.1, compile_usd: 0, followup_usd: 0, shadow_usd: 0.05, check_usd: 0, share_usd: 0.3, series_learning_usd: 0.05, series_total_usd: 0.15, serving_usd: 0.1, learning_usd: 0.35, all_in_usd: 0.45 }, "a served run carries its shadow and its share, the shadow off what serving it cost");
+  assert.deepEqual(figures({ path: "replay", jobUsd: 0.3 }, { share: 0.2 }), { usd: 0.3, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0, series_total_usd: 0.3, serving_usd: 0.3, learning_usd: 0, all_in_usd: 0 }, "a replay carries none: its spend is on the runs it serves");
+  assert.deepEqual(figures({ jobUsd: 1 }, { check: 0.2 }), { usd: 1, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0.2, share_usd: 0, series_learning_usd: 0.2, series_total_usd: 1.2, serving_usd: 1.2, learning_usd: 0.2, all_in_usd: 1.2 }, "a check on its own key is its learning, as its shadow is");
   const checking = figures({ jobUsd: 1 }, { check: null });
-  assert.deepEqual([checking.series_total_usd, checking.learning_usd, checking.all_in_usd], [null, null, null], "an own-key check at work: unknown, never $0");
+  assert.deepEqual([checking.series_total_usd, checking.serving_usd, checking.learning_usd, checking.all_in_usd], [null, null, null, null], "an own-key check at work: unknown, never $0");
   const open = figures({ path: "workflow", jobUsd: 0.1 }, { shadow: null });
   assert.deepEqual([open.series_total_usd, open.learning_usd, open.all_in_usd], [null, null, null], "a shadow at work: unknown, never $0");
+  assert.equal(open.serving_usd, 0.1, "what serving it cost is known: the shadow is no part of it");
   const bound = figures({ cost: "at_most", jobUsd: null });
-  assert.deepEqual([bound.usd, bound.series_total_usd, bound.all_in_usd], [null, null, null], "a bound: no cost");
+  assert.deepEqual([bound.usd, bound.series_total_usd, bound.serving_usd, bound.all_in_usd], [null, null, null, null], "a bound: no cost");
 });
 
 /** An agent's series as its runs' ends wrote it, a minute apart: two runs by hand (the second compiled C at $0.30 of its
@@ -174,7 +175,7 @@ test("pastRunsOf: a served run cut at its cap reads at its bound on the served s
   assert.deepEqual(workflowCostsOf(past).map((one) => one.state), ["needs_revision"]);
 });
 
-test("pastRunsOf: a served run cut at its cap whose shadow is at work is unknown on the served side, left out of its mean and counted, as any run of unknown cost", () => {
+test("pastRunsOf: a served run cut at its cap whose shadow is at work reads at its bound on the served side: the shadow is no part of serving it", () => {
   const served = { path: "workflow", workflow: "answer", workflow_digest: C };
   // One run by hand at $1, 10 served at $0.10, then the newest served run cut at a $5 bound with its audit's shadow at work.
   const ends = [
@@ -184,7 +185,7 @@ test("pastRunsOf: a served run cut at its cap whose shadow is at work is unknown
   const out = summarize({ rows: ends.map((end) => record(endOf(end)).row), spend: [], shadows: new Map([["s10", "open"]]), revisions: [], compileAfter: 2 });
   const listed = ends.map((end) => ({ id: end.id, startedAt: end.startedAt, disk: null, costAtMostUsd: end.costAtMostUsd ?? null, metrics: end.metrics ?? { path: "agent" } })).reverse();
   const line = costLineOf(pastRunsOf(out, listed, () => true), "answer", C);
-  assert.deepEqual([line.served, line.unknown_runs], [{ runs: 10, mean_usd: 0.1 }, 1], "the cut run with its shadow at work: unknown, left out and counted");
+  assert.deepEqual([line.served, line.unknown_runs], [{ runs: 10, mean_usd: 0.59 }, 0], "the cut run at its $5 bound, its shadow at work left out; the oldest served run past the window");
 });
 
 const LEARNS = { input: { content: "What is 1 plus 41?" }, title: "t", place: { mode: "runner" }, learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0, workflows: ["answer"] } };
