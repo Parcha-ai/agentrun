@@ -410,6 +410,9 @@ Route: `GET /computers/providers`.
 - `--isolation container|gvisor|microvm|vm|machine` (string, one of these)
 - `--gpu-type STRING` (string): With gpu_count: a GPU type a provider declares.
 - `--gpu-count INTEGER` (integer): With gpu_type: how many.
+- `--size STRING` (string): A sandbox's size by name: only providers that have one of that name are picked.
+- `--cpus NUMBER` (number): A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives.
+- `--memory-gb NUMBER` (number): A sandbox's or a desktop's memory in GB at least, picked as `cpus` is.
 
 ### `agentrun computers release ID`
 

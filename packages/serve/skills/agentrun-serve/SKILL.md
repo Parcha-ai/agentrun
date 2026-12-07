@@ -362,7 +362,7 @@ levels, default model and console address. The other tools:
 | `runs_respond` | Answers a run's question (`content`), or follows up after it completed or was stopped (a fresh turn with its history). |
 | `runs_cancel` | Ends a run for good: it takes no more messages (`409 not_continuable`); go on in a new run. |
 | `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, and why each other one can't (its key to save, say). |
-| `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`) and waits until it is up; answers its `id`. |
+| `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
 | `computers_list` | The computers you started that are still held. |
@@ -379,7 +379,8 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
 1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks means no provider's keys are
    saved here: each `skipped` row says which key; tell the person, never guess one.
 2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
-   `isolation` only when the work needs them). It waits until one is up and answers its `id`; `tried` says what came of
+   `isolation` only when the work needs them, and `cpus` with `memory_gb`, at least that much, or `size`, one of a
+   pick's `sizes` by name, when it needs a bigger machine). It waits until one is up and answers its `id`; `tried` says what came of
    any provider that couldn't. If the call is cut off, call it again with the same key: you get the same computer.
 3. `computers_call` with `{"id": "...", "method": "exec.run", "params": {"argv": ["sh", "-c", "..."]}}`, and
    `files.read` or `files.write`. For work longer than a couple of minutes (a build, a training job), `computers_exec`

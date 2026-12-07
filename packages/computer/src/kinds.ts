@@ -13,6 +13,7 @@ import type { Group, HelloResult } from "./protocol.js";
 import type { ComputerCapabilities } from "./provider.js";
 import type { Result } from "./result.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
+import type { SizeType } from "./sizes.js";
 
 /**
  * The capabilities serves() and kindOf() read: one configuration a provider offers, with the GPUs it offers (Settings'
@@ -27,6 +28,8 @@ export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "g
 	readonly image?: string;
 	/** Exact type for internal routing. An exact type needs a named image to pin the returned setting. */
 	readonly type?: string;
+	/** An exact type's size, which its pinned image fixes (Daytona's snapshot): its entry in the provider's size catalog. */
+	readonly size?: Omit<SizeType, "name">;
 	readonly options?: Readonly<Record<string, unknown>>;
 };
 

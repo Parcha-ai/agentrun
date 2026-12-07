@@ -196,6 +196,8 @@ export type DefinitionInput = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     persistent?: boolean;
     surface?: "code" | "tools";
     exec?: boolean;
@@ -389,6 +391,8 @@ export type RunSummary = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -890,6 +894,8 @@ export type Run = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -2882,6 +2888,13 @@ export type GetHeldComputerResponse = {
     type: string;
     count: number;
   } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -2914,6 +2927,13 @@ export type ListHeldComputersResponse = {
     kind: string | null;
     state: string;
     until: string | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   }>;
 };
 
@@ -2926,6 +2946,9 @@ export interface ListComputerProvidersParams {
   isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
   gpu_type?: string;
   gpu_count?: number;
+  size?: string;
+  cpus?: number;
+  memory_gb?: number;
 }
 export type ListComputerProvidersResponse = {
   kind: "sandbox" | "desktop" | "phone";
@@ -2949,6 +2972,45 @@ export type ListComputerProvidersResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    sizes: {
+      range: {
+        cpus: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb_per_cpu?: number;
+      } | null;
+      types: Array<{
+        name: string;
+        via: "type" | "configuration" | "default";
+        cpus: number;
+        memory_gb: number;
+        disk_gb?: number;
+      }>;
+      gpus: Array<{
+        type: string;
+        max: number;
+        per_gpu: {
+          cpus: number;
+          memory_gb: number;
+          disk_gb: number;
+        } | null;
+      }>;
+      unsized: string | null;
+    } | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   }>;
   skipped: Array<{
     provider: string;
@@ -2977,6 +3039,45 @@ export type ListComputerProvidersResponse = {
         images?: Array<string>;
       } | null;
       images: Array<string>;
+      sizes: {
+        range: {
+          cpus: {
+            least: number;
+            most: number;
+            whole: boolean;
+          };
+          memory_gb: {
+            least: number;
+            most: number;
+            whole: boolean;
+          };
+          memory_gb_per_cpu?: number;
+        } | null;
+        types: Array<{
+          name: string;
+          via: "type" | "configuration" | "default";
+          cpus: number;
+          memory_gb: number;
+          disk_gb?: number;
+        }>;
+        gpus: Array<{
+          type: string;
+          max: number;
+          per_gpu: {
+            cpus: number;
+            memory_gb: number;
+            disk_gb: number;
+          } | null;
+        }>;
+        unsized: string | null;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
     }>;
     skipped: Array<{
       provider: string;
@@ -3003,6 +3104,9 @@ export type StartHeldComputerBody = {
     };
     image?: string;
     isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+    size?: string;
+    cpus?: number;
+    memory_gb?: number;
   };
   prefer?: "fast" | "cheap";
   region?: string;
@@ -3022,6 +3126,13 @@ export type StartHeldComputerResponse = {
   gpu: {
     type: string;
     count: number;
+  } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
   } | null;
   why: {
     provider: string;
@@ -3043,6 +3154,45 @@ export type StartHeldComputerResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    sizes: {
+      range: {
+        cpus: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb_per_cpu?: number;
+      } | null;
+      types: Array<{
+        name: string;
+        via: "type" | "configuration" | "default";
+        cpus: number;
+        memory_gb: number;
+        disk_gb?: number;
+      }>;
+      gpus: Array<{
+        type: string;
+        max: number;
+        per_gpu: {
+          cpus: number;
+          memory_gb: number;
+          disk_gb: number;
+        } | null;
+      }>;
+      unsized: string | null;
+    } | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   } | "named" | "replayed";
   tried: Array<{
     provider: string;
@@ -8669,7 +8819,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

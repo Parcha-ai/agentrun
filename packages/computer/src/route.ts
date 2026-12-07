@@ -10,9 +10,10 @@
 // every other, demoted, saying why. A provider with no row is offered after every measured one that passed, unmeasured:
 // the table says nothing of it, fast or slow, passing or not. Rows measured from the caller's region rank before the
 // others, since a round trip measured from elsewhere is not the caller's. Pure: no I/O, no clock, no environment.
-import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
+import { configurationOf, imageChoicesOf, type KindCapabilities, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
 import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
+import { asksSize, SIZED_KINDS, type SizeCatalog, type SizedKind, type SizeFit, type SizeGpu, sizeCatalog, sizeFit } from "./sizes.js";
 
 /**
  * Isolation as a need reads it, weakest first: a container shares the host's kernel; gVisor puts a kernel of its own,
@@ -35,6 +36,10 @@ export interface RouteRequest {
 	readonly image?: string;
 	readonly gpu?: GpuSpec;
 	readonly isolation?: (typeof ISOLATION_NEEDS)[number];
+	/** A sandbox's size (sizes.ts sizeFit): one of its provider's sizes by name, or CPUs and memory in GB, at least. */
+	readonly size?: string;
+	readonly cpus?: number;
+	readonly memoryGb?: number;
 	readonly persistent?: boolean;
 	/** fast: least boot time, then least round trip. cheap: least price an hour (an unknown one after every known), then least boot time. */
 	readonly prefer: "fast" | "cheap";
@@ -79,7 +84,7 @@ export interface RouteOptions {
  * measured one that passed.
  */
 export type RoutePick =
-	{ readonly provider: string; readonly setting?: RouteSetting } & (
+	{ readonly provider: string; readonly setting?: RouteSetting; readonly size?: SizeFit } & (
 		| { readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow; readonly demoted?: string }
 		| { readonly unmeasured: true }
 	);
@@ -98,16 +103,18 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 	const demoted: Extract<RoutePick, { unmeasured: false }>[] = [];
 	const unmeasured: RoutePick[] = [];
 	const skipped: RouteSkip[] = [];
-	const sweep = table.filter((row) => row.setting?.type === request.type);
-	const sweptAt = latest(sweep)?.measuredAt;
+	// Each exact type's sweep apart: the one asked, or the one a provider's size fits (its exact type, by sizeFit).
+	const sweepOf = (type: string | undefined) => table.filter((row) => row.setting?.type === type);
 	for (const entry of candidates.providers) {
 		const offered = offerOf(request, entry);
 		if ("reason" in offered) {
 			skipped.push({ provider: entry.id, reason: offered.reason });
 			continue;
 		}
-		const { setting } = offered;
-		const pick = { provider: entry.id, ...(setting === undefined ? {} : { setting }) };
+		const { setting, size } = offered;
+		const pick = { provider: entry.id, ...(setting === undefined ? {} : { setting }), ...(size === undefined ? {} : { size }) };
+		const sweep = sweepOf(setting?.type ?? request.type);
+		const sweptAt = latest(sweep)?.measuredAt;
 		const rows = sweep.filter((row) => row.provider === entry.id && row.kind === request.kind && row.setting?.image === setting?.image);
 		const conformance = rows.length > 0 ? conformanceOf(request.kind, rows, sweptAt, options) : undefined;
 		const reason = candidates.ready(entry.id) ?? conformance?.stale;
@@ -142,7 +149,51 @@ export function offerRefusal(request: OfferRequest, entry: ProviderEntry): strin
 
 type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
 
-function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?: RouteSetting } | { reason: string } {
+/**
+ * `entry`'s size catalog for a computer of `kind` (sizes.ts sizeCatalog): its descriptor's sizes, the size of each
+ * exact type among its configurations that serve the kind, and its GPU types (gpus), each with what comes with one GPU
+ * where the provider fixes that and sizes nothing per call (perGpu, as sizeOf fits a GPU computer). A sandbox's and a
+ * desktop's alone (SIZED_KINDS): no other kind takes a size. The default size is the default image's: none where the
+ * operator names an image of their own here (namedImage), or `image`, another the request names, whose size the
+ * provider does not declare.
+ */
+export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string): SizeCatalog {
+	if (!(SIZED_KINDS as readonly string[]).includes(kind)) return { types: [] };
+	const own = entry.sizes?.[kind as SizedKind];
+	const other = entry.namedImage !== undefined || (image !== undefined && image !== entry.defaultImage?.[kind]);
+	const sizes = own?.default !== undefined && other ? { ...own, default: undefined } : own;
+	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
+	const typed = serving.filter((one) => one.type !== undefined && one.size !== undefined).map((one) => ({ name: one.type!, ...one.size! }));
+	const gpus = new Map<string, SizeGpu>();
+	for (const { gpu } of serving.filter((one) => one.type === undefined && one.gpu !== undefined)) {
+		const per = gpu!.perGpu !== undefined && own?.range === undefined ? { cpus: gpu!.perGpu.cpus, memoryGb: gpu!.perGpu.memoryMb / 1024, diskGb: gpu!.perGpu.diskMb / 1024 } : undefined;
+		for (const type of gpu!.types) if (!gpus.has(type)) gpus.set(type, { type, max: gpu!.max, ...(per === undefined ? {} : { perGpu: per }) });
+	}
+	const catalog = sizeCatalog(sizes, typed);
+	return gpus.size === 0 ? catalog : { ...catalog, gpus: [...gpus.values()] };
+}
+
+/** The size `request` gets on `entry`, by its catalog; a GPU computer's, where the provider fixes it by its GPUs
+ *  (GpuCapability.perGpu) and sizes none per call, is that size alone. Undefined when no size is asked. */
+function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly KindCapabilities[]): { fit?: SizeFit } | { reason: string } {
+	const ask = { ...(request.size === undefined ? {} : { size: request.size }), ...(request.cpus === undefined ? {} : { cpus: request.cpus }), ...(request.memoryGb === undefined ? {} : { memoryGb: request.memoryGb }) };
+	if (!asksSize(ask)) return {};
+	if (!(SIZED_KINDS as readonly string[]).includes(request.kind)) return { reason: `only a ${SIZED_KINDS.join(" or a ")} computer takes a size, not a ${request.kind} one` };
+	const gpu = request.gpu;
+	const perGpu = gpu === undefined || entry.sizes?.sandbox?.range !== undefined ? undefined : serving.find((one) => one.type === undefined && one.gpu?.perGpu !== undefined)?.gpu?.perGpu;
+	const catalog = gpu !== undefined && perGpu !== undefined
+		? sizeCatalog({ default: { name: `${gpu.count}x${gpu.type}`, cpus: perGpu.cpus * gpu.count, memoryGb: (perGpu.memoryMb / 1024) * gpu.count, diskGb: (perGpu.diskMb / 1024) * gpu.count } }, [])
+		: providerSizes(entry, request.kind, selectingImage(entry, request.image));
+	const fitted = sizeFit(ask, catalog, entry.label, entry.unsized);
+	return "reason" in fitted ? fitted : { fit: fitted.fit };
+}
+
+/**
+ * What `entry` gives `request`, as the router reads it for a pick: its exact setting (a type and its pinned image) where
+ * the request or its size picks one, and the size it gets where one is asked; or why it gives none, in words. A held
+ * computer's walk reads each next provider's with this, as its start's router read the first's.
+ */
+export function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?: RouteSetting; size?: SizeFit } | { reason: string } {
 	const { kind } = request;
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	if (serving.length === 0) {
@@ -152,12 +203,30 @@ function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?: Route
 		const nearest = entry.capabilities.map((one) => servingRefusals(one, kind)).sort((a, b) => a.length - b.length)[0] ?? [];
 		return { reason: `${entry.label}: ${nearest.join("; ")}` };
 	}
-	const matching = serving.filter((one) => one.type === request.type && (request.type === undefined || one.image !== undefined));
-	if (request.type !== undefined && matching.length === 0) return { reason: `${entry.label} offers no ${kind} type ${JSON.stringify(request.type)}` };
-	const image = request.type === undefined ? selectingImage(entry, request.image) : request.image;
+	// The size first: one that fits an exact type is that type's configuration (its pinned image fixes the size).
+	const sized = sizeOf(request, entry, serving);
+	if ("reason" in sized) return sized;
+	// An image that is an exact type's pinned one selects that type, as its name does.
+	const imaged = request.type === undefined && request.image !== undefined ? serving.find((one) => one.type !== undefined && one.image === request.image)?.type : undefined;
+	const pinned = request.type ?? imaged;
+	let { fit } = sized;
+	// A type asked (by name or by its image) has its own size alone: the size asked holds within it, or it is refused.
+	if (pinned !== undefined && fit !== undefined && !(fit.via === "configuration" && fit.name === pinned)) {
+		const own = serving.find((one) => one.type === pinned)?.size;
+		const held = own === undefined ? undefined : sizeFit(request, sizeCatalog(undefined, [{ name: pinned, ...own }]), entry.label);
+		if (held === undefined || "reason" in held) {
+			const asked = request.type !== undefined ? `type ${JSON.stringify(request.type)}` : `image ${JSON.stringify(request.image)} is its ${JSON.stringify(imaged)} type, which`;
+			return { reason: `${entry.label}'s ${kind} ${asked} is not the size asked${fit.name === undefined ? "" : `: that is ${JSON.stringify(fit.name)}`}` };
+		}
+		fit = held.fit;
+	}
+	const type = fit?.via === "configuration" ? fit.name : pinned;
+	const matching = serving.filter((one) => one.type === type && (type === undefined || one.image !== undefined));
+	if (type !== undefined && matching.length === 0) return { reason: `${entry.label} offers no ${kind} type ${JSON.stringify(type)}` };
+	const image = type === undefined ? selectingImage(entry, request.image) : request.image;
 	const configuration = configurationOf(matching, image, entry.defaultImage?.[kind]);
 	if (configuration === undefined) {
-		const images = imageChoicesOf(request.type === undefined ? entry : {}, matching, kind);
+		const images = imageChoicesOf(type === undefined ? entry : {}, type === undefined ? serving : matching, kind);
 		return { reason: `${entry.label} has no ${kind} image ${JSON.stringify(request.image)}: ${images.length === 0 ? `it offers none to choose` : `its ${kind} images are ${images.join(", ")}`}` };
 	}
 	if (request.gpu !== undefined) {
@@ -180,7 +249,10 @@ function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?: Route
 	if (request.persistent === true && configuration.persistence === undefined) {
 		return { reason: `${entry.label}'s ${request.image === undefined ? "default" : JSON.stringify(request.image)} ${kind} keeps no computer for an agent between runs: it declares no persistence` };
 	}
-	return configuration.type !== undefined && configuration.image !== undefined ? { setting: { type: configuration.type, image: configuration.image } } : {};
+	return {
+		...(configuration.type !== undefined && configuration.image !== undefined ? { setting: { type: configuration.type, image: configuration.image } } : {}),
+		...(fit === undefined ? {} : { size: fit }),
+	};
 }
 
 /**

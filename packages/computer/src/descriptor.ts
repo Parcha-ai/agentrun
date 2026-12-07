@@ -8,6 +8,7 @@ import type { ComputerKind } from "./protocol.js";
 import type { Isolation, NetworkForm } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
+import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
 
 /** One key a provider takes in Settings: its serve-side name, the create() option it fills, and whether it is needed. */
 export interface DescriptorKey {
@@ -95,6 +96,16 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * without it has its computer time unpriced, whatever its price setting says: time no one can measure is never $0.
 	 */
 	readonly sized?: boolean;
+	/**
+	 * The sizes its create gives a sandbox and a desktop, by kind, as its adapter honors them (sizes.ts ComputerSizes): a
+	 * range, named sizes it picks by the CPUs and memory asked, the size it gives with none asked. With the size of each
+	 * exact type among its configurations (KindCapabilities.size), a kind's catalog (sizeCatalog), which the router fits
+	 * a requested size to. A kind absent, with no sized type: a computer of it is the size the vendor makes, and a
+	 * request for a size skips it.
+	 */
+	readonly sizes?: ProviderSizes;
+	/** Why a computer of it can't be sized as asked, in one sentence naming no field (E2B's template fixes it). */
+	readonly unsized?: string;
 	/**
 	 * The mount kinds its computers take beside the synced folder, bind or archil; [] for none. sync is never listed: it
 	 * is derived (syncs, derivedMounts), and capabilities().mount declares both.
@@ -227,6 +238,8 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	problems.push(...providerSizesProblems(d.sizes));
+	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");
 	if (!Array.isArray(d.mounts) || d.mounts.some((kind) => kind !== "bind" && kind !== "archil")) problems.push("mounts is not a list of mount kinds (bind, archil): sync is derived, never listed");
 	if (d.unmounted !== undefined) {
@@ -257,6 +270,10 @@ export function descriptorProblems(value: unknown): string[] {
 				else if (one.image === undefined) problems.push(`the ${one.kind} type ${one.type} needs a named image`);
 				else if (types.has(`${one.kind} ${one.type}`)) problems.push(`two ${one.kind} configurations have the type ${one.type}`);
 				else types.add(`${one.kind} ${one.type}`);
+			}
+			if (one.size !== undefined) {
+				if (one.type === undefined) problems.push(`a ${one.kind} configuration's size needs its exact type`);
+				else problems.push(...sizesProblems({ default: { ...one.size, name: one.type } }).map((problem) => problem.replace("sizes.default", `the ${one.kind} type ${one.type}'s size`)));
 			}
 			if (one.options !== undefined && (typeof one.options !== "object" || one.options === null || Array.isArray(one.options))) problems.push("a configuration's options are an object, as create() takes them");
 		}

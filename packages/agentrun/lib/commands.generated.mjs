@@ -1321,6 +1321,24 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With gpu_type: how many."
+      },
+      {
+        "name": "size",
+        "type": "string",
+        "required": false,
+        "description": "A sandbox's size by name: only providers that have one of that name are picked."
+      },
+      {
+        "name": "cpus",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives."
+      },
+      {
+        "name": "memory_gb",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
       }
     ],
     "headers": [],
