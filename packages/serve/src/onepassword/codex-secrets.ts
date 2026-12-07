@@ -13,7 +13,7 @@ import type { PaneSecrets } from "./pane-secrets.js";
 import { byteMask } from "./screen-mask.js";
 
 /** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
- *  answers them as sent. */
+ *  answers them as sent. An older chunk read again is answered as `*`s. */
 const KEPT = 4096;
 
 /** How long a process's cut chunks are kept after it closes: Codex may still read them. */
@@ -50,14 +50,17 @@ export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
     const key = `${processId}\0${String(stream)}`;
     let held = streams.get(key);
     if (!held) streams.set(key, (held = { mask: byteMask(values), last: -Infinity, cut: new Map() }));
-    const at = typeof seq === "number" ? seq : Number.NaN;
-    const kept = held.cut.get(at);
+    const bytes = Buffer.from(chunk, "base64");
+    // No seq (not exec-server's frame): cut in the order it came, with nothing to answer again.
+    if (typeof seq !== "number") return held.mask(bytes).toString("base64");
+    const kept = held.cut.get(seq);
     if (kept !== undefined) return kept;
-    // A chunk older than one already cut (its kept form long gone) is cut alone.
-    const inOrder = at > held.last;
-    if (inOrder) held.last = at;
-    const out = (inOrder ? held.mask : byteMask(values))(Buffer.from(chunk, "base64")).toString("base64");
-    held.cut.set(at, out);
+    // A chunk older than one already cut, its cut form no longer kept: all `*`s, since a value split across it and the
+    // chunk before can't be found without that chunk.
+    if (seq <= held.last) return Buffer.alloc(bytes.length, "*").toString("base64");
+    held.last = seq;
+    const out = held.mask(bytes).toString("base64");
+    held.cut.set(seq, out);
     if (held.cut.size > KEPT) held.cut.delete(held.cut.keys().next().value!);
     return out;
   };
