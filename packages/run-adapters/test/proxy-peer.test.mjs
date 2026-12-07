@@ -249,6 +249,25 @@ test("another process of the same user, with the session's key, is refused, noth
   assert.equal(await status(harness), '200', "the session's own still passes beside it");
 });
 
+test("the peer log names a holder by its program, never its arguments", { skip }, async (t) => {
+  const argument = ['sk', 'sample'.repeat(8)].join('-');
+  for (const mode of ['enforce', 'log']) {
+    const { p, logs, peerLines } = await proxyFor(t, { key: argument, mode });
+    const client = caller(p.url, argument);
+    t.after(() => client.child.kill());
+    const pin = await pinOf(client.child.pid);
+    assert.ok(pin);
+    const comm = readFileSync(`/proc/${pin.pid}/comm`, 'utf8').trim();
+
+    assert.equal(await client.go(), mode === 'enforce' ? '403' : '200');
+    assert.ok(logs.every((line) => !line.includes(argument)));
+    const lines = peerLines();
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0][1].verdict, mode === 'enforce' ? 'refused' : 'would_refuse');
+    assert.deepEqual(lines[0][1].holders, [{ ...pin, ppid: process.pid, comm }]);
+  }
+});
+
 test("a child of the pinned process (a code-mode host, a CLI's own re-exec), and its child, with the session's key, are refused", { skip }, async (t) => {
   const { p, sent } = await proxyFor(t);
   for (const depth of [1, 2]) {
