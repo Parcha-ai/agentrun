@@ -375,6 +375,7 @@ test("a refusal never carries the request's content: a canary in every field and
     req.end(JSON.stringify(payload));
   });
   try {
+    await (await fetch(proxy.url)).text();
     for (const payload of requests) answers.push(await post(payload));
     answers.push(await post(body(), { 'anthropic-beta': `claude-code-20250219,${CANARY}` }));
   } finally {
