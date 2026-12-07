@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { CapCut } from "@parcha/agentrun-kernel";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
@@ -816,6 +816,16 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
+    // A step after one Gemini billed, carried whole (its system instruction, tools and earlier contents unchanged): its
+    // input bound is that bill and the bytes it adds (geminiInputAfter), where its own bytes bound every earlier step
+    // again. Gemini through a gateway counts nothing, and no local count reads its tokenizer.
+    inputAfter: geminiInputAfter,
+    // agy's turn, its title and its tool rater go on one model, interleaved, each with its own system instruction and
+    // tools: each step reads the last bill of its own conversation.
+    conversationOf: geminiConversation,
+    // Beside a bound read from the last bill, on its log line: the thought text and signature bytes it counts, which
+    // Gemini may not bill as a prompt (a later, tighter bound is decided on those lines).
+    inputAfterParts: geminiAfterParts,
     outputAsked,
     outputLeast: geminiOutputLeast,
     outputShare: AGY_OUTPUT_SHARE,
