@@ -117,6 +117,11 @@ export interface StoreConnection {
    *  rejects. */
   transaction<T>(callback: (transaction: Tx) => Promise<T>, options?: TransactionOptions): Promise<T>;
   close(): Promise<void>;
+  /** A database other processes share (Postgres): tells them run `runId` was just committed queued. A hint, after the
+   *  commit, never the write's failure. SQLite has none: a runner in another process finds the run at its poll. */
+  notifyQueued?(runId: string): void;
+  /** Calls `listener` with each run id told queued (notifyQueued) by any process; answers the unsubscribe. */
+  listenQueued?(listener: (runId: string) => void): () => void;
 }
 
 /** A statement's text parameters as the store writes text (dialect.ts cleanText: no NUL), on both stores alike. */

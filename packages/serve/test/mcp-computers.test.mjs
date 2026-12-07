@@ -1,6 +1,5 @@
-// The MCP endpoint's computer tools (mcp-computers.ts), behind AGENTRUN_MCP_COMPUTERS=1 (ServeOptions.mcpComputers). Off,
-// the endpoint has none: tools/list names none of the five, and a call of one is answered as a tool it does not have. On,
-// an MCP client ranks the providers here (computers_providers), gets a held computer (computers_start), calls it
+// The MCP endpoint's computer tools (mcp-computers.ts), on every server (a keyless one's answers: mcp.test.mjs): an MCP
+// client ranks the providers here (computers_providers), gets a held computer (computers_start), calls it
 // (computers_call), lists it (computers_list) and lets it go (computers_release).
 //
 // The served cases run on --faux's computers (faux-computers.ts), ranked by a table of the test's own (the
@@ -81,26 +80,11 @@ function claimSeam(root, { full = [] } = {}) {
 async function onServer(t, { seam, table = tableNow() } = {}) {
   const root = await scratch(t);
   const claims = seam ?? claimSeam(root);
-  const server = await serve(t, { mcpComputers: true, mcpRouteTable: table, computerForClaim: claims.computerForClaim });
+  const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim });
   return { server, mcp: mcpClient(server), seam: claims };
 }
 
-test("off by default: tools/list names none of the computer tools, a call of one is a tool the server does not have, and the instructions say nothing of them", async (t) => {
-  const server = await serve(t);
-  const mcp = mcpClient(server);
-  const init = await mcp.request("initialize", INIT);
-  assert.doesNotMatch(init.result.instructions, /computers_/);
-  const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((tool) => tool.name).filter((name) => name.startsWith("computers_")), [], "no computer tool is listed");
-  assert.equal(tools.length, 10, "the ten tools, as before");
-  for (const name of COMPUTER_TOOLS) {
-    const called = await mcp.request("tools/call", { name, arguments: { kind: "desktop" } });
-    assert.deepEqual(called.error, { code: -32602, message: `no tool ${name}: tools/list names them` }, `${name} answers as an unknown tool`);
-  }
-  assert.equal((await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs.length, 0, "and no run was made");
-});
-
-test("on: the five tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
+test("the five tools are listed with their hints, and computers_providers ranks the ready providers by the table, skipping each other one with why", async (t) => {
   const { mcp } = await onServer(t);
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
@@ -133,7 +117,7 @@ test("on: the five tools are listed with their hints, and computers_providers ra
   assert.equal(refused.structuredContent.error.fields[0].field, "kind");
 });
 
-test("on: a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
+test("a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
   const old = new Date(Date.now() - 20 * DAY_MS).toISOString();
   const table = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: old } : row));
   const { mcp } = await onServer(t, { table });
@@ -163,7 +147,7 @@ test("computers_providers on a server whose clock is past the shipped table's da
   assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), sandbox.picks.map(({ age_days, ...rest }) => rest));
 });
 
-test("on: computers_start takes the first pick, and when it is at capacity lets its run go and takes the next; then computers_call runs on it, computers_list shows it, and computers_release lets it go", { timeout: 240_000 }, async (t) => {
+test("computers_start takes the first pick, and when it is at capacity lets its run go and takes the next; then computers_call runs on it, computers_list shows it, and computers_release lets it go", { timeout: 240_000 }, async (t) => {
   const root = await scratch(t);
   const seam = claimSeam(root, { full: ["faux-dial"] });
   const { server, mcp } = await onServer(t, { seam });
@@ -215,7 +199,7 @@ test("on: computers_start takes the first pick, and when it is at capacity lets 
   assert.ok(seam.released.includes(got.id), "the claim let the computer go");
 });
 
-test("on: a refusal of the run's create is answered at once, with no other provider tried and no run made", async (t) => {
+test("a refusal of the run's create is answered at once, with no other provider tried and no run made", async (t) => {
   const { server, mcp } = await onServer(t);
   const refused = await mcp.tool("computers_start", { kind: "desktop", max_cost_usd: -1 }, { ok: false });
   assert.equal(refused.structuredContent.error.code, "input_invalid", JSON.stringify(refused.structuredContent));
@@ -226,7 +210,7 @@ test("on: a refusal of the run's create is answered at once, with no other provi
   assert.equal(minutes.structuredContent.error.fields[0].field, "minutes");
 });
 
-test("on: a named provider is tried alone: at capacity, the start fails naming it, and its run is let go", { timeout: 120_000 }, async (t) => {
+test("a named provider is tried alone: at capacity, the start fails naming it, and its run is let go", { timeout: 120_000 }, async (t) => {
   const root = await scratch(t);
   const seam = claimSeam(root, { full: ["faux-dial"] });
   const { server, mcp } = await onServer(t, { seam });
@@ -238,7 +222,7 @@ test("on: a named provider is tried alone: at capacity, the start fails naming i
   assert.deepEqual(runs.map((one) => one.status), ["failed"]);
 });
 
-test("on: computers_start with an idempotency_key, retried, answers the computer the first call got and makes no new run; another computer under the key is refused; once it is let go, the key starts none", { timeout: 240_000 }, async (t) => {
+test("computers_start with an idempotency_key, retried, answers the computer the first call got and makes no new run; another computer under the key is refused; once it is let go, the key starts none", { timeout: 240_000 }, async (t) => {
   const root = await scratch(t);
   const seam = claimSeam(root, { full: ["faux-dial"] });
   const { server, mcp } = await onServer(t, { seam });
@@ -474,7 +458,7 @@ test("computers_providers and computers_start: an image the operator names here 
 test("on a server whose operator names E2B's template and Daytona's snapshot: computers_providers takes and lists them, the providers being as a run's start reads them", async (t) => {
   // Their keys left out: neither can run here, so each is skipped for that, never for the image.
   withEnv(t, NAMED_IMAGES, [...Object.keys(NAMED_IMAGES), "E2B_API_KEY", "DAYTONA_API_KEY"]);
-  const server = await serve(t, { faux: undefined, mcpComputers: true });
+  const server = await serve(t, { faux: undefined });
   const mcp = mcpClient(server);
   for (const [image, provider] of [["my-template", "e2b"], ["my-snapshot", "daytona"]]) {
     const routed = (await mcp.tool("computers_providers", { kind: "sandbox", image })).structuredContent;
@@ -512,7 +496,7 @@ test("computers_start: a run found under its key that is no computer it holds (a
   assert.ok(KEY_SPACE.startsWith("\n") && KEY_SPACE.endsWith("\n"), "a line feed, which no HTTP header value carries");
 });
 
-test("on: a plain POST /runs under the Idempotency-Key a start's first try would have had is left as it is: the start under that idempotency_key gets a computer of its own, and its retry answers that one", { timeout: 240_000 }, async (t) => {
+test("a plain POST /runs under the Idempotency-Key a start's first try would have had is left as it is: the start under that idempotency_key gets a computer of its own, and its retry answers that one", { timeout: 240_000 }, async (t) => {
   const { server, mcp, seam } = await onServer(t);
   // Another caller's run under "job-7:1": a desktop held for its own owner, with no MCP label.
   const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true }, { "idempotency-key": "job-7:1" });
@@ -654,7 +638,7 @@ test("on a server with no model key: computers_start holds a Docker sandbox (the
     if (spec?.kind !== "bind") throw new Error(`the fake sandbox binds a folder of this machine (Mode 1), not ${JSON.stringify(spec)}`);
     return { computer: { kind: "sandbox", computer: fakeComputer(spec.path), hello: SANDBOX_HELLO, check: { readBackOf } }, release: async () => void released.push(launch.runId) };
   };
-  const server = await serve(t, { faux: undefined, mcpComputers: true, computerForClaim });
+  const server = await serve(t, { faux: undefined, computerForClaim });
   const mcp = mcpClient(server);
   const got = (await mcp.tool("computers_start", { kind: "sandbox", provider: "docker" })).structuredContent;
   assert.deepEqual([got.provider, got.kind, got.why], ["docker", "sandbox", "named"], JSON.stringify(got));
