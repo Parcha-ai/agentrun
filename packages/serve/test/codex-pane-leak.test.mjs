@@ -63,8 +63,16 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
   const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
   t.after(() => holder.kill("SIGKILL"));
-  assert.ok(readFileSync(`/proc/${holder.pid}/environ`, "utf8").includes(ENV_MARK), "the runner process's environ holds the marker");
   const environ = `/proc/${holder.pid}/environ`;
+  // spawn returns once the exec has closed the child's close-on-exec files, a little before the kernel records where
+  // its new environment lies: read in that window, /proc environ is empty (about 1 read in 1000). Read until it is not.
+  const startedBy = Date.now() + 5_000;
+  let held = readFileSync(environ, "utf8");
+  while (held === "" && Date.now() < startedBy) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    held = readFileSync(environ, "utf8");
+  }
+  assert.ok(held.includes(ENV_MARK), "the runner process's environ holds the marker");
   const ran = (name) => existsSync(join(runner, name));
 
   // The stand-in model: every request kept. A request whose last words ask for a command is answered with one (the
