@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Connection, openSqliteStore, openStore } from "../dist/store/index.js";
 import { prepareUpgradeSnapshot } from "../dist/store/sqlite/upgrade-snapshot.js";
-import { RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT } from "../dist/store/schema.js";
+import { RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, SCHEMA_VERSION } from "../dist/store/schema.js";
 import { sqliteOnly } from "./store-target.mjs";
 
 const fixture = new URL("./store-fixtures/store-v0.1.0-beta.230.sql", import.meta.url);
@@ -176,11 +176,13 @@ test("an in-place restore cannot reuse a pending backup of the previous store", 
 test("a runner writes neither a marker nor a copy", sqlite, async (t) => {
   const { dir, file } = oldStore(t, new URL("./store-fixtures/store-v0.1.0-beta.363.sql", import.meta.url));
   // The columns this build's runner waits for its server to add (schema.ts RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT,
-  // SQLITE_RUNNER_NEEDS), added as that server's open adds them, so the runner opens the file.
+  // SQLITE_RUNNER_NEEDS), added as that server's open adds them, and the version it brings the file to (the snapshot
+  // holds no workflow document keyed by NUL, so effectKeyUpgrade rewrites nothing but the version), so the runner opens it.
   const db = new DatabaseSync(file);
   try {
     db.exec(RUN_ATTEMPTS_DIED);
     db.exec(RUN_ATTEMPTS_FAULT);
+    db.prepare("UPDATE store_meta SET schema_version = ? WHERE singleton = 1").run(SCHEMA_VERSION);
   } finally { db.close(); }
   await (await openSqliteStore({ dataDir: dir, role: "runner" })).close();
   assert.equal(existsSync(markerFile(file)), false);

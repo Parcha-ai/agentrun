@@ -95,7 +95,7 @@ export function createSdkLoop(
                 ...(take !== undefined ? { take: [{ command: take, effect: effect! }] } : {}),
               });
             const result = await journal.commit([writes], () => {}, ctx);
-            if (!result.stored) throw result.refused;
+            if (result.kind === "refused" && !result.stored) throw result.refused;
           };
           const keptOf = (entries: Awaited<ReturnType<typeof journalEntries>>, requestId: string, wholeRound = false): EndOfRunKept | undefined => {
             const asked = entries.find(entry => {
