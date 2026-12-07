@@ -49,6 +49,34 @@ export const TAP_GAP_MS = 60;
 export const KEY_SETTLE_MS = 100;
 /** How long a ui.act drag step takes when it names no ms: phoned's DRAG_MS (UiDriver.java); a Mac's takes 0. */
 export const DEFAULT_DRAG_MS = 300;
+/** How long a ui.act right click holds its touch on a phone, in the foreground (UiDriver.java). */
+export const UI_RIGHT_CLICK_MS = 800;
+/** The pause between the taps of a ui.act click with a count, on a phone, in the foreground (UiDriver.java). */
+export const UI_CLICK_GAP_MS = 60;
+/** The pause after each swipe of a ui.act scroll, on a phone, in the foreground (UiDriver.java). */
+export const UI_SCROLL_GAP_MS = 30;
+
+/** How long a ui.act's steps hold a phone at least: each drag's ms (DEFAULT_DRAG_MS when it names none), and, when the
+ *  act allows the foreground (where a phone touches instead of asking the app), a right click's UI_RIGHT_CLICK_MS,
+ *  UI_CLICK_GAP_MS between a click's taps, and a scroll's swipe: its larger of |dx| and |dy| in ms, DEFAULT_DRAG_MS at
+ *  least, then UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer (its swipes move device pixels), so a
+ *  scroll counts at least this. Without the foreground those steps are the app's own actions, which wait for nothing.
+ *  A step that is not an object counts 0. */
+export function actStepsMs(steps: unknown, foreground: boolean): number {
+	if (!Array.isArray(steps)) return 0;
+	return steps.reduce<number>((sum, step) => {
+		if (typeof step !== "object" || step === null) return sum;
+		const one = step as Record<string, unknown>;
+		if ("drag" in one) return sum + (typeof one.ms === "number" ? one.ms : DEFAULT_DRAG_MS);
+		if (!foreground) return sum;
+		if ("click" in one) return sum + (one.button === "right" ? UI_RIGHT_CLICK_MS : typeof one.count === "number" && one.count > 1 ? (one.count - 1) * UI_CLICK_GAP_MS : 0);
+		if ("scroll" in one) {
+			const move = Math.max(Math.abs(typeof one.dx === "number" ? one.dx : 0), Math.abs(typeof one.dy === "number" ? one.dy : 0));
+			return sum + (move === 0 ? 0 : Math.max(DEFAULT_DRAG_MS, move) + UI_SCROLL_GAP_MS);
+		}
+		return sum;
+	}, 0);
+}
 
 /** How long a batch of input actions takes at least, the most any driver waits by its own count: each timed action's
  *  ms, or DEFAULT_ACTION_MS when it names none (a wait or hold without one is refused), TAP_GAP_MS in a double tap,
