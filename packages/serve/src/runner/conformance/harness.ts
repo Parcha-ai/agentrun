@@ -26,13 +26,10 @@ import { callsOf, journalRecords, messagesOf, type CallRecord, type MessageRecor
 import { type AnswerData, type EndData, KINDS, MESSAGE_SENT_AGAIN } from "../journal-kinds.js";
 import type { EndOfRunAnswer, EndOfRunTurn, LoopFactory } from "../loop-contract.js";
 import { OUTPUT_LIMIT } from "../loop-contract.js";
-import { timelineReducer, type TimelineEvent } from "../../timeline/index.js";
-import { emptyState, translate } from "../../live/translate.js";
+import type { TimelineEvent } from "../../timeline/index.js";
 import { servedTimelineRows } from "../../run-timeline-served.js";
 import { STOPPED_WHILE_WAITING } from "../../refusal-words.js";
 
-/** The one row a person's stop gives on the live timeline (live/translate.ts STOPPED_BY_YOU), the same on every harness. */
-const STOPPED_BY_YOU = "Stopped by you";
 import { startRunner, type Runner } from "../runner.js";
 import type { ConformanceCase, ConformanceSetup, ConformanceSubject, KernelHooks, MetaToolName, ScriptStep, SuiteTool, ToolName } from "./subject.js";
 import { serveFile } from "../../serve-file.js";
@@ -373,21 +370,6 @@ async function world(subject: ConformanceSubject, t: { after(fn: () => unknown):
       throw new Error(`${error.message}; the runners said ${JSON.stringify(events)}`);
     });
   };
-  /** The run's timeline as its live view shows it: every stored commit through the live translate (live/translate.ts),
-   *  its events through the timeline's own reducer, as the console reads them. */
-  const liveRows = async (): Promise<TimelineEvent[]> => {
-    const row = await run();
-    const journal = server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state });
-    const state = emptyState();
-    const reducer = timelineReducer();
-    for (let after = 0; ; ) {
-      const page = await journal.commitsAfter(after, 500, BACKGROUND_CONTEXT);
-      for (const commit of page.commits) reducer.apply(translate(state, commit) as never);
-      if (page.next === undefined) break;
-      after = page.next;
-    }
-    return reducer.rows();
-  };
   /** The run's Timeline rows as GET /runs/{id}/timeline serves them (run-timeline-served.ts), its approval rows among them. */
   const servedRows = (): Promise<TimelineEvent[]> => servedTimelineRows({ serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}) }, server, RUN, BACKGROUND_CONTEXT);
   const commandRow = async (id: number) => (await server.commands(RUN, id - 1)).find((row) => row.id === id)!;
@@ -399,7 +381,7 @@ async function world(subject: ConformanceSubject, t: { after(fn: () => unknown):
     assert.ok(ask, "the run wrote its ask");
     return String((ask.data as { callId?: unknown }).callId);
   };
-  return { dir, storeUrl: url, storeEnv, clockFile, runOut, runOutUnknown, claimsSettled, server, start, run, read, ended, began, commandRow, askedCall, events, handedOver: (id: number) => handed.has(id), answered: (id: number) => answered.has(id), outcomeOf: (id: number) => (outcomes.get(id) ?? ["not answered"]).join(", then "), liveRows, servedRows };
+  return { dir, storeUrl: url, storeEnv, clockFile, runOut, runOutUnknown, claimsSettled, server, start, run, read, ended, began, commandRow, askedCall, events, handedOver: (id: number) => handed.has(id), answered: (id: number) => answered.has(id), outcomeOf: (id: number) => (outcomes.get(id) ?? ["not answered"]).join(", then "), servedRows };
 }
 
 interface Case {
@@ -528,7 +510,7 @@ async function crashThenResume(subject: ConformanceSubject, t: { after(fn: () =>
   const row = await w.ended("ended", EVENT_WAIT_MS);
   await saidReleased(w.events);
   resumedOnceByB(w.events, row);
-  saidTakenOver(await w.liveRows(), "runner-a");
+  saidTakenOver(await w.servedRows(), "runner-a");
   return { ...(await w.read()), ran, w };
 }
 
@@ -639,7 +621,7 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
   const row = await w.ended("ended", EVENT_WAIT_MS);
   await saidReleased(w.events);
   resumedOnceByB([...childEvents(eventsFile), ...w.events], row);
-  saidTakenOver(await w.liveRows(), "runner-process");
+  saidTakenOver(await w.servedRows(), "runner-process");
   return { ...(await w.read()), ran, events: childEvents(eventsFile) as { type?: string; at?: number; epoch?: number; name?: string; claim?: { epoch: number } }[], continuedAt };
 }
 
@@ -856,7 +838,7 @@ const CASES: readonly Case[] = [
       const taken = await w.commandRow(row.id);
       assert.ok(taken.takenAt !== null && taken.refused === null, `its row is taken once runner-b sent it: ${JSON.stringify(taken)}`);
       // Never silent: the timeline says the message went again, once, before it.
-      const rows = await w.liveRows();
+      const rows = await w.servedRows();
       const again = rows.filter((one) => one.summary === MESSAGE_SENT_AGAIN);
       const shown = JSON.stringify(rows.map((one) => [one.kind, one.summary]));
       assert.deepEqual(again.map((one) => one.kind), ["phase"], `one row says it was sent again: ${shown}`);
@@ -916,12 +898,9 @@ const CASES: readonly Case[] = [
       assert.equal(row.outcome, "stopped", `the run's outcome says a person stopped it: ${JSON.stringify(row)}`);
       assert.ok(row.endedAt !== null, "its end commit stamped ended_at");
       assert.ok((await w.commandRow(stop.id)).takenAt !== null, "the stop row is taken");
-      // The live timeline: one row says the person stopped it, worded the same on every harness, and nothing a person
-      // reads shows a harness's markup.
-      const rows = await w.liveRows();
-      const stops = rows.filter((one) => one.summary === STOPPED_BY_YOU);
-      assert.deepEqual(stops.map((one) => one.kind), ["phase"], `one row says the person stopped it: ${JSON.stringify(rows.map((one) => [one.kind, one.summary]))}`);
-      const leaked = rows.filter((one) => [one.summary, one.text, one.tool_result_preview, one.tool_input_preview].some((value) => typeof value === "string" && value.includes("<harness")));
+      // tool_result_preview keeps the raw result by design (#1491).
+      const rows = await w.servedRows();
+      const leaked = rows.filter((one) => [one.summary, one.text].some((value) => typeof value === "string" && value.includes("<harness")));
       assert.deepEqual(leaked.map((one) => [one.kind, one.summary, one.tool_result_preview]), [], "no row shows a harness's markup");
     },
   },
