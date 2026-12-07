@@ -109,9 +109,9 @@ export type ProviderSweep = { readonly provider: string; readonly swept: Result<
 
 /** This store's runs by their hash (runHash), read once per sweep and only when a provider lists a hash. */
 type RunsByHash = () => Promise<ReadonlyMap<string, string>>;
-const runsByHash = (store: JanitorDeps["store"]): RunsByHash => {
+const runsByHash = (runs: () => Promise<RunRow[]>): RunsByHash => {
   let read: Promise<ReadonlyMap<string, string>> | undefined;
-  return () => (read ??= store.runs.list({}).then((rows) => new Map(rows.map((row) => [runHash(row.id), row.id]))));
+  return () => (read ??= runs().then((rows) => new Map(rows.map((row) => [runHash(row.id), row.id]))));
 };
 
 /** The run a computer's labels name: by its run label, or its hash; undefined for none of this store's. */
@@ -163,7 +163,7 @@ async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, endedA
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
-type ScopedList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
+type RecoveryList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
 /** Rotate terminal states and keep each state's position between passes, even when its latest runs keep changing. */
 async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, endedAfter: number): Promise<TerminalComputer[]> {
@@ -250,7 +250,7 @@ async function leftoverMine(store: JanitorDeps["store"], labels: Record<string, 
  *  now: a server that stopped before its run's end let go of an earlier claim's computer (run-end-computers.ts) leaves
  *  it for this sweep, never for its day-long deadline. Each call goes to the provider itself, so its own state is used
  *  as it is. */
-function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], byHash: RunsByHash, identity: SweepIdentity, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: ScopedList) {
+function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], byHash: RunsByHash, identity: SweepIdentity, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: RecoveryList, bulkList?: RecoveryList) {
   // The agents' own computers the list kept, by id: their delete goes under the agent's hold (deleteUnderHold), which
   // also clears the agent's record of it, so its view no longer shows it deleting.
   const ownedBy = new Map<string, string>();
@@ -336,7 +336,8 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], by
       return deleteUnderHold({ settings, runs: store.runs }, agent, ref.id, due, () => provider.release(ref, how, context));
     },
     async list(labels, context) {
-      const listed = await (scopedList ? scopedList(context?.signal) : provider.list(labels, context));
+      const recoveryList = scopedList ?? bulkList;
+      const listed = await (recoveryList ? recoveryList(context?.signal) : provider.list(labels, context));
       // The vendor sweep checks its listed machines through recoverTerminal, never through the expiry rules.
       if (!listed.ok || terminalRecovery) return listed;
       const kept: ComputerInfo[] = [];
@@ -381,7 +382,10 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   const writes = intervalWrites(store, deps.log, deps.now);
   const at = (deps.now ?? Date.now)();
   const keysOf = providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined));
-  const byHash = runsByHash(store);
+  let runs: Promise<RunRow[]> | undefined;
+  const readRuns = () => (runs ??= store.runs.list({}));
+  const byHash = runsByHash(readRuns);
+  let terminalHashes: Promise<ReadonlySet<string>> | undefined;
   // This server's id and its agents: its agents' own computers are swept by their owner (ownerGoneOf).
   const { settings, agents } = store;
   // A kept machine on Archil this sweep deletes has its park's mount credential removed before its row is marked ended,
@@ -407,10 +411,17 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   const failed = (id: string, error: unknown) => {
     out.push({ provider: id, swept: fail("refused", error instanceof Error ? error.message : String(error)) });
   };
-  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, scopedList?: ScopedList) => {
+  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, scopedList?: RecoveryList) => {
     const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, id) : undefined;
     const keeps = settings ? { settings, entry: id, ...(revokeMount ? { revokeMount } : {}) } : undefined;
-    const { scoped, recoverTerminal } = thisServers(provider, store, byHash, { matchesRunServer, runServerOwns, ownerServer }, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList);
+    const filtered = terminalRecovery && !scopedList ? provider.listForBulkRecovery?.bind(provider) : undefined;
+    const bulkList: RecoveryList | undefined = filtered && (async (cut) => {
+      const serverId = await readServerId();
+      if (serverId === undefined) return { ok: true, value: [] };
+      const runHashes = await (terminalHashes ??= readRuns().then((rows) => new Set(rows.filter(terminalRun).map(({ id }) => runHash(id)))));
+      return runHashes.size === 0 ? { ok: true, value: [] } : filtered({ serverId, runHashes }, cut ? { signal: cut } : undefined);
+    });
+    const { scoped, recoverTerminal } = thisServers(provider, store, byHash, { matchesRunServer, runServerOwns, ownerServer }, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList);
     const ms = scopedList ? Math.min(deps.providerMs ?? SCOPED_PROVIDER_MS, SCOPED_PROVIDER_MS) : deps.providerMs ?? JANITOR_PROVIDER_MS;
     const swept = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
     out.push({ provider: id, swept, ...(terminalRecovery ? { terminalRecovery: true } : {}) });

@@ -29,6 +29,12 @@ new versions, and the item at a version is its newest row at or before it. The p
 ledger are records beside them (`learning_records`). The host is the only writer: no run writes them, and nothing in
 them runs.
 
+They are the agent's, never its harness's: a definition that moves the agent to another harness (claude-agent, codex,
+pi; a new revision, `PUT /agents/{id}/definition`) keeps its corrections, its workflows and their records, and every
+run on any harness counts as one of the agent's own (compile_after, a check's inputs, the audits, the money rule). Its
+next run reads the corrections under `# Learned` and is served by the promoted workflow as before
+(`test/learn-harness-carry.test.mjs`).
+
 ## Corrections
 
 `corrections.md` is a markdown list, one correction a line, in its owner's words (`correctionLine`: `- ` and the words,
