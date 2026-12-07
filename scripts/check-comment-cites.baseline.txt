@@ -16,14 +16,6 @@ apps/console/src/lib/learningLoop.test.ts	pr	#3064	d2d19ed810ad5b3788ffa51b4e17f
 apps/console/src/lib/learningLoop.test.ts	pr	#3681	e827dbc0c4c9f66ba0a789145e4ce816b24c69f0049d36e572a7ad70e4714224
 apps/console/src/lib/models.ts	file	src/workflow-ui/lib/nodeModel.ts	adbd60e557350cc9d84eff182f8b39179ebc639765ec53d5bc58f6b8bd64f3e6
 apps/console/src/workflowNodeForm.test.tsx	file	workflow-ui/components/NodeForm.tsx	cb53b05a75a6ebbb951615f5d64f9ad077678a35ffb61ce5407439a50157a878
-packages/computer/src/boxd.ts	file	errors.d.ts	41963b3cbd1d2a17363eb65f2ff7fa7fb1176364242fbd4d166049cfd3c7c892
-packages/computer/src/boxd.ts	file	exec.d.ts	39bb17ffc8cc7cd882616084fec11660b2bed9a6445708cfdda39791ca5ef188
-packages/computer/src/boxd.ts	file	exec.d.ts	f1a40207eecce424b2588c95608a1c492c5ced397039393ff68e4bb1ac5e6ebe
-packages/computer/src/boxd.ts	file	fs.d.ts	628a4599b37fe473efd1043124a665ac5f72c70ba7a05bfd4e407876ae121262
-packages/computer/src/boxd.ts	file	machines.d.ts	0aad8d6220958f481e5e73b11c9c60fc5e2518ed1644c64e4c9756fc859e48a0
-packages/computer/src/boxd.ts	file	models.d.ts	0279c93934147c2618a3f48e425de993216c3e22ccc62461523286ac32ccb811
-packages/computer/src/boxd.ts	file	models.d.ts	5aae51db541c8c3cd928b52e0c52150e8702b73c383d65644de9a3d4be4ed125
-packages/computer/src/boxd.ts	file	snapshots.d.ts	fab872978a6e5727044d72394b417e2d43448a0460bddda30b17e103bc34e4e9
 packages/computer/src/conformance/tti.ts	file	benchmarks/sandbox/tti.bench.ts	55c2b97d427d7df95a5741dd37a4321f59cc90bb72ff8a70f651d75758f21646
 packages/computer/src/conformance/tti.ts	file	scoring.ts	0c1d1ad3964dadc66428bef5c4e89768d44080c240abcf52d46346e7712e06a8
 packages/computer/src/conformance/tti.ts	file	src/util/stats.ts	0c1d1ad3964dadc66428bef5c4e89768d44080c240abcf52d46346e7712e06a8
@@ -110,7 +102,6 @@ packages/serve/src/learn/workflow-draft.ts	file	recovery/execution-path.ts	d2c21
 packages/serve/src/local-models.ts	file	kernel/cap/free.ts	66339f7a7a08b5618d0282382c097a22cf7e6ad05e5c61c579c8329ea4a8a772
 packages/serve/src/mcp-gateway.ts	file	mcp-servers.ts	9ac093bfd906ead5af0aec6639feee57b20b27270f86ab374ad0bb7729eca3e2
 packages/serve/src/mcp-meta.ts	file	ts/packages/cli/src/utils/meta-tool-slugs.ts	e81dae70cfb41d89ab1251c1f4dfb6882457c7dee493ce69828ab8b16e8e2e54
-packages/serve/src/mcp-secret-writes.ts	file	src/lib/mcp.ts	ba56cfd3336cf0e0004b86711376c2b36c16fa74d48abb59b8f2c6817d9ec377
 packages/serve/src/model.ts	file	app.ts	39cf734fc88b1604c35bc34e2ac44f1c7d2b87f650ef5e5ab3987a74b9778b41
 packages/serve/src/model.ts	file	app.ts	5c0f37155dee7078f5eccc8697cf9430d6d04ba7a005fc92ea6d0a9b61d5d125
 packages/serve/src/page.ts	file	apps/console/src/workflow-ui/components/NodeDrawer.tsx	fb1969cb5cd25819634920ab4ff8214b8bc752b2dce992ce306c0ca66c53bd6c
