@@ -151,10 +151,16 @@ export function packageOf(job, templates) {
 }
 
 /** The on arm's `learning`: the template's own loop settings (inbound-lead's agree_on), the bench's defaults, then the
- *  job's, each over the one before. */
+ *  job's, each over the one before. A layer's `compile_after` (serve_after's old name) is read as its serve_after, so it
+ *  never meets the default's serve_after (a 422); a serve_after under the bench's draft_after moves the draft to it. */
 export function learningFor(templateLearning, job) {
-  const own = templateLearning !== null && typeof templateLearning === "object" && !Array.isArray(templateLearning) ? templateLearning : {};
-  return { ...own, ...LEARNING_DEFAULT, ...job.learning };
+  const layer = (one) => {
+    if (one === null || typeof one !== "object" || Array.isArray(one)) return {};
+    const { compile_after: old, ...rest } = one;
+    return old === undefined || rest.serve_after !== undefined ? rest : { ...rest, serve_after: old };
+  };
+  const set = { ...layer(templateLearning), ...LEARNING_DEFAULT, ...layer(job.learning) };
+  return set.draft_after > set.serve_after && job.learning?.draft_after === undefined ? { ...set, draft_after: set.serve_after } : set;
 }
 
 // ---- the server and its API ---------------------------------------------------------------------------------------------

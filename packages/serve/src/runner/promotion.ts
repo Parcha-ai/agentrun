@@ -225,11 +225,18 @@ async function draftOffered(deps: Pick<PromotionDeps, "store" | "agentId" | "log
   if (own && own.decided !== "replaying") return false;
   try {
     const path = `${WORKFLOWS_DIR}/${flow.name}/workflow.json`;
-    const wrote = (await deps.store.learning.versions(deps.agentId, "workflow", flow.name)).find((one) => {
+    const all = await deps.store.learning.versions(deps.agentId, "workflow", flow.name);
+    const digestOf = (one: (typeof all)[number]): string | undefined => {
       const text = one.body === null ? undefined : (JSON.parse(one.body) as Record<string, string>)[path];
-      return text !== undefined && workflowDigest({ workflow: text }) === digest;
-    });
-    if (!wrote) return false;
+      return text === undefined ? undefined : workflowDigest({ workflow: text });
+    };
+    // The save that last changed its workflow text: the oldest of the newest run of versions at this digest (newest
+    // first), never a later save that changed only its README (a retire and restore, a description), which would date
+    // the text after a correction it was never compiled with.
+    const at = all.findIndex((one) => digestOf(one) === digest);
+    if (at < 0) return false;
+    let wrote = all[at]!;
+    for (let i = at + 1; i < all.length && digestOf(all[i]!) === digest; i++) wrote = all[i]!;
     if (await correctedSince(deps.store, deps.agentId, { seed: wrote.save.id })) {
       deps.log(`workflow-first: the learned_workflow tool leaves out the draft ${flow.name} at ${digest}: a correction merged after it was written`);
       return false;
