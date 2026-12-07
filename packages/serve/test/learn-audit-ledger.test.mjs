@@ -405,18 +405,44 @@ test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose h
   assert.deepEqual([held.decided, held.audit.disagreements.length], ["hold", 3], JSON.stringify(held));
 });
 
-test("(r2) a run a trigger started (GitHub's) is never audited: drawn by its id, it starts no shadow, and is counted not auditable; a run over the API beside it is audited", { timeout: 240_000 }, async (t) => {
+test("(r2) a run a trigger started whose context is more than its input (GitHub's, an email's, a webhook conversation's) is never audited: drawn by its id, it starts no shadow, and is counted not auditable; a run over the API beside it is audited", { timeout: 240_000 }, async (t) => {
   const { notAuditableOf } = await import("../dist/runner/audit.js");
   const w = await world(t, { learning: { audit_every: 1 } });
-  const trigger = { id: "trigger-gh", firing_key: "delivery-1" };
-  const row = await w.start("gh-1", "What is six times seven", { trigger, inputOrigin: { kind: "trigger", trigger_id: trigger.id, source: "github", owner: false } });
-  assert.deepEqual([row.state, row.metrics?.path, row.metrics?.not_auditable], ["ended", "workflow", true], JSON.stringify(row.metrics));
-  assert.ok(drawn("gh-1", 1), "drawn at 1 in 1");
-  assert.equal(await w.shadowOf("gh-1"), undefined, "no shadow: a triggered run is not auditable");
+  // Each launch as the server stores it (run-launch.ts launchBody: the origin under input_origin).
+  const fired = (id, source, attrs) => ({ trigger: { id, firing_key: `${id}-delivery-1`, ...(attrs ? { attrs } : {}) }, input_origin: { kind: "trigger", trigger_id: id, source, owner: false } });
+  const kept = [["gh-1", fired("trigger-gh", "github")], ["mail-1", fired("trigger-mail", "email")], ["talk-1", fired("trigger-talk", "webhook", { conversation: "team:channel:1" })]];
+  for (const [id, extra] of kept) {
+    const row = await w.start(id, "What is six times seven", extra);
+    assert.deepEqual([row.state, row.metrics?.path, row.metrics?.not_auditable], ["ended", "workflow", true], `${id}: ${JSON.stringify(row.metrics)}`);
+    assert.ok(drawn(id, 1), "drawn at 1 in 1");
+    assert.equal(await w.shadowOf(id), undefined, `${id}: no shadow, its trigger's context is never rebuilt`);
+  }
   const api = await w.start("api-1", "What is seven times six");
   assert.equal(api.metrics?.not_auditable, undefined);
   assert.ok(await w.shadowOf("api-1"), "a run over the API is audited");
-  assert.equal(await notAuditableOf(w.server, "agent-1", "answer", DIGEST, { stop_window: 100 }), 1, "the read counts the triggered run");
+  assert.equal(await notAuditableOf(w.server, "agent-1", "answer", DIGEST, { stop_window: 100 }), kept.length, "the read counts the triggered runs");
+});
+
+test("(r2) a run a schedule or a plain webhook started is audited: its whole context is its input, and its shadow carries no trigger, no origin and no follow-up, so it never answers through the trigger", { timeout: 240_000 }, async (t) => {
+  const { notAuditableOf } = await import("../dist/runner/audit.js");
+  const w = await world(t, { learning: { audit_every: 1 } });
+  const runs = [
+    ["schedule-1", "trigger-schedule", "schedule", true, undefined],
+    ["webhook-1", "trigger-hook", "webhook", false, { event: "lead.created" }],
+  ];
+  for (const [id, triggerId, source, owner, attrs] of runs) {
+    const trigger = { id: triggerId, firing_key: `${triggerId}-1`, ...(attrs ? { attrs } : {}) };
+    const row = await w.start(id, "What is six times seven", { trigger, input_origin: { kind: "trigger", trigger_id: triggerId, source, owner }, follow_up: true });
+    assert.deepEqual([row.state, row.metrics?.path, row.metrics?.not_auditable], ["ended", "workflow", undefined], `${id}: ${JSON.stringify(row.metrics)}`);
+    const served = readLaunchBody((await w.server.runs.launch(id)).body);
+    assert.deepEqual([served.trigger?.id, served.inputOrigin?.source, served.followUp], [triggerId, source, true], "the served run's launch reads back its trigger");
+    const shadow = await w.shadowOf(id);
+    assert.ok(shadow, `${id} is audited`);
+    assert.equal(shadow.row.state, "ended");
+    assert.deepEqual([shadow.launch.trigger, shadow.launch.inputOrigin, shadow.launch.followUp], [undefined, undefined, undefined], `${id}'s shadow is no run of its trigger: ${JSON.stringify(shadow.launch)}`);
+    assert.deepEqual(shadow.launch.input, served.input, "the shadow runs on the served run's whole input");
+  }
+  assert.equal(await notAuditableOf(w.server, "agent-1", "answer", DIGEST, { stop_window: 100 }), 0);
 });
 
 // Review on #3061 r3 (PRRT_kwDOUmdVMs64P8Kc): a hold's disagreement texts are redacted whole, then cut (learn/secrets.ts
