@@ -11,6 +11,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
+import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
@@ -340,6 +341,38 @@ test("a turn that lost its runner three times in a row is not resumed a fourth t
   assert.deepEqual(attempts.map((a) => [a.runner, a.turn, a.attempt, a.cause]), [["runner-a", 1, 1, null], ["runner-b", 1, 2, "crash"], ["runner-c", 1, 3, "crash"], ["runner-d", 1, 4, "crash"]]);
   const said = events.filter((event) => event.type === "lost-too-often");
   assert.deepEqual(said.map((event) => [event.runId, event.epoch, event.lost]), [[RUN, attempts[3].epoch, 3]], "said once, for its metric line");
+  // Its class is the platform's, on its end line and on its served error: the end is kept in its journal with it.
+  assert.equal(events.find((event) => event.type === "ended").cause, "platform");
+  const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  assert.equal(error.message, lostTooOftenWords(3));
+  assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
+});
+
+/** `store` whose journals refuse every commit, as a journal that takes no append: every other call as is. */
+const journalRefused = (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  const journal = (claim) =>
+    new Proxy(store.journal(claim), {
+      get: (target, key) => (key === "commit" ? async () => { throw new Error("the journal refused the append"); } : bound(target, key)),
+    });
+  return new Proxy(store, { get: (target, key) => (key === "journal" ? journal : bound(target, key)) });
+};
+
+test("a turn the guard ends whose journal refuses its end still ends failed on its row, said as the platform's; its served error has no class to name", async (t) => {
+  const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000 };
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held, journalRefused);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  await until(() => events.some((event) => event.type === "ended"), "its end was said");
+  assert.equal(events.find((event) => event.type === "ended").cause, "platform");
+  // No end entry in its journal to keep the class: the row alone, as a store fault that took no write.
+  const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  assert.equal(error.message, lostTooOftenWords(3));
+  assert.equal(error.details, undefined, JSON.stringify(error));
 });
 
 /** `store` whose write ending a run failed is refused, as a write the database does not take: every other call as is. */
