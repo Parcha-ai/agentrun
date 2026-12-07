@@ -65,8 +65,9 @@ export function diffCatalogs(pinned, later) {
 }
 
 /** A vendor's models that are not chat models (an embedding, speech, transcription, image, video or moderation model):
- *  a vendor's own list names them beside its chat models (OpenAI's /v1/models has no field that says which is which). */
-const NOT_CHAT = /(?:^|[-_.])(?:embed|embedding|tts|whisper|transcribe|dall-e|image|imagen|veo|sora|moderation|realtime|audio|search|davinci|babbage|aqa)(?:[-_.]|$)/;
+ *  a vendor's own list names them beside its chat models (OpenAI's /v1/models has no field that says which is which), and
+ *  so does a gateway's /v1/models, each id after its provider's prefix (`openai/whisper-1`). */
+const NOT_CHAT = /(?:^|[-_./])(?:embed|embedding|tts|whisper|transcribe|dall-e|image|imagen|veo|sora|moderation|realtime|audio|search|davinci|babbage|aqa)(?:[-_.]|$)/;
 /** A dated snapshot (`-20251001`, `-2024-08-06`, `-0731`), as the picker reads it: an alias's pin, which the picker never offers. */
 const DATED = /-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{4})$/;
 
@@ -148,14 +149,15 @@ async function fetchIds(url, headers, pick) {
   return pick(await response.json());
 }
 
-/** The gateway's chat model ids: LiteLLM's /model/info (mode chat, or none), else /v1/models. */
-async function gatewayIds(base, key) {
+/** The gateway's chat model ids: LiteLLM's /model/info (mode chat, or none), else /v1/models less what is NOT_CHAT,
+ *  since that list names no mode. */
+export async function gatewayIds(base, key) {
   const root = base.replace(/\/+$/, '').replace(/\/v1$/, '');
   const headers = { authorization: `Bearer ${key}` };
   try {
     return await fetchIds(`${root}/model/info`, headers, body => body.data.filter(m => (m.model_info?.mode ?? 'chat') === 'chat').map(m => m.model_name));
   } catch {
-    return fetchIds(`${root}/v1/models`, headers, body => body.data.map(m => m.id));
+    return fetchIds(`${root}/v1/models`, headers, body => body.data.map(m => m.id).filter(id => !NOT_CHAT.test(id)));
   }
 }
 

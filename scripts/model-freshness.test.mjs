@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
-import { catalogIds, diffCatalogs, diffVendor, issuePlan, readCatalog, report, unpricedOnGateway } from './model-freshness.mjs';
+import { catalogIds, diffCatalogs, diffVendor, issuePlan, readCatalog, report, unpricedOnGateway, gatewayIds } from './model-freshness.mjs';
 
 test('a catalog is each provider\'s chat ids, sorted; an image or classifier model is no chat model', () => {
   assert.deepEqual(catalogIds([
@@ -83,4 +83,21 @@ test('a configured check that fails is no check that passed: the report says it 
   assert.equal(issuePlan({ ...failing, open: undefined }).action, 'open');
   assert.match(issuePlan({ behind: true, failed: true, text: '', open: 12 }).body, /behind\. Bump .* Some of its configured checks failed; each failure is below\. More may be behind\./);
   assert.equal(issuePlan({ behind: false, failed: false, text: '', open: 12 }).action, 'close', 'closed once every configured check passes');
+});
+
+test('a gateway with no /model/info: its /v1/models, which names no mode, is read less its embedding, speech, image and other non-chat models', async () => {
+  const real = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => {
+    asked.push(String(url));
+    if (String(url).endsWith('/model/info')) return new Response('{}', { status: 404 });
+    const ids = ['gpt-6.2', 'openai/whisper-1', 'openai/text-embedding-3-small', 'dall-e-3', 'openai/gpt-4o-mini-tts', 'anthropic/claude-opus-5-5'];
+    return new Response(JSON.stringify({ data: ids.map(id => ({ id })) }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    assert.deepEqual(await gatewayIds('https://gw.example/v1', 'k'), ['gpt-6.2', 'anthropic/claude-opus-5-5']);
+    assert.deepEqual(asked, ['https://gw.example/model/info', 'https://gw.example/v1/models']);
+  } finally {
+    globalThis.fetch = real;
+  }
 });
