@@ -2529,12 +2529,15 @@ class SqliteStore implements Store {
         }),
       // On the claim's epoch alone, as run_live's drop: a runner clearing its own rows after its lease ran out takes no
       // one else's. No kind clears the whole run; a kind with no tag that kind's rows; a kind and a tag that one row.
-      drop: async (claim, kind, tag) => {
+      drop: async (claim, kind, tag, expectedId) => {
+        if (expectedId !== undefined && (kind === undefined || tag === undefined)) throw new TypeError("a viewer ID requires a kind and tag");
         const narrow = kind === undefined ? "" : tag === undefined ? " AND kind = ?" : " AND kind = ? AND tag = ?";
         const narrowParams = kind === undefined ? [] : tag === undefined ? [kind] : [kind, tag];
+        const identity = expectedId === undefined ? "" : " AND epoch = ? AND viewer_id = ?";
+        const identityParams = expectedId === undefined ? [] : [claim.epoch, expectedId];
         await db.write([{
-          sql: `DELETE FROM computer_viewers WHERE run_id = ?${narrow} AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ?${d.shareLock})`,
-          params: [claim.runId, ...narrowParams, claim.runId, claim.epoch],
+          sql: `DELETE FROM computer_viewers WHERE run_id = ?${narrow}${identity} AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ?${d.shareLock})`,
+          params: [claim.runId, ...narrowParams, ...identityParams, claim.runId, claim.epoch],
         }]);
       },
       // The server's read: only the run's epoch, under a live lease on the store's clock, written by the run's runner.
