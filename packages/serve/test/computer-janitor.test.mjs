@@ -225,6 +225,35 @@ test("the vendor sweep rechecks the terminal run after marking a kept computer",
   assert.deepEqual(daytona.released, []);
 });
 
+test("the vendor sweep leaves a replacement keep for the same computer untouched", async (t) => {
+  const real = await openSqliteStore({ dataDir: dataDir(t), role: "server" });
+  t.after(() => real.close());
+  const kept = { provider: "daytona", kind: "sandbox", id: "kept", name: "kept", epoch: 1, until: NOW + 60_000 };
+  const replacement = { ...kept, epoch: 2, until: NOW + 120_000 };
+  const key = keptKeyOf("run-mine");
+  await real.settings.put(key, kept);
+  let replaced = false;
+  const settings = {
+    ...real.settings,
+    async replaceIf(key, was, value) {
+      if (!replaced) {
+        await real.settings.put(key, replacement);
+        replaced = true;
+      }
+      return real.settings.replaceIf(key, was, value);
+    },
+  };
+  const daytona = provider("daytona", [{ name: "kept", labels: labels("run-mine", 1) }], { lifetime: "vendor" });
+  const db = store();
+  db.runs.get = async (id) => replaced ? { ...RUNS[id], state: "parked", epoch: replacement.epoch } : RUNS[id];
+
+  const [one] = await sweepServerComputers({ store: { ...db, settings }, computers: computers([daytona], { DAYTONA_KEY: "k" }), now: () => NOW });
+  assert.equal(replaced, true);
+  assert.equal(one.swept.ok, false);
+  assert.deepEqual(daytona.released, []);
+  assert.deepEqual(await real.settings.get(key), replacement);
+});
+
 test("hash ownership and Render recovery share one run listing per sweep", async () => {
   const orgo = provider("orgo", [{ name: "mine-by-hash", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.epoch": "1" }, deadline: PAST }]);
   const render = provider("render", [], { lifetime: "vendor" });
