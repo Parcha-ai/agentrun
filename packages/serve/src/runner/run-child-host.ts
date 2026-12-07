@@ -642,6 +642,8 @@ export async function storeCall(store: object, method: string, args: unknown[], 
   }
   if (method === "readJournal") return journalRead(store as Store, args, cap);
   if (method === "settings.remove") return removeOwnRow((store as Store).settings, args[0] as string, bound, log);
+  // The claim's own flush: its journal's lazy commits proven held (Store.flush's claim).
+  if (method === "flush") return void (await (store as Store).flush(bound.claim));
   const path = method.split(".");
   let target: unknown = store;
   for (const part of path.slice(0, -1)) target = (target as Record<string, unknown>)[part];
