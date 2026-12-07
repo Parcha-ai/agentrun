@@ -10,6 +10,8 @@ import { PRIVATE_HOSTS_ENV, privateHostsSwitchValue } from "./mcp-private-hosts.
 export const MCP_ALLOW_LOOPBACK_ENV = "AGENTRUN_MCP_ALLOW_LOOPBACK";
 /** The env that lets the outbound webhook send to a private network or this machine. */
 export const WEBHOOK_PRIVATE_TARGETS_ENV = "AGENTRUN_WEBHOOK_PRIVATE_TARGETS";
+/** The operator's Docker image override. Unset, Docker builds the package's recipe on first use. */
+export const DOCKER_IMAGE_ENV = "AGENTRUN_DOCKER_IMAGE";
 /** A Docker computer's size (workspace/computer-deps.ts dockerLimitsOf, which reads them by these names). */
 export const BOX_CPUS_ENV = "AGENTRUN_BOX_CPUS";
 export const BOX_MEMORY_ENV = "AGENTRUN_BOX_MEMORY";
