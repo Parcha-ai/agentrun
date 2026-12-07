@@ -27,7 +27,7 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
-import { heldHarnessLook } from "./harness-look.js";
+import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
@@ -88,7 +88,7 @@ import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, run
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
-import { type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
+import { fastModelOf, type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
 import { servedDigests, servedLearning } from "./learning-served.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
@@ -630,6 +630,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
   }
+  // An owner-installed harness (agy's) in a run's own process: the runner's look for this claim, from its channel alone,
+  // taken before its adapter's own check (harness-owned.ts missing). Where this process can't see owners it holds the
+  // image's install to that look, and a refusal of it (no look, another claim's, an install that changed since) fails the
+  // claim at once; elsewhere its own check is made, as before.
+  if (ownProcess && entry.ownedLook) {
+    const { found } = heldOwnedLook(await runnerSeam()!.harnessLook(), claim);
+    if (found && "why" in found) throw new HarnessUnavailable(`${entry.label} can't run here: its image's install of it can't be used (${found.why})`, "install");
+  }
   // The folder the claim's look found holding, and the runner's pass of the harness's binary there, for its adapter; in a
   // run's own process with none baked, the data's install.
   const installed = looked ? await looked : undefined;
@@ -1044,7 +1052,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them, as on pi: it settles no audit and starts no replay run, starts on no workflow, and its
   // tool runs none (so no learned tier is routed, below).
-  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts), as
   // pi's spec does: an item the host does not keep is withheld, from the # Learned section below and the tool.
   const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
@@ -1247,7 +1255,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // off is not, nor said to be.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
     ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
-    release: (how) => holds.release(how),
+    release: async (how) => holds.reportRelease(await holds.release(how)),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
       secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),

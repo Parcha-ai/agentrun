@@ -17,6 +17,11 @@
 # --port (on loopback when --listen is 0.0.0.0, ::, or not given; else at the --listen address); a server that has not
 # answered in 300 s ends the container.
 #
+# A runner, beside the server or as `runner --data D`, starts from the runner's own bundle, dist/runner-bundle/bin.js
+# (scripts/bundle-runner.mjs: the runner and a run's process with their dependencies, about half the memory per run), with
+# the same arguments, lines and exit codes as `agentrun-serve runner`, and starts each run's process from the same bundle.
+# AGENTRUN_RUNNER_BUNDLE=0 starts it as `agentrun-serve runner` (dist/cli.js) instead, as does a package with no bundle.
+#
 # One process ending ends the other: the script then exits non-zero (that process's exit code, or 1 if it was 0). A
 # SIGTERM or SIGINT goes to both as SIGTERM, each drains as it does on its own, and the script exits once both have
 # ended: 0 when both exited 0, else the server's code, else the runner's. Both write to this script's stdout and stderr.
@@ -38,12 +43,14 @@ set -u
 # Start with this script's own variables unset: a variable the caller's environment holds stays exported under its name,
 # so whatever this script puts in one of the same name would go into the environment of every process it starts.
 unset alone arg browser cli code data drain faux fd hand_secrets health held here host len listen loops module name \
-  outcome own pad pid port runner runner_code runner_held runner_len runner_pid runner_v8 server server_code server_pid stopping \
-  tries value waiter want what
+  outcome own pad pid port runner runner_bin runner_code runner_held runner_len runner_pid runner_v8 server server_code \
+  server_pid stopping tries value waiter want what
 
 case $0 in */*) here=${0%/*}/.. ;; *) here=.. ;; esac
 hand_secrets=$here/docker/secrets-hand.mjs
 cli=$here/dist/cli.js
+runner_bin=$here/dist/runner-bundle/bin.js
+{ [ "${AGENTRUN_RUNNER_BUNDLE-}" != 0 ] && [ -f "$runner_bin" ]; } || runner_bin=
 say() { printf 'agentrun-serve: %s\n' "$*" >&2; }
 # PROGRAM [ARG...]: a program but node or sh, run with no descriptor above stderr, so with no pipe that carries a secret
 # or this script's events.
@@ -54,9 +61,12 @@ bare() { "$@" 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-; }
 # command line, never NODE_OPTIONS, which the runner would hand on to every run's environment and harness CLI.
 runner_v8=--max-semi-space-size=4
 
-# `runner ...`: the runner alone, its young generation capped. Any other command: that command alone. Both with the
-# launcher's pipe and its length handed on as they came.
-[ "${1-}" != runner ] || exec node "$runner_v8" "$cli" "$@"
+# `runner ...`: the runner alone, its young generation capped, from its bundle (or `agentrun-serve runner` without one).
+# Any other command: that command alone. Both with the launcher's pipe and its length handed on as they came.
+if [ "${1-}" = runner ]; then
+  [ -z "$runner_bin" ] || { shift; exec node "$runner_v8" "$runner_bin" "$@"; }
+  exec node "$runner_v8" "$cli" "$@"
+fi
 [ "${1-}" = server-and-runner ] || exec node "$cli" "$@"
 shift
 
@@ -198,8 +208,12 @@ start_runner() {
   [ -z "$faux" ] || set -- --faux "$faux" "$@"
   [ -z "$loops" ] || set -- --loops "$loops" "$@"
   [ -z "$drain" ] || set -- --drain-timeout "$drain" "$@"
-  set -- runner --data "$data" "$@"
-  (held=$runner_held len=$runner_len; watch runner node "$runner_v8" "$cli" "$@") &
+  if [ -n "$runner_bin" ]; then
+    set -- "$runner_bin" --data "$data" "$@"
+  else
+    set -- "$cli" runner --data "$data" "$@"
+  fi
+  (held=$runner_held len=$runner_len; watch runner node "$runner_v8" "$@") &
   runner=starting
 }
 

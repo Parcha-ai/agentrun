@@ -6,6 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
@@ -20,7 +21,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { CAP_CUT, cutAnswerEnd, cutNote, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { CAP_CUT, cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -59,6 +60,7 @@ import {
   withApprovalRows,
   windDownOf,
 } from "./run-view.js";
+import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -133,8 +135,6 @@ const STATUS_OF: Record<Exclude<RunReadState, "running">, Status> = { completed:
 /** A settled run's v2 status from its row alone (STATUS_OF), the status its view reads (statusOf returns the outcome
  *  first); undefined for a run still going, whose status only its journal says. */
 export const settledStatusOf = (state: RunReadState): Status | undefined => (state === "running" ? undefined : STATUS_OF[state]);
-/** A run that has reached a last state (its view is its ended shape). */
-const TERMINAL = new Set<Status>(["completed", "failed", "cancelled"]);
 /** How long a run's listing waits before it is built again when its build could not read what it needed (ms): a listing
  *  that withheld the run for a sign-in it could not read back (listingOverStore), and the lister's build that failed
  *  (run-listing.ts). */
@@ -207,6 +207,24 @@ const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undef
   const rows = withoutFeedbackRounds(timeline);
   const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null) + 1);
   return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
+};
+
+/** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
+const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
+/** The model error a failed agentic run ended on: its root's newest row of these, when that is an error. One the run went
+ *  on from (an earlier turn's) or a subagent's, its call answered or not, is none. A CLI's error row is written in its
+ *  end's own commit, or before the message whose turn followed it, so as the newest it says why whatever the summary (the
+ *  same error, cut short); an end-of-run turn's label, which runs up to the end, may be on it. pi's says why only where
+ *  the summary doesn't (isNoAnswerEnd): a run stopped in its own words (its sandbox could not be started) may have had a
+ *  model error too. */
+const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | null): TimelineEvent | undefined => {
+  // pi alone is a built-in harness with no adapter's facts: any other, one this server no longer has too, reads as a CLI's.
+  const entry = builtinHarness(run.harness);
+  const cli = entry === undefined || entry.facts !== undefined;
+  if (!cli && summary !== null && !isNoAnswerEnd(summary)) return undefined;
+  const rows = cli ? run.rows : withoutFeedbackRounds(run.rows).filter((r) => r.agent_label !== LEARNING_LABEL);
+  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
+  return last?.kind === "error" ? last : undefined;
 };
 
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
@@ -971,12 +989,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps)
 }
 
 /** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
- *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore). */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; absorbedAtWork?: number | null } | undefined> {
+ *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
+ *  can't be read back here), so nothing of its learning is said beside it. */
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null } | undefined> {
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;
-  const view = await viewOfRun(store, runId, deps, run);
-  return run.absorbedAtWork === undefined ? { view } : { view, absorbedAtWork: run.absorbedAtWork };
+  const read = { withheld: false };
+  const view = await viewOfRun(store, runId, deps, run, read);
+  return run.absorbedAtWork === undefined ? { view, withheld: read.withheld } : { view, withheld: read.withheld, absorbedAtWork: run.absorbedAtWork };
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
@@ -984,7 +1004,7 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured } = run;
   const { status, state } = statusOf(view, factsOf(run));
-  const terminal = TERMINAL.has(status);
+  const terminal = isTerminalStatus(status);
   // A cancel reads cancelled from its 202 (status terminal) while the runner is still cutting the turn: the run is settled
   // only once the store holds its end (its row no longer running), so its end time, poll hint, timeline `final` and learning
   // come from that end, never from the optimistic status. Later tool results, withdrawals and charges still stream in.
@@ -1025,12 +1045,12 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // is the model's own text as it came, and `cut` names the limit and what the answer used (openapi cutanswer/1).
   const cut = limitCut ? { cut: { reason: OUTPUT_LIMIT, output_tokens: typeof run.cutTokens === "number" && Number.isSafeInteger(run.cutTokens) && run.cutTokens > 0 ? run.cutTokens : null, message: cutNote(run.cutTokens) } } : {};
   const result = status === "completed" ? { output: servedOutput, final_answer: servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer), ...outputError, ...cut } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
-  // A failed run's reason in the model's own words when the store holds them: the last model-error row's text (a provider's
-  // refusal, rendered from its pi.assistant error entry), else the run row's summary (the runner's generic "gave no answer").
+  // A failed run's reason: the model error it ended on, in the model's own words (endErrorOf: a provider's refusal, rendered
+  // from its pi.assistant error entry), else the run row's summary. A workflow's is its newest model error, when it has one.
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else cut of every secret (the view's values) and of any loopback address, so a key or a pointer the provider
   // quoted never shows, as main serves the run's error.
-  const errorRow = run.rows.findLast((r) => r.kind === "error");
+  const errorRow = row.kind === "workflow" ? run.rows.findLast((r) => r.kind === "error") : endErrorOf(run, row.summary ?? null);
   const failedReason = errorRow?.text ?? row.summary ?? null;
   const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }) : undefined;
   const withheld = unshown || errorWords === "unreadable";
@@ -1202,7 +1222,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   const read = { withheld: false };
   const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, run, read));
   const status = String(summary.status);
-  const terminal = TERMINAL.has(status as Status);
+  const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));
   const expiries = read.withheld ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
@@ -1269,7 +1289,7 @@ export async function factsOverStore(store: Store, runId: string, deps: ViewDeps
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;
   const { status } = statusOf(run.view, factsOf(run));
-  const endedAtMs = TERMINAL.has(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
+  const endedAtMs = isTerminalStatus(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
   return { kind: run.row.kind, revision: run.row.revision, agentId: run.row.agent, status, createdAt: iso(run.runRow.startedAt), endedAt: endedAtMs === null ? null : iso(endedAtMs), unshown: run.unshown };
 }
 

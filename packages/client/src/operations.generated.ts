@@ -236,7 +236,7 @@ export type DefinitionInput = {
     };
     fal?: {
       permission?: "allow" | "ask" | "deny";
-      models?: Record<string, number>;
+      models?: Array<string> | Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -291,6 +291,8 @@ export type DefinitionInput = {
   };
   approvals?: "ask" | "never";
   learning?: boolean | {
+    draft_after?: number;
+    serve_after?: number;
     compile_after?: number;
     agree_min?: number;
     alone_min?: number;
@@ -303,6 +305,7 @@ export type DefinitionInput = {
     stop_window?: number;
     repick?: boolean;
     repick_max_chars?: number;
+    answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
   max_requests?: number;
@@ -513,11 +516,6 @@ export type RunSummary = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
-  queued_for?: {
-    kind: "usage_limit";
-    since: string;
-    retry_at: string;
-  } | null;
   effort?: Effort;
   error?: RunError | null;
   learning?: {
@@ -604,6 +602,7 @@ export type RunSummary = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -846,11 +845,6 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
-  queued_for?: {
-    kind: "usage_limit";
-    since: string;
-    retry_at: string;
-  } | null;
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -991,6 +985,60 @@ export type Run = {
       detail: string;
     }>;
   };
+  learning_receipt?: {
+    text: string;
+    items: Array<{
+      kind: "off";
+      why: "agent" | "server" | "use" | "other_disk";
+    } | {
+      kind: "dropped";
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+    } | {
+      kind: "corrections_added";
+      count: number;
+    } | {
+      kind: "workflow_compiled";
+      workflow: string | null;
+      kept: boolean;
+      draft?: true;
+    } | {
+      kind: "workflow_served";
+      workflow: string;
+      served_usd: number | null;
+      by_hand_usd: number | null;
+    } | {
+      kind: "workflow_handed_back";
+      workflow: string;
+    } | {
+      kind: "workflow_called";
+      workflow: string;
+      checked: boolean;
+    } | {
+      kind: "workflow_checking";
+      workflow: string;
+    } | {
+      kind: "workflow_held";
+      workflow: string;
+      reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+      recompiling: boolean;
+      agreed?: number;
+      disagreed?: number;
+      of?: number;
+      served_usd?: number;
+      by_hand_usd?: number;
+    } | {
+      kind: "runs_until";
+      what: "compile" | "draft" | "check";
+      n: number;
+    } | {
+      kind: "learning_cost_usd";
+      usd: number | null;
+    } | {
+      kind: "answer_step_down";
+      workflow: string;
+      state: "served" | "checking" | "fell_back";
+    }>;
+  } | null;
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
     name: string | null;
@@ -1003,6 +1051,7 @@ export type Run = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -1154,6 +1203,8 @@ export type RunCreate = {
   workflow_first?: boolean;
   learning?: "use" | {
     settings?: {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -1166,6 +1217,7 @@ export type RunCreate = {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
   };
   repo?: string;
@@ -2180,6 +2232,9 @@ export type ListLearningPromotionsResponse = {
     replay_id?: string;
     commit?: string;
     via?: "sdk";
+    step_down?: {
+      from: string;
+    };
     audit?: {
       window: number;
       disagree: number;
@@ -6938,7 +6993,7 @@ export type GetTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7064,7 +7119,7 @@ export type ImportTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7183,7 +7238,7 @@ export type ListTemplatesResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;

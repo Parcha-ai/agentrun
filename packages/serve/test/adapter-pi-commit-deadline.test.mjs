@@ -1,9 +1,10 @@
-// Pins (they pass at the cutover tip; no fix rides with them). pi through the adapter: a journal commit that fails in the
-// middle of a turn (the store's transaction ran past its deadline, StoreDeadline, so nothing of it was written) fails pi's
-// Session. The run never stays working with nobody on it: the adapter loop writes its end failed, in pi's words, and
-// releases it, after one claim, as main's loop does (adapter-loop's "a failure with no end written yet"). Two commits: the
-// one that starts pi's generation, and a deferred progress commit of a streaming answer's partial (a 1 MB answer's
-// failed this way when the proxy held the runner's thread).
+// pi through the adapter: a journal commit that fails in the middle of a turn (the store's transaction ran past its
+// deadline, StoreDeadline, so nothing of it was written) fails pi's Session. The run never stays working with nobody on
+// it, and is no longer failed for good in pi's words either: its runner, which saw the store's own error at the journal
+// (runner.ts fenced), hands it back as a store fault a retry can mend, and the next claim resumes it from its journal and
+// ends it. Two commits: the one that starts pi's generation, and a deferred progress commit of a streaming answer's
+// partial (a 1 MB answer's failed this way when the proxy held the runner's thread). Before, both pinned the run failed
+// after one claim, in pi's words ("Session failed after a storage error").
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
@@ -15,8 +16,6 @@ const { MAX_RESTARTS, suiteTools } = await import("../dist/runner/conformance/ha
 const { StoreDeadline } = await import("../dist/store/store.js");
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
-/** pi's words for a Session a storage error failed, as the run's end keeps them. */
-const SESSION_FAILED = "Session failed after a storage error; close and reopen it";
 after(closeOpenSessions);
 
 /** `journal` whose first commit that `fails` picks throws StoreDeadline, writing nothing, as a transaction past its
@@ -71,35 +70,43 @@ function slowOrigin(text, pieces, gapMs) {
   };
 }
 
-/** One run through the adapter loop with `fails` picking the commit that runs past its deadline: its row once it is out of
- *  working and released, how many commits failed, and how often it was claimed. */
+/** One run through the adapter loop with `fails` picking the commit that runs past its deadline, in the store's own journal
+ *  (under the runner's fence, where a real store's deadline is met): its row once it is out of working and released, how
+ *  many commits failed, and how often it was claimed. */
 async function endedAfterDeadline(t, fetch, fails) {
   const opened = await stores({ runners: 1 });
   const record = recorder();
   await queue(opened.server, "run-1");
   const { tools } = suiteTools();
   const failed = { count: 0 };
-  const inner = createAdapterLoop(piAdapterSpec({ script: [{ say: "done" }], tools, hooks: quiet }, fetch ? { fetch } : {}), { restartLimit: MAX_RESTARTS });
-  const createLoop = (deps) => inner({ ...deps, journal: (claim) => deadlineOnce(deps.journal(claim), fails, failed) });
-  const runner = startRunner({ store: observed(opened.runners[0], record), createLoop, name: "runner-a", ...TIMING });
+  const createLoop = createAdapterLoop(piAdapterSpec({ script: [{ say: "done" }], tools, hooks: quiet }, fetch ? { fetch } : {}), { restartLimit: MAX_RESTARTS });
+  const watched = observed(opened.runners[0], record);
+  const store = new Proxy(watched, {
+    get(target, key) {
+      if (key === "journal") return (claim) => deadlineOnce(target.journal(claim), fails, failed);
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
   const row = await until(async () => {
     const now = await opened.server.runs.get("run-1");
-    return now.state !== "queued" && now.state !== "working" && now.runner === null && now;
-  }, "the run left working and was released", 20_000).catch(async (error) => {
+    return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
+  }, "the run's end, released", 20_000).catch(async (error) => {
     throw new Error(`${error.message}: the run is ${JSON.stringify(await opened.server.runs.get("run-1"))}, claimed ${record.claims.length} times, ${failed.count} commit failed`);
   });
   return { row, failed: failed.count, claims: record.claims.filter((claim) => claim.runId === "run-1").length };
 }
 
-test("pin: a commit that starts pi's generation, past the store's deadline, ends the run failed in pi's words, never working", { timeout: 60_000 }, async (t) => {
+test("a commit that starts pi's generation, past the store's deadline, hands the run back: the next claim resumes and ends it, never left working", { timeout: 60_000 }, async (t) => {
   const { row, failed, claims } = await endedAfterDeadline(t, undefined, startsGeneration);
   assert.equal(failed, 1, "one commit ran past its deadline");
-  assert.deepEqual([row.state, row.summary], ["failed", SESSION_FAILED], JSON.stringify(row));
-  assert.equal(claims, 1, "claimed once");
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(claims, 2, "claimed again once, to resume");
 });
 
-test("pin: a progress commit of a streaming answer, past the store's deadline, ends the run failed in pi's words, never working", { timeout: 60_000 }, async (t) => {
+test("a progress commit of a streaming answer, past the store's deadline, hands the run back: the next claim resumes and ends it, never left working", { timeout: 60_000 }, async (t) => {
   let generating = false;
   const fails = (batches) => {
     if (startsGeneration(batches)) generating = true;
@@ -108,6 +115,6 @@ test("pin: a progress commit of a streaming answer, past the store's deadline, e
   // About 3 s of streaming: pi stores a deferred partial within its progress.persistWithinMs (1 s), so one lands mid-answer.
   const { row, failed, claims } = await endedAfterDeadline(t, slowOrigin("word ".repeat(600), 60, 50), fails);
   assert.equal(failed, 1, "one progress commit ran past its deadline");
-  assert.deepEqual([row.state, row.summary], ["failed", SESSION_FAILED], JSON.stringify(row));
-  assert.equal(claims, 1, "claimed once");
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(claims, 2, "claimed again once, to resume");
 });

@@ -177,7 +177,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               }
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
-              if (!result.stored) throw result.refused;
+              if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
             const written = sequence.then(write);
@@ -645,6 +645,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
             }
             const hooks: ModelProxyHooks = {
+              // A pane with no cap holds nothing, so its proxy measures none of its requests.
+              measures: () => capUsd !== undefined,
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;

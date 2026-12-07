@@ -56,6 +56,7 @@ import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imag
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { isTerminalStatus } from "./run-status.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
@@ -121,7 +122,6 @@ export const HELD_INSTRUCTIONS = "A computer held for its caller, who calls it t
 const DEFINITION_VERSION = "1";
 export const PREFERS = ["fast", "cheap"] as const;
 type Prefer = (typeof PREFERS)[number];
-const OVER = new Set(["completed", "failed", "cancelled"]);
 /** A hold's states while its computer is up for its owner. */
 const UP = new Set(["waiting", "started", "ended"]);
 
@@ -453,7 +453,7 @@ const keyOf = (key: string): string => `${KEY_SPACE}${key}`;
 const heldStart = (run: RunRead): boolean => run.labels?.[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && run.computer?.held?.agent === false;
 /** Whether run `run` is the first attempt of a walk (its own id in WALK.first). */
 const walkFirst = (run: RunRead): boolean => heldStart(run) && run.labels?.[WALK.first] === run.run_id;
-const isUp = (run: RunRead): boolean => !OVER.has(run.status) && UP.has(run.computer?.held?.state ?? "");
+const isUp = (run: RunRead): boolean => !isTerminalStatus(run.status) && UP.has(run.computer?.held?.state ?? "");
 
 /** Run `runId`'s read; undefined when there is none (404); any other refusal passed on. */
 async function readRun(call: Dispatch, runId: string): Promise<RunRead | undefined> {
@@ -511,9 +511,9 @@ async function letGo(call: Dispatch, runId: string, pollMs: number, endMs = END_
   if (typeof run === "string") return run;
   const held = run.computer?.held?.state;
   if (held !== undefined && held !== "released" && held !== "starting") await call({ method: "POST", path: `/runs/${id(runId)}/computer/release`, body: {} });
-  if (!OVER.has(run.status)) await call({ method: "POST", path: `/runs/${id(runId)}/cancel` });
+  if (!isTerminalStatus(run.status)) await call({ method: "POST", path: `/runs/${id(runId)}/cancel` });
   const deadline = Date.now() + endMs;
-  while (!OVER.has(run.status)) {
+  while (!isTerminalStatus(run.status)) {
     if (Date.now() > deadline) return `the run still reads ${run.status}`;
     await sleep(pollMs);
     const again = await read();
@@ -682,7 +682,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   }
   if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
   if (ahead) return moveOn(call, deps, walk, record!.at, replay, record);
-  const over = OVER.has(run.status);
+  const over = isTerminalStatus(run.status);
   if (over && run.status !== "failed") {
     // Let go once up, or cancelled before it came up: the walk ends here, and no other provider is tried.
     await recordDrop(deps, first, record);
@@ -754,7 +754,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   const all: Json[] = [];
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
-    const left = OVER.has(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
+    const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
     all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, why === "stopped" ? "let go" : `not up within the start's ${walkMs / 1000} s`, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
@@ -874,6 +874,9 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
  *  /runs/{id} for each not ended): each one's id, provider, kind, state (waiting while it is up for calls) and until. */
 async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
   const held: Json[] = [];
+  // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
+  // read once by its id.
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
     const answer = await call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -881,11 +884,12 @@ async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
     const page = bodyOf(answer) as { runs?: RunRead[]; next_cursor?: string | null };
     // A run listed carries no computer field: each one not ended is read for its hold.
     for (const listed of page.runs ?? []) {
-      if (OVER.has(listed.status)) continue;
+      if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
+      seen.add(listed.run_id);
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
-      if (!run || OVER.has(run.status) || !heldStart(run) || state === undefined || state === "released") continue;
+      if (!run || isTerminalStatus(run.status) || !heldStart(run) || state === undefined || state === "released") continue;
       held.push({ id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, until: run.computer?.held?.until ?? null, size: sizedOf(run) });
     }
     cursor = page.next_cursor ?? undefined;
@@ -903,7 +907,7 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
   const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
   const held = await heldRunOf(call, runId);
   const first = held.labels?.[WALK.first];
-  if (first !== undefined && (first === runId || (!isUp(held) && !OVER.has(held.status)))) {
+  if (first !== undefined && (first === runId || (!isUp(held) && !isTerminalStatus(held.status)))) {
     const stopped = await stopAnswer(call, deps, first, runId);
     if (stopped) return stopped;
   }
@@ -918,7 +922,7 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
     const late = Date.now() + pollMs > deadline;
     // Released, the run ends next (a hold whose agent never started ends cancelled, the runner's adapter loop): read
     // until it has, so the answer says how it ended rather than the "queued" an unstarted run reads until then.
-    if (state === "released" && (OVER.has(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status } };
+    if (state === "released" && (isTerminalStatus(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status } };
     if (state !== "released" && answer.status === 404) throw passed(answer);
     if (state !== "released" && late) throw new ApiError("computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${releaseMs / 1000} s after its release`);
     await sleep(pollMs);
@@ -937,7 +941,7 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
   for (let had = await recordOf(deps, first); !had?.stopped; ) had = await recordSet(deps, first, had, { at: had?.at ?? 0, stopped: true });
   const walk = await walkOf(call, first);
   for (const run of walk.attempts) {
-    if (OVER.has(run.status)) continue;
+    if (isTerminalStatus(run.status)) continue;
     const left = await letGo(call, run.run_id, pollMs, releaseMs);
     if (left !== "nothing") throw new ApiError("computer_not_released", `run ${run.run_id}, an attempt of the start ${first}, was let go and not seen to end within ${releaseMs / 1000} s: ${left}`, { details: { id: run.run_id } });
   }

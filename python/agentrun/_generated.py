@@ -869,6 +869,7 @@ __all__ = [
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueAgent",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueGrade",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsOutcomes",
+    "ListLearningPromotionsResponsePromotionsItemStepDown",
     "ListLearningPromotionsResponseServingItem",
     "ListLearningPromotionsResponseServingItemAudit",
     "ListLearningPromotionsResponseServingItemChampion",
@@ -1203,6 +1204,19 @@ __all__ = [
     "RunFileList",
     "RunImportedFrom",
     "RunLearning",
+    "RunLearningReceipt",
+    "RunLearningReceiptItemsItem1",
+    "RunLearningReceiptItemsItem10",
+    "RunLearningReceiptItemsItem11",
+    "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem2",
+    "RunLearningReceiptItemsItem3",
+    "RunLearningReceiptItemsItem4",
+    "RunLearningReceiptItemsItem5",
+    "RunLearningReceiptItemsItem6",
+    "RunLearningReceiptItemsItem7",
+    "RunLearningReceiptItemsItem8",
+    "RunLearningReceiptItemsItem9",
     "RunLearningWork",
     "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
@@ -1221,7 +1235,6 @@ __all__ = [
     "RunPending6",
     "RunPlace1",
     "RunPlace2",
-    "RunQueuedFor",
     "RunRecordingsItem",
     "RunResult",
     "RunResultCut",
@@ -1258,7 +1271,6 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
-    "RunSummaryQueuedFor",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -1906,7 +1918,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -1974,6 +1986,8 @@ class DefinitionToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -1986,6 +2000,7 @@ class DefinitionLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class Source(TypedDict):
@@ -2430,7 +2445,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -2498,6 +2513,8 @@ class DefinitionInputToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionInputLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -2510,6 +2527,7 @@ class DefinitionInputLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -3021,6 +3039,7 @@ class ListLearningPromotionsResponsePromotionsItem(_ListLearningPromotionsRespon
     replay_id: str
     commit: str
     via: Literal["sdk"]
+    step_down: ListLearningPromotionsResponsePromotionsItemStepDown
     audit: ListLearningPromotionsResponsePromotionsItemAudit
 
 
@@ -3180,6 +3199,9 @@ class _ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemEx
 
 class ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItem(_ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItemRequired, total=False):
     value: str
+
+
+ListLearningPromotionsResponsePromotionsItemStepDown = TypedDict("ListLearningPromotionsResponsePromotionsItemStepDown", {"from": "str"})
 
 
 class _ListLearningPromotionsResponsePromotionsItemAuditRequired(TypedDict):
@@ -3722,7 +3744,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    queued_for: RunSummaryQueuedFor | None
     effort: Effort
     error: RunError | None
     learning: RunSummaryLearning | None
@@ -3970,12 +3991,6 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     label: str | None
 
 
-class RunSummaryQueuedFor(TypedDict):
-    kind: Literal["usage_limit"]
-    since: str
-    retry_at: str
-
-
 Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
 
 
@@ -4130,12 +4145,16 @@ class RunSummaryWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunSummaryWorkflowCallsItem(TypedDict):
+class _RunSummaryWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class SetSourceSyncBody(TypedDict):
@@ -6914,7 +6933,6 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    queued_for: RunQueuedFor | None
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
@@ -6932,6 +6950,7 @@ class Run(_RunRequired, total=False):
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
+    learning_receipt: RunLearningReceipt | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
@@ -7087,12 +7106,6 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
-
-
-class RunQueuedFor(TypedDict):
-    kind: Literal["usage_limit"]
-    since: str
-    retry_at: str
 
 
 class _RunToolQuotasItemRequired(TypedDict):
@@ -7287,18 +7300,107 @@ class RunLearningWorkDroppedItem(TypedDict):
     detail: str
 
 
+class RunLearningReceipt(TypedDict):
+    text: str
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12]
+
+
+class RunLearningReceiptItemsItem1(TypedDict):
+    kind: Literal["off"]
+    why: Literal["agent", "server", "use", "other_disk"]
+
+
+class RunLearningReceiptItemsItem2(TypedDict):
+    kind: Literal["dropped"]
+    reason: Literal["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+
+
+class RunLearningReceiptItemsItem3(TypedDict):
+    kind: Literal["corrections_added"]
+    count: int
+
+
+class _RunLearningReceiptItemsItem4Required(TypedDict):
+    kind: Literal["workflow_compiled"]
+    workflow: str | None
+    kept: bool
+
+
+class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
+    draft: Literal[True]
+
+
+class RunLearningReceiptItemsItem5(TypedDict):
+    kind: Literal["workflow_served"]
+    workflow: str
+    served_usd: float | None
+    by_hand_usd: float | None
+
+
+class RunLearningReceiptItemsItem6(TypedDict):
+    kind: Literal["workflow_handed_back"]
+    workflow: str
+
+
+class RunLearningReceiptItemsItem7(TypedDict):
+    kind: Literal["workflow_called"]
+    workflow: str
+    checked: bool
+
+
+class RunLearningReceiptItemsItem8(TypedDict):
+    kind: Literal["workflow_checking"]
+    workflow: str
+
+
+class _RunLearningReceiptItemsItem9Required(TypedDict):
+    kind: Literal["workflow_held"]
+    workflow: str
+    reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
+    recompiling: bool
+
+
+class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=False):
+    agreed: int
+    disagreed: int
+    of: int
+    served_usd: float
+    by_hand_usd: float
+
+
+class RunLearningReceiptItemsItem10(TypedDict):
+    kind: Literal["runs_until"]
+    what: Literal["compile", "draft", "check"]
+    n: int
+
+
+class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["learning_cost_usd"]
+    usd: float | None
+
+
+class RunLearningReceiptItemsItem12(TypedDict):
+    kind: Literal["answer_step_down"]
+    workflow: str
+    state: Literal["served", "checking", "fell_back"]
+
+
 class RunWorkflow(TypedDict):
     name: str | None
     digest: str | None
     repick: Literal["found", "missed"] | None
 
 
-class RunWorkflowCallsItem(TypedDict):
+class _RunWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunWorkflowCallsItem(_RunWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class ListSuggestionsResponse(TypedDict):
@@ -9597,6 +9699,8 @@ class RunCreateLearning(TypedDict, total=False):
 
 
 class RunCreateLearningSettings(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -9609,6 +9713,7 @@ class RunCreateLearningSettings(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -11169,7 +11274,7 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -11352,7 +11457,7 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -11515,7 +11620,7 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
 
 
 class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):

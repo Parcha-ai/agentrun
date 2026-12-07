@@ -1,7 +1,8 @@
 import { ChevronLeft, ChevronRight, Pause, Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Bone } from "@/components/Skeleton";
-import { problem, ProblemCard } from "@/components/learningProblem";
+import { ProblemCard } from "@/components/Problem";
+import { problem } from "@/lib/problem";
 import { Button } from "@/components/ui/button";
 import { Picker } from "@/components/ui/picker";
 import { Slider } from "@/components/ui/slider";

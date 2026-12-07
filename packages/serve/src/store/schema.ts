@@ -53,11 +53,13 @@
 // split wrote (store_meta.ledger_rerecorded, run-patch.ts backfillLedger): a runner of 17 still writes a reopened run's
 // row with its job at the first round's figure, after the pass that records it again, so it must not open the store;
 // and each runner's row says the version its build knows (runners.knows), so the server marks that pass done only once
-// none of 17 is there.
+// none of 17 is there. Version 19 keys a workflow journal's documents by their journal key and id joined by U+0001, not
+// NUL (workflow/store.ts effectKey, which pi-durable 1.8 requires): a runner of 18 would look them up under the NUL key and
+// miss them, so it must not open the store.
 // The server upgrades these in place at its open (listingUpgrade from 11, relayUpgrade from 12, purgeUpgrade from 13,
-// diskUpgrade from 14, ledgerUpgrade from 15, learningRowsUpgrade from 16, then splitUpgrade from 17); a runner of this
-// build waits for it.
-export const SCHEMA_VERSION = 18;
+// diskUpgrade from 14, ledgerUpgrade from 15, learningRowsUpgrade from 16, splitUpgrade from 17, then effectKeyUpgrade
+// from 18); a runner of this build waits for it.
+export const SCHEMA_VERSION = 19;
 
 /** One answer per approval of a run: a second approve or deny command naming the same approval is refused
  *  (StoreConstraint), so the first answer a person gives wins from the moment it is written, before the runner takes it
@@ -111,6 +113,34 @@ export function learningRowsUpgrade(): readonly string[] {
  *  holds the mark until its row goes stale and its claims are handed back (run-patch.ts backfillLedger). */
 export function splitUpgrade(runnerColumns: ReadonlySet<string>): readonly string[] {
   return [...(runnerColumns.has("knows") ? [] : ["ALTER TABLE runners ADD COLUMN knows INTEGER"]), "UPDATE store_meta SET schema_version = 18 WHERE singleton = 1"];
+}
+/** The document kinds of a workflow journal keyed by effectKey (workflow/store.ts), as the journal stores a kind: JSON text
+ *  (store/journal/storage.ts encodeIndexedString). */
+export const EFFECT_KEY_KINDS = ['"agentrun.effects"', '"agentrun.items"', '"agentrun.states"'] as const;
+/** In a key kept as JSON text, the escape of NUL (`\u0000`) or of U+0001 (`\u0001`) that is a character of the key:
+ *  preceded by an even number of backslashes (none, or escaped ones), never a backslash the key held followed by that
+ *  text. The run of escaped backslashes before it is group 1. */
+const ESCAPED_NUL = /(?<!\\)((?:\\\\)*)\\u0000/;
+const ESCAPED_SEPARATOR = /(?<!\\)(?:\\\\)*\\u0001/;
+/** Whether a key kept as JSON text holds U+0001, which effectKeyUpgrade joins with (the check Postgres migration 0043 runs
+ *  first). */
+export const holdsEffectKeySeparator = (text: string): boolean => ESCAPED_SEPARATOR.test(text);
+/** `text` (a document's key_value or record, JSON text) with the NUL that joined its journal key and effect id (its one
+ *  NUL: effectKey refused one in either part) written as U+0001, EFFECT_KEY_SEPARATOR; the same as Postgres migration
+ *  0043's regexp_replace. */
+export const rekeyedText = (text: string): string => text.replace(ESCAPED_NUL, "$1\\u0001");
+/** Version 18 → 19 on SQLite (the server's open, sqlite/store.ts, after splitUpgrade), given each workflow document whose
+ *  key holds NUL (EFFECT_KEY_KINDS, family 1): its key_value and record rewritten (rekeyedText), and the version, so a run
+ *  started before opens its journal under pi-durable 1.8, and no runner of 18 opens the store again. Refused (Error), and
+ *  nothing written, when a key already holds U+0001, which the rewrite would make ambiguous; Postgres's check refuses the
+ *  same. */
+export function effectKeyUpgrade(rows: readonly { run_id: string; id: number; key_value: string; record: string }[]): readonly { sql: string; params: (string | number)[] }[] {
+  const held = rows.find((row) => holdsEffectKeySeparator(row.key_value));
+  if (held) throw new Error(`run ${held.run_id} keeps workflow document ${held.id} under a key that holds U+0001, which this version joins a journal key and an effect id with: end or delete that run (its journal cannot be opened after pi-durable 1.8), then start the server again`);
+  return [
+    ...rows.map((row) => ({ sql: `UPDATE ${PI_TABLE.documents} SET key_value = ?, record = ? WHERE run_id = ? AND id = ?`, params: [rekeyedText(row.key_value), rekeyedText(row.record), row.run_id, row.id] })),
+    { sql: "UPDATE store_meta SET schema_version = 19 WHERE singleton = 1", params: [] },
+  ];
 }
 /** A trigger's package mark (TriggerRow.templateId): the id of the template package whose apply made or last kept it, null
  *  for one a person made. In STORE_DDL, and added at a server open to a store an earlier build of this version made, as
@@ -420,8 +450,24 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     from_state TEXT NOT NULL,
     journal_from INTEGER NOT NULL,
     claimed_at INTEGER NOT NULL,
+    died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
+    fault TEXT CHECK (fault IS NULL OR fault = 'store'),
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
+/** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
+ *  AttemptDeath, the release's `died`, in the release's transaction); null for every other claim. A claim counts the
+ *  run's earlier ones (Claim.deaths) in its own transaction, so a run whose process dies every time ends after
+ *  RUN_DEATH_RESUMES across every runner (run-death.ts). In RUN_ATTEMPTS, and added at a server open to a run_attempts
+ *  table an earlier build of this version made, nullable, as RUNS_FETCH_GROUP is. A runner writes it at a death's
+ *  hand-back and reads it at each claim, so a runner of this build waits for the server that adds it. */
+export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone'))";
+/** Why the claim handed its run back when that was no death (store AttemptFault, the release's `fault`, in the release's
+ *  transaction): `store`, the store failed the run's step with a fault a retry can mend (store/fault.ts); null for every
+ *  other claim. A claim counts its turn's earlier ones (Claim.storeFaults) with its deaths, so a turn the store keeps
+ *  failing ends after RUN_STORE_FAULT_RESUMES across every runner (run-death.ts). Added as RUN_ATTEMPTS_DIED is: in
+ *  RUN_ATTEMPTS, and at a server open to a table an earlier build of this version made; a runner of this build waits for
+ *  the server that adds it. */
+export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEXT CHECK (fault IS NULL OR fault = 'store')";
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the

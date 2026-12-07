@@ -482,7 +482,7 @@ export interface components {
       };
       fal?: {
         permission?: "allow" | "ask" | "deny";
-        models?: Record<string, number>;
+        models?: string[] | Record<string, number>;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -560,7 +560,7 @@ export interface components {
         jev?: "off";
       } | {
         permission?: "allow" | "ask" | "deny";
-        models?: Record<string, number>;
+        models?: string[] | Record<string, number>;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -571,6 +571,8 @@ export interface components {
     };
     approvals?: "ask" | "never";
     learning?: boolean | {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -583,6 +585,7 @@ export interface components {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
     max_requests?: number;
@@ -1075,11 +1078,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1220,6 +1218,60 @@ export interface components {
         detail: string;
       }[];
     };
+    learning_receipt?: {
+      text: string;
+      items: ({
+        kind: "off";
+        why: "agent" | "server" | "use" | "other_disk";
+      } | {
+        kind: "dropped";
+        reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+      } | {
+        kind: "corrections_added";
+        count: number;
+      } | {
+        kind: "workflow_compiled";
+        workflow: string | null;
+        kept: boolean;
+        draft?: true;
+      } | {
+        kind: "workflow_served";
+        workflow: string;
+        served_usd: number | null;
+        by_hand_usd: number | null;
+      } | {
+        kind: "workflow_handed_back";
+        workflow: string;
+      } | {
+        kind: "workflow_called";
+        workflow: string;
+        checked: boolean;
+      } | {
+        kind: "workflow_checking";
+        workflow: string;
+      } | {
+        kind: "workflow_held";
+        workflow: string;
+        reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+        recompiling: boolean;
+        agreed?: number;
+        disagreed?: number;
+        of?: number;
+        served_usd?: number;
+        by_hand_usd?: number;
+      } | {
+        kind: "runs_until";
+        what: "compile" | "draft" | "check";
+        n: number;
+      } | {
+        kind: "learning_cost_usd";
+        usd: number | null;
+      } | {
+        kind: "answer_step_down";
+        workflow: string;
+        state: "served" | "checking" | "fell_back";
+      })[];
+    } | null;
     path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
     workflow?: {
       name: string | null;
@@ -1232,6 +1284,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
@@ -1263,6 +1316,8 @@ export interface components {
     workflow_first?: boolean;
     learning?: "use" | {
       settings?: {
+        draft_after?: number;
+        serve_after?: number;
         compile_after?: number;
         agree_min?: number;
         alone_min?: number;
@@ -1275,6 +1330,7 @@ export interface components {
         stop_window?: number;
         repick?: boolean;
         repick_max_chars?: number;
+        answer_step_down?: boolean;
       };
     };
     repo?: string;
@@ -1530,11 +1586,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {
@@ -1621,6 +1672,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
@@ -4495,7 +4547,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5167,7 +5219,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5865,6 +5917,9 @@ export interface operations {
         replay_id?: string;
         commit?: string;
         via?: "sdk";
+        step_down?: {
+          from: string;
+        };
         audit?: {
           window: number;
           disagree: number;
@@ -6330,7 +6385,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;

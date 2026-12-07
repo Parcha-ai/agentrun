@@ -630,9 +630,7 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
-  /** The run's model, pinned at start: resolved exactly as the old per-run process resolved it from the revision and agent
-   *  (app.ts's runModels / wireModels over revision.body.model on its harness). The runner reads launch.model alone, so one
-   *  resolution happens, here. Required. */
+  /** Resolve the run's model from the agent and revision at start. The runner reads the pinned model from the launch record. */
   modelOf(entry: AgentEntry, revision: Revision): Promise<{ provider: string; modelId: string } | undefined>;
   /** The server's learning switch (learning.ts LearningMode): a run learns only when it is not "off" and its revision says
    *  so. Absent, no run learns. */

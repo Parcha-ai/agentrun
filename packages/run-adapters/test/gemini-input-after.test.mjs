@@ -6,7 +6,7 @@
 // turn appended, its thought text and thought signatures in place. No network, no model.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { geminiAfterParts, geminiConversation, geminiInputAfter, LOCAL_COUNT_MARGIN, o200kTokens } from '@parcha/agentrun-kernel/host';
+import { GEMINI_VISIBLE_MARGIN, geminiAfterParts, geminiConversation, geminiInputAfter, LOCAL_COUNT_MARGIN, o200kTokens } from '@parcha/agentrun-kernel/host';
 
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
 const margin = (added) => LOCAL_COUNT_MARGIN.perItem * added + LOCAL_COUNT_MARGIN.perRequest;
@@ -21,21 +21,54 @@ const call = (n) => ({ role: 'model', parts: [{ functionCall: { name: 'mcp_agent
 const response = (n) => ({ role: 'model', parts: [{ functionResponse: { name: 'mcp_agentrun_files_read', response: { output: `figures ${n}: 12, 15, 19\n` } } }] });
 const answer = (n, words = 'The figures are 12, 15 and 19. ') => ({ role: 'model', parts: [{ text: 'Reading the figures first. '.repeat(20), thought: true }, { text: words.repeat(8), thoughtSignature: signature(`answer-${n}`, 2_000) }] });
 const body = (contents, extra = {}) => ({ contents, systemInstruction, tools, generationConfig, ...extra });
+/** `contents` as Gemini reads them for a prompt: no thought signature, and a thought part's text empty. */
+const visible = (contents) => contents.map((c) => ({ ...c, parts: c.parts.map(({ thoughtSignature: _s, ...p }) => (p.thought === true ? { ...p, text: '' } : p)) }));
+const tight = (bill, added) => Math.ceil(GEMINI_VISIBLE_MARGIN * (bill + bytes(visible(added)) + margin(added.length)));
+/** The figure for `added` after a bill: every byte, or what Gemini reads of it a quarter more, the lesser. */
+const after = (bill, added) => Math.min(bill + bytes(added) + margin(added.length), tight(bill, added));
 
 const step1 = body([ask('Read notes.txt and tell me the figures.')]);
 const step2 = body([...step1.contents, call(1), response(1)]);
 const step3 = body([...step2.contents, answer(1), ask('Now add them up.')]);
 
-test("a later step is its earlier one's billed prompt and the bytes of the contents it adds, with the local count's margin: a step's tool call and its result, and the next prompt after an answer", () => {
+test("a later step is its earlier one's billed prompt and the bytes of the contents it adds, with the local count's margin, or what Gemini reads of them a quarter more where that is less: a step's tool call and its result, and the next prompt after an answer", () => {
   assert.equal(geminiInputAfter({ body: step1, inputTokens: 7_800 }, step2), 7_800 + bytes([call(1), response(1)]) + margin(2));
-  assert.equal(geminiInputAfter({ body: step2, inputTokens: 8_100 }, step3), 8_100 + bytes([answer(1), ask('Now add them up.')]) + margin(2));
+  assert.equal(geminiInputAfter({ body: step2, inputTokens: 8_100 }, step3), after(8_100, [answer(1), ask('Now add them up.')]));
   // From further back too: every content between is added, at its bytes.
-  assert.equal(geminiInputAfter({ body: step1, inputTokens: 7_800 }, step3), 7_800 + bytes(step3.contents.slice(1)) + margin(4));
+  assert.equal(geminiInputAfter({ body: step1, inputTokens: 7_800 }, step3), after(7_800, step3.contents.slice(1)));
   // What bills no input may differ: the output a cap limited the earlier request to, its thinking, its safety settings.
   const limited = { ...step2, generationConfig: { ...generationConfig, maxOutputTokens: 17_408 }, safetySettings: [{ category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' }] };
-  assert.equal(geminiInputAfter({ body: limited, inputTokens: 8_100 }, step3), 8_100 + bytes(step3.contents.slice(3)) + margin(2));
+  assert.equal(geminiInputAfter({ body: limited, inputTokens: 8_100 }, step3), after(8_100, step3.contents.slice(3)));
   // A body that adds nothing (asked again as it was) is its bill and the request's margin.
   assert.equal(geminiInputAfter({ body: step3, inputTokens: 9_000 }, step3), 9_000 + bytes([]) + margin(0));
+});
+
+
+test("a later step whose thought text and thought signatures are most of what it adds is bounded by the bill and what Gemini reads of the rest, a quarter more: a prompt after a cut answer that carried a 207,826-byte signature", () => {
+  assert.equal(GEMINI_VISIBLE_MARGIN, 1.25);
+  // A cut essay's answer, as agy carries it back: its thought text, its words, and its signature.
+  const cut = { role: 'model', parts: [{ text: 'Planning the essay. '.repeat(310), thought: true }, { text: 'Lighthouses were first lit with open fires. '.repeat(1_500), thoughtSignature: signature('cut', 155_000) }] };
+  const asked = ask('Say just the word alive.');
+  const after = body([...step3.contents, cut, asked]);
+  const earlier = { body: step3, inputTokens: 21_150 };
+  const every = 21_150 + bytes([cut, asked]) + margin(2);
+  const figure = geminiInputAfter(earlier, after);
+  assert.equal(figure, tight(21_150, [cut, asked]));
+  assert.ok(figure < every / 2, `${figure} against ${every} counting every byte`);
+  // Gemini reads the words and the prompt, never the thought or the signature: the figure is above that, a quarter more.
+  assert.ok(figure >= 1.25 * (21_150 + bytes(cut.parts[1].text) + bytes(asked)), String(figure));
+});
+
+test("a step whose every byte is below the bill and its visible bytes a quarter more keeps every byte: the bound is never looser than counting them all", () => {
+  // A tool step: a call with its signature, and its result; the quarter on the bill is more than the signature.
+  const earlier = { body: step1, inputTokens: 24_824 };
+  assert.equal(geminiInputAfter(earlier, step2), 24_824 + bytes([call(1), response(1)]) + margin(2));
+  assert.ok(tight(24_824, [call(1), response(1)]) > geminiInputAfter(earlier, step2));
+  // On every step of the shapes above, the figure is the lesser of the two.
+  for (const [from, to, bill] of [[step1, step2, 7_800], [step2, step3, 8_100], [step1, step3, 7_800]]) {
+    const added = to.contents.slice(from.contents.length);
+    assert.equal(geminiInputAfter({ body: from, inputTokens: bill }, to), Math.min(bill + bytes(added) + margin(added.length), tight(bill, added)));
+  }
 });
 
 test('a later request that differs from the earlier one in anything that bills input, or that edits, drops or moves an earlier content, keeps its byte bound', () => {
@@ -82,14 +115,15 @@ test('an added content with an image or a file, in its parts or a tool result\'s
 test("where the host placed a note in the earlier request, the later one is compared with the client's own body: the bill counted the note too", () => {
   const noted = body([...step2.contents, { role: 'user', parts: [{ text: '<system-reminder>Wrap up: the run is near its cap.</system-reminder>' }] }]);
   // agy's next step carries its own body, never the note.
-  assert.equal(geminiInputAfter({ body: noted, clientBody: step2, inputTokens: 8_150 }, step3), 8_150 + bytes(step3.contents.slice(3)) + margin(2));
+  assert.equal(geminiInputAfter({ body: noted, clientBody: step2, inputTokens: 8_150 }, step3), after(8_150, step3.contents.slice(3)));
   assert.equal(geminiInputAfter({ body: noted, inputTokens: 8_150 }, step3), undefined, 'without the client body, the noted one is no prefix');
 });
 
 // A stand-in for Gemini's count: a byte-level BPE (o200k_base) over each piece a request bills apart, its system
-// instruction, its tools and each of its contents, summed. The figure is checked never to be under it on sessions of
+// instruction, its tools and each of its contents as Gemini reads them (no thought text, no thought signature, which it
+// does not bill when a request carries them back), summed. The figure is checked never to be under it on sessions of
 // random length and text (ASCII, accented, CJK, emoji, code), each step billed at that count.
-const pieces = (b) => [JSON.stringify(b.systemInstruction ?? ''), JSON.stringify(b.tools ?? []), ...b.contents.map((c) => JSON.stringify(c))];
+const pieces = (b) => [JSON.stringify(b.systemInstruction ?? ''), JSON.stringify(b.tools ?? []), ...visible(b.contents).map((c) => JSON.stringify(c))];
 const billed = async (b) => (await Promise.all(pieces(b).map((piece) => o200kTokens(piece)))).reduce((a, n) => a + n, 0);
 const TEXTS = ['The figures are 12, 15 and 19. ', 'Résumé de la réunion: les chiffres sont bons. ', '数字は十二、十五、十九です。', 'Done 🎉🚀 ', 'const total = xs.reduce((a, b) => a + b, 0);\n', '{"path":"/srv/x","ok":true}'];
 

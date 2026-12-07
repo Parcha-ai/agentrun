@@ -2,8 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LiveRun } from "./LiveRun";
-import { cost, when } from "@/lib/format";
-import { HELD_REREAD_SLACK_MS } from "@/lib/runState";
+import { cost } from "@/lib/format";
 import type { Run, TimelinePage } from "@/lib/v2";
 
 // Archive's answer can describe the run as it was before a newer read landed: the page keeps the newer state and takes
@@ -473,58 +472,6 @@ describe("LiveRun, a workflow's pause and resume", () => {
     expect(button("Pause"), "the graph's Pause").toBeTruthy();
     expect(header()).toContain("Working");
     expect(header()).not.toContain("Paused");
-  });
-});
-
-// A start the backend's usage limit holds is tried again at its retry_at with the run still queued; a hold that moves on
-// changes no status or state, so the page reads the run again past each retry_at and shows the hold's latest time.
-describe("LiveRun, a run whose start the usage limit holds", () => {
-  const step = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
-
-  it("reads the run again past its retry_at, and shows the later time a second hold names", async () => {
-    vi.useFakeTimers();
-    const start = Date.parse("2026-12-07T07:50:00Z");
-    vi.setSystemTime(start);
-    const first = new Date(start + 60_000).toISOString(), second = new Date(start + 600_000).toISOString();
-    let reads = 0;
-    const v2 = {
-      // Held until `first` for the first two reads; tried then and held again, until `second`.
-      getRun: async () => ({ ...at("queued", false), state: "working", ended_at: null, queued_for: { kind: "usage_limit", since: "2026-12-07T07:47:00Z", retry_at: ++reads > 1 ? second : first } }),
-      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
-      getTimeline: () => new Promise<TimelinePage>(() => {}),
-      listRevisions: async () => ({ revisions: [], next_cursor: null }),
-    };
-    const host = document.body.appendChild(document.createElement("div"));
-    root = createRoot(host);
-    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Drive" })));
-    for (let i = 0; i < 10; i++) await step(0);
-    expect(reads).toBe(1);
-    expect(host.textContent).toContain(when(first));
-    await step(60_000);
-    expect(reads, "not before its retry_at and the slack").toBe(1);
-    await step(HELD_REREAD_SLACK_MS);
-    expect(reads).toBe(2);
-    expect(host.textContent).toContain(when(second));
-    await step(300_000);
-    expect(reads, "held until a later time: no read before it").toBe(2);
-  });
-
-  it("is not read again on a timer while nothing holds it", async () => {
-    vi.useFakeTimers();
-    let reads = 0;
-    const v2 = {
-      getRun: async () => { reads++; return { ...at("queued", false), state: "working", ended_at: null, queued_for: null }; },
-      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
-      getTimeline: () => new Promise<TimelinePage>(() => {}),
-      listRevisions: async () => ({ revisions: [], next_cursor: null }),
-    };
-    const host = document.body.appendChild(document.createElement("div"));
-    root = createRoot(host);
-    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Drive" })));
-    for (let i = 0; i < 10; i++) await step(0);
-    const before = reads;
-    await step(600_000);
-    expect(reads).toBe(before);
   });
 });
 

@@ -650,6 +650,64 @@ test("a failed run serves the provider's refusal text from its journal, cut of s
   assert.doesNotMatch(view.error.message, /sk-SECRET/, "the held key is cut");
 });
 
+/** A failed run's served error: its journal's `entries` ([kind, message]), then its end with `summary`. An entry marked
+ *  `sub` is a subagent's, whose conversation the tool call before it (`called`) opened. */
+async function failedError(t, { harness = "pi", entries, summary }) {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "Fail", place: { mode: "runner" }, harness } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const writes = [{ type: "conversation", value: { id: ROOT } }];
+  let call;
+  for (const [kind, message, sub] of entries) {
+    let conversationId = ROOT;
+    if (sub) {
+      const taskId = await journal.mintId();
+      conversationId = await journal.mintId();
+      writes.push({ type: "task", value: { id: taskId, conversationId: ROOT, kind: "pi.tool", version: 1, input: call, state: { status: "pending" }, background: false, abortRequested: false } });
+      writes.push({ type: "conversation", value: { id: conversationId, owner: { conversationId: ROOT, taskId } } });
+    }
+    const id = await journal.mintId();
+    writes.push({ type: "entry", value: { id, conversationId, kind, model: [{ timestamp: T0, ...message }] } });
+    if (message.stopReason === "toolUse") call = { assistant: id, callId: message.content[0].id };
+  }
+  await commitWrites(journal, writes, context);
+  await store.runs.update(claim, { state: "failed", summary, endedAt: T0 + 2_000 });
+  return (await viewOverStore(store, "run-1", deps)).error;
+}
+const asked = (content) => ["pi.user", { role: "user", content }];
+const modelError = (errorMessage, sub = false) => ["pi.assistant", { role: "assistant", stopReason: "error", errorMessage, content: [] }, sub];
+const called = (id) => ["pi.assistant", { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name: "bash", arguments: { command: "ls" } }] }];
+const SOCKET = "the model's connection closed early";
+const NO_SANDBOX = "Daytona could not start a sandbox computer: Daytona couldn't be reached. Try again, or pick another place in Settings.";
+const NO_ANSWER = "the run gave no answer (failed)";
+
+test("a failed run whose end says why serves those words, never a model error: one it went on from in the same turn or a later one, nor its last", async (t) => {
+  for (const [what, entries] of [
+    ["the same turn went on", [asked("go"), modelError(SOCKET), called("c1")]],
+    ["a later turn went on", [asked("go"), modelError(SOCKET), asked("try again"), called("c1")]],
+    ["the model's last word", [asked("go"), called("c1"), modelError(SOCKET)]],
+  ]) {
+    assert.deepEqual(await failedError(t, { entries, summary: NO_SANDBOX }), { code: "run_failed", message: NO_SANDBOX, retryable: false }, what);
+  }
+  const queued = [asked("go"), modelError(SOCKET), asked("try again"), called("c1")];
+  assert.equal((await failedError(t, { harness: "codex", entries: queued, summary: NO_SANDBOX })).message, NO_SANDBOX, "a CLI's earlier turn");
+});
+
+test("a failed run whose end says only that it gave no answer serves the model error it ended on, never an earlier turn's or a subagent's", async (t) => {
+  const message = async (entries) => (await failedError(t, { entries, summary: NO_ANSWER })).message;
+  assert.equal(await message([asked("go"), called("c1"), modelError(SOCKET)]), SOCKET);
+  assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), modelError("529 Overloaded")]), "529 Overloaded");
+  assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), called("c1")]), NO_ANSWER);
+  assert.equal(await message([asked("go"), called("c1"), modelError(SOCKET, true)]), NO_ANSWER, "a subagent's");
+});
+
+test("a CLI run that ended on its turn's error serves that error whole, as its error row keeps it, not its summary's cut of it", async (t) => {
+  const whole = `The provider refused the request: ${"why ".repeat(200)}end`;
+  assert.equal((await failedError(t, { harness: "codex", entries: [asked("go"), modelError(whole)], summary: whole.slice(0, 500) })).message, whole);
+});
+
 test("a failed workflow run is marked workflow_failed only when its error is its own summary's words, never a model's error row", async (t) => {
   for (const providerFailed of [false, true]) {
     const { store } = await storeOn(t);

@@ -52,10 +52,10 @@ test("the image keeps serve's scripts: the context's allowlist takes packages/ w
   for (const line of ignore.filter((one) => !one.startsWith("!") && !testFiles.includes(one))) assert.equal(/scripts|\.mjs/.test(line), false, `.dockerignore leaves out no script: ${line}`);
   const stages = (await readFile(DOCKERFILE, "utf8")).split(/^FROM /m).slice(1);
   assert.match(stages.find((stage) => /^\S+ AS build\n/.test(stage)) ?? "", /^COPY packages packages$/m, "the build stage copies packages/ whole");
-  // serve's archive holds no scripts/: the layout copies the two the image runs (the dial conformance run and the harness
-  // bake a derived image repeats) from the context, after serve is laid.
+  // serve's archive holds no scripts/: the layout copies the three the image runs (the dial conformance run, the harness
+  // bake a derived image repeats, and the runner's bundle, which the layout runs itself) from the context, after serve is laid.
   const layout = stages.find((stage) => /^\S+ AS layout\n/.test(stage)) ?? "";
-  assert.match(layout, /^COPY packages\/serve\/scripts\/dial-conformance\.mjs packages\/serve\/scripts\/bake-harnesses\.mjs packages\/serve\/scripts\/$/m, "the layout copies serve's dial-conformance.mjs and bake-harnesses.mjs");
+  assert.match(layout, /^COPY packages\/serve\/scripts\/dial-conformance\.mjs packages\/serve\/scripts\/bake-harnesses\.mjs packages\/serve\/scripts\/bundle-runner\.mjs packages\/serve\/scripts\/$/m, "the layout copies serve's dial-conformance.mjs, bake-harnesses.mjs and bundle-runner.mjs");
   assert.ok(layout.indexOf("COPY packages/serve/scripts/") > layout.indexOf("lay-packages.mjs /tmp/packed /src"), "after the packages are laid, which empties each package's folder");
   assert.match(stages.at(-1) ?? "", /^COPY --from=layout --chown=root:root \/src\/packages \/opt\/agentrun\/packages$/m, "the final stage copies the layout's packages to /opt/agentrun");
 });

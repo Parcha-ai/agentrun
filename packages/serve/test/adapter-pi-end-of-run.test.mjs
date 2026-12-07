@@ -13,6 +13,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { openSqliteStore } from "../dist/store/index.js";
 import { startRunner } from "../dist/runner/runner.js";
+import { reflectRequestId } from "../dist/runner/end-of-run.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
 import { END_PATCH_MS } from "../dist/runner/loop.js";
 import { fakeClock } from "./runner-support.mjs";
 import { closeOpenSessions, openSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
@@ -73,7 +75,10 @@ async function setup(t, timing = STEADY) {
   const jobEndsOf = () => read("SELECT json_extract(record, '$.data') AS data FROM pi_entries WHERE run_id = ? AND json_extract(record, '$.kind') = 'agentrun.end-of-run.job'", "run-1").map((row) => JSON.parse(row.data));
   /** The run's command rows: kind, taken or not, and why refused. */
   const commandsOf = () => read("SELECT kind, taken_at IS NOT NULL AS taken, refused FROM commands WHERE run_id = ? ORDER BY id", "run-1");
-  return { server, start, until, toldRows, endEntries, entriesOf, endsOf, jobEndsOf, commandsOf };
+  const openRootInput = () => read(`SELECT request_id, status FROM pi_submissions
+    WHERE run_id = ? AND conversation_id = ? AND status IN ('queued', 'placed') AND json_extract(record, '$.type') = 'input'
+    ORDER BY id DESC LIMIT 1`, "run-1", Number(ROOT_CONVERSATION_ID))[0];
+  return { server, start, until, toldRows, endEntries, entriesOf, endsOf, jobEndsOf, openRootInput, commandsOf };
 }
 
 /** The adapter loop on `spec`, its spec naming the run's agent and carrying `extra` (endPatch, harnessReady) and the
@@ -381,6 +386,67 @@ test("pi through the adapter: a lost claim during the end-of-run turn writes no 
   assert.equal(reflect.length, 1, `the end-of-run request reached the model once, across both claims: ${requests.length} requests`);
   assert.equal(endEntries(), 1, "one end");
   assert.deepEqual(toldRows().map((row) => row.marker), ["second"], "only the finished step's row");
+});
+
+function legacyLookBackJournal(journal) {
+  return new Proxy(journal, {
+    get(target, key, receiver) {
+      if (key === "commit") return (batches, receive, context) => target.commit(
+        batches.map((batch) => batch.filter((write) => write.type !== "entry" || write.value.kind !== KINDS.jobEnd)),
+        receive,
+        context,
+      );
+      const value = Reflect.get(target, key, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+for (const legacy of [false, true]) test(legacy
+  ? "pi look-back recovery reports a missing job end in an older journal"
+  : "pi look-back recovery finishes on the kept job end after a lost claim", async (t) => {
+  const { start, until, endsOf, jobEndsOf, openRootInput } = await setup(t);
+  const { tool, running } = heldTool();
+  const prompt = "What did you learn?";
+  const script = [{ say: "The job's answer" }, { call: "slow" }, { say: "A note" }];
+  const requests = [];
+  const fetch = scriptedOrigin(script, requests);
+  const started = loopWith(piAdapterSpec({ script, tools: { slow: tool }, hooks: quiet }, { fetch }), {}, {
+    endOfRun: async (input) => { await input.ask(prompt, { origin: "reflect", deadlineMs: 30_000 }); },
+  }, legacy ? (deps) => (claim) => legacyLookBackJournal(deps.journal(claim)) : undefined);
+  const first = await start(started, "runner-a");
+  await running;
+  await first.close();
+  assert.deepEqual(openRootInput(), { request_id: JSON.stringify(reflectRequestId("run-1")), status: "placed" });
+  assert.deepEqual(endsOf(), [], "the first claim has no final end");
+  const kept = jobEndsOf();
+  assert.equal(kept.length, legacy ? 0 : 1, "the two fixtures differ by the kept job end");
+  assert.equal(requests.length, 2, "one job request and one look-back request before takeover");
+
+  const outcomes = [];
+  const answers = [];
+  const resumed = piAdapterSpec({ script, tools: { slow: { ...tool, run: async () => "found" } }, hooks: quiet }, { fetch });
+  await start(loopWith(resumed, {}, { endOfRun: async (input) => {
+    outcomes.push({ outcome: input.outcome, cut: input.cut });
+    if (!input.cut) answers.push(await input.ask(prompt, { origin: "reflect", deadlineMs: 30_000 }));
+  } }), "runner-b");
+  const row = await until((run) => ["ended", "failed"].includes(run.state) && run.runner === null, "the takeover did not finish");
+  const ends = endsOf();
+  assert.equal(ends.length, 1, "the takeover writes one end");
+  if (legacy) {
+    assert.equal(row.state, "failed");
+    assert.match(ends[0].summary, /the end-of-run turn is open, but the job's end was never kept before it/);
+    assert.deepEqual(outcomes, [{ outcome: "failed", cut: "faulted" }]);
+    assert.equal(requests.length, 2, "the missing end fails before another model call");
+  } else {
+    assert.deepEqual(outcomes, [{ outcome: "completed", cut: undefined }], "the next claim runs look-back on the job that already answered");
+    assert.equal(row.state, kept[0].end.state);
+    assert.equal(row.endedAt, kept[0].endedAt);
+    assert.deepEqual(ends[0], kept[0].end);
+    assert.deepEqual(answers, [{ ended: true, answer: "A note" }], "the in-flight look-back finishes");
+    assert.equal(requests.length, 3, "only the in-flight reflection continues");
+    assert.ok(requests.slice(1).every((request) => JSON.stringify(request.messages).includes(prompt)), "no second job turn");
+  }
 });
 
 test("pi through the adapter: a person's stop during the job: the stopped end carries the step's rows for a cut run, and nothing is asked", async (t) => {

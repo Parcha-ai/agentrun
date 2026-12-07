@@ -10,6 +10,7 @@ import type { LearnedWorkflow, Shown } from "../learning.js";
 import type { AtRunEnd } from "../learning-work.js";
 import type { Recorded } from "../learn/replay-calls.js";
 import type { RunLaunch } from "../run-launch.js";
+import { tierModelOf } from "../model.js";
 import type { Store } from "../store/store.js";
 import { pastRunsOverStore } from "../store-reads/learning.js";
 import { learnsWorkflows } from "./adapter-run-spec.js";
@@ -39,7 +40,16 @@ export interface LearnedFirstDeps {
    *  startCheck: a check on that key starts there). */
   readonly keyed?: () => boolean;
   readonly atEnd?: AtRunEnd;
+  /** The host's own fast-tier model (model.ts tierModelOf: AGENT_MODEL_FAST), which a step-down's answer runs on
+   *  (promotion.ts PromotionDeps.fastModel). Absent: none. */
+  readonly fastModel?: string;
 }
+
+/** The claim's `fastModel` from the host's env (model.ts tierModelOf): none when it sets no fast model. */
+export const fastModelOf = (env: NodeJS.ProcessEnv | undefined): { fastModel?: string } => {
+  const fast = tierModelOf(env ?? {}, "fast");
+  return fast === undefined ? {} : { fastModel: fast };
+};
 
 /** What the claim starts with: its first choice, the workflows its learned_workflow tool runs, and a replay run's
  *  recorded calls (by learn/replay-calls.ts callKey; none for any other run). Data alone. */
@@ -57,7 +67,7 @@ export async function learnedFirst(deps: LearnedFirstDeps, laid: readonly Learne
   // A replay run lays only the workflow it replays (promotion.ts replayLaid).
   const laidFlows = replayLaid(launch, laid);
   if (launch.learning && !launch.replay && !launch.audit) await settleAudits({ store, agentId, revisionId, context, log, shown, ...own });
-  const promotion = claimPromotion({ store, agentId, runId, revisionId, launch, context, log, shown, ...own });
+  const promotion = claimPromotion({ store, agentId, runId, revisionId, launch, context, log, shown, ...own, ...(deps.fastModel !== undefined ? { fastModel: deps.fastModel } : {}) });
   const learns = learnsWorkflows(deps.kind, laidFlows);
   // The agent's past runs, read once for both sides of the money rule: the platform's first choice and the agent's tool.
   let read: Promise<PastRuns> | undefined;

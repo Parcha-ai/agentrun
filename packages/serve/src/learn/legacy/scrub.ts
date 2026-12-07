@@ -1,6 +1,4 @@
-// A run's purge on the learning kept from before learning moved to the store's rows (changes/learning-store-rows.md):
-// nothing reads that learning any more, and the purge alone touches it, so DELETE /runs still takes the run's text off
-// it as it did before. Two places, each as the purge did then:
+// Deleting a run also scrubs its text from the legacy learning data. Purge handles two places:
 //   - the agent's learning folder under the data directory (legacy/folder.ts, the git folder and its script): the run's
 //     learned workflows put back as they stood before it, its corrections.md lines dropped, its diff files deleted
 //     (forgetRunText). Its merges stay in the folder's git history until the agent's purge deletes the

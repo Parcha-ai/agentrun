@@ -37,7 +37,7 @@ const erroredStream = () => {
 
 /** One run of `script` through pi on the adapter loop, its log kept: `fails` first requests answered `failing()`;
  *  `opened(models)`, run as the session opens, before its first request. The provider's requests' times, the step marks,
- *  the run's row. */
+ *  the run's row, and when the loop told its runner its first model request (LoopDeps.modelAsked, `asked`). */
 async function run(t, script, { failing, fails = 0, opened } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-step-marks-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -72,7 +72,10 @@ async function run(t, script, { failing, fails = 0, opened } = {}) {
     } } };
   };
   const lines = [];
-  runner = startRunner({ store, createLoop: createAdapterLoop(spec, { restartLimit: MAX_RESTARTS, retry: FAST, log: (line) => lines.push(line) }), name: "runner-a", ...TIMING });
+  const asked = [];
+  const loops = createAdapterLoop(spec, { restartLimit: MAX_RESTARTS, retry: FAST, log: (line) => lines.push(line) });
+  const createLoop = (deps) => loops({ ...deps, modelAsked: () => { asked.push(performance.timeOrigin + performance.now()); deps.modelAsked?.(); } });
+  runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
   const deadline = Date.now() + 20_000;
   let row;
   for (;;) {
@@ -87,7 +90,7 @@ async function run(t, script, { failing, fails = 0, opened } = {}) {
     assert.equal(found.length, 1, `${step} once:\n${lines.join("\n")}`);
     return found[0];
   };
-  return { at, row, one, requests: await ownRequestsOf(store) };
+  return { at, row, one, asked, requests: await ownRequestsOf(store) };
 }
 
 /** Each runner.request of run-1's own (never a side call's, the host's or a paid step's), every session read. */
@@ -121,7 +124,7 @@ test("pi through the adapter: a side request before the session's own first requ
     sideDone = Date.now();
     await new Promise((resolve) => setTimeout(resolve, SIDE_GAP_MS));
   };
-  const { at, row, one } = await run(t, [{ say: "done" }], { opened });
+  const { at, row, one, asked } = await run(t, [{ say: "done" }], { opened });
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(at.length, 1, "the session's one request reached the provider");
   const request = one("loop.model.request");
@@ -129,6 +132,10 @@ test("pi through the adapter: a side request before the session's own first requ
   assert.ok(request.start >= sideDone + SIDE_GAP_MS - 50, `the request mark is the main request's, after the side one: ${request.start - sideDone}ms after the side request`);
   assert.ok(request.start <= at[0] + 5, `and at or before it reached the provider: ${at[0] - request.start}ms`);
   assert.equal(response.start, request.start, "the response is timed from the main request");
+  // Its runner is told once, at the session's own first request, never at the side one: the claim reserve
+  // (memory-pressure.ts claimReserve) lets go of the run then.
+  assert.equal(asked.length, 1, `told once: ${JSON.stringify(asked)}`);
+  assert.ok(asked[0] >= sideDone + SIDE_GAP_MS - 50 && Math.abs(asked[0] - request.start) <= 5, `told with the main request's mark: ${asked[0] - request.start}ms from it`);
 });
 
 test("pi through the adapter: an attempt the provider ended in an error event is no answer: loop.model.response marks the retry's answer", async (t) => {

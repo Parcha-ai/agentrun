@@ -181,7 +181,7 @@ test("every host tool's largest result is within the host's result bound, which 
         lookup: async () => [kind === "refused" ? PRIVATE_HOST : "93.184.216.34"],
         fetchImpl: async () => new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), { status: 200, headers: { "content-type": "image/png" } }),
       };
-      const answer = await fal.falJob({ model: falModel, request_id: falRequest }, { base: "https://gw.example", key: () => "sk-k", models: { [falModel]: 100 }, work: falWork, guard, fetch: gateway });
+      const answer = await fal.falJob({ model: falModel, request_id: falRequest }, { base: "https://gw.example", key: () => "sk-k", models: [falModel], work: falWork, guard, fetch: gateway });
       assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 500));
       assert.equal(answer.files.length + (answer.unsaved?.length ?? 0), fal.FAL_FILES_MAX, "the most outputs");
       assert.equal(kind === "saved" ? answer.files.length : answer.unsaved.length, fal.FAL_FILES_MAX, kind);
