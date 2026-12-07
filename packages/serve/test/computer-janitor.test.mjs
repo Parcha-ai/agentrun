@@ -405,9 +405,10 @@ test("a Kernel sweep uses at most four list pages, one release and seven confirm
   assert.deepEqual(result.swept.value.deleted, ["run-mine"]);
 });
 
-test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer after its end could not release it`, async () => {
   const stamp = (run, epoch) => stamped(run, epoch, HERE);
-  const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
+  const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") daytona.made.listForRecovery = daytona.made.list;
   const release = daytona.made.release;
   let attempts = 0;
   daytona.made.release = async () => ({ ok: false, error: { code: ++attempts < 3 ? "unreachable" : "refused", message: "the vendor did not release the computer" } });
@@ -419,6 +420,8 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
     "run-imported": { ...RUNS["run-mine"], id: "run-imported", importedFrom: { source: "codex", session: "session" } },
     "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
   });
+  const list = testStore.runs.list;
+  testStore.runs.list = async ({ state } = {}) => (await list()).filter((run) => !state || state === run.state);
   const deps = {
     store: { ...testStore, settings: settingsFor(HERE) },
     computers: computers([daytona], { DAYTONA_KEY: "k" }),
