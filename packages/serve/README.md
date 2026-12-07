@@ -6722,10 +6722,14 @@ row holds the claim's turn and attempt, and `cause`, which says why the attempt 
 A claim whose run process died (a signal, the kernel's OOM kill, a crash, or a hang its runner killed) and was handed
 back to resume from its journal is a `retry` cut. Its row also says how the process died, in `died` (`oom-kill`,
 `signal`, `crash`, `hung` or `gone`). The release writes that in its own transaction, and a release whose claim was
-fenced writes nothing. Each claim counts the run's `died` rows in its own transaction. So a run is resumed after at most
-two deaths in all, on whichever runners they happened, and a runner's restart forgets none of them. The third death ends
-the run failed, in words that name its cause. Postgres gets the column from migration `0041_run_attempts_died.sql`,
-which is additive. A SQLite store gets it at the server's open, and a runner waits for that server.
+fenced writes nothing. Each claim counts the `died` rows of the run's current turn in its own transaction. So a turn is
+resumed after at most two deaths, on whichever runners they happened, and a runner's restart forgets none of them. The
+turn's third death ends the run failed, in words that name its cause. A claim that starts a new turn (a person's next
+message, a resume after a park) starts at none, so deaths in a turn long past never end a run now. Postgres gets the
+column from migration `0041_run_attempts_died.sql`, which is additive. It adds the column and its check `NOT VALID`, so
+the migration's transaction scans no rows; the server validates the check after that transaction commits, in its own,
+which blocks no claim or release. A SQLite store gets the column at the server's open, and a runner waits for that
+server.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside

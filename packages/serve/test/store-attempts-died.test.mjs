@@ -38,3 +38,37 @@ test("Postgres migration 0041 adds run_attempts.died to a store at 0040: an atte
   await store.release(again, {});
   assert.deepEqual((await sql.query("SELECT epoch::int AS epoch, died FROM run_attempts ORDER BY epoch")).rows.map((row) => row.died), [null, "oom-kill", null]);
 });
+
+test("Postgres migration 0041 reads no row of run_attempts in its transaction: its check is added NOT VALID and binds every write, and the server validates it after, under a lock no claim or release waits on", postgresOnly("0041's locks"), async (t) => {
+  const schema = await freshSchema();
+  const sql = await client(schema);
+  const other = await client(schema);
+  t.after(async () => {
+    await sql.end();
+    await other.end();
+    await dropSchema(schema);
+  });
+  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 40));
+  await sql.query("INSERT INTO agents (id, name, created_at) VALUES ('kept', 'kept', 1)");
+  await sql.query("INSERT INTO revisions (id, agent_id, kind, body, created_at) VALUES ('rev-kept', 'kept', 'agentic', $1, 1)", [JSON.stringify({ instructions: "Answer." })]);
+  await sql.query("INSERT INTO runs (id, agent_id, revision_id, state, epoch, started_at) VALUES ('run-kept', 'kept', 'rev-kept', 'running', 1, 1)");
+  await sql.query("INSERT INTO run_attempts (run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at) VALUES ('run-kept', 1, 1, 1, NULL, NULL, 'old', 'queued', 1, 1)");
+  const validated = async () => (await sql.query("SELECT convalidated FROM pg_constraint WHERE conrelid = 'run_attempts'::regclass AND conname = 'run_attempts_died_check'")).rows.map((row) => row.convalidated);
+
+  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  assert.deepEqual(await validated(), [false], "added NOT VALID: the migration's transaction, which holds ACCESS EXCLUSIVE on run_attempts to its end, scanned none of its rows");
+  await assert.rejects(sql.query("UPDATE run_attempts SET died = 'eaten' WHERE run_id = 'run-kept'"), (error) => error.code === "23514", "a check NOT VALID binds every write still");
+
+  // The validation's own lock (SHARE UPDATE EXCLUSIVE, held here until its transaction ends) holds back no row write: a
+  // release's update of an attempt goes through at once beside it.
+  await other.query("BEGIN");
+  await other.query("ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check");
+  await sql.query("SET lock_timeout = '2s'");
+  assert.equal((await sql.query("UPDATE run_attempts SET cut = 'retry', died = 'signal' WHERE run_id = 'run-kept' AND epoch = 1")).rowCount, 1);
+  await other.query("ROLLBACK");
+
+  const store = await openPostgresStore({ url: PG_URL, schema });
+  t.after(() => store.close());
+  assert.deepEqual(await validated(), [true], "the server's open validated it, after the migration's transaction");
+  assert.deepEqual((await sql.query("SELECT died FROM run_attempts")).rows, [{ died: "signal" }]);
+});

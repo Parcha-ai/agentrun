@@ -22,19 +22,23 @@ export const scratchDir = (prefix) => {
 /** A faux model that writes one line per call to `calls` (its process, the last message's role and tool) and, at the
  *  turn's step `at` ("first": the opening ask; "result": once the write tool's result is in), does `death` while fewer
  *  than `times` of its processes have done it (counted by files in `marks`): "kill" SIGKILLs itself, "exit" exits 7,
- *  "stop" SIGSTOPs itself. Else it asks for one write, then answers with what the write's result said. */
-export function model(dir, { death, at, times }) {
+ *  "stop" SIGSTOPs itself. Else it asks for one write, then answers with what the write's result said. With `armed`, no
+ *  process dies until the test says how many more may (arm(n)): `times` is then read from a file at each call. */
+export function model(dir, { death, at, times, armed = false }) {
   const file = join(dir, "model.mjs");
   const calls = join(dir, "calls.jsonl");
   const marks = join(dir, "marks");
-  writeFileSync(file, `import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+  const cap = join(dir, "armed");
+  if (armed) writeFileSync(cap, "0");
+  const limit = armed ? `Number(readFileSync(${JSON.stringify(cap)}, "utf8"))` : String(times);
+  writeFileSync(file, `import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
 export default function reply(context, faux) {
   const last = context.messages.at(-1);
   appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ pid: process.pid, role: last?.role, tool: last?.toolName ?? null, results: context.messages.filter((m) => m.role === "toolResult").length }) + "\\n");
   const step = last?.role === "toolResult" ? "result" : "first";
   mkdirSync(${JSON.stringify(marks)}, { recursive: true });
-  if (step === ${JSON.stringify(at)} && readdirSync(${JSON.stringify(marks)}).length < ${times}) {
+  if (step === ${JSON.stringify(at)} && readdirSync(${JSON.stringify(marks)}).length < ${limit}) {
     writeFileSync(${JSON.stringify(marks)} + "/" + process.pid, "");
     if (${JSON.stringify(death)} === "kill") process.kill(process.pid, "SIGKILL");
     if (${JSON.stringify(death)} === "exit") process.exit(7);
@@ -58,7 +62,9 @@ export default function reply(context, faux) {
       return [];
     }
   };
-  return { file, rows, marked };
+  /** Lets `n` more processes die (an armed model's), past those that did. */
+  const arm = (n) => writeFileSync(cap, String(marked().length + n));
+  return { file, rows, marked, arm };
 }
 
 /** The run's view once it ended (completed, failed or cancelled), read every 200 ms up to `deadlineMs`. */

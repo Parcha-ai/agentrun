@@ -46,9 +46,10 @@ export interface Claim {
    *  took the run, absent on a claim read back (claimsOf) and on a store that keeps none (a test's). */
   readonly turn?: number;
   readonly attempt?: number;
-  /** How many of the run's claims before this one, on any runner, let it go because its own process died
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its own process died
    *  (run_attempts.died): read in the claim's own transaction, so a run whose process dies every time is ended by its
-   *  count across the fleet (run-death.ts RUN_DEATH_RESUMES), never by one runner's memory. Absent where `turn` is. */
+   *  turn's count across the fleet (run-death.ts RUN_DEATH_RESUMES), never by one runner's memory. 0 on a claim that
+   *  starts a turn: a turn's deaths never count against the next. Absent where `turn` is. */
   readonly deaths?: number;
 }
 

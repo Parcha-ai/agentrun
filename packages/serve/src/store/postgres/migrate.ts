@@ -217,3 +217,27 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
     throw error;
   }
 }
+
+/** Validates each check and foreign key a migration added NOT VALID in `schema` (0041's run_attempts_died_check), each
+ *  in its own statement after migrate's transaction committed: VALIDATE CONSTRAINT reads the table's rows under SHARE
+ *  UPDATE EXCLUSIVE, which no claim, release or other row write waits on, where inside migrate's transaction the ALTER
+ *  that added it would still hold ACCESS EXCLUSIVE over the scan. A constraint NOT VALID still binds every write: one left
+ *  so (its lock not granted within lock_timeout, say) is tried again at the server's next open. Answers the words for each
+ *  one left NOT VALID, for the server to warn with. */
+export async function validateChecks(client: pg.ClientBase, schema: string): Promise<string[]> {
+  schemaName(schema);
+  const pending = (await client.query(
+    "SELECT t.relname AS table, c.conname AS name FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = $1 AND NOT c.convalidated AND c.contype IN ('c', 'f') ORDER BY t.relname, c.conname",
+    [schema],
+  )).rows as { table: string; name: string }[];
+  const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+  const left: string[] = [];
+  for (const { table, name } of pending) {
+    try {
+      await client.query(`ALTER TABLE ${schema}.${quoted(table)} VALIDATE CONSTRAINT ${quoted(name)}`);
+    } catch (error) {
+      left.push(`${placeOf(schema)}: ${table}.${name} stays NOT VALID until the server's next open (it binds every write still): ${(error as Error).message}`);
+    }
+  }
+  return left;
+}

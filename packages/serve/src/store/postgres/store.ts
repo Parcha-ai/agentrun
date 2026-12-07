@@ -7,7 +7,7 @@ import { backfillNativeCommandOwners } from '../native-command-owner.js';
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
 import { PgConnection, SCHEMA_NAME } from "./connection.js";
-import { migrate, migrationsIn, placeOf, refuseBelowFloor, runnerFloorOf, versionOf } from "./migrate.js";
+import { migrate, migrationsIn, placeOf, refuseBelowFloor, runnerFloorOf, validateChecks, versionOf } from "./migrate.js";
 
 /** How long Store.schemaState waits for the database before it is Unanswered and its connection is dropped (ms): under
  *  the runner's 10 s floor read, so a read that hangs never outlasts the next one. */
@@ -99,6 +99,9 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     if (role === "server") {
       const found = await connection.withClient((client) => migrate(client, schema, now(), migrations));
       if (found !== known) throw new SchemaVersionUnknown(placeOf(schema), found, known);
+      // A check a migration added NOT VALID (so its transaction read no rows) is validated now, outside it, where its scan
+      // holds no lock a claim or release waits on.
+      for (const words of await connection.withClient((client) => validateChecks(client, schema))) options.warn?.(words);
     } else {
       const state = await connection.withClient((client) => runnerFloorOf(client, schema));
       const found = state.version;

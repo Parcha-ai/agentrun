@@ -1,15 +1,16 @@
 // A run's process that dies under its runner (run-child-host.ts): killed by a signal, by the kernel's OOM kill, crashed,
 // or hung and killed by its runner. Its run is handed back as interrupted and resumed from its journal, by the journal's
 // own recovery rule (a call with an intent and no outcome is never run again), as a drain's hand-back is: at most
-// RUN_DEATH_RESUMES times a run, counted in the store across every runner (each death's hand-back says so on its claim's
-// attempt, run_attempts.died, and each claim counts the run's: Claim.deaths), so a run whose process dies every time can't
-// hop the fleet or outlive a runner's restart. The death after those ends the run failed for good, in words that name the
-// cause (RunProcessDied), so such a run ends, never loops.
+// RUN_DEATH_RESUMES times a turn of the run, counted in the store across every runner (each death's hand-back says so on
+// its claim's attempt, run_attempts.died, and each claim counts its turn's: Claim.deaths), so a run whose process dies
+// every time can't hop the fleet or outlive a runner's restart. The death after those ends the run failed for good, in
+// words that name the cause (RunProcessDied), so such a run ends, never loops. Per turn, so a long conversation that met
+// deaths weeks ago is not ended by one now: each new turn is a person's new ask.
 import { readdirSync, readFileSync } from "node:fs";
 import { CGROUP_ROOT, cgroupDirs, cgroupPaths, SELF_CGROUP } from "./memory-pressure.js";
 
-/** How many times a run whose process died is handed back to resume from its journal, across every runner, before the
- *  next death ends it failed. */
+/** How many times in one turn a run whose process died is handed back to resume from its journal, across every runner,
+ *  before the turn's next death ends it failed. */
 export const RUN_DEATH_RESUMES = 2;
 
 /** How often a runner asks a run's process to answer (its channel's loop.ping), ms. */
@@ -90,10 +91,10 @@ export function deathWords(death: RunDeath): string {
   }
 }
 
-/** The words a run ends in when its process died `deaths` times on its runner, the last of `death`, and was resumed after
+/** The words a run ends in when its process died `deaths` times in its turn, the last of `death`, and was resumed after
  *  each of the first `resumes`. */
 export const diedForGood = (death: RunDeath, deaths: number, resumes: number): string =>
-  `the run's process died ${deaths === 1 ? "once" : `${deaths} times`}, the last by ${deathWords(death)}. ${resumes === 0 ? "Its runner resumes no run whose process died" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than start it again on any runner.`;
+  `the run's process died ${deaths === 1 ? "once" : `${deaths} times`} in this turn, the last by ${deathWords(death)}. ${resumes === 0 ? "Its runner resumes no run whose process died" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than start it again on any runner.`;
 
 /** The state letter of process `pid` (/proc/<pid>/stat: R, S, D, T, Z...), undefined when it can't be read. */
 export function procState(pid: number | undefined, read: (path: string) => string = (path) => readFileSync(path, "utf8")): string | undefined {
@@ -167,9 +168,9 @@ export function killTreeNow(root: number, tree: (root: number) => readonly { rea
 }
 
 /** Each run's deaths on one runner (its child loops', childLoops): counted at each death, forgotten once a claim of the
- *  run ends with its process alive to its loop's end. At most DEATHS_KEPT runs, the oldest forgotten first. Only a floor
- *  under the store's count (Claim.deaths), and the count itself on a store that keeps no attempts: one runner's memory
- *  never bounds a run that hops runners. */
+ *  run ends with its process alive to its loop's end. At most DEATHS_KEPT runs, the oldest forgotten first. The count only
+ *  on a store that keeps no attempts (no Claim.deaths): where the store counts, its per-turn count alone decides, and one
+ *  runner's memory never bounds a run that hops runners. */
 export class RunDeaths {
   readonly #deaths = new Map<string, number>();
   constructor(readonly resumes: number = RUN_DEATH_RESUMES) {}

@@ -3384,10 +3384,11 @@ class SqliteStore implements Store {
     const before = new Map((await tx.all<{ run_id: string; epoch: number | string; turn: number | string; attempt: number | string; cut: string | null }>(
       `SELECT run_id, epoch, turn, attempt, cut FROM run_attempts a WHERE run_id IN (${marks}) AND epoch = (SELECT max(epoch) FROM run_attempts b WHERE b.run_id = a.run_id)`, ...ids,
     )).map((row) => [row.run_id, row]));
-    // How many of each run's claims so far let it go because its process died (run_attempts.died), on any runner: read
-    // under this claim's hold of the run's row, so no death's hand-back lands between the count and the claim.
+    // How many claims of each run's latest turn let it go because its process died (run_attempts.died), on any runner:
+    // read under this claim's hold of the run's row, so no death's hand-back lands between the count and the claim.
+    // Counted per turn: a claim that works that turn again carries them; one that starts the next turn starts at none.
     const deaths = new Map((await tx.all<{ run_id: string; deaths: number | string }>(
-      `SELECT run_id, count(*) AS deaths FROM run_attempts WHERE run_id IN (${marks}) AND died IS NOT NULL GROUP BY run_id`, ...ids,
+      `SELECT run_id, count(*) AS deaths FROM run_attempts a WHERE run_id IN (${marks}) AND died IS NOT NULL AND turn = (SELECT max(turn) FROM run_attempts b WHERE b.run_id = a.run_id) GROUP BY run_id`, ...ids,
     )).map((row) => [row.run_id, Number(row.deaths)]));
     const next = new Map((await tx.all<{ run_id: string; next_id: string }>(`SELECT run_id, next_id FROM pi_metadata WHERE run_id IN (${marks})`, ...ids)).map((row) => [row.run_id, Number(row.next_id)]));
     const rows: SqliteValue[][] = [];
@@ -3399,7 +3400,7 @@ class SqliteStore implements Store {
       const turn = prev === undefined ? 1 : Number(prev.turn) + (redone ? 0 : 1);
       const attempt = redone ? Number(redone.attempt) + 1 : 1;
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
-      out.set(claim.runId, { turn, attempt, deaths: deaths.get(claim.runId) ?? 0 });
+      out.set(claim.runId, { turn, attempt, deaths: redone ? (deaths.get(claim.runId) ?? 0) : 0 });
       rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
     }
     await tx.run(

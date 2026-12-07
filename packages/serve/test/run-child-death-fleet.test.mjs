@@ -1,7 +1,8 @@
 // A run's deaths are counted in the store, across runners (run_attempts.died, Claim.deaths), never in one runner's memory:
-// a run whose process SIGKILLs itself at each start gets RUN_DEATH_RESUMES (2) resumes in all, however many runners claim
-// it, and a runner's restart forgets nothing; its third death ends it failed, naming the cause. Before, each runner kept
-// its own count, so such a run had two resumes on every runner it landed on, and a restarted runner started again at 0.
+// a run whose process SIGKILLs itself at each start gets RUN_DEATH_RESUMES (2) resumes in a turn, however many runners
+// claim it, and a runner's restart forgets nothing; the turn's third death ends it failed, naming the cause. Before, each
+// runner kept its own count, so such a run had two resumes on every runner it landed on, and a restarted runner started
+// again at 0. The count is per turn: a turn that ends (clean) leaves the next one its own two.
 // On SQLite, and on Postgres (AGENTRUN_TEST_PG_URL: the server and its runners on a schema of the test's own).
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -42,13 +43,45 @@ test("a run whose process dies at every start, claimed by two runners, ends fail
   const runId = await started(server.api, "fleet");
   const view = await ended(server.api, runId, 150_000);
   assert.equal(view.status, "failed", `${JSON.stringify(view)}\n${lines.join("\n").slice(-3000)}`);
-  assert.match(view.error?.message ?? "", /the run's process died 3 times, the last by a signal: the run's process was killed by SIGKILL/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died 3 times in this turn, the last by a signal: the run's process was killed by SIGKILL/, JSON.stringify(view));
   assert.match(view.error?.message ?? "", /resumed from its journal after each of the first 2/, JSON.stringify(view));
   await sleep(2_000);
   const died = lines.filter((line) => /its process died/.test(line));
   assert.equal(faux.marked().length, 3, `three processes in all, then no more on either runner: ${died.join("\n")}`);
   // Resumes 1 and 2 of the run, on whichever runner each death came: never a runner's own "1 of 2" twice.
   assert.deepEqual(lines.filter((line) => /handed back to resume from its journal/.test(line)).map((line) => /\(resume (\d) of 2\)/.exec(line)?.[1]).sort(), ["1", "2"], died.join("\n"));
+});
+
+test("a run's deaths are counted per turn: two deaths in its first turn, a clean second turn, then one death in its third is that turn's first, and the run resumes and completes", { timeout: 240_000 }, async (t) => {
+  await onTheStore();
+  const faux = model(scratchDir("child-death-turns-"), { death: "kill", at: "first", armed: true });
+  const lines = [];
+  const server = await serve(t, { faux: faux.file, runnerTiming: DEATH_TIMING, childRuns: { log: (line) => void lines.push(`a: ${line}`) } });
+  // Each turn ends on the write's result, one answer a turn (the model's call after a tool result): the run completed
+  // with `turns` answers.
+  const turnsDone = async (runId, turns) => {
+    let view;
+    for (const end = Date.now() + 120_000; (view = (await server.api("GET", `/runs/${runId}`)).body).status !== "completed" || faux.rows().filter((row) => row.role === "toolResult").length < turns; await sleep(200)) {
+      assert.ok(Date.now() < end && !["failed", "cancelled"].includes(view.status), `turn ${turns} never completed: ${JSON.stringify(view)}\n${lines.join("\n").slice(-3000)}`);
+    }
+  };
+  faux.arm(2);
+  const runId = await started(server.api, "turns");
+  await turnsDone(runId, 1);
+  assert.equal(faux.marked().length, 2, "the first turn's two deaths, under its budget");
+  const follow = async (content) => {
+    const sent = await server.api("POST", `/runs/${runId}/messages`, { content });
+    assert.ok(sent.status < 300, JSON.stringify(sent.body));
+  };
+  await follow("Write it again.");
+  await turnsDone(runId, 2);
+  assert.equal(faux.marked().length, 2, "a clean second turn");
+  faux.arm(1);
+  await follow("And once more.");
+  await turnsDone(runId, 3);
+  assert.equal(faux.marked().length, 3, "the third turn's one death");
+  const resumes = lines.filter((line) => /handed back to resume from its journal/.test(line)).map((line) => /\(resume (\d) of 2\)/.exec(line)?.[1]);
+  assert.deepEqual(resumes, ["1", "2", "1"], `the third turn's death is its first: ${lines.join("\n").slice(-3000)}`);
 });
 
 test("a run whose process dies at every start ends after three deaths though a new runner takes it up after each: each counts the run's deaths from the store", { timeout: 240_000 }, async (t) => {
@@ -66,6 +99,6 @@ test("a run whose process dies at every start ends after three deaths though a n
   }
   const view = (await server.api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "failed", `the third runner ended it, at the run's third death: ${JSON.stringify(view)}\n${lines.join("\n").slice(-3000)}`);
-  assert.match(view.error?.message ?? "", /the run's process died 3 times/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died 3 times in this turn/, JSON.stringify(view));
   assert.equal(faux.marked().length, 3);
 });

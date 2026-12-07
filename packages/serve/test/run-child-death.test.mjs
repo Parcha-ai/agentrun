@@ -40,7 +40,7 @@ test("a run whose process crashes every time ends failed after its runner's two 
   const runId = await started(server.api, "crashing");
   const view = await ended(server.api, runId);
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.match(view.error?.message ?? "", /the run's process died 3 times, the last by a crash: the run's process exited with code 7/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died 3 times in this turn, the last by a crash: the run's process exited with code 7/, JSON.stringify(view));
   assert.match(view.error?.message ?? "", /resumed from its journal after each of the first 2/, JSON.stringify(view));
   assert.equal(faux.marked().length, 3, "three processes, then no more: it never loops");
   assert.equal(lines.filter((line) => /handed back to resume from its journal/.test(line)).length, 2, lines.join("\n").slice(-3000));
@@ -54,7 +54,7 @@ test("a run whose process the OOM kill ends is said so: SIGKILL while the cgroup
   const runId = await started(server.api, "oom");
   const view = await ended(server.api, runId);
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.match(view.error?.message ?? "", /the run's process died once, the last by an OOM kill: its machine ran out of memory/, JSON.stringify(view));
+  assert.match(view.error?.message ?? "", /the run's process died once in this turn, the last by an OOM kill: its machine ran out of memory/, JSON.stringify(view));
 });
 
 test("a run whose process stops answering is held hung, killed, and resumed from its journal", { timeout: 180_000 }, async (t) => {
