@@ -423,6 +423,44 @@ function plant(render, id, name, { status = "running", labels } = {}) {
 	render.sandboxes.set(id, { record, env: {}, files: new Map(labels ? [[LABELS_FILE, JSON.stringify(labels)]] : []), starts: [], reads: 0 });
 }
 
+test("a marked Render create round-trips a 64-character name and retries the same request", async () => {
+	const dial = dialServer();
+	const daemonPath = fileURLToPath(import.meta.url);
+	const render = fakeRender({ start: (sandbox, script) => bootDial({ ...sandbox.env, AGENTRUN_ATTACH_URL: /AGENTRUN_ATTACH_URL='([^']*)'/.exec(script)[1] }, dial, { daemon: readFileSync(daemonPath) }) });
+	const options = { dial, daemonPath, timeouts: { pollMs: 1, listedStableMs: 0 } };
+	const labels = { "agentrun.run": "run-1", "agentrun.epoch": String(Number.MAX_SAFE_INTEGER), "agentrun.run.server": "ffffffffffff" };
+	const spec = { image: BUILD, lifetimeMs: 600_000, network: "none", labels };
+	const ctx = { requestId: "marked-render" };
+	const made = await provider(render, options).create(spec, ctx);
+	assert.ok(made.ok, made.error?.message);
+	const name = `${made.value.name}-v2-${runHash("run-1")}-${Number.MAX_SAFE_INTEGER.toString(36)}-${0xffffffffffffn.toString(36)}`;
+	assert.equal(name.length, 64);
+	assert.equal(render.sandboxes.get(SBX).record.name, name);
+	assert.ok(render.calls.some(({ url }) => url.searchParams.get("name") === name), "the create looks up the exact versioned name");
+	const cold = provider(restarted(render), options);
+	const { labels: read } = await cold.host.get(SBX, CTX);
+	for (const [key, value] of Object.entries(labels)) assert.equal(read[key], value, key);
+	const listed = await cold.list({ "agentrun.computer.name": made.value.name, "agentrun.run": "run-1", "agentrun.epoch": labels["agentrun.epoch"] });
+	assert.deepEqual(listed.value?.map(({ ref }) => ref.id), [SBX]);
+	assert.equal((await cold.create(spec, ctx)).ok, true);
+	assert.equal(render.calls.filter(({ method, url }) => method === "POST" && url.pathname === "/v1/sandboxes").length, 1);
+});
+
+test("a legacy Render name stays readable but its guest cannot supply a server marker", async () => {
+	const render = fakeRender();
+	const labels = { ...LABELS, "agentrun.epoch": "3", "agentrun.run.server": "ffffffffffff" };
+	plant(render, SBX, `${NAME}-r${runHash("run-1")}-e3`, { labels });
+	plant(render, "sbx-bad", `${NAME}-v2-${runHash("run-1")}-zzzzzzzzzzz-${0xffffffffffffn.toString(36)}`, { labels });
+	const cold = provider(restarted(render));
+	const listed = await cold.list({ "agentrun.run": "run-1", "agentrun.epoch": "3" });
+	assert.ok(listed.ok, listed.error?.message);
+	assert.deepEqual(listed.value.map(({ ref }) => ref.id), [SBX]);
+	assert.equal(listed.value[0].labels["agentrun.run.server"], undefined);
+	assert.equal((await cold.release({ id: SBX, name: NAME }, "delete")).ok, true);
+	assert.equal(render.sandboxes.get(SBX).record.status, "terminated");
+	assert.equal(render.sandboxes.get("sbx-bad").record.status, "running");
+});
+
 test("list reads every page by cursor and matches the name asked itself, leaves out terminated sandboxes and those not named as computers, and reads a labels file only where a label asked is not its name's, of a sandbox whose name may be the run's", async () => {
 	const render = fakeRender();
 	const ids = Array.from({ length: 101 }, (_, i) => `sbx-${String(i).padStart(20, "0")}`);
