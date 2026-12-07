@@ -306,8 +306,8 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
 });
 
-test("two fetches into one cache at once, one refused while the other is between its check and its unpacking: the other's download is untouched and it runs", async (t) => {
-  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } = await import("node:fs");
+test("fetches into one cache at once: one refused never touches another's download, and a package in place is never moved, so a printed path stays good", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } = await import("node:fs");
   const { join, dirname } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const { execFileSync, spawn } = await import("node:child_process");
@@ -346,15 +346,25 @@ test("two fetches into one cache at once, one refused while the other is between
   const fetched = await slow;
   assert.notEqual(refused.status, 0, "the refused fetch fails");
   assert.equal(fetched.status, 0, `the other runs: ${fetched.err}`);
-  assert.equal(fetched.out, join(home, "0.172.0", "package", "vendor", target[platform], "bin", "codex"));
-  assert.deepEqual(readdirSync(join(home, "0.172.0")), ["package"], "each fetch's own files are gone, the package kept");
-  // A package an older fetch left half unpacked (no binary) is put aside, and the fetch puts its own in place.
-  rmSync(join(home, "0.172.0", "package"), { recursive: true });
+  assert.equal(fetched.out, join(home, "0.172.0", "pinned", "vendor", target[platform], "bin", "codex"));
+  assert.deepEqual(readdirSync(join(home, "0.172.0")), ["pinned"], "each fetch's own files are gone, the package kept");
+  // A package an earlier version left half unpacked in place (no binary), and two good fetches at once: neither moves
+  // anything out of place, so the path each prints stays good, and the half-done folder is left alone, never read.
+  rmSync(join(home, "0.172.0", "pinned"), { recursive: true });
   mkdirSync(join(home, "0.172.0", "package", "vendor"), { recursive: true });
-  const again = await run("slow");
-  assert.equal(again.status, 0, again.err);
-  assert.equal(again.out, fetched.out);
-  assert.deepEqual(readdirSync(join(home, "0.172.0")), ["package"]);
+  const first = run("slow");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const second = run("slow");
+  const one = await first;
+  assert.equal(one.status, 0, one.err);
+  assert.equal(one.out, fetched.out);
+  assert.ok(existsSync(one.out), "the first's path is there while the second still runs");
+  const two = await second;
+  assert.equal(two.status, 0, two.err);
+  assert.equal(two.out, fetched.out);
+  assert.ok(existsSync(one.out), "and after it ends");
+  assert.deepEqual(readdirSync(join(home, "0.172.0")).sort(), ["package", "pinned"]);
+  assert.deepEqual(readdirSync(join(home, "0.172.0", "package")), ["vendor"], "the half-done folder is untouched");
 });
 
 test("a box whose image carries the pinned Codex under the baked folder runs that one and fetches nothing; without it, the script fetches", async (t) => {
