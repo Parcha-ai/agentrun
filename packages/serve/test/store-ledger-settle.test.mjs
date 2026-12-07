@@ -9,11 +9,14 @@
 //     second log line;
 //   - a heal of an unknown cost settles it; the money rule read before the heal stopped the workflow (no by-hand cost),
 //     the read after it serves; a second heal writes nothing and logs nothing;
+//   - a row an earlier build left with the settled job unknown (its cost known, so no heal reads it) is recorded again at
+//     the server's open (store/sqlite/run-patch.ts backfillLedger), with its line; the next open finds none;
 //   - a run whose cost never settles stays unknown (null, `unknown`) and is counted unknown by every read; so does a run
 //     whose compile turn was asked while its job's cost was unknown (its job can't be told from the look-back).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
+import { raw } from "./store-target.mjs";
 
 const { agentCostOverStore, costStopOverStore, pastRunsOverStore, runAllInOverStore } = await import("../dist/store-reads/learning.js");
 const { COST_WINDOW } = await import("../dist/learning-cost.js");
@@ -109,6 +112,35 @@ test("a heal of an unknown cost settles the job its round kept unknown: the mone
   const { store: reopened } = await storeOn(t, { file, clock });
   assert.ok(near((await reopened.learning.ledger("agent-1", ["r-late"])).rows[0].jobUsd, 1.0745));
   assert.equal(settled().length, 1, "still one log line");
+});
+
+test("a row an earlier build left with a settled job unknown is recorded again at the server's open, with its line; a row whose job can't be told stays, and the next open reads neither again", async (t) => {
+  const { store, file, clock, end, settled, rowOf } = await settleStore(t);
+  await end("r-late", 1.0745, { path: "agent" }, [kept(1, null, 0)]);
+  await end("r-asked", 1.3, { path: "agent" }, [kept(1, null, null)]);
+  assert.equal(settled().length, 1);
+  // As an earlier build wrote the row: its cost and look-back known, its job unknown. healCost refuses it (its cost is
+  // known), and no end writes it again.
+  const db = await raw(file);
+  await db.run("UPDATE learning_ledger SET job_usd = NULL WHERE run_id = ?", "r-late");
+  await db.close();
+  assert.equal((await rowOf("r-late")).jobUsd, null);
+  assert.equal((await pastRunsOverStore(store, "agent-1")).by_hand_unknown, 2, "read unknown before the open");
+  clock.now += 1_000;
+  await store.close();
+  const { store: reopened } = await storeOn(t, { file, clock });
+  const rows = new Map((await reopened.learning.ledger("agent-1")).rows.map((row) => [row.runId, row]));
+  assert.ok(near(rows.get("r-late").jobUsd, 1.0745), `the open recorded it again: ${JSON.stringify(rows.get("r-late"))}`);
+  assert.deepEqual([rows.get("r-asked").jobUsd, rows.get("r-asked").lookBackUsd], [null, null], "a job that can't be told from its look-back stays unknown");
+  const past = await pastRunsOverStore(reopened, "agent-1");
+  assert.deepEqual([past.by_hand?.runs, past.by_hand_unknown], [1, 1]);
+  assert.equal(settled().length, 2, "one line for the repair");
+  assert.match(settled()[1], /run=r-late agent=agent-1 job_usd=1\.0745\b/);
+  clock.now += 1_000;
+  await reopened.close();
+  const { store: again } = await storeOn(t, { file, clock });
+  assert.ok(near((await again.learning.ledger("agent-1", ["r-late"])).rows[0].jobUsd, 1.0745));
+  assert.equal(settled().length, 2, "the next open says nothing");
 });
 
 test("a run whose cost never settles stays unknown, and so does a job whose compile turn was asked while its cost was unknown: every read counts it unknown, never $0, and no line says it settled", async (t) => {
