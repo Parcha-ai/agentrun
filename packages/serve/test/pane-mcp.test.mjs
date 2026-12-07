@@ -179,6 +179,41 @@ test("web_search and web_fetch: the server searches and reads for the pane (offe
   assert.deepEqual((await both.listTools()).tools.map((tool) => tool.name).sort(), ["open_pull_request", "push_branch"], "no web given: no web tools");
 });
 
+test("desk_write: offered on a workspace disk alone, written by the server for the pane (its /ws is read-only), journaled as a tool call; a refusal reaches the agent in words, nothing written", { timeout: 120_000 }, async (t) => {
+  const { deskWriter } = await import("../dist/workspace/desk-write.js");
+  const { agentFolderKey } = await import("../dist/workspace/workspace-disk.js");
+  const puts = [];
+  const disk = { putObject: async (key, body) => void puts.push({ key, text: Buffer.from(body).toString("utf8") }) };
+  const journal = [];
+  const mcp = await startPaneMcp({ desk: deskWriter(disk, "claude"), journal: async (kind, data) => void journal.push({ kind, data }), redact: (text) => text });
+  t.after(() => mcp.close());
+  assert.deepEqual(mcp.tools, ["desk_write"]);
+  const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["desk_write"]);
+  const wrote = await client.callTool({ name: "desk_write", arguments: { path: "/ws/desk/notes.md", content: "claude was here" } });
+  assert.equal(wrote.isError, undefined, wrote.content[0].text);
+  assert.match(wrote.content[0].text, /^Wrote desk\/notes\.md/);
+  const refused = await client.callTool({ name: "desk_write", arguments: { path: `${agentFolderKey("codex")}/AGENTS.md`, content: "x" } });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /another agent's folder/);
+  // The limit's boundary through the client: a file at the limit whose every byte JSON escapes 6-fold still reaches the
+  // writer (never the server's 413), and one byte past it is refused in words.
+  const { DESK_WRITE_BYTES } = await import("../dist/workspace/desk-write.js");
+  const edge = await client.callTool({ name: "desk_write", arguments: { path: "desk/edge.txt", content: "\u0001".repeat(DESK_WRITE_BYTES) } });
+  assert.equal(edge.isError, undefined, edge.content[0].text);
+  const over = await client.callTool({ name: "desk_write", arguments: { path: "desk/over.txt", content: "x".repeat(DESK_WRITE_BYTES + 1) } });
+  assert.equal(over.isError, true);
+  assert.match(over.content[0].text, /desk_write writes at most 131072/);
+  assert.equal(puts.pop().key, "desk/edge.txt");
+  assert.deepEqual(puts, [{ key: "desk/notes.md", text: "claude was here" }]);
+  assert.deepEqual(journal.filter(({ kind }) => kind === KINDS.callEnd).map(({ data }) => data.status), ["done", "refused", "done", "refused"]);
+  assert.equal(journal.find(({ kind }) => kind === KINDS.callStart).data.tool, `${PANE_MCP_NAME}.desk_write`);
+
+  const none = await startPaneMcp({ journal: async () => {}, redact: (text) => text });
+  t.after(() => none.close());
+  assert.ok(!none.tools.includes("desk_write"), "on the agent's own disk: not offered");
+});
+
 test("a web call is the session's work while it runs: the pane's clock holds it from its start to its end, past any settle time", { timeout: 120_000 }, async (t) => {
   const { activityClock } = await import("../dist/runner/activity-clock.js");
   const clock = activityClock();
