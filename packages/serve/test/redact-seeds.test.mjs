@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { call, cookieOf, scratch, serve, startServe, withEnv } from "./support.mjs";
 
 const { mustSeed, offeredSecrets, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
-const { hostSecrets } = await import("../dist/secrets.js");
+const { hostSecrets, shortSecretNames } = await import("../dist/secrets.js");
 /** A model key of 8 characters or more, a fake. */
 const LONG_KEY = "not-a-secret-canary-scrub-8";
 
@@ -64,6 +64,19 @@ test("a URL's password the same as its user is as known as the user and is not h
     assert.deepEqual([canary(5), key].filter((value) => !list.includes(value)), [], `${name} leaves out a password`);
   }
   assert.equal(secretRedactor(offeredSecrets(env))(`the ${word} store refused ${canary(5)}`), `the ${word} store refused [redacted]`);
+});
+
+test("libpq's password the same as its user (PGPASSWORD as PGUSER) is as known as the user: not held below 16 characters and not counted short; one unlike its user is held, or counted short", () => {
+  const word = "agentrun";
+  for (const [name, list] of [["runnerSecrets", runnerSecrets({ PGUSER: word, PGPASSWORD: word })], ["hostSecrets", hostSecrets({ PGUSER: word, PGPASSWORD: word })]]) {
+    assert.ok(!list.includes(word), `${name} holds a PGPASSWORD the same as PGUSER`);
+  }
+  assert.ok(runnerSecrets({ PGUSER: "app", PGPASSWORD: canary(9) }).includes(canary(9)), "a PGPASSWORD unlike its user is held");
+  const long = "fake-test-key-as-user-0123";
+  assert.ok(runnerSecrets({ PGUSER: long, PGPASSWORD: long }).includes(long), "one the same as its user, 16 characters or more, is held");
+  assert.deepEqual(shortSecretNames({ PGUSER: "app", PGPASSWORD: "app" }), []);
+  assert.deepEqual(shortSecretNames({ PGUSER: "app", PGPASSWORD: "pw1" }), ["PGPASSWORD"]);
+  assert.deepEqual(shortSecretNames({ PGPASSWORD: "app" }), ["PGPASSWORD"]);
 });
 
 test("a short user or password in a URL adds nothing the runner's redactor counts: a runner that holds no other secret still runs its claims", () => {

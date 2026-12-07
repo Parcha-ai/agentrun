@@ -112,6 +112,12 @@ export type StoredKeys = (name: string) => string | undefined;
  *  password written PWD after a `_` (MYSQL_PWD). Never PWD alone or OLDPWD: the shell's working directories. */
 export const SECRET_NAME = /(?:^|_)(?:KEY|TOKEN|SECRET|PASS)$|_PWD$|(?:APIKEY|PASSWORD|PASSWD)$/i;
 
+/** Whether `name`'s `value` is libpq's password the same as its user (PGPASSWORD as PGUSER), shorter than KEY_AS_USER:
+ *  as known as the user, as a URL's password the same as its user is (urlCredentials), so neither is held nor counted
+ *  short. */
+const knownAsUser = (name: string, value: string | undefined, env: NodeJS.ProcessEnv): boolean =>
+  name === "PGPASSWORD" && value !== undefined && value === env.PGUSER && value.length < KEY_AS_USER;
+
 /** This host's secrets, for a scan of what a run wrote: each one the launcher lists, as this process holds it (never in
  *  the environment once handed over, so a scan of process.env alone sees none of them), and beside it the key a person
  *  saved under that name on the server `stored` reads for (a run that names its tool is handed it), and the value of
@@ -127,7 +133,7 @@ export const hostSecrets = (env: NodeJS.ProcessEnv, stored?: StoredKeys): string
 function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   // AGENTRUN_TOKENS's each secret too, not only the list whole (api-token.ts secretValues).
   const held = [...SECRET_NAMES.flatMap((name) => [...secretValues(name, secret(name) ?? ""), stored?.(name) ?? ""]), ...mcpSecretValues(mcpCredentials()), ...sealKeys.keys(), ...heldTokens];
-  const named = Object.entries(env).filter(([name]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name)).map(([, value]) => value ?? "");
+  const named = Object.entries(env).filter(([name, value]) => SECRET_NAME.test(name) && !SECRET_NAMES.includes(name) && !knownAsUser(name, value, env)).map(([, value]) => value ?? "");
   // The credentials each URL among them, and in every other variable of `env`, writes into itself (urlSeeds).
   const values = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")];
   const inUrls = urlSeeds(values);
@@ -176,16 +182,26 @@ const tooShort = (value: string): boolean => {
 /** The variables whose secret this process holds is shorter than MIN_SECRET, whitespace aside (an empty one is none): a
  *  secret the redactor cuts from nothing, as it would match too much text by chance. Each launcher name (SECRET_NAMES) as
  *  this process holds it, every other variable of `env` named like a secret (SECRET_NAME), and every variable of `env`
- *  or launcher name whose URL writes a short password or credential parameter into itself (urlCredentials; a user with
- *  no password beside it is a name, not a key). Names alone, never a value. A server that more than one caller reaches
+ *  or launcher name that writes a short credential into itself in a form the redactor reads one in (secretsRead): a
+ *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key), its
+ *  slashes JSON-escaped too, a credential-named pair's value, or a scheme-less proxy's password. Names alone, never a
+ *  value. A server that more than one caller reaches
  *  does not start with one (server.ts startServe), nor does a runner apart from its server that counts it as serving
  *  others (runner/main.ts runnerServesOthers). */
 export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[] => {
   const urlShort = (value: string): boolean =>
     URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys").some(tooShort));
-  const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || urlShort(own(name) ?? ""));
+  // Each form secretsRead reads a credential written into a value in: a URL's (its slashes JSON-escaped too, as
+  // urlSeeds reads it), a credential-named pair's (pairSeeds; never in an OTLP header list, read in its own format), and
+  // a scheme-less proxy's password (schemelessPassword).
+  const writesShort = (value: string, paired: boolean): boolean =>
+    urlShort(value) ||
+    (value.includes("\\/") && urlShort(value.replace(/\\\//g, "/"))) ||
+    (paired && value.includes("=") && [...credentialPrefixes(value), ...pieceValues(value)].some(tooShort)) ||
+    schemelessPassword(value).some(tooShort);
+  const launcher = SECRET_NAMES.filter((name) => tooShort(own(name) ?? "") || writesShort(own(name) ?? "", true));
   const others = Object.entries(env)
-    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && tooShort(value ?? "")) || urlShort(value ?? "")))
+    .filter(([name, value]) => !SECRET_NAMES.includes(name) && ((SECRET_NAME.test(name) && !knownAsUser(name, value, env) && tooShort(value ?? "")) || writesShort(value ?? "", !OTLP_HEADER_LISTS.has(name))))
     .map(([name]) => name);
   return [...new Set([...launcher, ...others])];
 };

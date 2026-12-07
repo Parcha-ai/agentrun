@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { scratch, serve, startServe, withEnv } from "./support.mjs";
 
 const { offeredSecrets, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
-const { hostSecrets } = await import("../dist/secrets.js");
+const { hostSecrets, shortSecretNames } = await import("../dist/secrets.js");
 const { runnerFacts, runnerServesOthers } = await import("../dist/runner/main.js");
 const { KNOWS_NOTHING } = await import("../dist/claude-skill-args.js");
 
@@ -59,13 +59,16 @@ test("a URL fragment's and a query's pass, pw or passphrase, a password with a r
 const TOKEN = "fake-test-token-0123456789abcdef0123";
 const SHARED = { publicUrl: "https://agentrun.example.invalid" };
 
-test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a URL's password, is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
+test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a credential written into a variable (a URL's password, its slashes JSON-escaped too, a credential pair's value, a scheme-less proxy's password), is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
   const cases = [
     ["SCRUB_SERVICE_API_KEY", "abc123", "abc123"],
     ["SCRUB_SIGNING_SECRET", "s3cr3t", "s3cr3t"],
     ["PGPASSWORD", "pg-pw1", "pg-pw1"],
     ["SCRUB_PROXY_URL", `${"http"}://u:${"pw12"}@proxy.invalid:3128`, "pw12"],
     ["SCRUB_SHARE_LINK", `https://files.invalid/share#${"password"}=${"frag12"}`, "frag12"],
+    ["SCRUB_UPSTREAM_JSON", `{"url":"${"https"}:\\/\\/app:${"pw123"}@gw.invalid\\/v1"}`, "pw123"],
+    ["SCRUB_PG_CONNINFO", `host=db.invalid user=app ${"password"}=${"pw1234"} dbname=app`, "pw1234"],
+    ["SCRUB_HTTPS_PROXY", `app:${"pw12"}@proxy.invalid:3128`, "pw12"],
   ];
   for (const [name, value, secret] of cases) {
     withEnv(t, { [name]: value });
@@ -78,6 +81,15 @@ test("a server that reaches more than one caller refuses to start while a key-na
     await own.close();
     delete process.env[name];
   }
+});
+
+test("the short-secret check reads an OTLP header list in its own format alone, as the held list does: a short value under it, which the tracer's own cut takes, stops no start, and a credential pair written elsewhere does", () => {
+  const short = `hc${"7"}x1`;
+  const headers = `x-${"api-key"}=${short},Content-Type=application/json`;
+  for (const name of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]) {
+    assert.deepEqual(shortSecretNames({ [name]: headers }), [], name);
+  }
+  assert.deepEqual(shortSecretNames({ SCRUB_HEADERS: headers }), ["SCRUB_HEADERS"]);
 });
 
 test("the start's refusal names a public address without the user and password written into it", async (t) => {
