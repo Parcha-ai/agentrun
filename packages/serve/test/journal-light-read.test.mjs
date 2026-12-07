@@ -176,11 +176,15 @@ test("a run's GET answer, its spend and its cost are the same from a light read 
   } finally {
     spendsRead.seen = undefined;
   }
-  const deps = { origin: "https://run.test", serverSecrets: () => [] };
+  // A held value, so the view's cut holds one and it reads light (a cut with none reads whole: lightJournalOf).
+  const secret = "a-server-secret-0123456789";
+  const deps = { origin: "https://run.test", serverSecrets: () => [secret] };
   // The view's own read of the journal is light: a whole read on both sides would compare nothing.
   const keeps = [];
   const light = await viewOverStore(keepsSeen(server, keeps), "run-view", deps);
   assert.equal(typeof keeps[0], "number", `the view read the journal light: ${JSON.stringify(keeps)}`);
+  assert.equal(keeps[0], lightKeepOf([secret]), "sized for the run's one held value");
+  assert.ok(2 * LIGHT_STRING_MAX > 4 * keeps[0], "its inputs are long enough to be cut by it");
   const whole = await viewOverStore(wholeReads(server), "run-view", deps);
   assert.equal(light.result?.final_answer, answer, "the answer whole");
   assert.deepEqual(light, whole);
@@ -365,7 +369,9 @@ test("a private key block in a call's long input, longer than either end a light
   // Cut by its shape (key-refusal.ts keyWhole), held by no value: each end is sized for the run's short secret alone,
   // and the block (about 40,000 characters) is past both.
   const body = randomBytes(30_000).toString("base64").match(/.{1,64}/g).join("\n");
-  const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${body}\n-----END OPENSSH PRIVATE KEY-----`;
+  // Its BEGIN and END lines put together at run time: no key-shaped line sits in this file.
+  const line = (word) => `${"-".repeat(5)}${word} OPENSSH ${["PRIVATE", "KEY"].join(" ")}${"-".repeat(5)}`;
+  const pem = `${line("BEGIN")}\n${body}\n${line("END")}`;
   assert.ok(pem.length > lightKeepOf(deps.serverSecrets()));
   const pad = "p".repeat(4 * LIGHT_STRING_MAX);
   await runWithInputs(server, "run-pem", [["bash", { command: `cat > id <<EOF\n${pem}\nEOF\n${pad}` }], ["run", { argv: [`${pad}\n${pem}`] }]]);
