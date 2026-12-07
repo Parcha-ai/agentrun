@@ -610,6 +610,8 @@ file.
 
 ## Upgrading from an earlier server
 
+Back up your Postgres store before upgrading to a release that applies a runner-breaking migration. Follow [Back up and restore](../packages/serve/README.md#back-up-and-restore).
+
 There is no upgrade in place. The earlier server kept its agents in `/data/store.sqlite`, under the same name as the new
 store's file, and the new server refuses to start on a data directory that holds one, saying so. Then either:
 
