@@ -3447,7 +3447,7 @@ and the next command that asks for the key gets it again.
 
 A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
 LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
-value. An agent granted nothing, and a codex pane, get no such section.
+value. An agent granted nothing gets no such section.
 
 ## MCP servers
 
