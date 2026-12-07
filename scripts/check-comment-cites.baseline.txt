@@ -165,7 +165,6 @@ packages/serve/src/secret-rules.ts	ruling	II	affab511527bb6b6badf5d3a0ae1c9f9c43
 packages/serve/src/secret-rules.ts	ruling	II	bc7536f41677f461a0301f7c3aeebb98210836c7cf889c222f9f91abdb684d91
 packages/serve/src/secret-rules.ts	ruling	III	1b24ac9c4794e424a2e8055dbe2ad5f4ecf40e6d001f5768a01dd5106d309272
 packages/serve/src/secret-rules.ts	ruling	III	b91a2698b9c0a68aff42eeb0e398167c0608aba58d959da4e5030bdd22dbd484
-packages/serve/src/secret-rules.ts	ruling	L	7e867d282a36cfb39542b7eea976d0e35b090462d20c0984e75f97dac2e90219
 packages/serve/src/secret-rules.ts	ruling	LI, XLVII	8af861bc16e86642c1b048d2cbe35b566142877e39c4a2f0711a39f1681a512f
 packages/serve/src/secret-rules.ts	ruling	LIII	95caf80236c42c6cd47f3cc2af5ae0a981e87ca42d37d0c53d777e15467aeabf
 packages/serve/src/secret-rules.ts	ruling	LIII	aab8a540a792f5cf4803f846ce51b51cbe04584e443ce324fab2d0f5a1041773

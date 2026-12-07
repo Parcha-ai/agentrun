@@ -284,10 +284,14 @@ The shadow audit: a run a promoted revision serves first is audited at 1 in `lea
 `learning.audit_every_later` (20) once that revision has served `learning.audit_later_after` (50) runs. The draw is
 sha256 of the run's id, so a claim taken again draws the same (`learn/audit.ts` auditDrawn). The served count it reads
 pages past the shadows and the agent's own runs (`learn/compile.ts` lastRunsOf), never a fixed window of newest runs.
-Only a run started over the API is drawn: one a trigger started (its checkout, the thread it answers on) is never
+Only a run whose whole context is its input is drawn (`auditableLaunch`): one started over the API, or one a schedule or
+a plain webhook started (its input holds the trigger's message, the payload and a schedule's previous result; the
+shadow carries no trigger and no origin, so it is no run of the trigger and never answers through it). One any other
+trigger started (GitHub's checkout, the email thread its tools read alone, a webhook conversation's later events) is never
 audited, counted `not_auditable` on the promotions read. And only an agent every tool of which only reads, by the rule a
-check's replay skips writes by (`auditWriterOf`: an MCP tool by its pinned `readOnlyHint`, a built-in by READ_TOOLS, the
-computer's tools among them): an agent that can call a write is never audited, and the promotions read says why
+shadow's tools are read by (`auditWriterOf`: an MCP tool by its pinned `readOnlyHint`, a built-in by the audit's own
+list AUDIT_READ_TOOLS, never the replay's READ_TOOLS: the file read, the web reads, pdf_pages, llm, email_search,
+email_read and calendar_events; the computer's tools are writes): an agent that can call a write is never audited, and the promotions read says why
 (`audits_off`, "audits off: <tool> can write"), since a shadow would do that write a second time. A drawn run, at its
 end (`runner/audit.ts` withAudit, before the end commits, the workflow read from its journal), first appends a started
 record to the audit ledger (`{source: "started", run, shadow_run, workflow, digest, promoted_at, turn, at}`, `turn` the id
@@ -337,6 +341,30 @@ answer (a grade's where one was given, else the agent's); S3a's check decides it
 disagreeing shadows' ones. A second audit hold within `learning.stop_window` (100) served runs of the first stops it
 instead (`audit.stopped`, reason "stopped: the workflow disagreed with the known answer twice"): no compile is asked. The graded hold is gone: a grade is one more row. The money rule
 still stops a workflow that costs more than the agent by hand.
+
+The answer's step-down (`learning.answer_step_down: true`, off by default; `learn/step-down.ts`). A compile writes the
+answering step on the agent's model, and the first revision is checked and promoted that way. With the setting on, a
+claim whose laid revision is the champion that serves its run writes that revision again with each answering step
+(`learn/check.ts` answeringSteps) on the fast tier and nothing else changed (stepDownText), as the workflow's newest
+revision: a save of the run that wrote the promoted text (its purge takes both), once per promoted revision ever (its
+merge key, `answer-step-down:<name>@<digest>`). Only where the run may be served one (stepDownBar): the host sets a fast
+model of its own (`AGENT_MODEL_FAST`) that is not the run's model, the agent can call no tool that writes
+(`learn/audit.ts` auditWriterOf), and the run's audit can rebuild it (auditableLaunch); else nothing is written and the
+claim says why (`answer_step_down: ...`). The next claim that lays it checks it as any revision: the same bar
+(`agree_min`, `alone_min`, `agree_on`, a first attempt) on the agent's last `serve_after` runs of its own, never a run a
+workflow answered, nor one the agent answered through any revision of the workflow unless its grade gives the known
+answer. Every record of it carries `step_down: {from}`, a later record of its digest (an audit's, a correction's) keeping
+it. While it is checked the revision it stepped down from serves. Promoted (only while that revision is still the
+champion, read in the same write), it serves the runs that may be served one; any other run, and every run once the
+setting is off, is served the revision it stepped down from. Each of its first 10 served runs is audited (its shadow
+drawn at 1 in 1), and one disagreement on any of those runs holds it, however late its row lands; past them, the
+agent's own `hold_window` and `hold_disagree`. Its owner can't replay it (`askReplay` refuses with 409): only a claim,
+whose run says whether it may be stepped down, checks it. Held, by its check, its audits or a correction, the revision it stepped down from is the champion again
+(`learn/promote.ts` championOf), never the agent; its hold asks no recompile and never stops (`learn/compile.ts`
+heldNamesOf, stopsOf), and the claim that finds it held writes that revision's text back as the folder's (merge key
+`answer-step-back:<name>@<digest>`). It is not tried again for that revision: new evidence is a new revision of the
+workflow promoted (a correction's revise, an audit hold's recompile, a person's edit checked), which steps down once in
+turn. The money rule is unchanged: each digest's served runs are its own, and the step-down's check is learning spend.
 
 ## The caps
 
@@ -587,7 +615,9 @@ harness, and nothing is stored for it:
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
-  workflow's champion), a workflow still in its check (`workflow_checking`);
+  workflow's champion), a workflow still in its check (`workflow_checking`); with `learning.answer_step_down` on, beside
+  `workflow_served`, where its step-down stood (`answer_step_down`: `served` by the fast-answer revision, `checking`
+  while it is checked, `fell_back` once it is held);
 - why none served when one was there to (first choice `not_promoted` or `held`): a hold from the newest promotion
   record of the laid workflow (`workflow_held`: its audits, its check, a correction, a failed draft, nothing to check it
   on; `recompiling` unless it stopped), or its check at work (`workflow_checking`); or the money rule's stop as the

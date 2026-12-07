@@ -18,6 +18,7 @@ import { chmod, mkdir } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
@@ -82,7 +83,7 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { withAudit } from "./audit.js";
 import { compareEndOfRun } from "./compare-end.js";
 import type { Compared } from "../learn/promote.js";
-import { learnedFirst, type LearnedFirst } from "./learned-first.js";
+import { fastModelOf, learnedFirst, type LearnedFirst } from "./learned-first.js";
 import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
@@ -103,7 +104,7 @@ import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow,
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
-import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths } from "./run-death.js";
+import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -129,7 +130,7 @@ import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.
 import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
-import { serveFile } from "../serve-file.js";
+import { serveFile, servePath } from "../serve-file.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -1458,7 +1459,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const runKey = await claimModelKey(keys, claim.runId);
       const spendOff = await claimSpendOff(keys, runKey);
       const outputSchema = (revision.body as { outputSchema?: unknown }).outputSchema;
-      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, shown, spendOff, keyed: keyedNow(runKey), atEnd, admitAuxiliary }, laid);
+      const got = await learnedFirst({ store, sealKey, agentId: run.agentId, runId: claim.runId, revisionId: run.revisionId, kind: revision.kind, ...(outputSchema !== undefined ? { outputSchema } : {}), launch, context: BACKGROUND_CONTEXT, log, shown, spendOff, keyed: keyedNow(runKey), atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, laid);
       learnedFlows = got.workflows;
       return cutDeep(dataOnly(got) as LearnedFirst, cut);
     })()),
@@ -1466,8 +1467,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const live = runnerLiveOf(deps.env ?? {}, sealKey);
       if (!live) return undefined;
       const own = liveForRun(live, claim.runId);
-      return own.publicKey
-        ? { host: own.host, bind: own.bind, publicKey: own.publicKey.export({ type: "spki", format: "pem" }).toString() }
+      return own.publicKeys
+        ? { host: own.host, bind: own.bind, publicKeys: own.publicKeys.map((key) => key.export({ type: "spki", format: "pem" }).toString()) }
         : { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
     },
   };
@@ -1536,6 +1537,27 @@ export interface ChildLoopsOptions {
   readonly deathResumes?: number;
 }
 
+/** The runner's switch for where each run's process starts from: `1` the self-contained bundle (scripts/bundle-runner.mjs),
+ *  `0` tsc's file per module; anything else, or unset, where the runner itself started from (a runner started from the
+ *  bundle's bin.js starts its runs from the same bundle). Read from the runner's own environment once, at childLoops. */
+export const RUN_CHILD_BUNDLE_ENV = "AGENTRUN_RUN_CHILD_BUNDLE";
+/** Where the bundle's run-child is, from the package root. */
+export const RUN_CHILD_BUNDLE = "dist/runner-bundle/run-child.js";
+/** What the bundle's resolve hook (bundle-hook.js) sets on globalThis in a process started from the bundle: the URL of
+ *  the bundle's folder. */
+const RUNNER_BUNDLE_MARK = Symbol.for("agentrun.runner-bundle");
+
+/** A runner told to start its runs from the bundle when none is built: refused at its start, in words, never a fallback. */
+export class RunChildBundleMissing extends Error {
+  override name = "RunChildBundleMissing";
+}
+
+/** The bundle folder this process started from (its URL, ending in `/`), or undefined for tsc's files. */
+export const runnerBundle = (): string | undefined => {
+  const mark = (globalThis as Record<symbol, unknown>)[RUNNER_BUNDLE_MARK];
+  return typeof mark === "string" ? mark : undefined;
+};
+
 /** The words a run ends in when the kernel's OOM kill took its process: the machine's, never the run's own failure. */
 export const OOM_KILLED =
   "ended by the platform: this run's machine ran out of memory, and the kernel ended this run's process to free it (an OOM kill). Its runner and the other runs on it go on.";
@@ -1574,8 +1596,22 @@ const runScoreOf = (options: ChildLoopsOptions): number | undefined => {
 /** A run's process's young generation cap: memory-claim.ts, which weighs the process by it. */
 export { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib };
 
-/** The node and module a run's process starts with, its young generation capped (runSemiSpaceMib). */
-export const childArgv = (env: NodeJS.ProcessEnv = process.env): string[] => [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
+/** The node and modules a run's process starts with, as RUN_CHILD_BUNDLE_ENV says: dist/runner/run-child.js under
+ *  `--import dist/secrets.js`, or the bundle's run-child.js under the bundle's own secrets.js (one instance of the secrets
+ *  a run's process is handed). Either way its young generation capped (runSemiSpaceMib), and its OOM score raised
+ *  (run-child-oom.ts) by an `--import` before any other module: run-child.ts imports it first too, but node reads and
+ *  compiles run-child's whole module graph before that runs (~0.7 s), and a split bundle (the bundle's, the packed
+ *  package's) runs an entry's shared chunks, nearly every module, before the entry's own code. */
+export const childArgv = (env: NodeJS.ProcessEnv = process.env, from: string | undefined = runnerBundle()): string[] => {
+  const node = [process.execPath, `--max-semi-space-size=${runSemiSpaceMib(env)}`];
+  const asked = env[RUN_CHILD_BUNDLE_ENV];
+  const folder = asked === "0" ? undefined : asked === "1" ? (from ?? serveFile(`${dirname(RUN_CHILD_BUNDLE)}/`).href) : from;
+  if (folder === undefined) return [...node, "--import", servePath("dist/runner/run-child-oom.js"), "--import", servePath("dist/secrets.js"), servePath("dist/runner/run-child.js")];
+  const entry = fileURLToPath(new URL("run-child.js", folder));
+  if (!existsSync(entry)) throw new RunChildBundleMissing(`${RUN_CHILD_BUNDLE_ENV}=1 names the run bundle, and ${RUN_CHILD_BUNDLE} is not built: run \`node scripts/bundle-runner.mjs\` in the serve package after its build, or unset ${RUN_CHILD_BUNDLE_ENV}`);
+  const file = (name: string) => fileURLToPath(new URL(name, folder));
+  return [...node, "--import", file("run-child-oom.js"), "--import", file("secrets.js"), entry];
+};
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
@@ -1654,6 +1690,8 @@ const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
  *  the runner (staysInRunner). */
 export function childLoops(options: ChildLoopsOptions): LoopFactory {
+  // The program each run's process starts with, decided once: a bundle asked for and not built refuses the start here.
+  const program = options.argv ?? childArgv();
   const given = options.isolation.kind === "uid" || options.subreaper === false ? undefined : (options.subreaper ?? subreaperPrefix());
   if (options.isolation.kind !== "uid" && options.subreaper !== false && process.platform === "linux" && given === undefined) {
     options.log(`runner: no ${SUBREAPER_PERL} to make each run's process its tree's subreaper: a process whose parent and group leader exited is no run's, never counted nor killed with its run`);
@@ -1691,7 +1729,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, options.log)("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login, reaper, deaths);
+      const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },
   });
@@ -2055,7 +2093,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // is handed back unstarted, for a runner with a slot to claim.
           log(`run ${claim.runId}: handed back unstarted: every free slot of this runner is held by another runner on this data directory; give each runner on one data directory a range of its own (${RUN_SLOT_FIRST_ENV}, --loops)`);
           ready();
-          return { state: "interrupted" };
+          return { state: "interrupted", unstarted: true };
         }
         // A slot is reaped before its first run here too: a runner that died (its locks ended with it) may have left a
         // process of the slot's uid alive, which must never share a user with this run. A reap that does not hold
@@ -2063,7 +2101,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         if (isolation.kind === "uid" && slot !== undefined && !(await reapSlot(isolation, slot, [], log))) {
           await letGo(slot, false, claim.runId);
           ready();
-          return { state: "interrupted" };
+          return { state: "interrupted", unstarted: true };
         }
         if (isolation.kind === "uid" && slot !== undefined) hold = new SlotHold(slot, isolation.helper, log);
         // The slot's take and its first reap (the run-as helper's).
@@ -2283,8 +2321,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const how = unasked ? await exitWithin(DEATH_EXIT_WAIT_MS) : undefined;
             if (unasked && (hungFor !== undefined || how?.code !== 0)) {
               const death = deathOf(how, oomKillsAtSpawn, (options.oomKills ?? oomKills)(), hungFor);
-              const here = deaths.died(claim.runId);
-              const count = claim.deaths === undefined ? here : claim.deaths + 1;
+              const count = turnCount(claim.deaths, deaths.died(claim.runId));
               if (count <= deaths.resumes) {
                 log(`run ${claim.runId}: its process died (${deathWords(death)}): handed back to resume from its journal (resume ${count} of ${deaths.resumes})`);
                 return { state: "interrupted", died: death.kind, ...(stopDeath(death) ? { byStop: true } : {}) };

@@ -1,13 +1,15 @@
-// A run's own process (run-child-host.ts starts it, one per claim): `node --import dist/secrets.js dist/runner/run-child.js`,
-// as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from descriptor 3 and
-// closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
+// A run's own process (run-child-host.ts starts it, one per claim): `node --max-semi-space-size=N --import
+// dist/runner/run-child-oom.js --import dist/secrets.js dist/runner/run-child.js`, or the runner bundle's three
+// (childArgv), as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from
+// descriptor 3 and closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
 //
 // It runs the claim's loop as the runner would have in its own process (the dispatch, the run's harness loop), with what
 // the runner holds asked over the channel: the run's journal (the runner's, behind its fence), the store's reads of the
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
 // the channel closes under it (its runner gone).
-// First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads.
+// First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads. Its
+// start's `--import` (childArgv) runs it sooner, before this module's graph is read, and before a split bundle's chunks.
 import "./run-child-oom.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";

@@ -409,13 +409,30 @@ test("the attempts' death column (0041) is additive: the floor at 41 stays 39, a
   const died = all.find((m) => m.version === 41);
   assert.deepEqual([died?.name, died?.breaking], ["run_attempts_died", false], "0041_run_attempts_died.sql, additive");
   assert.equal(all.filter((m) => m.name === "run_attempts_died").length, 1, "one death migration, at 0041");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [40, 41], "0040 then 0041, in order");
+  assert.deepEqual(all.slice(39, 41).map((m) => m.version), [40, 41], "0040 then 0041, in order");
   assert.match(died.sql, /ALTER TABLE run_attempts ADD COLUMN IF NOT EXISTS died TEXT/);
   const state = { version: 41, runnerFloor: floorAt(41) };
   assert.equal(state.runnerFloor, 39);
   assert.equal(runnerOn(state, 40), "opens", "a runner that knows 40 opens it: it reads no death");
   assert.equal(runnerOn(state, 41), "opens", "this build's runner");
   assert.equal(runnerOn({ version: 40, runnerFloor: floorAt(40) }, 41), "waits", "this build's runner on a store its server has not taken to 41");
+});
+
+// A store fault's count on the run's attempts (0042) is additive the same way: a runner of an earlier build neither reads
+// nor writes it (it fails a run whose step the store failed at once), so the floor stays at 39; this build's runner, which
+// writes it at a store fault's hand-back and counts it at each claim, waits for a server at 42.
+test("the attempts' store fault column (0042) is additive: the floor at 42 stays 39, a runner that knows 41 opens it, and this build's runner waits for a store at 41", () => {
+  const all = migrationsIn();
+  const fault = all.find((m) => m.version === 42);
+  assert.deepEqual([fault?.name, fault?.breaking], ["run_attempts_fault", false], "0042_run_attempts_fault.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_attempts_fault").length, 1, "one store fault migration, at 0042");
+  assert.deepEqual(all.slice(40, 42).map((m) => m.version), [41, 42], "0041 then 0042, in order");
+  assert.match(fault.sql, /ALTER TABLE run_attempts ADD COLUMN IF NOT EXISTS fault TEXT/);
+  const state = { version: 42, runnerFloor: floorAt(42) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 41), "opens", "a runner that knows 41 opens it: it reads no store fault");
+  assert.equal(runnerOn(state, 42), "opens", "this build's runner");
+  assert.equal(runnerOn({ version: 41, runnerFloor: floorAt(41) }, 42), "waits", "this build's runner on a store its server has not taken to 42");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

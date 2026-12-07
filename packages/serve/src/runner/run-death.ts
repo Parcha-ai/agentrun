@@ -13,6 +13,40 @@ import { readdirSync, readFileSync } from "node:fs";
  *  before the turn's next death ends it failed. */
 export const RUN_DEATH_RESUMES = 2;
 
+/** How many times in one turn a run whose step the store failed with a fault a retry can mend (store/fault.ts: a
+ *  deadline, a lock, a lost connection) is handed back to resume from its journal, across every runner, before the turn's
+ *  next such fault ends it failed. A separate cause from a death, with its own count (Claim.storeFaults, run_attempts.fault)
+ *  read in the same statement: per turn, so a long run that meets one blip an hour never runs out, while a store down for
+ *  the whole turn ends it after these, spaced by the interrupted backoff (runner.ts). */
+export const RUN_STORE_FAULT_RESUMES = 3;
+
+/** The words a run ends in when the store failed its step `faults` times in its turn, the last in `words` (the store's
+ *  own), and it was resumed after each of the first `resumes`. */
+export const storeFailedForGood = (words: string, faults: number, resumes: number): string =>
+  `the store failed this run's step ${faults === 1 ? "once" : `${faults} times`} in this turn, the last: ${words}. ${resumes === 0 ? "Its runner resumes no run the store failed" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than try it again on any runner.`;
+
+/** The words a run ends in when the store failed its step with a fault no retry mends (store/fault.ts), in its own. */
+export const storeRefused = (words: string): string => `the store failed this run's step with a fault no retry mends: ${words}`;
+
+/** How many times in one turn a run whose harness Session closed itself (its loop ended interrupted on its own: no stop
+ *  asked of it, no death of its process, no store fault seen) is handed back to resume from its journal, across every
+ *  runner, before the turn's next such close ends it failed. A death's budget: a Session that closes under its run unasked
+ *  is the harness ending under it, for no cause the runner can read and so none a retry is known to mend, unlike a store
+ *  fault's deadline or lock (RUN_STORE_FAULT_RESUMES). Its own count (Claim.selfCloses: the turn's claims handed back cut
+ *  retry with neither a death nor a store fault), read in the statement that counts the other two. Before, such a run was
+ *  handed back for ever, spaced only by the interrupted backoff (runner.ts). */
+export const RUN_SELF_CLOSE_RESUMES = RUN_DEATH_RESUMES;
+
+/** The words a run ends in when its harness Session closed itself `closes` times in its turn, and it was resumed after
+ *  each of the first `resumes`. */
+export const closedForGood = (closes: number, resumes: number): string =>
+  `the run's harness session closed itself ${closes === 1 ? "once" : `${closes} times`} in this turn, with no stop asked of it and no store fault seen. ${resumes === 0 ? "Its runner resumes no run whose session closed itself" : `It was resumed from its journal after each of the first ${resumes}`}, so the runner ends it here rather than try it again on any runner.`;
+
+/** The count of the turn's deaths, store faults or self-closes this one makes: the store's count before this claim
+ *  (`stored`, read in its transaction) and this one, or, on a store that keeps no attempts, this runner's own count
+ *  (`here`, this one included), which knows no turns. */
+export const turnCount = (stored: number | undefined, here: number): number => (stored === undefined ? here : stored + 1);
+
 /** How often a runner asks a run's process to answer (its channel's loop.ping), ms. */
 export const RUN_PING_EVERY_MS = 10_000;
 

@@ -655,9 +655,11 @@ server's public address, `AGENTRUN_PUBLIC_URL` (the image gives both processes t
 the server, and the server relays its socket to the runner that made it: the runner keeps its own attach hub on a
 private listener (loopback; across hosts, its `AGENTRUN_RUNNER_LIVE_HOST`, which the server's `AGENTRUN_RUNNER_HOSTS`
 must list; runners that are replicas with no host name of their own give both an IPv4 block instead, below), and the server reaches it only with a proof for that machine's token, that runner and a
-time within 10 seconds, taken once: signed with the server's Ed25519 key (`AGENTRUN_RELAY_SIGNING_KEY`) for a runner
-that holds the public key (`AGENTRUN_RELAY_PUBLIC_KEY`), which takes no other proof, else an HMAC under a key derived from
-the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart). A dial it cannot relay (its runner gone, not answering, or restarted since) is
+time within 10 seconds, taken once: signed with the server's Ed25519 or ML-DSA-65 key (`AGENTRUN_RELAY_SIGNING_KEY`) for
+a runner that holds public keys (`AGENTRUN_RELAY_PUBLIC_KEY`: one or more, up to 4, each Ed25519 or ML-DSA-65, their SPKI
+PEMs one after another), which takes a proof good under any of them and no other proof, else an HMAC under a key derived
+from the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart, which also says how the
+server's key changes with no dial or live view refused). A dial it cannot relay (its runner gone, not answering, or restarted since) is
 answered 503 in words that name the run, `a dial for run <run> (machine <machine>)`, and never the machine's token. The
 runner's create, waiting for that machine, ends at once in the same words and deletes it; the run makes a new machine at
 its next claim. A runner apart with no public address refuses such a create, naming the fix above,
@@ -6398,6 +6400,14 @@ round on the agent's learning, whatever its harness:
   cut first). Its request is the served run's, under the run's cost cap. The setting is read at each compile: turning
   it on or off changes only the workflows compiled after that, never one already kept. An agent whose workflows run
   through an SDK bridge ignores it.
+- Its answer's step-down, with `learning.answer_step_down: true` (off by default): once a workflow is promoted and
+  serving, the server writes the same workflow with its answering step on the fast tier (`AGENT_MODEL_FAST`) as its
+  newest revision and checks it at the same bar as a promotion, on the agent's own answers alone. It serves only runs
+  its audits can rebuild, each of its first 10 served runs audited and one disagreement holding it. Held, the revision
+  that answers on the agent's model serves again (never the agent), its text goes back to the folder, and the answer
+  is not stepped down again until a new revision is promoted. Nothing happens where the fast tier is the run's own
+  model, where the agent can call a tool that writes, or where a run can't be audited. The run's receipt and the
+  console's Learning tab say when a fast-answer revision served, is being checked, or fell back.
 
 The turn runs under the run's own cap, with no reserve, and within 10 minutes; its rows are labelled `learning`, and the
 run's answer stays the job's. While it runs, the run reads `reflecting` on every harness. A run with no words from its
@@ -6772,6 +6782,21 @@ column from migration `0041_run_attempts_died.sql`, which is additive. It adds t
 the migration's transaction scans no rows; the server validates the check after that transaction commits, in its own,
 which blocks no claim or release. A SQLite store gets the column at the server's open, and a runner waits for that
 server.
+
+A claim whose step the store failed is handled by what the store's own error says, read where the run's journal threw
+it. pi fails its Session on any storage error and says only "Session failed after a storage error", so the runner keeps
+the store's error as it passes. A fault a retry can mend hands the run back to resume from its journal, as a `retry`
+cut with `fault` set to `store`. Those faults are a deadline (a transaction or statement past it, a session the database
+ended, a connection not made or not free in time), a lock or conflict (lock timeout, deadlock, serialization failure,
+SQLite busy), a statement or commit left unanswered, a Postgres connection error (`08`, `53` such as too many clients,
+`57P01`-`57P03`), or a lost network connection. The `fault` rows of a turn are counted the same way as its `died` rows,
+in the same statement but apart: a turn is resumed after at most three store faults, and the fourth ends the run failed,
+in words that name the store's error and the count. A fault no retry mends ends the run at once, in the store's words: a
+row the store's constraints refuse, a schema this build does not know, a store this process can no longer reach, or any
+error the runner does not know. This holds whether the loop threw or pi's Session closed first; before, a Session that
+closed on a store fault was handed back for ever, fatal faults too. A hand-back carries one cause: when the run's process
+died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
+in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside
