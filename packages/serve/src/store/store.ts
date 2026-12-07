@@ -1683,11 +1683,16 @@ export interface SettingRow {
   readonly updatedAt: number;
 }
 
+export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
+export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
+  /** Publish the computer record only while the agent's hold still has these exact bytes. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key

@@ -56,6 +56,11 @@ function memoryStore(setting = PERSISTENT) {
     settings: {
       get: async (key) => rows.get(key),
       put: async (key, value) => void rows.set(key, structuredClone(value)),
+      async moveAgentComputerRecord(agent, expected, value) {
+        if (JSON.stringify(rows.get(`agent_computer_hold:${agent}`)) !== expected) return false;
+        await this.put(`agent_computer:${agent}`, value);
+        return true;
+      },
       putIfAbsent: async (key, value) => (rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
       // A compare-and-set on the JSON text, as the store's: the row as read gives the same text back.
       replaceIf: async (key, was, value) => rows.has(key) && JSON.stringify(rows.get(key)) === JSON.stringify(was) && (rows.set(key, structuredClone(value)), true),
@@ -421,10 +426,10 @@ for (const [name, attach, epoch, publish] of [
   if (attach) await (await claim("seed")).release();
   const connects = t.mock.method(provider, "connect");
   const pending = gate();
-  const put = store.settings.put;
-  t.mock.method(store.settings, "put", async (key, value) => {
-    if (key === RECORD_KEY && value.state === "held") await pending.pause();
-    return put(key, value);
+  const move = store.settings.moveAgentComputerRecord;
+  t.mock.method(store.settings, "moveAgentComputerRecord", async (...args) => {
+    if (args[0] === "agent-1" && args[2].state === "held") await pending.pause();
+    return move(...args);
   });
   const attempt = claim("run-1").then((answer) => ({ answer }), (error) => ({ error }));
   try {
@@ -446,7 +451,7 @@ for (const [name, attach, epoch, publish] of [
 });
 
 test("a late detach cannot replace the successor's held record", { timeout: 15_000 }, async (t) => {
-  const { other, claim, provider, clock, read } = await publishFixture(t);
+  const { other, claim, provider, computers, calls, clock, read } = await publishFixture(t);
   t.mock.method(Date, "now", () => clock.now);
   const first = await claim("run-1");
   const pending = gate();
@@ -461,7 +466,7 @@ test("a late detach cannot replace the successor's held record", { timeout: 15_0
   try {
     await Promise.race([pending.entered, ending.then(() => { throw new Error("detach did not wait"); })]);
     clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
-    await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    const successor = await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
     await other.settings.put(RECORD_KEY, nextRecord("c-next"));
     const record = await read();
     const hold = await read(HOLD_KEY);
@@ -469,6 +474,13 @@ test("a late detach cannot replace the successor's held record", { timeout: 15_0
     await ending;
     assert.deepEqual(await read(), record, "the stale detach leaves the successor's record byte-identical");
     assert.deepEqual(await read(HOLD_KEY), hold, "the stale release leaves the successor's hold");
+    await successor.letGo();
+    const first = computers.get("c-1");
+    computers.set("c-next", { ...first, id: "c-next", name: "new computer", labels: { ...first.labels } });
+    const resumed = await claim("run-1", 3);
+    assert.equal(calls.filter(([verb]) => verb === "attach").at(-1)?.[1], "c-next",
+      "the next claim prefers the recorded machine over the first listed machine");
+    await resumed.release();
   } finally {
     pending.resume();
     await ending;

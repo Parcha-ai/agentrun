@@ -7,8 +7,10 @@
 // janitor asks the same question of an owner it lists (ownerGoneOf). Nothing here knows a vendor: a provider is made by the caller.
 import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
-import type { Store } from "../store/index.js";
+import { agentComputerHoldKey as holdKey, agentComputerRecordKey as recordKey, type Store } from "../store/store.js";
 import { asOwnWords, ownWords } from "./provider-error-words.js";
+
+export { agentComputerHoldKey } from "../store/store.js";
 
 /** The settings key of this server's id. */
 export const SERVER_ID_KEY = "server_id";
@@ -42,9 +44,8 @@ export interface AgentComputerRecord {
   readonly why?: string;
 }
 
-type Settings = { settings: Pick<Store["settings"], "get" | "put"> };
+type Settings = { settings: Pick<Store["settings"], "get"> };
 
-const recordKey = (agentId: string): string => `agent_computer:${agentId}`;
 const STATES: readonly AgentComputerState[] = ["held", "detached", "deleting"];
 
 /** The agent's computer as recorded, or undefined when it has none (or the row does not read as one). */
@@ -72,11 +73,6 @@ function recordOf(computer: Computer, state: AgentComputerState, extra: { readon
   };
 }
 
-/** Records the agent's computer in `state` now, by the run that holds it (agentComputerHold): held by `run`, or detached. */
-export async function keepAgentComputer(store: Settings, agentId: string, computer: Computer, state: AgentComputerState, extra: { readonly run?: string; readonly why?: string } = {}): Promise<void> {
-  await store.settings.put(recordKey(agentId), recordOf(computer, state, extra));
-}
-
 /** The agent's record goes, where it still names the computer `id` (a removeIf on the record as read): a record a later
  *  claim wrote of another computer is kept. */
 export async function forgetAgentComputer(store: { settings: Pick<Store["settings"], "get" | "removeIf"> }, agentId: string, id: string): Promise<void> {
@@ -84,10 +80,7 @@ export async function forgetAgentComputer(store: { settings: Pick<Store["setting
   if (record?.id === id) await store.settings.removeIf(recordKey(agentId), record);
 }
 
-type Holding = { settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf" | "removeIf"> };
-const holdKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
-/** The settings key of the hold on an agent's own computer (gone with the agent's delete: agent-delete.ts). */
-export const agentComputerHoldKey = holdKey;
+type Holding = { settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "moveAgentComputerRecord"> };
 
 /** How long a hold that is letting go (its run detaching the computer at its end, or this server deleting it) keeps every
  *  other run off: the most a provider's detach or delete is waited on. A holder that died while letting go is taken over
@@ -130,10 +123,11 @@ export interface AgentComputerHold {
   readonly run: string;
   /** Whether the hold row is still this take's: not let go, nor taken over (by another run, or a later claim of this one). */
   holds(): Promise<boolean>;
-  /** Marks the hold as letting go, before the computer is detached at the run's end: no other run takes it over until it
-   *  lets go, or HOLD_RELEASE_MS passes. False, with nothing marked, when another run has taken it over since: the
-   *  computer is that run's now, and is left as it is. */
-  releasing(): Promise<boolean>;
+  /** Publishes the computer under this exact take of the hold. */
+  recordHeld(computer: Computer): Promise<boolean>;
+  /** Starts the detach grace period. The returned writer records a detached computer only under that releasing row.
+   *  If the hold already moved, there is no writer. */
+  releasing(): Promise<((computer: Computer) => Promise<boolean>) | undefined>;
   /** The hold row goes, where it is still this one, so the agent's next run takes the computer at once. */
   letGo(): Promise<void>;
 }
@@ -166,14 +160,18 @@ export async function holdAgentComputer(
     at: new Date().toISOString(),
     ...(until === undefined ? {} : { until: new Date(until).toISOString() }),
   };
+  const publish = (expected: string, computer: Computer, state: "held" | "detached") =>
+    store.settings.moveAgentComputerRecord(agentId, expected, recordOf(computer, state, { run }));
   const hold: AgentComputerHold = {
     run,
+    recordHeld: (computer) => publish(JSON.stringify(mine), computer, "held"),
     holds: async () => JSON.stringify((await store.settings.get(key)) ?? null) === JSON.stringify(mine),
     async releasing() {
       const next: HoldRow = { ...mine, until: new Date(Date.now() + HOLD_RELEASE_MS).toISOString() };
-      if (!(await store.settings.replaceIf(key, mine, next))) return false;
+      const expected = JSON.stringify(next);
+      if (!(await store.settings.replaceIf(key, mine, next))) return undefined;
       mine = next;
-      return true;
+      return (computer) => publish(expected, computer, "detached");
     },
     async letGo() {
       await store.settings.removeIf(key, mine);
@@ -182,11 +180,8 @@ export async function holdAgentComputer(
   for (let tries = 0; tries < 3; tries++) {
     const held = (await store.settings.putIfAbsent(key, mine)) as Partial<HoldRow> | null | undefined;
     const holder = typeof held?.run === "string" ? held.run : undefined;
-    // This take's own row, put now: kept as the store reads it back, for the compare-and-sets that follow.
-    if (held?.id === mine.id) {
-      mine = held as HoldRow;
-      return hold;
-    }
+    // This take's own row is in the store with the bytes of the value just supplied.
+    if (held?.id === mine.id) return hold;
     if (holder === run && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
     if (holder !== undefined && typeof held?.until === "string" && Date.parse(held.until) > Date.now()) throw lettingGo(holder);
     if (holder !== undefined && holder !== run && (await isLive(holder))) throw heldBy(holder);

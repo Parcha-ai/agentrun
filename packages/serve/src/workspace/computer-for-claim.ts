@@ -68,7 +68,7 @@ import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
-import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
+import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
@@ -1298,10 +1298,11 @@ async function ownedStart(
   // over since (a later claim of this run, resumed, or another run once this one's row ended) has the computer now: it
   // is left as it is.
   const detach = async () => {
-    if (!(await hold.releasing())) return;
+    const recordDetached = await hold.releasing();
+    if (!recordDetached) return;
     const released = await provider.release(ref, "detach");
     if (!released.ok) throw failed(released.error);
-    await keepAgentComputer(store, agentId, computer, "detached");
+    if (!(await recordDetached(computer))) return;
     await reconcileAgentComputer(store, agentId, async () => provider, hold);
   };
   // A launch that fails: a computer this claim made is deleted under its claim, so one a later claim has taken since (a
@@ -1329,8 +1330,7 @@ async function ownedStart(
   try {
     // A later claim of this run (or another run, this one's row ended) that took the hold over while this one attached
     // or made the computer has it now: its record is that claim's to write.
-    if (!(await hold.holds())) throw ownWords(`fenced: this agent's computer ${ref.name} was taken over by a later claim while run ${claim.runId}'s claim at epoch ${claim.epoch} ${made ? "made" : "attached"} it; it is left to that claim`);
-    await keepAgentComputer(store, agentId, computer, "held", { run: claim.runId });
+    if (!(await hold.recordHeld(computer))) throw ownWords(`fenced: this agent's computer ${ref.name} was taken over by a later claim while run ${claim.runId}'s claim at epoch ${claim.epoch} ${made ? "made" : "attached"} it; it is left to that claim`);
     const opened = await provider.connect(ref);
     if (!opened.ok) throw failed(opened.error);
     connected = opened.value;
