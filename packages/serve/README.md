@@ -1591,6 +1591,13 @@ started); an agent without it is checked for nothing, and its revision is as bef
 beside `computer: [shell]` ([templates](templates/README.md)), and apply writes them onto the sandbox it picks, or
 refuses where the shell here is no sandbox.
 
+**A sandbox that stops answering as it starts.** A sandbox whose provider can't mount the run's folder has the folder
+pushed into it at the run's first tool call that needs it. One that stops answering during that push (a call past its
+time, its connection lost) is deleted, and one new sandbox is made in its place and pushed the folder from the start. The
+tool call waits for it, and its command runs once, on the new one. The second one's failure ends the run. No second
+sandbox is made when the first one's delete fails, the run was stopped or another runner has it, or the failure is any
+other: the disk's, a refusal, or the sandbox's set-up after the push.
+
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `the computer <name> was lost
 while this call ran, and it was not run again: <Provider> refused the sandbox, or no longer has it. Try again, and a new
