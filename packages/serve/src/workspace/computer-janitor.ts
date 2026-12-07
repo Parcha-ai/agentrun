@@ -63,9 +63,6 @@ export const JANITOR_CLOSE_MS = 5_000;
  *  is swept, so a stuck vendor (a Docker command has no timeout of its own) never stops the others or later sweeps. */
 export const JANITOR_PROVIDER_MS = 5 * 60_000;
 
-/** Vendor-lifetime providers that can list computers across runs using the server's provider settings. */
-const VENDOR_RECOVERY = new Set(["daytona", "e2b", "modal", "morph", "render", "vercel", "phone-harness"]);
-
 export interface JanitorDeps {
   /** The store: whose runs a computer's run label names, and the phone provider's ledger; with `settings` and `agents`,
    *  this server's id and its agents, whose own computers it then sweeps by their owner. */
@@ -109,7 +106,7 @@ export type ProviderSweep = { readonly provider: string; readonly swept: Result<
 
 type RunsByHash = () => Promise<ReadonlyMap<string, string>>;
 
-/** One lazy store read for hash ownership and Render's native name filter. Deletes still check the run directly. */
+/** One lazy store read for hash ownership and providers' recovery filters. Deletes still check the run directly. */
 function sweepRunHashes(store: JanitorDeps["store"]) {
   let listed: Promise<{ ids: ReadonlyMap<string, string>; terminal: ReadonlySet<string> }> | undefined;
   const read = () => (listed ??= store.runs.list({}).then((runs) => {
@@ -351,9 +348,9 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
       // failure alone.
       const options = providerOptions(entry.id, await keysOf(entry.id), providerSettings, computers.keyTable ?? KEY_TABLE);
       if (!options.ok) continue;
-      const provider = await make(entry.id === "render" ? { ...options.options, recoveryRunHashes } : options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
-      const { lifetime } = provider.capabilities();
-      const terminalRecovery = lifetime === "vendor" && VENDOR_RECOVERY.has(entry.id);
+      const provider = await make({ ...options.options, recoveryRunHashes }, { ledger: storeLedger(store.computerLedger, entry.id) });
+      const { lifetime, listing } = provider.capabilities();
+      const terminalRecovery = lifetime === "vendor" && listing === "bulk";
       if (lifetime !== "janitor" && !terminalRecovery) continue;
       const ownerGone = serverId !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, serverId, entry.id) : undefined;
       const keeps = settings ? { settings, entry: entry.id, ...(revokeMount ? { revokeMount } : {}) } : undefined;

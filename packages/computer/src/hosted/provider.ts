@@ -655,6 +655,7 @@ export class HostedProvider implements ComputerProvider {
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
+			listing: "bulk",
 			network: [...descriptor.network],
 			// A list is the egress proxy's, init's own (./network.ts): Docker's bounds and ports.
 			...(descriptor.network.includes("allow") ? { allow: structuredClone(HOSTED_ALLOW) } : {}),
