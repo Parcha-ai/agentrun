@@ -630,10 +630,15 @@ for (const first of ["stop", "ended"]) {
     // As a run's own process's loop (run-child-host.ts childLoop): endFor marks the cause before it waits on anything, and
     // from then the loop's start throws PlatformEnded in it, whatever stop comes.
     let endedFor;
+    // Ended first: a stop the runner sends before the end for memory's failure lands (on Postgres its wake can deliver the
+    // cancel before the command's own call returns) waits for that failure, so the order is the one under test.
+    let pushed;
+    const endedPushed = new Promise((resolve) => (pushed = resolve));
     const loop = () => ({
       start: async () => new Promise((_resolve, reject) => (fail = reject)),
       command: async () => ({ later: "held" }),
       stop: async () => {
+        if (first === "ended") await endedPushed;
         order.push("stop");
         stopped();
         fail(endedFor === undefined ? new Error("stopped") : new PlatformEnded(endedFor));
@@ -644,6 +649,7 @@ for (const first of ["stop", "ended"]) {
         await opened.server.command("run-1", { kind: "cancel", body: {} });
         if (first === "stop") await stop;
         order.push("ended");
+        pushed();
         fail(new PlatformEnded(cause));
       },
     });
