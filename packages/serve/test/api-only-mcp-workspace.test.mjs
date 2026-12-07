@@ -28,6 +28,7 @@ const { mcpSourceKey } = await import("../dist/mcp-sources.js");
 const { tokenWriteOverWords, workspaceWriteRefused } = await import("../dist/mcp-secret-writes.js");
 const { API_ONLY_MCP_ORIGINS_KEY, offApiOnlyMcpOrigins } = await import("../dist/mcp-api-only-origins.js");
 const { composioMadeKey } = await import("../dist/store/mcp-record-keys.js");
+const { composioServerId } = await import("../dist/composio-preset.js");
 const { storedMade } = await import("../dist/composio-made.js");
 const { storedSource } = await import("../dist/mcp-sources.js");
 const { sealRunMcpAuth } = await import("../dist/store/index.js");
@@ -78,7 +79,7 @@ async function runAdd(send, agent) {
 }
 
 test("a scoped request is served the MCP servers' list, read, preview, save, Composio save, refresh, delete and names; their sign-ins and Composio triggers stay unscoped", () => {
-  for (const name of ["listMcpServerNames", "listMcpServers", "getMcpServer", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer"]) assert.ok(WORKSPACE_ROUTES.has(name), name);
+  for (const name of ["listMcpServerNames", "listMcpServers", "getMcpServer", "getMcpServerComposioId", "previewMcpServer", "saveMcpServer", "saveComposioServer", "refreshMcpServer", "deleteMcpServer"]) assert.ok(WORKSPACE_ROUTES.has(name), name);
   for (const name of ["startMcpOAuth", "putMcpPrivateHosts", "listComposioTriggers", "listComposioEvents", "rotateComposioSecret", "deleteComposioSubscription"]) assert.ok(!WORKSPACE_ROUTES.has(name), name);
 });
 
@@ -528,6 +529,9 @@ test("a workspace's Composio save is its own server, its key the install's (api_
   assert.equal(saved.body.server.name, "mail");
   const own = await server.store.mcp.server(mcpRowKey("mail", W1));
   assert.ok(own, "kept under W1's row key");
+  const identity = await w1("GET", "/settings/mcp-servers/mail/composio-id");
+  assert.deepEqual(identity.body, { name: "mail", composio_server_id: composioServerId(own.url) }, "W1 reads its saved Composio identity");
+  assert.equal((await w2("GET", "/settings/mcp-servers/mail/composio-id")).status, 404, "W2 cannot read W1's identity");
   assert.equal(own.sealed, null, "nothing sealed: its key is the install's, named by api_key_env");
   assert.equal(await server.store.mcp.server("mail"), undefined, "no shared row");
   assert.ok(await server.store.settings.get(composioMadeKey(mcpRowKey("mail", W1))), "its Composio record is W1's");
