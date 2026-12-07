@@ -7,6 +7,7 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statSync, watch, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as wait } from "node:timers/promises";
 import { backfillNativeCommandOwners, nativeCommandOwner, validConnectorId } from '../native-command-owner.js';
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -24,6 +25,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  type RenewResult,
 } from "../store.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
@@ -3413,19 +3415,38 @@ class SqliteStore implements Store {
     return { ...claim, until };
   }
 
-  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false }: { leaseMs?: number; revive?: boolean } = {}): Promise<(Claim | Fenced)[]> {
+  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false, deadlineMs }: { leaseMs?: number; revive?: boolean; deadlineMs?: number } = {}): Promise<RenewResult[]> {
     if (claims.length === 0) return [];
+    const retryBy = performance.now() + Math.min(deadlineMs ?? 1_000, 1_000);
+    const results = await this.#renewAvailable(claims, leaseMs, revive, deadlineMs);
+    // A late revival owns its own retry window. Normal ticks retry only skipped rows after their peers commit.
+    if (revive) return results;
+    for (const delay of [15, 50, 150]) {
+      const busy = results.flatMap((result, i) => result.kind === "busy" ? [i] : []);
+      if (busy.length === 0 || performance.now() + delay >= retryBy) break;
+      await wait(delay);
+      const remaining = Math.floor(retryBy - performance.now());
+      if (remaining <= 0) break;
+      // A retry failure leaves the first pass's outcomes intact, including the renewals already committed.
+      const retried = await this.#renewAvailable(busy.map((i) => claims[i]!), leaseMs, false, remaining).catch(() => undefined);
+      if (!retried) break;
+      retried.forEach((result, i) => { results[busy[i]!] = result; });
+    }
+    return results;
+  }
+
+  async #renewAvailable(claims: readonly Claim[], leaseMs: number, revive: boolean, deadlineMs?: number): Promise<RenewResult[]> {
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
     // their rows held, which on a database a few ms away outlast the lease's margin and lose every claim at once. A claim
     // another runner took changes no row and is answered Fenced, never rolling the others back.
     return this.#db.transaction(async (tx) => {
-      // Every row held first, in one order (the dialect's, by run id), so two renews of overlapping runs never wait on
-      // each other in a cycle, and the clock below is read once the rows are held.
-      await this.#db.dialect.lockRows(tx, "runs", "id", [...new Set(claims.map((claim) => claim.runId))]);
+      // Only update rows we hold. A skipped row would otherwise block the UPDATE on the same lock.
+      const locks = await this.#db.dialect.lockRows(tx, "runs", "id", [...new Set(claims.map((claim) => claim.runId))]);
+      const available = locks === undefined ? claims : claims.filter((claim) => locks.get(claim.runId) === true);
       const renewed = new Map<string, number>();
-      for (let at = 0; at < claims.length; at += RENEW_CHUNK) {
-        const chunk = claims.slice(at, at + RENEW_CHUNK);
+      for (let at = 0; at < available.length; at += RENEW_CHUNK) {
+        const chunk = available.slice(at, at + RENEW_CHUNK);
         // The deadlines' clock (the database's on Postgres) judges each lease and stamps the next one.
         const now = this.#clock();
         // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
@@ -3436,12 +3457,13 @@ class SqliteStore implements Store {
         );
         for (const row of rows) renewed.set(renewKey(row.id, Number(row.epoch), row.runner), Number(row.claimed_until));
       }
-      return claims.map((claim) => {
+      return claims.map((claim): RenewResult => {
+        if (locks?.get(claim.runId) === false) return { kind: "busy", runId: claim.runId, epoch: claim.epoch };
         const until = renewed.get(renewKey(claim.runId, claim.epoch, claim.runner));
-        return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, until };
+        return until === undefined ? new Fenced(claim.runId, claim.epoch) : { ...claim, kind: "renewed", until };
       });
       // On the lease connection (TransactionOptions.lease): a runner whose loops hold every pool client still renews.
-    }, { lease: true });
+    }, { lease: true, deadlineMs });
   }
 
   async release(claim: Claim, { state, wakeAt = null, backoffUntil = null, cut }: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" } = {}): Promise<void> {
