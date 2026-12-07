@@ -2640,7 +2640,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `web_fetch` | The built-in web fetch: one web page from a public host. Its engine is Firecrawl's scrape where the server holds a Firecrawl key (the default, `auto`), else Parallel's extract where it holds a Parallel key, else keyless Firecrawl, with the guarded direct fetch behind each, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
 | `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
-| `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, at the agent's own price for the model (`tool_settings.fal.models`): `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
+| `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, on one of the agent's models (`tool_settings.fal.models`, ids alone), at the operator's price for it on the gateway (`AGENT_FAL_PRICES`) or fal's list price for its input on `FAL_KEY`: `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
@@ -2705,11 +2705,19 @@ no fal key and sends none. The gateway holds the fal key, charges the run's key 
 bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
 is used in its place.
 
-- **The agent's models.** An agent lists the models it may use and the price of one job of each in its own tool settings,
-  `definition.tool_settings.fal.models` (`{"fal-ai/flux/schnell": 0.003}`), set to what the gateway charges for each
-  route. The gateway's owner sends that list with the agent, so a price change is a new revision. A model not listed is
-  refused unsent. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
-  query or a trailing slash is refused.
+- **The agent's models.** An agent lists the models it may use in its own tool settings,
+  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). A model not listed is refused unsent. Each
+  id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
+  slash is refused.
+- **The operator's prices.** An agent never prices a job. On the gateway, each job is held and booked at the operator's
+  price for its model, set where the server is configured: `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD
+  of one job (`{"fal-ai/flux/schnell": 0.003}`), each above 0 and at most 100, the price the gateway charges for the
+  model's route. A model the operator lists no price for, or every model when `AGENT_FAL_PRICES` is unset or does not
+  read, is refused unsent, and the tool's description says so. A change of price is a change to the server's config,
+  never to an agent.
+- **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
+  ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
+  stored is migrated. A save also warns of a listed model the operator prices no job of.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
@@ -2717,7 +2725,7 @@ is used in its place.
   host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
-- **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the model's price before it is sent
+- **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the operator's price for the model before it is sent
   and refuses it unsent in the cap's words when it does not fit. It settles at that price when the gateway takes the
   job, at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
   words), and at its hold when its answer is lost, in which case it is never sent again. Its usage line is fal's
@@ -2726,8 +2734,9 @@ is used in its place.
 - **Crashes.** A call a crash cut off is answered interrupted and never sent again.
 - **No gateway: the server's own fal key.** A server that names no `AGENT_MODEL_BASE_URL` runs the same job straight on
   fal's queue (`https://queue.fal.run`, the same model, status and result routes) with its own `FAL_KEY`, as fal names
-  it (`Authorization: Key ...`): a self-hosted server's own fal account, as with any provider. The agent's models and
-  prices hold as above, set to what fal charges. The job is an ordinary paid tool step, not marked `on_model_key`, so
+  it (`Authorization: Key ...`): a self-hosted server's own fal account, as with any provider. The agent's models hold as
+  above; each job is held and booked at fal's list price for its own input, read from fal's pricing API on the server's
+  key, and `AGENT_FAL_PRICES` is not read. The job is an ordinary paid tool step, not marked `on_model_key`, so
   `cost.tools_usd` counts it. A server that names a gateway never reads `FAL_KEY`, not even when the gateway it names is
   not one a run's key may go to: each job is then refused unsent. So a hosted server never reaches fal on a key of its
   own.

@@ -306,7 +306,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const bash = settings.bash?.policy;
   // fal's models, beside the fal tool alone (templates.ts reads tool_policy.fal only on a package that grants fal).
   const falModels = plain?.includes(FAL_TOOL) ? falModelsOf((settings[FAL_TOOL] as { models?: unknown } | undefined)?.models) : undefined;
-  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: { ...falModels } } } : {}) };
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels] } } : {}) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));
