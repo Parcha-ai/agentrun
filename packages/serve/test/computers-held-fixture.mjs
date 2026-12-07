@@ -1,5 +1,6 @@
 // What the held computers' tests share (computers-held.test.mjs, over HTTP and over a fake of the routes it calls;
-// mcp-computers.test.mjs, over the MCP tools): --faux's desktops ranked by a table of the test's own (the
+// mcp-computers.test.mjs and mcp-computers-released-queued.test.mjs, over the MCP tools): a walk record's store
+// (memoryWalks), --faux's desktops ranked by a table of the test's own (the
 // mcpRouteTable seam, dated from now so no pass ages out), and the runner's claim-time computer (computerForClaim): a
 // fake computer over a scratch folder, or a capacity refusal for the provider the test names, so nothing is rented.
 import { scratch, serve } from "./support.mjs";
@@ -41,6 +42,24 @@ export async function heldServer(t, { seam, table = tableNow() } = {}) {
   const claims = seam ?? claimSeam(await scratch(t));
   const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim });
   return { server, seam: claims };
+}
+
+/** The store's settings as a walk's record takes them (deps.walks): get, the compare-and-sets, and the rows under a
+ *  prefix with when each was written, over a Map (`rows`: key to value). Every value is cloned on its way in and out, as
+ *  the store's rows are, so a value the route read and then changed never compares equal to the row by accident. */
+export function memoryWalks() {
+  const rows = new Map();
+  const at = new Map();
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const set = (key, value) => (rows.set(key, structuredClone(value)), at.set(key, Date.now()));
+  return {
+    rows,
+    get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
+    putIfAbsent: async (key, value) => (rows.has(key) || set(key, value), structuredClone(rows.get(key))),
+    replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (set(key, value), true) : false),
+    removeIf: async (key, was) => (rows.has(key) && same(rows.get(key), was) ? (rows.delete(key), at.delete(key), true) : false),
+    all: async ({ prefix }) => [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: structuredClone(value), updatedAt: at.get(key) })),
+  };
 }
 
 /** Waits until `seam` saw run `runId`'s computer let go (the claim's release). */

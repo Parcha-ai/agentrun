@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
-import { claimSeam, DAY_MS, heldServer, letGoSeen, tableNow } from "./computers-held-fixture.mjs";
+import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
 const { attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
@@ -210,22 +210,6 @@ test("POST /computers/held refuses a body not right by field, and a refusal of t
 const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
 const merged = (base, read) => ({ ...base, ...read, computer: { ...base.computer, ...read.computer, held: { ...base.computer.held, ...read.computer?.held } } });
 
-/** The store's settings as a walk's record takes them (deps.walks): get, the compare-and-sets, and the rows under a
- *  prefix with when each was written, over a Map (`rows`: key to value). */
-function memoryWalks() {
-  const rows = new Map();
-  const at = new Map();
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  const set = (key, value) => (rows.set(key, structuredClone(value)), at.set(key, Date.now()));
-  return {
-    rows,
-    get: async (key) => (rows.has(key) ? structuredClone(rows.get(key)) : undefined),
-    putIfAbsent: async (key, value) => (rows.has(key) || set(key, value), structuredClone(rows.get(key))),
-    replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (set(key, value), true) : false),
-    removeIf: async (key, was) => (rows.has(key) && same(rows.get(key), was) ? (rows.delete(key), at.delete(key), true) : false),
-    all: async ({ prefix }) => [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: structuredClone(value), updatedAt: at.get(key) })),
-  };
-}
 const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.startsWith("computers.walk."));
 
 /** The routes the held routes call, faked: GET /computers says each of `ready` is ready for `kind`; POST /runs makes the

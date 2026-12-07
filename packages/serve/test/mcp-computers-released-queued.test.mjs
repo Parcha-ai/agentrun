@@ -4,19 +4,7 @@ import { heldComputersRoute } from "../dist/computers-held.js";
 import { ApiError } from "../dist/errors.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { computerTools } from "../dist/mcp-computers.js";
-
-/** A walk's record as the store's settings keep it (deps.walks), over a Map. */
-function memoryWalks() {
-  const rows = new Map();
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  return {
-    get: async (key) => rows.get(key),
-    putIfAbsent: async (key, value) => (rows.has(key) || rows.set(key, value), rows.get(key)),
-    replaceIf: async (key, was, value) => (rows.has(key) && same(rows.get(key), was) ? (rows.set(key, value), true) : false),
-    removeIf: async (key, was) => (rows.has(key) && same(rows.get(key), was) ? (rows.delete(key), true) : false),
-    all: async ({ prefix }) => [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value, updatedAt: Date.now() })),
-  };
-}
+import { memoryWalks } from "./computers-held-fixture.mjs";
 
 test("computers_start reports the named provider's capacity failure after its hold reads released", async () => {
   const provider = "faux-dial";
