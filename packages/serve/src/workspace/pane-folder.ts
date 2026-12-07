@@ -23,6 +23,13 @@ export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get
   return disk === undefined || disk.pending ? undefined : disk.diskId;
 }
 
+/** Why a pane whose launch names Archil disk `named` (archil_disk) is refused where its workspace keeps its panes on disk
+ *  `workspaceDisk`: a pane runs on its workspace's disk, so it is never moved there silently, and never kept off it. Said
+ *  at its start (runs-over-store.ts) and again at its claim (runner/pane-loop.ts), for a disk the workspace made between. */
+export function paneDiskRefusal(named: string, workspaceDisk: string): string {
+  return `This pane names Archil disk ${named} (archil_disk), and its workspace keeps every pane on the workspace's disk ${workspaceDisk}, with each agent's workspace there and the whole disk at /ws. Start the pane without archil_disk; a run that is no pane can still name ${named}.`;
+}
+
 export interface PaneTakeOverOptions {
   readonly signal?: AbortSignal;
   /** How long a hold read live is read again before the pane is refused (default 20 s). */
