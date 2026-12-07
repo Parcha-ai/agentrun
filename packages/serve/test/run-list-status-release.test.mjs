@@ -7,15 +7,18 @@ import { STEADY_LEASE, within } from "./runner-support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 
-test("the input_required filter includes an asking run whose runner releases it during the list read", { timeout: 120_000 }, async (t) => {
+async function serveList(t, options) {
   if (PG_URL) {
     const schema = await freshSchema();
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
     atTestEnd(() => dropSchema(schema));
   }
+  return serve(t, { listerIdleMs: Infinity, ...options });
+}
+
+test("the input_required filter includes an asking run whose runner releases it during the list read", { timeout: 120_000 }, async (t) => {
   let beforeFilteredRead;
-  const { api, data, store } = await serve(t, {
-    listerIdleMs: Infinity,
+  const { api, data, store } = await serveList(t, {
     runnerTiming: STEADY_LEASE,
     openStore: async (options) => {
       const opened = await openStore(options);
@@ -77,4 +80,40 @@ test("the input_required filter includes an asking run whose runner releases it 
   } finally {
     allowRelease.resolve();
   }
+});
+
+test("a status-filtered list pages the live matches when writes keep defeating its listing repairs", { timeout: 120_000 }, async (t) => {
+  const logs = [];
+  const { api, store } = await serveList(t, {
+    runner: false,
+    log: (line) => logs.push(line),
+    openStore: async (options) => {
+      const opened = await openStore(options);
+      // A competing write moved the mark before each repair could be kept.
+      t.mock.method(opened.runs, "putListing", async () => false);
+      return opened;
+    },
+  });
+  for (const id of ["mine", "other"]) {
+    await store.agents.create({ id, name: id }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } });
+  }
+  const insert = (id, startedAt, agentId = "mine") => store.runs.create({ id, agentId, revisionId: `rev-${agentId}`, startedAt });
+  await insert("older", 1);
+  await insert("newer", 2);
+  await insert("failed", 3);
+  await insert("excluded", 4, "other");
+  const claim = await store.claim("failed", "test-runner");
+  assert.ok(claim);
+  await store.runs.update(claim, { state: "failed" });
+
+  const url = "/runs?agent=mine&status=queued&limit=1";
+  const first = await api("GET", url);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.deepEqual(first.body.runs.map((run) => [run.run_id, run.status]), [["newer", "queued"]]);
+  assert.ok(first.body.next_cursor);
+  const second = await api("GET", `${url}&cursor=${first.body.next_cursor}`);
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.deepEqual(second.body.runs.map((run) => [run.run_id, run.status]), [["older", "queued"]]);
+  assert.equal(second.body.next_cursor, null);
+  assert.equal(logs.filter((line) => line.includes("event=run_listing_status_fallback")).length, 2);
 });
