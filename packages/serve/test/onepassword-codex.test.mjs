@@ -222,6 +222,26 @@ test("a Codex pane's key, its token revoked: the next claim's command that asks 
   assert.equal(existsSync(join(codex.folder, "ran")), false);
 });
 
+test("a chunk Codex reads again after its cut form is no longer kept comes back as *s: a value split across it and the chunk before is never shown", async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  const value = "ghp_split0123456789abcdefghij";
+  const relay = codexRelay({ shown: () => [value] });
+  const chunk = (seq, text) => ({ seq, stream: "stdout", chunk: Buffer.from(text).toString("base64") });
+  const output = (one) => JSON.stringify({ method: "process/output", params: { processId: "p1", ...one } });
+  const text = (b64) => Buffer.from(b64, "base64").toString();
+  const head = chunk(0, `token ${value.slice(0, 10)}`);
+  const tail = chunk(1, `${value.slice(10)} done\n`);
+  const sent = [head, tail].map((one) => text(JSON.parse(relay.outbound(output(one))).params.chunk)).join("");
+  assert.equal(sent, `token ${stars(value)} done\n`, "in order, the split value is *s");
+  // Enough chunks after them that their cut forms are no longer kept.
+  for (let seq = 2; seq < 4200; seq++) relay.outbound(output(chunk(seq, "x")));
+  await relay.inbound(JSON.stringify({ id: 9, method: "process/read", params: { processId: "p1" } }));
+  const read = JSON.parse(relay.outbound(JSON.stringify({ id: 9, result: { chunks: [head, tail], nextSeq: 2, exited: true, exitCode: 0, closed: false } })));
+  const again = read.result.chunks.map((one) => text(one.chunk));
+  assert.deepEqual(again.map((one) => one.length), [head, tail].map((one) => text(one.chunk).length), "each chunk keeps its length");
+  for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
+});
+
 test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the same: keys asked for in its environment, a refusal by name with nothing run, and every value cut from what it prints", async (t) => {
   const { fx, secrets } = await paneKeys(t);
   await secrets.prime();
