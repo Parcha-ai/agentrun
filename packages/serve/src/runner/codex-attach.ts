@@ -153,6 +153,10 @@ export const BAKED_CODEX = "/opt/agentrun-codex";
  *  in the script, so it holds no single quote. */
 const NPM_REASON = String.raw`let r = ""; try { const e = JSON.parse(require("fs").readFileSync("pack.json", "utf8")).error || {}; r = [e.code, e.summary].filter((x) => typeof x === "string" && x).join(": "); } catch {} r = (r || "no reason given").replace(/\s+/g, " ").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1***@").replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/npm_[A-Za-z0-9]{20,}/g, "***").replace(/(_auth[A-Za-z]*\s*[=:]\s*)[^\s)]+/gi, "$1***").slice(0, 300); process.stdout.write("npm could not fetch the pinned Codex: " + r + "\n");`;
 
+/** One rename, `from` to `to`, that does nothing when `to` is already there: rename(2) refuses a folder that is not empty,
+ *  so of fetches at once the first to rename puts its package in place and the rest use it. */
+const RENAME = String.raw`try { require("fs").renameSync(process.argv[1], process.argv[2]); } catch {}`;
+
 /** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
  *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
  *  unpacked: a tarball that is not the pinned one never runs. Prints the binary's path. A baked copy is the image's,
@@ -173,14 +177,23 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     `D=${root}/${version}`,
     'B="$D/package/vendor/$T/bin/codex"',
     'if [ ! -x "$B" ]; then',
-    '  mkdir -p "$D" && cd "$D"',
+    // Each fetch in a folder of its own, removed at the end, so fetches at once (a runner's panes share the cache) never
+    // touch each other's files; the package is put in place by one rename, and a fetch that finds one there uses it.
+    '  mkdir -p "$D"',
+    '  W=$(mktemp -d "$D/fetch.XXXXXX")',
+    `  trap 'rm -rf "$W"' EXIT`,
+    '  cd "$W"',
     `  if ! npm pack --silent --json "@openai/codex@${version}-$P" > pack.json; then`,
     `    node -e '${NPM_REASON}' >&2 || echo "npm could not fetch the pinned Codex" >&2`,
-    "    rm -f ./*.tgz pack.json; exit 5",
+    "    exit 5",
     "  fi",
     '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
-    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
-    '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
+    '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; exit 4; fi',
+    "  tar -xzf ./*.tgz",
+    // A package left half unpacked by an older fetch is moved aside (into this fetch's folder, removed with it).
+    `  if [ -e "$D/package" ] && [ ! -x "$B" ]; then node -e '${RENAME}' "$D/package" "$W/stale"; fi`,
+    `  node -e '${RENAME}' "$W/package" "$D/package"`,
+    '  if [ ! -x "$B" ]; then echo "the pinned Codex could not be put in place at $D" >&2; exit 6; fi',
     "fi",
     'printf %s "$B"',
   ].join("\n");

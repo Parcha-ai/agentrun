@@ -285,10 +285,13 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   const failing = (answer) => writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\nprintf '%s\\n' '${answer}'\nexit 1\n`, { mode: 0o755 });
   const home = join(dir, "home");
   const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(home), JSON.stringify(join(dir, "none")))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:${dirname(process.execPath)}:/usr/bin:/bin` } });
-  const secrets = ["s3cr3t-pass", "npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "hunter2", "detail-secret", "sig=abc"];
+  // A token and auth settings built from parts, so that no one literal in this source reads as a secret to the import redactor.
+  const npmToken = ["npm", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"].join("_");
+  const authSetting = (value) => ["_auth", "Token=", value].join("");
+  const secrets = ["s3cr3t-pass", npmToken, "hunter2", "detail-secret", "sig=abc"];
   // A user and password in the address, built so that no one literal reads as a credential URL (export:source credential_url).
   const authUrl = `https://${["someone", "s3cr3t-pass"].join(":")}@registry.example.com/@openai%2fcodex?sig=abc`;
-  failing(JSON.stringify({ error: { code: "E401", summary: `Unable to authenticate at ${authUrl} with npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 (_authToken=hunter2)`, detail: "_authToken=detail-secret" } }));
+  failing(JSON.stringify({ error: { code: "E401", summary: `Unable to authenticate at ${authUrl} with ${npmToken} (${authSetting("hunter2")})`, detail: authSetting("detail-secret") } }));
   const refused = run();
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /^npm could not fetch the pinned Codex: E401: Unable to authenticate at https:\/\/\*\*\*@registry\.example\.com\/@openai%2fcodex with \*\*\* \(_authToken=\*\*\*\)$/m, refused.stderr);
@@ -301,6 +304,57 @@ test("a fetch npm refuses says npm's reason, with no credential a URL or token i
   failing("not json");
   assert.match(run().stderr, /^npm could not fetch the pinned Codex: no reason given$/m);
   assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
+});
+
+test("two fetches into one cache at once, one refused while the other is between its check and its unpacking: the other's download is untouched and it runs", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } = await import("node:fs");
+  const { join, dirname } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { execFileSync, spawn } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const target = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin", "darwin-arm64": "aarch64-apple-darwin" };
+  const platform = `${process.platform}-${process.arch}`;
+  if (!target[platform]) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "codex-race-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // A package of the platform's shape, and its integrity, pinned for this test.
+  mkdirSync(join(dir, "src", "package", "vendor", target[platform], "bin"), { recursive: true });
+  writeFileSync(join(dir, "src", "package", "vendor", target[platform], "bin", "codex"), "#!/bin/sh\n", { mode: 0o755 });
+  execFileSync("tar", ["-czf", join(dir, "codex.tgz"), "-C", join(dir, "src"), "package"]);
+  const integrity = `sha512-${createHash("sha512").update(readFileSync(join(dir, "codex.tgz"))).digest("base64")}`;
+  // npm: "slow" puts the tarball and its answer where it runs, then takes 600 ms to end; "refuse" fails at once.
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin", "npm"), [
+    "#!/bin/sh",
+    `if [ "$FAKE_NPM" = refuse ]; then printf '%s\\n' '{"error":{"code":"E404","summary":"not found"}}'; exit 1; fi`,
+    `cp ${JSON.stringify(join(dir, "codex.tgz"))} ./openai-codex-0.172.0.tgz`,
+    `printf '%s\\n' '[{"integrity":"${integrity}","filename":"openai-codex-0.172.0.tgz"}]'`,
+    "sleep 0.6",
+  ].join("\n") + "\n", { mode: 0o755 });
+  const home = join(dir, "home");
+  const script = boxCodexScript("0.172.0", { [`@openai/codex-${platform}`]: integrity }, JSON.stringify(home), JSON.stringify(join(dir, "none")));
+  const run = (mode) => new Promise((resolve) => {
+    const child = spawn("bash", ["-c", script], { env: { PATH: `${join(dir, "bin")}:${dirname(process.execPath)}:/usr/bin:/bin`, FAKE_NPM: mode } });
+    let out = "", err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (status) => resolve({ status, out, err }));
+  });
+  const slow = run("slow");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const refused = await run("refuse");
+  const fetched = await slow;
+  assert.notEqual(refused.status, 0, "the refused fetch fails");
+  assert.equal(fetched.status, 0, `the other runs: ${fetched.err}`);
+  assert.equal(fetched.out, join(home, "0.172.0", "package", "vendor", target[platform], "bin", "codex"));
+  assert.deepEqual(readdirSync(join(home, "0.172.0")), ["package"], "each fetch's own files are gone, the package kept");
+  // A package an older fetch left half unpacked (no binary) is put aside, and the fetch puts its own in place.
+  rmSync(join(home, "0.172.0", "package"), { recursive: true });
+  mkdirSync(join(home, "0.172.0", "package", "vendor"), { recursive: true });
+  const again = await run("slow");
+  assert.equal(again.status, 0, again.err);
+  assert.equal(again.out, fetched.out);
+  assert.deepEqual(readdirSync(join(home, "0.172.0")), ["package"]);
 });
 
 test("a box whose image carries the pinned Codex under the baked folder runs that one and fetches nothing; without it, the script fetches", async (t) => {
