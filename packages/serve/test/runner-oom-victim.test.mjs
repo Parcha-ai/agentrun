@@ -122,7 +122,8 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   // The scope stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd to stop it), and is stopped at the
   // end with whatever a runner the kill took left in it.
   const unit = `agentrun-oom-victim-${process.pid}-${Date.now()}`;
-  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=640M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "160", "220", "3000"], { stdio: ["ignore", "pipe", "pipe"] });
+  // A runner 80 MiB bigger, as a host whose Node baselines are bigger makes it, in the same 640 MiB.
+  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=640M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "160", "300", "3000"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
   undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
@@ -133,7 +134,11 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   const lines = [];
   let err = "";
   runner.stderr.on("data", (chunk) => void (err += chunk));
-  createInterface({ input: runner.stdout }).on("line", (line) => lines.push(JSON.parse(line)));
+  createInterface({ input: runner.stdout }).on("line", (line) => {
+    const said = JSON.parse(line);
+    lines.push(said);
+    if (said.up) runner.stdin.end("grow\n");
+  });
   const how = await exited;
   await sleep(50);
   const up = lines.find((line) => line.up);
