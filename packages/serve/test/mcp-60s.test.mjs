@@ -19,6 +19,7 @@ const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
 const { WAIT_MS } = await import("../dist/computer-exec.js");
 const { TOOLS } = await import("../dist/mcp.js");
 const { lateResult } = await import("../dist/mcp-tool.js");
+const { WALK_MS } = await import("../dist/computers-held.js");
 
 const MINTED = /^mcp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -201,21 +202,42 @@ test("ui.act's steps, its settle and its expect run one after the other: counted
   }
 });
 
-test("computers_list only reads: a start on its way is listed starting from its stored runs, on the provider it is on, with no step made (no GET /computers/held/{id}, nothing created); one whose attempt is up is listed as held; its read-only hint holds", async () => {
-  const plan = "daytona docker";
-  const walk = (first, k, status, created) => ({ run_id: k === 0 ? first : `${first}.${k}`, status, created_at: created, labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": plan } });
+/** An attempt of walk `first` on the plan daytona then docker, its k-th (0 the first), as GET /runs lists it. */
+const walk = (first, k, status, created) => ({ run_id: k === 0 ? first : `${first}.${k}`, status, created_at: created, labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "daytona docker" } });
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+/** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
+const listOver = (runs) => scripted((request) => {
+  if (request.method === "GET" && request.path === "/computers/held") return { computers: [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }] };
+  if (request.method === "GET" && request.path === "/runs") return { runs, next_cursor: null };
+  return assert.fail(`no step: ${request.method} ${request.path}`);
+}, "computers_list");
+
+test("computers_list leaves out a start past its deadline (WALK_MS from its first attempt's create) with no computer up, as every read of the walk ends it there: one still queued, one whose next attempt's create was refused, one whose later attempt is recent", async () => {
+  const late = WALK_MS + 5_000;
   const runs = [
-    walk("w-coming", 0, "queued", "2026-12-07T00:00:00.000Z"),
-    walk("w-between", 0, "failed", "2026-12-07T00:00:01.000Z"),
-    walk("w-up", 0, "failed", "2026-12-07T00:00:02.000Z"), walk("w-up", 1, "running", "2026-12-07T00:00:03.000Z"),
-    walk("w-over", 0, "failed", "2026-12-07T00:00:04.000Z"), walk("w-over", 1, "failed", "2026-12-07T00:00:05.000Z"),
-    walk("w-gone", 0, "cancelled", "2026-12-07T00:00:06.000Z"),
+    walk("w-queued", 0, "queued", ago(late)),
+    // Its first provider failed and the next attempt's create was refused: no second run, and nothing more is made.
+    walk("w-refused", 0, "failed", ago(late)),
+    walk("w-moved", 0, "failed", ago(late)), walk("w-moved", 1, "queued", ago(10_000)),
+    walk("w-fresh", 0, "failed", ago(30_000)),
   ];
-  const list = scripted((request) => {
-    if (request.method === "GET" && request.path === "/computers/held") return { computers: [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }] };
-    if (request.method === "GET" && request.path === "/runs") return { runs, next_cursor: null };
-    return assert.fail(`no step: ${request.method} ${request.path}`);
-  }, "computers_list");
+  const answer = await listOver(runs).run({});
+  assert.deepEqual(answer.structuredContent.computers, [
+    { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
+    { id: "w-fresh", provider: "docker", state: "starting" },
+  ], "only the start within its deadline");
+});
+
+test("computers_list only reads: a start on its way is listed starting from its stored runs, on the provider it is on, with no step made (no GET /computers/held/{id}, nothing created); one whose attempt is up is listed as held; its read-only hint holds", async () => {
+  // Every walk made a minute ago, well within its start's deadline.
+  const runs = [
+    walk("w-coming", 0, "queued", ago(60_000)),
+    walk("w-between", 0, "failed", ago(59_000)),
+    walk("w-up", 0, "failed", ago(58_000)), walk("w-up", 1, "running", ago(57_000)),
+    walk("w-over", 0, "failed", ago(56_000)), walk("w-over", 1, "failed", ago(55_000)),
+    walk("w-gone", 0, "cancelled", ago(54_000)),
+  ];
+  const list = listOver(runs);
   const answer = await list.run({});
   assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}`), ["GET /computers/held", "GET /runs"]);
   assert.deepEqual(answer.structuredContent.computers, [
