@@ -519,8 +519,9 @@ type RunRecord = NonNullable<Awaited<ReturnType<Store["runs"]["get"]>>>;
  *  summarize over `listed`, its runs as runs.list read them, newest first): of its newest PAST_RUNS runs on no named disk
  *  (learn/learning-of.ts: one on a named disk learns nothing), those since its learning's reset (`since`,
  *  learn/compile.ts sinceReset: a workflow before it is not the one it learned after, whatever its name), each series
- *  run among them with what serving it cost (RunFigures.serving_usd: the series' all-in less its audit's shadow, which
- *  is a cost of checking the workflow, never of serving it; a served run cut at its cap, at its bound), and the by-hand
+ *  run among them with what serving it cost (RunFigures.serving_usd: the series' all-in less its audit shadow and its
+ *  check replays, costs of checking a workflow, never of serving the run; a served run cut at its cap, at its bound),
+ *  and the by-hand
  *  side over
  *  those same runs: the mean job's own $ (RunFigures.usd: no compile turn, follow-up or shadow) of the ones on the
  *  `agent` path, with the ones its mean left out (cost unknown or only a bound). The served side and the by-hand side

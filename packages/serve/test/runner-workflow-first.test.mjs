@@ -1129,7 +1129,7 @@ test("money rule, all-in: a workflow whose runs are cheap but whose learning pus
   assert.equal(gateway.requests.filter(isNode).length, 0, "the workflow never ran");
   const revise = entries.findLast((entry) => entry.kind === WORKFLOW_FIRST)?.data;
   assert.deepEqual([revise?.outcome, revise?.served_usd, revise?.by_hand_usd, revise?.runs], ["needs_revision", 0.5, 0.2, COST_WINDOW], "served all-in, by hand the job's own");
-  assert.ok(logs.some((line) => /answer cost \$0\.5 a run over its last 10 served runs, at or over \$0\.2 by hand \(served the job and its look-back, its audit shadow left out; by hand the job's own/.test(line)), JSON.stringify(logs));
+  assert.ok(logs.some((line) => /answer cost \$0\.5 a run over its last 10 served runs, at or over \$0\.2 by hand \(served the job and its look-back, its audit shadow and check replays left out; by hand the job's own/.test(line)), JSON.stringify(logs));
 });
 
 test("money rule, all-in: a served run whose learning's cost is unknown is left out of the mean and counted, never read as 0", async (t) => {

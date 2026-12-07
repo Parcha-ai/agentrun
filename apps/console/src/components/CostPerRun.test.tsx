@@ -318,7 +318,7 @@ describe("CostChart", () => {
   });
   it("says a learned workflow that costs more than the agent by hand no longer runs first, with the two levels", () => {
     const host = draw({ ...sample, workflows: [{ workflow: "sort-invoice", digest: "0123456789abcdef", state: "needs_revision", reason: "over_line", served: { runs: 10, mean_usd: 0.95 }, by_hand: { runs: 19, mean_usd: 0.889921 }, unknown_cost_runs: 0 }] });
-    expect(text(host)).toContain("sort-invoice no longer runs first: $0.950 a run to serve (audits left out) over its newest 10 priced runs, at or over $0.890 a run by hand. The agent takes its runs; a new version runs first again.");
+    expect(text(host)).toContain("sort-invoice no longer runs first: $0.950 a run to serve (audits and checks left out) over its newest 10 priced runs, at or over $0.890 a run by hand. The agent takes its runs; a new version runs first again.");
     act(() => root!.unmount()); document.body.innerHTML = "";
     expect(text(draw({ ...sample, workflows: [{ workflow: "sort-invoice", digest: "0123456789abcdef", state: "needs_revision", reason: "over_line", served: { runs: 10, mean_usd: 0.95 }, by_hand: { runs: 19, mean_usd: 0.889921 }, unknown_cost_runs: 2 }] }))).toContain("at or over $0.890 a run by hand. 2 runs of unknown cost left out. The agent takes its runs");
     act(() => root!.unmount()); document.body.innerHTML = "";

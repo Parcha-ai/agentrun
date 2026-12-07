@@ -306,10 +306,11 @@ disagreeing shadows' ones. A second audit hold within `learning.stop_window` (10
 instead (`audit.stopped`, reason "stopped: the workflow disagreed with the known answer twice"): no compile is asked. The graded hold is gone: a grade is one more row. The money rule
 still stops a workflow that costs more than the agent by hand. It compares like with like: its served side is what
 serving a run cost, the job and its look-back (`runner/workflow-first.ts` costLineOf, `learn/ledger.ts` RunFigures
-`serving_usd`). A run's audit shadow is a cost of checking the workflow, never of serving it: it stays on the run's
-bill, its learning cost and the cost series, and the money rule leaves it out, so auditing more (a hold window, a
-smaller `learning.audit_every`) never stops a workflow that still saves. A served run whose shadow is queued or
-running is read at its serving cost, not left out.
+`serving_usd`). A run's audit shadow and the replays of a check it started on its own model key are costs of
+checking a workflow, never of serving the run, and the by-hand side carries neither: both stay on the run's bill, its
+learning cost and the cost series, and the money rule leaves both out, so auditing or checking more (a hold window, a
+smaller `learning.audit_every`) never stops a workflow that still saves. A served run whose shadow or check is queued
+or running is read at its serving cost, not left out.
 
 ## The caps
 
