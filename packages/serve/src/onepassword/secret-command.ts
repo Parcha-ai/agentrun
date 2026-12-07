@@ -66,18 +66,17 @@ export const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
  *  for its own process's environment alone; or the one line it is refused with (naming each key and the fix), and then
  *  nothing it asked runs. Undefined: the command does not use `agentrun-secret`. `secrets`: the pane's keys; none, every
  *  use is refused. Each CLI's way to run a command applies it (pane-bridge.ts /exec; codex-secrets.ts for Codex). */
-export async function secretExec(command: string, secrets: PaneSecrets | undefined): Promise<{ readonly prelude: string; readonly env?: Record<string, string> } | { readonly refused: string } | undefined> {
+export async function secretExec(command: string, secrets: PaneSecrets | undefined, signal?: AbortSignal): Promise<{ readonly prelude: string; readonly env?: Record<string, string> } | { readonly refused: string } | undefined> {
   const ask = secretAsk(command);
   if (!ask) return undefined;
   // One line: 1Password's own words may hold a line break.
   const refuse = (words: string) => ({ refused: `${SECRET_PROGRAM}: ${words.replace(/\s+/g, " ")}` });
   if ("refused" in ask) return refuse(ask.refused);
   if (!secrets) return refuse("this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does");
-  let env: Record<string, string> | undefined;
-  if (ask.keys.length) {
-    const got = await secrets.grant(ask.keys);
-    if ("refused" in got) return refuse(got.refused);
-    env = got.env;
-  }
-  return { prelude: secretPrelude(await secrets.names()), ...(env ? { env } : {}) };
+  // The names first, so the grant is the last thing the command waits on: a grant answered is a command run.
+  const prelude = secretPrelude(await secrets.names());
+  if (!ask.keys.length) return { prelude };
+  const got = await secrets.grant(ask.keys, signal);
+  if ("refused" in got) return refuse(got.refused);
+  return { prelude, env: got.env };
 }
