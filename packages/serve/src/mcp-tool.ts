@@ -1,5 +1,6 @@
 // What the MCP endpoint's tools are made of (mcp.ts, mcp-computers.ts): a tool's shape, the route call it makes in process
 // with the caller's token, a route's answer as a tool's result, and the checks of a tool's arguments.
+import { randomUUID } from "node:crypto";
 import { isObject, type Json } from "./validate.js";
 
 /** The most a route's answer may hold here; a file is read up to MAX_TEXT. */
@@ -25,17 +26,41 @@ export const MCP_TIMING: McpTiming = { answerMs: 55_000, startMs: 50_000, stepMs
  *  endpoint's (MCP_TIMING when absent); `signal`: aborted once the endpoint answered the call past its answer time, so a
  *  tool begins no more work for an answer no one reads. */
 export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string; timing?: McpTiming; signal?: AbortSignal };
-/** A tool. `prepare`: its arguments as it runs with them, made before it runs, so its words past the answer time
- *  (`late`) name what it was given (computers_start's idempotency_key, one it made). `late`: how to read what it did,
- *  said when it did not answer in time. */
-export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json>; prepare?: (args: Json) => Json; late?: (args: Json) => string };
+/** A tool. `keyed`: its route takes an Idempotency-Key, which it sends from its idempotency_key argument; the endpoint
+ *  makes one (withKey) before it runs when none was given, and the words are what a call again under that key does (it
+ *  answers the first call's work, done once). `late`: what to read to learn what it did, said when it did not answer in
+ *  time; a write tool has it. */
+export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json>; keyed?: string; late?: (args: Json) => string };
+
+/** The most characters of an Idempotency-Key the routes take (server.ts keyOf). */
+const MAX_KEY = 255;
+/** A keyed tool's arguments as it runs with them: an idempotency_key made (mcp-<uuid>) when none was given, so a call
+ *  past the answer time can be made again under it. */
+export const withKey = (args: Json): Json => (args.idempotency_key === undefined ? { ...args, idempotency_key: `mcp-${randomUUID()}` } : args);
+/** The Idempotency-Key a keyed tool sends: its idempotency_key, 1 to `max` characters; none when it has none. */
+export function keyHeader(args: Json, max = MAX_KEY): Record<string, string> {
+  const key = args.idempotency_key;
+  if (key === undefined) return {};
+  if (typeof key !== "string" || key === "" || key.length > max) throw new ArgumentError("idempotency_key", "wrong_type", `idempotency_key is 1 to ${max} characters`);
+  return { "idempotency-key": key };
+}
+/** A keyed tool's idempotency_key in its input schema; `again`: what a call again under it does. */
+export const keyInput = (again: string, max = MAX_KEY): Json => ({
+  type: "string", minLength: 1, maxLength: max,
+  description: `Optional: a key of yours for this call, kept a day; one is made (mcp-<uuid>) when you give none, and a call past the answer time answers it. A call again with the same key and the same arguments ${again} (the route's Idempotency-Key).`,
+});
 
 /** A tool that did not answer within `answerMs`: an error result naming it, that its work may still be going, and how
- *  to read what it did. */
+ *  to learn what it did. Only a read, or a keyed tool under its key, is retryable: a write called again may do its work
+ *  twice (start a second run), so a write's words say what to read, and a keyed tool's add the call again under its key,
+ *  which the answer carries. */
 export function lateResult(tool: Tool, args: Json, answerMs: number, requestId: string): Json {
-  const how = tool.late?.(args) ?? `Call ${tool.name} again, or read what it changed with the tool that reads it.`;
-  const message = `${tool.name} did not answer within ${answerMs / 1000} s, under the 60 s a client such as Claude Code cuts a silent tool call at; its work may still be going. ${how}`;
-  return ownResult({ error: { code: "still_working", message, retryable: true, request_id: requestId } }, true);
+  const reads = tool.annotations.readOnlyHint === true;
+  const key = tool.keyed !== undefined && typeof args.idempotency_key === "string" ? args.idempotency_key : undefined;
+  const again = key === undefined ? "" : `Call ${tool.name} again with the same arguments and idempotency_key ${JSON.stringify(key)}: ${tool.keyed}. `;
+  const read = tool.late?.(args) ?? (reads ? `Call ${tool.name} again.` : "Read what it changed with the tool that reads it before you do it again.");
+  const message = `${tool.name} did not answer within ${answerMs / 1000} s, under the 60 s a client such as Claude Code cuts a silent tool call at; its work may still be going. ${again}${read}`;
+  return ownResult({ error: { code: "still_working", message, retryable: reads || key !== undefined, request_id: requestId, ...(key === undefined ? {} : { idempotency_key: key }) } }, true);
 }
 
 /** `work`'s value, or `late()`'s once `ms` pass first; `work` goes on, and a failure of its after that is dropped. */

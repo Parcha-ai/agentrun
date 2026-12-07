@@ -19,13 +19,12 @@
 // retry with that key moves the same start on; computers_list lists the starts still on their way as stored, moving none;
 // computers_call asks the computer to wait EXEC_MS at most; computers_release answers its release requested once it
 // outlives startMs.
-import { randomUUID } from "node:crypto";
 import { DEFAULT_EXPECT_MS, ISOLATION_NEEDS, MAX_SETTLE_MS, SET_HOLD_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, killExec, type ProcessCall, processOf, readExec, type StreamTail, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK } from "./computers-held.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
-import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, within } from "./mcp-tool.js";
+import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
 
 /** The longest computers_call asks the computer to wait, under the 60 s a stock Claude Code cuts a silent tool call at:
@@ -92,19 +91,14 @@ export function providersCall(args: Json): Call {
 export function startCall(args: Json): Call {
   const gpu = gpuOf(args);
   const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation"]) };
-  const key = args.idempotency_key;
-  if (key !== undefined && !(typeof key === "string" && key !== "" && key.length <= MAX_KEY)) throw new ArgumentError("idempotency_key", "wrong_type", `idempotency_key is 1 to ${MAX_KEY} characters`);
+  const headers = keyHeader(args, MAX_KEY);
   return {
     method: "POST", path: "/computers/held",
     body: { ...pick(args, ["kind", "provider", "prefer", "region", "max_cost_usd"]), ...(Object.keys(needs).length ? { needs } : {}), ...(args.minutes === undefined ? {} : { hold_minutes: args.minutes }) },
-    ...(key === undefined ? {} : { headers: { "idempotency-key": key } }),
+    ...(Object.keys(headers).length ? { headers } : {}),
   };
 }
 
-/** A start's key when its caller gave none, so every start can be moved on by a retry. */
-const mintKey = (): string => `mcp-${randomUUID()}`;
-/** computers_start's arguments with an idempotency_key, made when none was given. */
-const keyed = (args: Json): Json => (args.idempotency_key === undefined ? { ...args, idempotency_key: mintKey() } : args);
 /** What a start still on its way says to do next. */
 const startNext = (key: string): string =>
   `It is still starting. Call computers_start again with the same arguments and idempotency_key "${key}": that moves this same start on, starts no second computer, and answers the computer once it is up; use the id that answer gives (when a provider after this one gave it, the computer's id is that provider's run). computers_list lists it meanwhile, state "starting", under this id; only a call like this one moves it on.`;
@@ -114,7 +108,7 @@ const startNext = (key: string): string =>
  *  false (one step, the HTTP 202), `starting` with its id and key, or the computer when it just came up. */
 async function startRun(args: Json, context: Context): Promise<Json> {
   const timing = context.timing ?? MCP_TIMING;
-  const given = keyed(args);
+  const given = withKey(args);
   const key = String(given.idempotency_key);
   const start = startCall(given);
   const asStart = (answer: Answered) => answeredAs(answer, START_NAMES);
@@ -399,9 +393,9 @@ export function computerTools(): Tool[] {
           idempotency_key: { type: "string", minLength: 1, maxLength: MAX_KEY, description: "Optional: a key of yours for this start, kept a day; one is made (mcp-<uuid>) when you give none. A retry with the same key answers the same computer instead of starting another (POST /v2/computers/held's Idempotency-Key). An Idempotency-Key sent to POST /v2/runs never names one." },
         },
       },
-      prepare: keyed,
+      keyed: "that moves this same start on and never starts a second computer",
       run: startRun,
-      late: (args) => `Read it with computers_list, or call computers_start again with the same arguments and idempotency_key ${JSON.stringify(String(args.idempotency_key ?? ""))}: that moves this same start on and never starts a second computer.`,
+      late: () => "Read it with computers_list meanwhile.",
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -473,7 +467,7 @@ export function computerTools(): Tool[] {
         if (released) return resultOf(released.answer);
         return ownResult({ id: computerId, released: "requested", next: "Its release goes on: computers_list shows the computer gone once it is let go. Call computers_release again to wait for it once more." });
       },
-      late: (args) => `Its release may still be going: computers_list shows the computer gone once it is let go; call computers_release ${JSON.stringify(String(args.id ?? ""))} again to wait for it.`,
+      late: () => "Its release may still be going: read computers_list, which shows the computer gone once it is let go.",
     },
   ];
 }

@@ -17,7 +17,7 @@ import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
 import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
 import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
-import { ArgumentError, type Context, id, json, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, within, without, WRITE } from "./mcp-tool.js";
+import { ArgumentError, type Context, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -82,6 +82,11 @@ function definitionOf(args: Json, skip: string[]): Json {
   return { ...(extra ?? {}), ...without(args, ["definition", ...skip]) };
 }
 
+/** What a call again under its idempotency_key does, for each tool whose route takes an Idempotency-Key. */
+const CREATE_AGAIN = "answers the agent the first call created and creates no second one";
+const START_AGAIN = "answers the run the first call started and starts no second one (idempotency_in_progress: that start is still at work, so call again in a few seconds)";
+const RESPOND_AGAIN = "answers the message the first call sent and sends no second one (idempotency_in_progress: that one is still being sent, so call again in a few seconds)";
+
 /** Each tool, by the /v2 routes it calls. Field names are the routes'. */
 export const TOOLS: Tool[] = [
   {
@@ -130,14 +135,19 @@ export const TOOLS: Tool[] = [
         name: { type: "string", description: "The agent's name." },
         description: { type: "string", description: "Optional: one line on what it is for." },
         ...DEFINITION,
+        idempotency_key: keyInput(CREATE_AGAIN),
       },
     },
-    run: routed((args) => ({ method: "POST", path: "/agents", body: { definition: definitionOf(args, []) } })),
+    keyed: CREATE_AGAIN,
+    late: () => "Read agents_list to see whether it was created.",
+    run: routed((args) => ({ method: "POST", path: "/agents", body: { definition: definitionOf(args, ["idempotency_key"]) }, headers: keyHeader(args) })),
   },
   {
     name: "agents_revise", title: "Revise an agent", annotations: WRITE,
     description: "Makes the agent's next revision from its current definition with these fields changed, and any other field in definition (GET /v2/agents/{agent_id}, then PUT /v2/agents/{agent_id}/definition on that revision): fields you leave out stay; null clears model or thinking. definition.computer and definition.place are one setting: give either one alone to change it (the other is set from it), or give both only when they name the same thing. definition.max_cost_usd sets the agent's default spend cap of each run started without one; 0 clears it (null is refused), and a revise that leaves it out keeps it. Its next run runs the new revision. A revision saved in between is refused (precondition_failed), never overwritten. Its name and description stay as it was created.",
     inputSchema: { type: "object", required: ["agent_id"], properties: { agent_id: AGENT_ID, ...DEFINITION, note: { type: "string", description: "Optional: what this revision changes." } } },
+    // Its PUT takes no Idempotency-Key, and a revise again reads the revision this one may have saved: read first.
+    late: () => "Read the agent with agents_list: its current definition shows whether this revision was saved. Revise it again only if it was not, since a revise sent again on top of a saved one makes another revision.",
     run: async (args, context) => {
       const agent = text(args, "agent_id");
       const read = await context.call({ method: "GET", path: `/agents/${id(agent)}` });
@@ -170,12 +180,15 @@ export const TOOLS: Tool[] = [
         effort: { type: "string", enum: ["low", "medium", "high"], description: "Optional: how hard the model works on this run. Absent, the revision's own." },
         revision: { type: "string", description: "Optional: a revision id of this agent to run in place of the current one." },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: this run's spend cap in dollars, above 0. Absent, the agent's default (its definition's max_cost_usd), or none. A run that reaches it pauses at input_required, pending kind budget, until a person raises it." },
+        idempotency_key: keyInput(START_AGAIN),
       },
     },
+    keyed: START_AGAIN,
+    late: () => "Read the run with runs_get once you have its id, or find it among the agent's runs in the console (whoami's console_url).",
     // A caller that declares the Tasks extension gets the run started as a task (mcp-tasks.ts); a refusal is the tool's
     // error either way.
     run: async (args, context) => {
-      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id"]) });
+      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id", "idempotency_key"]), headers: keyHeader(args) });
       return answer.status < 300 && !answer.tooBig && declaresTasks(context.client) ? createdRunTask(json(answer)) : resultOf(answer);
     },
   },
@@ -232,13 +245,16 @@ export const TOOLS: Tool[] = [
   {
     name: "runs_respond", title: "Answer a run", annotations: { ...WRITE, openWorldHint: true },
     description: "Sends an agentic run a message (POST /v2/runs/{run_id}/messages): the answer to the question it asked (its status is input_required; runs_get's pending holds the question), or a follow-up once it completed or was stopped: a fresh turn with its history (a stopped turn is not replayed). mode in the answer says which. A cancelled run takes none: 409 not_continuable, start a new run. A run paused at its spend cap (pending kind budget) takes no message: 409 budget_reached; it waits for its cap to be raised, so tell the person (console_url), never answer it. Then poll runs_get again.",
-    inputSchema: { type: "object", required: ["run_id", "content"], properties: { run_id: RUN_ID, content: { type: "string", description: "The answer, or the message." } } },
-    run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/messages`, body: without(args, ["run_id"]) })),
+    inputSchema: { type: "object", required: ["run_id", "content"], properties: { run_id: RUN_ID, content: { type: "string", description: "The answer, or the message." }, idempotency_key: keyInput(RESPOND_AGAIN) } },
+    keyed: RESPOND_AGAIN,
+    late: (args) => `Read the run with runs_get ${JSON.stringify(String(args.run_id ?? ""))} (or its messages with runs_events) to see whether it took the message.`,
+    run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/messages`, body: without(args, ["run_id", "idempotency_key"]), headers: keyHeader(args) })),
   },
   {
     name: "runs_cancel", title: "Cancel a run", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     description: "Ends a run for good (POST /v2/runs/{run_id}/cancel): its status turns cancelled once its process has exited. It keeps what it did, and takes no more messages: a message to it is 409 not_continuable, so go on in a new run (runs_start).",
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID } },
+    late: (args) => `Read the run with runs_get ${JSON.stringify(String(args.run_id ?? ""))}: its status turns cancelled once its process has exited.`,
     run: routed((args) => ({ method: "POST", path: `/runs/${id(text(args, "run_id"))}/cancel` })),
   },
 ];
@@ -370,7 +386,7 @@ export function mcpEndpoint({ route, authorized, authFailed, version, timing: sh
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
           const given = (params.arguments as Json | undefined) ?? {};
-          const args = tool.prepare ? tool.prepare(given) : given;
+          const args = tool.keyed === undefined ? given : withKey(given);
           // Answered within the answer time, whatever the tool waits on: past it, in words saying how to read what it did.
           const late = new AbortController();
           return { result: await within(tool.run(args, contextOf(req, requestId, client, late.signal)), timing.answerMs, () => (late.abort(), lateResult(tool, args, timing.answerMs, requestId))) };
