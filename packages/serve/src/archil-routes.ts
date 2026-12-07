@@ -21,6 +21,9 @@
 //                                     its id, or none yet
 //   POST   /v2/workspace/disk         EXPERIMENTAL: that disk made when there is none, and laid out (wt/, repos/,
 //                                     desk/AGENTS.md, agents/<agent>/AGENTS.md), keeping every file already there
+//   GET    /v2/workspace/disk/files   EXPERIMENTAL: its files (workspace-disk-files.ts), read anywhere on it, and
+//   GET|PUT .../files/{path}          written under desk/ and agents/<agent>/ alone; the dispatch serves them over
+//                                     workspaceDiskFiles
 // And a launch's archil_disk is read here once before its run is made (checkLaunchDisk), and bound to the workspace of
 // the first scoped run that names it: refused from then on to every other caller, a request with no workspace too.
 // While the server's environment sets the settings (ARCHIL_SETTINGS_ENV), PUT and DELETE /v2/workspace/archil are 409
@@ -43,7 +46,8 @@ import { agentDirName } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, archilApiKey } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
-import { DESK_INSTRUCTIONS, ensureWorkspaceDisk, WORKSPACE_FOLDERS, WorkspaceDiskRefused, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, ensureWorkspaceDisk, WORKSPACE_FOLDERS, WorkspaceDiskRefused, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import type { Workspace } from "./workspace/workspace.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 /** The routes, by their operation names. */
@@ -61,6 +65,7 @@ registerSecretWrite("putWorkspaceArchil", () => true);
 registerSecretPage("putWorkspaceArchil", "/#/settings/workspace");
 registerNotSecretWrite("deleteWorkspaceArchil", "Turning Archil off keeps its key: no secret is dropped or replaced.");
 registerNotSecretWrite("testWorkspaceArchil", "A connection test reads the saved key and writes none.");
+registerNotSecretWrite("writeWorkspaceDiskFile", "A file people write on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 
 /** The account key as its one SecretMeta: named "workspace:archil", set by ARCHIL_API_KEY or its sealed row. */
@@ -76,7 +81,7 @@ export type ArchilTest = { ok: true; detail: string } | { ok: false; why: string
 export type AgentArchilView = { on: boolean; archil_disk: { disk_id: string } | null };
 /** A workspace's own disk as GET /v2/workspace/disk answers it: its id, whether Archil has yet to read it available, its
  *  root folders and the workspace's instructions file; null until POST /v2/workspace/disk makes it. */
-export type WorkspaceDiskView = { on: boolean; workspace_disk: { disk_id: string; pending: boolean; folders: readonly string[]; desk: string } | null };
+export type WorkspaceDiskView = { on: boolean; workspace_disk: { disk_id: string; pending: boolean; folders: readonly string[]; desk: string; agents: readonly { agent_id: string; folder: string; instructions: string }[] } | null };
 /** The agent an agent's Archil route acts on, as the dispatch reads it: whether it is archived, whether its source
  *  manages it (an inline run's agent), and how many live runs, of any agent, are on a disk (liveRunsOnDisk). */
 export type RemovingAgent = { readonly id: string; readonly archived: boolean; readonly external: boolean; readonly liveOn: (diskId: string) => Promise<number> };
@@ -364,11 +369,23 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
-  /** The request's workspace's own disk (workspace/workspace-disk.ts): none until POST /v2/workspace/disk makes it. */
-  async function workspaceDiskView(workspace: string | null): Promise<WorkspaceDiskView> {
+  /** The request's workspace's own disk (workspace/workspace-disk.ts): none until POST /v2/workspace/disk makes it. With
+   *  `agents`, each agent's folder and instructions file on it, by the agent's id. */
+  async function workspaceDiskView(workspace: string | null, agents: readonly string[] = []): Promise<WorkspaceDiskView> {
     const on = (await loadArchilSettings(store, env)) !== undefined;
     const disk = on ? await workspaceDiskOf(store, workspace) : undefined;
-    return { on, workspace_disk: disk ? { disk_id: disk.diskId, pending: disk.pending === true, folders: WORKSPACE_FOLDERS.map((folder) => `${folder}/`), desk: DESK_INSTRUCTIONS } : null };
+    const folders = [...new Set(agents)].sort().map((agentId) => ({ agent_id: agentId, folder: `${agentFolderKey(agentId)}/`, instructions: agentInstructionsKey(agentId) }));
+    return { on, workspace_disk: disk ? { disk_id: disk.diskId, pending: disk.pending === true, folders: WORKSPACE_FOLDERS.map((folder) => `${folder}/`), desk: DESK_INSTRUCTIONS, agents: folders } : null };
+  }
+
+  /** The request's workspace's disk as a Workspace over its folder `root` (archil.ts: never the disk's root), for its file routes: 404 in words when the
+   *  workspace has none yet, or Archil is off; 503 when the key can't be read. */
+  async function workspaceDiskFiles(workspace: string | null, root: string): Promise<Workspace> {
+    const settings = await loadArchilSettings(store, env);
+    const disk = settings === undefined ? undefined : await workspaceDiskOf(store, workspace);
+    if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).");
+    const key = await keyOr("unavailable", "The workspace's Archil disk can't be read");
+    return archilWorkspace((options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: settings.region, s3BaseUrl: settings.s3Url, key: () => key }), root);
   }
 
   /** The request's workspace's own disk made (or found, for a workspace whose ensure was cut off) and laid out, with a
@@ -389,10 +406,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       if (error instanceof WorkspaceDiskRefused && error.limit) throw new ApiError("precondition_failed", words);
       throw new ApiError("upstream_failed", words);
     }
-    return { ...(await workspaceDiskView(workspace)), made: ensured.made, created: ensured.created };
+    return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, checkLaunchDisk, removeRunFolder, removeLearningFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow };
+  return { view, save, off, test, agentView, removeAgentDisk, checkLaunchDisk, removeRunFolder, removeLearningFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;
@@ -401,7 +418,7 @@ export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;
  *  agent's route takes the agent as the dispatch read it. */
 export async function archilRoute(routes: ArchilRoutes, name: string, request: { readonly body?: unknown; readonly signal?: AbortSignal; readonly agent?: RemovingAgent; readonly workspace?: { readonly name: string | null; readonly agents: () => Promise<readonly string[]> } }): Promise<unknown> {
   if ((name === "getWorkspaceDisk" || name === "ensureWorkspaceDisk") && request.workspace === undefined) throw new ApiError("not_found", "no workspace");
-  if (name === "getWorkspaceDisk") return routes.workspaceDiskView(request.workspace!.name);
+  if (name === "getWorkspaceDisk") return routes.workspaceDiskView(request.workspace!.name, await request.workspace!.agents());
   if (name === "ensureWorkspaceDisk") return routes.ensureWorkspaceDisk(request.workspace!.name, await request.workspace!.agents(), request.signal);
   if (name === "getWorkspaceArchil") return routes.view();
   if (name === "putWorkspaceArchil") return routes.save(request.body);

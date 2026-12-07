@@ -21,6 +21,7 @@ import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import { byteMask } from "../onepassword/screen-mask.js";
 import { secretAsk, secretPrelude } from "../onepassword/secret-command.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
@@ -79,12 +80,22 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
     return body.path;
   };
+  // What the CLI is shown of the sandbox (a command's output, a file it reads to show), cut of every value a command of
+  // the pane was given (screen-mask.ts): neither the CLI nor its model gets one, so no screen shows it. One mask per
+  // call, a value split across its chunks too. A read that is not shown (an edit's, which writes the file back) gets
+  // the bytes as they are: a cut there would write the *s over the key.
+  const secrets = opts.secrets;
+  const cut = (output: (data: Buffer) => void) => {
+    if (!secrets) return output;
+    const mask = byteMask(() => secrets.shown());
+    return (data: Buffer) => output(mask(data));
+  };
   const operations: Record<string, Operation> = {
     "/probe": (body, _output, signal) => inBox(async (client) => {
       const got = await boxProbe(client, pathOf(body), signal);
       return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
     }),
-    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), output, signal)),
+    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), body.shown === true ? cut(output) : output, signal)),
     "/write": (body, _output, signal) => inBox(async (client) => {
       if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
       await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
@@ -111,7 +122,7 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
         prelude = secretPrelude(await secrets.names());
       }
       const command = prelude + (opts.command ? opts.command(body.command) : body.command);
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, output, signal, env) }));
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

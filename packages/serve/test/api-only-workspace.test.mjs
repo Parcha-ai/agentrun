@@ -214,6 +214,7 @@ const TABLE = {
   // make and layout, are tested in workspace-disk.test.mjs.
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
+  ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
   // Composio's catalog, no workspace's row: api-only-composio-listing.test.mjs.
   listComposioToolkits: { catalog: true },
   listComposioTools: { catalog: true },

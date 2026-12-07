@@ -28,24 +28,39 @@
  *  `answered`'s `filtered` (a content-filter end: its reported usage, else the hold, as any answer). An answer's
  *  `tableUsd`: beside a figure the provider reported (`usd`), the price table's for the same usage. A refusal's or an
  *  error's `reason`: the provider's own words, the credential cut. */
+/** The input a request's answer reported before it was cut (Anthropic's message_start, Gemini's usageMetadata): its
+ *  uncached input, what was read from the cache, and what was written to it, in tokens. A stop priced by it counts its
+ *  input as the provider bills it, never the whole input bound uncached. */
+export type InputRead = { input: number; cacheRead: number; cacheWrite?: number };
+
 export type Ended =
   | { end: "answered"; usd: number | null; label?: "filtered"; tableUsd?: number | null; streamedTokens?: number }
   | { end: "answered"; usd: number | null; label: "error"; reason?: string; tableUsd?: number | null; streamedTokens?: number }
   | { end: "nothing"; label: "status" | "never_left" }
   | { end: "nothing"; label: "refused"; reason?: string }
   | { end: "lost"; label: "error_before" | "error_after" | "gateway_timeout" | "retried" | "cut"; began?: boolean }
-  | { end: "stopped"; streamedTokens: number };
+  | { end: "stopped"; streamedTokens: number; input?: InputRead };
 
 /** What a path prices a request with: what its cap held for it, and what it counts at when stopped having streamed
  *  `tokens` (its input, those tokens and the stop's allowance, at most its output limit, at its price). `free`: its model's
  *  known price is $0 for every token, with no fee beside (runner.ts Admitted.free). */
-export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number) => number; free?: boolean };
+export type Priced = { hold?: number; stoppedPrice?: (streamedTokens: number, input?: InputRead) => number; free?: boolean };
 
 /** A booked request: its figure (null when no one knows it and nothing was held), and the rule that gave it. `atMost`: a
  *  stopped request booked at its hold, the most it can have cost (turnCostOf), never less. */
 export type Booked = { usd: number | null; rule: string; atMost?: true };
 
 const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
+
+/** An input read whose every count is a whole number of 0 or more and whose sum is above 0, else none: a count that is
+ *  not one prices nothing, and the stop counts its whole input bound as before. */
+export function inputReadOf(read: InputRead | undefined): InputRead | undefined {
+  if (read === undefined || read === null || typeof read !== "object") return undefined;
+  const whole = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!whole(read.input) || !whole(read.cacheRead) || !(read.cacheWrite === undefined || whole(read.cacheWrite))) return undefined;
+  if (read.input + read.cacheRead + (read.cacheWrite ?? 0) === 0) return undefined;
+  return { input: read.input, cacheRead: read.cacheRead, ...(read.cacheWrite === undefined ? {} : { cacheWrite: read.cacheWrite }) };
+}
 
 /** The one booking of a request: `ended` priced by `priced`. */
 export function bookRequest(ended: Ended, priced: Priced): Booked {
@@ -74,7 +89,7 @@ export function bookRequest(ended: Ended, priced: Priced): Booked {
       return { usd: hold ?? null, rule };
     case "stopped": {
       const streamed = figure(ended.streamedTokens);
-      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed)) : undefined;
+      const stopped = hold !== undefined && streamed !== undefined && priced.stoppedPrice ? figure(priced.stoppedPrice(streamed, inputReadOf(ended.input))) : undefined;
       if (hold === undefined) return { usd: null, rule };
       return stopped !== undefined && stopped < hold ? { usd: stopped, rule } : { usd: hold, rule, atMost: true };
     }
