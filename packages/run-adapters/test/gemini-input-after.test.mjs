@@ -69,6 +69,10 @@ test('an added content with an image or a file, in its parts or a tool result\'s
   assert.equal(geminiInputAfter(earlier, body([...step2.contents, call(2), shot])), undefined, 'an image in a tool result');
   assert.equal(geminiInputAfter(earlier, body([...step2.contents, call(2), linked])), undefined, 'a file in a tool result');
   assert.equal(geminiAfterParts(earlier, body([...step2.contents, call(2), shot])), undefined);
+  // A tool's own arguments and result are text to Gemini, whatever keys they hold: they keep the figure.
+  const asks = { role: 'model', parts: [{ functionCall: { name: 'mcp_agentrun_files_write', args: { path: 'req.json', content: { inlineData: { mimeType: 'image/png', data: 'x' } } } }, thoughtSignature: signature('w') }] };
+  const says = { role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_files_read', response: { output: { fileData: { fileUri: 'https://files.invalid/f' } } } } }] };
+  assert.equal(geminiInputAfter(earlier, body([...step2.contents, asks, says])), 8_100 + bytes([asks, says]) + margin(2), 'tool data named like media');
   for (const inputTokens of [0, -1, 1.5, Number.NaN, undefined]) assert.equal(geminiInputAfter({ body: step2, inputTokens }, step3), undefined, String(inputTokens));
   assert.equal(geminiInputAfter({ body: { ...step2, contents: 'x' }, inputTokens: 8_100 }, step3), undefined);
   assert.equal(geminiInputAfter({ body: step2, inputTokens: 8_100 }, { ...step3, contents: undefined }), undefined);
