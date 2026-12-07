@@ -179,6 +179,13 @@ async function messagesGateway(t) {
 
 /** A pi pane run on the real store, its runner started over createPaneLoop, its sandbox the stand-in. */
 async function piPaneRun(t, { idleMs = 60_000, api = "openai-responses", boxTmp, revised, hosted = {}, instructions = "Code.", env = {} } = {}) {
+  // The proxy refuses the key from any process but pi's (attach-proxy-peer.test.mjs), where it can check (Linux's /proc):
+  // every request pi makes is still answered.
+  if (process.platform === "linux") {
+    const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+    process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+    t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  }
   const dir = scratch(t, "pi-pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -590,6 +597,7 @@ test("a pi pane on Anthropic's Messages: pi's requests pass the run's policy at 
     return now.length >= 4 ? now : undefined;
   }, `the requests booked: ${said()}`);
   assert.deepEqual(kinds, ["runner.request", "runner.turn", "runner.request", "runner.turn"]);
+  assert.deepEqual(logged.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of pi's own requests");
 });
 
 test("an output file is read once the process writing it has closed it: held open, nothing resolves; closed, it does; still open past the bound, the wait says so", { skip: process.platform !== "linux" && "reads /proc", timeout: 30_000 }, async (t) => {
