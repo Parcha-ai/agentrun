@@ -50,3 +50,14 @@ test("the wire statuses keep the order of the OpenAPI contract with serve's paus
   assert.deepEqual(STATUSES, values.toSpliced(values.indexOf("working") + 1, 0, "paused"));
   assert.deepEqual(STATUSES, openapiDocument(() => undefined).components.schemas.RunStatus.enum);
 });
+
+test("the final stored run states preserve both SQL orders", async () => {
+  const { FINAL_RUN_STATES, FINAL_SQL, FINAL_SQL_BY_NAME, isFinalRunState } = await import("../dist/store/run-states.js");
+  const { FINAL_STATES } = await import("../dist/store/store.js");
+  assert.deepEqual(FINAL_RUN_STATES, ["ended", "stopped", "failed"]);
+  assert.equal(FINAL_STATES, FINAL_RUN_STATES);
+  assert.equal(FINAL_SQL, "'ended', 'stopped', 'failed'");
+  assert.equal(FINAL_SQL_BY_NAME, "'ended', 'failed', 'stopped'");
+  assert.ok(FINAL_RUN_STATES.every(isFinalRunState));
+  assert.ok(["queued", "working", "running", "paused", "parked", "completed", "cancelled", undefined].every(state => !isFinalRunState(state)));
+});
