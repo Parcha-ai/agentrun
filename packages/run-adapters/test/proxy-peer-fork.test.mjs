@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { endianness } from 'node:os';
 import { test } from 'node:test';
 import { peerOf } from '../dist/host/peer.js';
+import { startModelProxy } from '../dist/host/proxy.js';
 
 const UID = 1000;
 const PIN = { pid: 101, start: '100' };
@@ -107,3 +110,80 @@ for (const scenario of ['changed', 'unreadable', 'unrelated']) {
     assert.equal(verdict.rescans, undefined);
   });
 }
+
+// Measure the spawn call on the client side, including the time until the new program has started.
+const clientScript = `
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { request } from 'node:http';
+
+const [url, key] = process.argv.slice(1);
+await once(process.stdin, 'data');
+const samples = [];
+for (let turn = 0; turn < 20; turn++) {
+  const written = Promise.withResolvers();
+  const answer = new Promise((resolve, reject) => {
+    const req = request(url + '/v1/test', {
+      agent: false, method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end('{}', written.resolve);
+  });
+  await written.promise;
+  const at = performance.now();
+  const tool = spawn('/bin/true', [], { stdio: 'ignore' });
+  const ms = performance.now() - at;
+  process.send(turn);
+  const [status, [exit]] = await Promise.all([answer, once(tool, 'exit')]);
+  samples.push({ status, exit, ms });
+}
+process.stdout.write(JSON.stringify(samples));
+process.disconnect();
+`;
+
+test('a pinned client completes requests while it starts short-lived tools', { skip: process.platform !== 'linux', timeout: 60_000 }, async (t) => {
+  const key = 'fixture-key';
+  // Keep each response in flight until the client has started its tool.
+  const launched = Array.from({ length: 20 }, () => Promise.withResolvers());
+  let turn = 0;
+  const proxy = await startModelProxy({
+    policy: {
+      id: 'test', routes: [{ method: 'POST', path: '/v1/test' }],
+      keyOf: (headers) => String(headers.authorization ?? '').replace(/^Bearer /, ''),
+      authHeaders: () => ({}), apply: (body) => body, usageOf: () => undefined,
+    },
+    model: 'fixture-model', origin: 'https://provider.invalid', price: () => 0,
+    credential: () => 'fixture-provider-key',
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    peers: { mode: 'enforce' },
+    fetch: async () => {
+      await launched[turn++].promise;
+      return Response.json({ ok: true });
+    },
+  }, key);
+  const client = spawn(process.execPath, ['--input-type=module', '-e', clientScript, proxy.url, key], {
+    stdio: ['pipe', 'pipe', 'inherit', 'ipc'],
+  });
+  t.after(async () => {
+    client.kill();
+    for (const gate of launched) gate.resolve();
+    await proxy.close();
+  });
+  const closed = once(client, 'close');
+  let out = '';
+  client.stdout.setEncoding('utf8').on('data', (chunk) => { out += chunk; });
+  client.on('message', (index) => launched[index].resolve());
+  await once(client, 'spawn');
+  proxy.admitProcess(client.pid);
+  client.stdin.end('start');
+  assert.equal((await closed)[0], 0);
+
+  const samples = JSON.parse(out);
+  assert.equal(samples.length, 20);
+  t.diagnostic(`spawn durations ms: ${JSON.stringify(samples.map(({ ms }) => ms))}`);
+  assert.deepEqual(samples.map(({ status, exit }) => [status, exit]), Array.from({ length: 20 }, () => [200, 0]));
+});
