@@ -119,8 +119,6 @@ packages/run-adapters/src/skill-files.ts	file	reference/sources.md	6cb479c024cbf
 packages/serve/src/adapters.ts	file	app.ts	15bfc92a132548222dcf427e3d1c1a1d9b05266629fe4a745ed03c92173f88d1
 packages/serve/src/agent-delete.ts	file	sqlite/store.ts	95e29221339c43645dfc75ff1f0288070db065f92ce4a666b65bd0e818826381
 packages/serve/src/archil-settings.ts	file	src/regions.ts	0496801cfd37565200da10b29b6d45f2976ba01a422d7c06d768b2c175224316
-packages/serve/src/background.ts	file	coding-tools.ts	60bc14ca1ff0f039108e865acfb4ee9b0ed8755194592262c5d31918f3b3f006
-packages/serve/src/background.ts	file	coding-tools.ts	f59421bd2f91ea371dc3e0da88fdcd93c6187eaa6dd143fed2e8edf2decf324b
 packages/serve/src/cap.ts	file	request-start.ts	03171b4d890e8efe4c06b5e269204cd8939da6b18339ebb9c80d2d08c502da72
 packages/serve/src/cap.ts	file	request-start.ts	20d78238c12384fb76ddfdaf4d142f66fcee5c1b682939fb1702524a02747dfd
 packages/serve/src/cap.ts	file	request-start.ts	301bf78b4353a05c65ff5509c533132ff8264b60c8a1a536204b7f073202a36f
@@ -188,7 +186,6 @@ packages/serve/src/run-export.ts	ruling	C	b4c224eea3ccacb03b07ce75c856c3c2d8805c
 packages/serve/src/run-export.ts	ruling	LVI	55190bf078d54e97dbaf8e847e7ae24980067a769ac3871542b969efc141194f
 packages/serve/src/run-export.ts	ruling	LVI	f08d857a9792f23a8173271fdc5a1724703e3c7eb7854809676d8bd73d2dafc7
 packages/serve/src/run-launch.ts	file	app.ts	70747859a70fd35ecfccdddfa883bfa89ad595f423c5e7725876298f37acabcc
-packages/serve/src/run-view.ts	file	budget.ts	1f5fc041a1a8d0df47185629ab51e77363b4550ddcba41dc598e9af081f13d05
 packages/serve/src/runnable.ts	file	app.ts	0a77de744ea8bd12811d6e386c4c98d935ab505e57067ee28a970fff2f376643
 packages/serve/src/runnable.ts	file	app.ts	1d46ae120ea0f4f49ad5d9b20c2c083d366fa5bbfe30d18f662ad1eec74d1f86
 packages/serve/src/runner/adapter-loop.ts	file	app.ts	1ee59fa4a7aebdf5c67a7d41ef5ef706b4e7ec4d6920def77b4b2109c2362493
