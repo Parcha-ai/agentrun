@@ -10,6 +10,8 @@ import { Channel } from "../dist/runner/run-channel.js";
 import { registerRunErrors } from "../dist/runner/run-errors.js";
 import { layOwnSkills, openRunWorkspace, runKey, WorkspaceError } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const AGENT = "acme";
 const RUN = "01a1d0b9-3e8b-7352-9497-a407e2909f53";
@@ -30,7 +32,7 @@ function runOver(t, disk) {
   });
   const held = {
     archil: async () => {
-      const ws = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
+      const ws = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
       return { workspace: ws.workspace, revoke: async () => {}, inherit: async () => {}, release: async () => {} };
     },
   };
@@ -85,7 +87,7 @@ test("a second claim of the run writes back only the file the run changed, and a
 
 test("the lay reads no error's class: a Workspace whose errors lost it on the way (beta.50's channel) still lays a fresh folder's skills", async () => {
   const disk = new FakeArchilDisk();
-  const { workspace: real } = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
+  const { workspace: real } = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
   // As beta.50's channel gave them: a plain Error named WorkspaceError, its code an own field.
   const classless = (error) => Object.assign(new Error(error.message), { name: error.name, code: error.code, path: error.path });
   const workspace = new Proxy(real, {

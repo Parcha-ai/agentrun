@@ -9,6 +9,8 @@ import { test } from "node:test";
 import { placeRunInputs } from "../dist/uploads.js";
 import { openRunWorkspace, runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+/** A redactor that holds no value: the Workspace writes each file as it is given. */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const AGENT = "acme";
 const RUN = "r1";
@@ -35,7 +37,7 @@ function diskOf({ agentThere = true } = {}) {
 async function inputsStep(disk, message = "Say done.") {
   disk.calls.length = 0;
   const logged = [];
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (line) => logged.push(line) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (line) => logged.push(line) });
   await placeRunInputs("/nonexistent-data", RUN, run.workspace, [], message, run.rootMade);
   assert.deepEqual(logged, []);
   return { run, calls: disk.calls.map(({ op, key, prefix }) => `${op} ${key ?? prefix}`) };
@@ -102,7 +104,7 @@ test("a resumed claim (its folder and message there) makes three calls and leave
 
 test("a retried claim (an earlier attempt made the folder and stopped before the message) finds the folder there and places the message as before", async () => {
   const disk = diskOf();
-  const first = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
+  const first = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
   assert.equal(first.rootMade, true);
   const { run, calls } = await inputsStep(disk);
   assert.notEqual(run.rootMade, true, "the retry's open made nothing");
