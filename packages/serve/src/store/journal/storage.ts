@@ -360,7 +360,8 @@ export class RunStorage implements Journal {
       // holds it shared, waits for it and reads the run as it leaves it, never lands beside an end.
       if (staged?.run?.state !== undefined) await this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update");
       else await tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId);
-      // The run's journal key serializes allocation of its ids and seqs: two commits in flight never take one seq.
+      // The journal's ids and seqs are read and moved on by one commit of the run at a time (the run's journal key, never
+      // its row, so a renew stays free): two commits in flight never take one seq.
       await this.#dialect.lockKey(tx, `journal:${this.#runId}`);
       const fence = claimFence({ runId: this.#runId, epoch: this.#epoch }, storeNow(this.#dialect, this.#now));
       if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) {
