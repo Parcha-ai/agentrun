@@ -81,6 +81,114 @@ test('ignores file globs and still checks concrete paths in emphasis', (t) => {
   ]);
 });
 
+function reportsMissing(repo, file, targets) {
+  const result = repo.run('--base', repo.base);
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(result.stderr.trim().split('\n'), targets.map(([line, target]) =>
+    `${file}:${line} A comment cites "${target}", which has no tracked target. Fix the cite or state the current guarantee.`));
+}
+
+test('resolves a package script only in the owning workspace', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/sibling/package.json': '{"name":"@example/sibling"}',
+    'packages/example/scripts/build.mjs': '',
+    'packages/sibling/scripts/removed.mjs': '',
+    [file]: '// See scripts/build.mjs, scripts/removed.mjs and ./scripts/build.mjs.\n',
+  });
+  reportsMissing(repo, file, [[1, 'scripts/removed.mjs'], [1, './scripts/build.mjs']]);
+});
+
+test('resolves exact workspace qualifiers without searching sibling packages', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/dsl/package.json': '{"name":"@example/dsl"}',
+    'packages/sibling/package.json': '{"name":"@example/sibling"}',
+    'packages/dsl/src/recovery/driver.ts': '',
+    'packages/sibling/src/recovery/removed.ts': '',
+    'outside/other/package.json': '{"name":"@example/other"}',
+    'outside/other/src/recovery/driver.ts': '',
+    [file]: [
+      '// See dsl recovery/driver.ts and dsl recovery/removed.ts.',
+      '// See @example/dsl recovery/driver.ts and @example/other recovery/driver.ts.',
+      '// See dsl/src/recovery/driver.ts and dsl/src/recovery/removed.ts.',
+    ].join('\n'),
+  });
+  reportsMissing(repo, file, [[1, 'recovery/removed.ts'], [2, 'recovery/driver.ts'], [3, 'dsl/src/recovery/removed.ts']]);
+});
+
+test('a named workspace takes precedence over repository and caller scripts', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/dsl/package.json': '{"name":"@example/dsl"}',
+    'packages/dsl/scripts/generate.mjs': '',
+    'packages/example/scripts/build.mjs': '',
+    'scripts/root.mjs': '',
+    [file]: '// See dsl scripts/generate.mjs, dsl scripts/build.mjs and dsl scripts/root.mjs.\n',
+  });
+  reportsMissing(repo, file, [[1, 'scripts/build.mjs'], [1, 'scripts/root.mjs']]);
+});
+
+test('accepts only the recorded upstream path, revision and local source in an attribution header', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const sibling = 'packages/example/src/sibling.ts';
+  const commit = '0123456789abcdef0123456789abcdef01234567';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/example/vendor/upstream/UPSTREAM.json': JSON.stringify({
+      repo: 'github.com/example/upstream',
+      commit,
+      files: { 'src/tool.ts': { upstream: 'packages/upstream/src/original.ts' }, 'src/wrong-revision.ts': { upstream: 'packages/upstream/src/original.ts' } },
+    }),
+    [file]: '// From github.com/example/upstream, packages/upstream/src/original.ts at 0123456789. See ./missing.ts.\n',
+    [sibling]: '// From github.com/example/upstream, packages/upstream/src/original.ts at 0123456789.\n',
+    'packages/example/src/wrong-revision.ts': '// From github.com/example/upstream, packages/upstream/src/original.ts at abcdef0123.\n',
+    'packages/example/src/adapted/UPSTREAM.json': JSON.stringify({
+      repo: 'github.com/example/upstream',
+      commit,
+      files: { 'page.ts': { from: 'src/page.ts' } },
+    }),
+    'packages/example/src/adapted/page.ts': `// Adapted from example (https://github.com/example/upstream) at commit\n// ${commit}, src/page.ts. See ./missing.ts.\n`,
+  });
+  const result = repo.run('--base', repo.base);
+  assert.equal(result.status, 1, result.stderr);
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    ['packages/example/src/adapted/page.ts', 2, './missing.ts'],
+    [sibling, 1, 'packages/upstream/src/original.ts'],
+    [file, 1, './missing.ts'],
+    ['packages/example/src/wrong-revision.ts', 1, 'packages/upstream/src/original.ts'],
+  ].map(([path, line, target]) => `${path}:${line} A comment cites "${target}", which has no tracked target. Fix the cite or state the current guarantee.`));
+});
+
+test('checks wrapped file paths and the tracked <k> filename family as whole tokens', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    'package.json': '{"workspaces":["packages/*"]}',
+    'packages/example/package.json': '{"name":"@example/tools"}',
+    'packages/example/src/run-policy.ts': '',
+    'packages/example/src/policy/live.ts': '',
+    'packages/example/test/work-1.test.mjs': '',
+    [file]: [
+      '// See packages/example/src/policy/',
+      '// live.ts and ./missing.ts.',
+      '/** See run-',
+      ' *  policy.ts, ./miss-',
+      ' *  ing.ts and work-<k>.test.mjs. */',
+      '// See missing-<k>.test.mjs and work-<n>.test.mjs.',
+      '// See run-',
+      '// policy.ts. The workspace contains agents/<agent>/AGENTS.md.',
+    ].join('\n'),
+  });
+  reportsMissing(repo, file, [[2, './missing.ts'], [5, './miss-ing.ts'], [6, 'missing-<k>.test.mjs'], [6, 'work-<n>.test.mjs']]);
+});
+
 test('a baseline survives line moves, and an edited citation points to the exact row to delete', (t) => {
   const file = 'packages/example/src/tool.ts';
   const original = '// See ./old.ts for the original contract.\n';

@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
 import { ownerLabels, releaseOlder, runHash } from "@parcha/agentrun-computer";
+import { BrowserbaseProvider } from "@parcha/agentrun-computer/browserbase";
 import { KernelProvider } from "@parcha/agentrun-computer/kernel";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
@@ -375,6 +376,29 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
 });
 
+for (const first of ["short", "long"]) test(`scoped recovery uses each provider's horizon with the ${first} provider first`, async () => {
+  const hour = 60 * 60_000;
+  const short = provider("browserbase", [], { lifetime: "vendor", listing: "scoped" });
+  const long = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  short.made.recoveryLookbackMs = 24 * hour;
+  const visits = { browserbase: [], kernel: [] };
+  for (const [account, maxLifetimeMs] of [[short, 6 * hour], [long, 72 * hour]]) {
+    const capabilities = account.made.capabilities;
+    account.made.capabilities = () => ({ ...capabilities(), maxLifetimeMs });
+    account.made.listForRecovery = async (runId) => {
+      visits[account.made.id].push(runId);
+      return { ok: true, value: [] };
+    };
+  }
+  const recent = { ...RUNS["run-mine"], startedAt: NOW - 12 * hour, endedAt: NOW - 12 * hour };
+  const older = { ...recent, id: "run-older", startedAt: NOW - 30 * hour, endedAt: NOW - 30 * hour };
+  const db = store({ [recent.id]: recent, [older.id]: older });
+  db.runs.list = async ({ state }) => state === "ended" ? [recent, older] : [];
+  const configured = computers(first === "short" ? [short, long] : [long, short], { BROWSERBASE_KEY: "fake", KERNEL_KEY: "fake" });
+  await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: configured, now: () => NOW });
+  assert.deepEqual(visits, { browserbase: [recent.id], kernel: [recent.id, older.id] });
+});
+
 test("a rate-limited scoped list ends the provider's pass without a release", async () => {
   const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
   const first = { ...await here.runs.get("run-mine"), startedAt: 2 };
@@ -430,6 +454,49 @@ test("a Kernel sweep uses at most four list pages, one release and seven confirm
   ]);
   assert.equal(peak, 1);
   assert.deepEqual(result.swept.value.deleted, ["run-mine"]);
+});
+
+test("a Browserbase sweep uses at most four status reads, one release and seven confirmation reads", async () => {
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  const projectId = "fixture-project";
+  const made = new BrowserbaseProvider({
+    apiKey: "fake", projectId, confirm: { polls: 12, intervalMs: 1 }, sleep: async () => {},
+    fetch: async (input, { method, body }) => {
+      const url = new URL(input);
+      peak = Math.max(peak, ++active);
+      try {
+        await Promise.resolve();
+        if (url.pathname === "/v1/sessions") {
+          const q = url.searchParams.get("q");
+          const run = /^user_metadata\['agentrun_run'\]:'([^']+)'$/.exec(q)?.[1];
+          const status = url.searchParams.get("status");
+          calls.push([method, run, status]);
+          return Response.json(status === "RUNNING" ? [{ id: run, projectId, status, userMetadata: { agentrun_run: run, agentrun_epoch: "1", agentrun_run_server: HERE } }] : []);
+        }
+        calls.push([method, url.pathname]);
+        if (method === "POST") {
+          assert.deepEqual(JSON.parse(body), { projectId, status: "REQUEST_RELEASE" });
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ id: "run-mine", status: "RUNNING" });
+      } finally {
+        active--;
+      }
+    },
+  });
+  const first = { ...RUNS["run-mine"], startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const db = store({ [first.id]: first, [second.id]: second });
+  db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }) });
+  assert.deepEqual(calls, [
+    ["GET", first.id, "PENDING"], ["GET", first.id, "RUNNING"], ["GET", second.id, "PENDING"], ["GET", second.id, "RUNNING"],
+    ["POST", "/v1/sessions/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/v1/sessions/run-mine"]),
+  ]);
+  assert.equal(peak, 1);
+  assert.equal(result.swept.error.code, "timeout");
 });
 
 for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer after its end could not release it`, async () => {
