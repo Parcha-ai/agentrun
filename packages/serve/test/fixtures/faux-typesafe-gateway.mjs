@@ -1,6 +1,7 @@
 // A model gateway on loopback that serves TypeSafe's API under /typesafe, as LiteLLM's pass-through does
 // (`/typesafe/v1/systemone`), for tests of Jev's gateway route (decisions.ts jevGatewayBase). No key, no network. It
-// records every request it is sent except a bare GET / probe (no authorization, no body) (method, path, bearer, the state's `doc` when the body names one) and answers a POST to
+// records every request it is sent except a bare GET / probe (no authorization, no body) (method, path, bearer,
+// the state's `doc` when the body names one) and answers a POST to
 // /typesafe/v1/systemone with an answer to each question, to a bearer the test said it takes (`keys`; else any). Any
 // other path is recorded and answered 404, so a request sent to the wrong place shows in `requests`. `hold`: a request it
 // keeps unanswered until `release()` is called, when it returns true, so a test can have two runs' requests in flight
