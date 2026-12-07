@@ -3253,7 +3253,8 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       responses: {
         "200": json(closed({ id: ref("schemas/Id"), process_id: { type: "string", description: "The process's id on the computer: the `id` process.wait, process.read and process.signal take." }, pid: { type: ["integer", "null"], description: "Its pid on the computer, when the computer says it." } }), "Started."),
-        ...errors(401, 404, 409, 422, 424, 429, 500, 503),
+        ...errors(401, 404, 409, 422, 429, 500, 503),
+        "424": { description: "`upstream_failed`: the computer refused process.start, in its words; its error is in `details.computer_error`. Nothing was started.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
       ...HELD_MARK,
     },
