@@ -14,6 +14,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
 import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
+import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -83,7 +84,14 @@ function work() {
   const dir = mkdtempSync(join(tmpdir(), "fal-gw-"));
   return { dir, ws: localWorkspace(dir) };
 }
-const deps = (over = {}) => ({ base: BASE, key: () => KEY, models: MODELS, wait: async () => {}, ...over });
+/** A job's deps: `models` given as {id: USD} is the agent's ids and the operator's prices of them (AGENT_FAL_PRICES), as a
+ *  gateway server's config sets them; a list is the agent's ids alone. */
+const deps = (over = {}) => {
+  const models = over.models ?? MODELS;
+  const ids = Array.isArray(models) ? models : Object.keys(models);
+  const prices = over.prices ?? (Array.isArray(models) ? undefined : { prices: new Map(Object.entries(models)) });
+  return { base: BASE, key: () => KEY, wait: async () => {}, ...over, models: ids, prices };
+};
 const run = (book, args, given) => bookedIn({ call: "call-1", paid: book.paid }, () => falJob(args, given));
 
 test("one job: submitted on the run's key to the model's own route, polled on its app's routes, saved, booked once at the agent's price", async () => {
@@ -520,4 +528,69 @@ test("the bound tool tells the model how its server reaches fal", () => {
   const bound = (env) => falToolOf({ env, toolSettings: { fal: { models: MODELS } } }, () => work().ws, async () => ({})).description;
   assert.match(bound({ FAL_KEY }), /with this server's own fal key/);
   assert.match(bound({ AGENT_MODEL_BASE_URL: "https://gw.example", FAL_KEY }), /model gateway, on the run's own model key/);
+});
+
+// The price of a job on the gateway is the operator's (AGENT_FAL_PRICES, the server's own config), never the agent's: an
+// agent names the models its tool may use, and a price written beside one (the old {id: price} shape) is read as its id.
+/** The fal tool as a run binds it on the gateway: `models` the agent's setting, `prices` the operator's, the run's key laid. */
+async function boundJob(models, prices, args = { model: MODEL, input: { prompt: "a zebra" } }) {
+  const env = { AGENT_MODEL_BASE_URL: BASE, ...(prices === undefined ? {} : { AGENT_FAL_PRICES: typeof prices === "string" ? prices : JSON.stringify(prices) }) };
+  layGatewayRunKey(env, { origin: BASE, key: () => KEY });
+  const tool = falToolOf({ env, toolSettings: { fal: { models } } }, () => work().ws, async () => png().guard);
+  const gw = gateway(completes());
+  const book = ledger();
+  const was = globalThis.fetch;
+  globalThis.fetch = gw.fetch;
+  try {
+    const out = await bookedIn({ call: "call-1", paid: book.paid }, () => tool.execute(args, undefined, {}));
+    return { answer: out.details, book, gw, tool };
+  } finally {
+    globalThis.fetch = was;
+  }
+}
+
+test("gateway: a job is held and booked at the operator's price for its model; an agent's $0 beside the id never reaches the hold", async () => {
+  const { answer, book } = await boundJob({ [MODEL]: 0 }, { [MODEL]: 0.003 });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(book.admits.length, 1);
+  assert.ok(near(book.admits[0].holdUsd, 0.003), `held at the operator's price: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /the operator's price for one fal-ai\/flux\/schnell job \(AGENT_FAL_PRICES\)/);
+  assert.ok(book.settles.length === 1 && near(book.settles[0][1], 0.003), JSON.stringify(book.settles));
+});
+
+test("gateway: a model the operator prices no job of is refused unsent, nothing booked: none set, a list that does not read, or one without it", async () => {
+  for (const [prices, words] of [
+    [undefined, /^refused: this server's operator sets no prices for fal jobs on the model gateway \(AGENT_FAL_PRICES\), so it sends none\. Nothing was sent\.$/],
+    ["{not json", /^refused: this server's price list for fal jobs does not read \(AGENT_FAL_PRICES is not JSON/],
+    [{ "fal-ai/flux/dev": 0.025 }, /^refused: this server's operator lists no price for fal-ai\/flux\/schnell \(AGENT_FAL_PRICES\), so it sends no job on it\. Nothing was sent\.$/],
+  ]) {
+    const { answer, book, gw } = await boundJob([MODEL], prices);
+    assert.equal(answer.ok, false, JSON.stringify(answer));
+    assert.match(answer.refused, words);
+    assert.equal(gw.calls.length, 0, "nothing sent");
+    assert.equal(book.admits.length, 0, "nothing booked");
+  }
+});
+
+test("gateway: a model the agent does not list is refused unsent, whatever the operator prices", async () => {
+  const { answer, gw, book } = await boundJob(["fal-ai/flux/dev"], { [MODEL]: 0.003, "fal-ai/flux/dev": 0.025 });
+  assert.match(answer.refused, /^refused: fal-ai\/flux\/schnell is not one of this agent's fal models: fal-ai\/flux\/dev\. Nothing was sent\.$/);
+  assert.equal(gw.calls.length + book.admits.length, 0);
+});
+
+test("gateway: a job made before is collected by its request_id with no operator price for its model: collecting submits and charges nothing", async () => {
+  const { answer, book, gw } = await boundJob([MODEL], {}, { model: MODEL, request_id: REQ });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(book.admits.length, 0, "nothing booked");
+  assert.ok(gw.calls.every((call) => call.method === "GET"), "polled and read, never submitted");
+});
+
+test("a caller passing models as anything but a list of ids gets a refusal, never a throw, and nothing is sent", async () => {
+  for (const models of [{ [MODEL]: 0.01 }, "fal-ai/flux", null, 7]) {
+    const gw = gateway(completes());
+    const answer = await falJob({ model: MODEL, input: { prompt: "a zebra" } }, { base: BASE, key: () => KEY, wait: async () => {}, fetch: gw.fetch, models, prices: { prices: new Map([[MODEL, 0.01]]) } });
+    assert.equal(answer.ok, false, JSON.stringify(models));
+    assert.match(answer.refused, /this agent lists no fal models .* Nothing was sent\./);
+    assert.equal(gw.calls.length, 0, "nothing sent");
+  }
 });
