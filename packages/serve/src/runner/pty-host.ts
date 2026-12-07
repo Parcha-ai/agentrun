@@ -25,8 +25,8 @@
 // protocol) is answered by the viewer's own terminal, through the stream, as a local terminal would answer it.
 //
 // The terminal's size is the latest active viewer's (the one that last attached, typed or resized), as tmux's `latest`
-// window size; the others are sent the same bytes. A viewer whose socket holds more than `viewerBufferMax` unsent bytes
-// is let go, never waited for: it attaches again and is sent the screen as it is.
+// window size; the others are sent the same bytes. A viewer with more than `viewerBufferMax` bytes waiting for its replay
+// or queued on its socket is let go. It attaches again and is sent the current screen.
 //
 // A viewer attached keeps the pane in use (`touch`), as Codex's TUI does; the CLI's own output does not (a TUI may
 // animate at its prompt forever). A turn that runs while nobody watches keeps the pane up through its model requests.
@@ -42,7 +42,7 @@ export const PTY_WIRE = 1;
 const DEFAULT_SIZE = { cols: 120, rows: 40 };
 /** The lines of scrollback the headless terminal keeps for a viewer's first frame. */
 export const SCROLLBACK = 1_000;
-/** The most bytes a viewer's socket may hold unsent before the viewer is let go. */
+/** The most unsent bytes a viewer may have waiting for a replay or queued on its socket. */
 export const VIEWER_BUFFER_MAX = 1024 * 1024;
 /** How long a viewer has to say hello. */
 const HELLO_MS = 10_000;
@@ -129,7 +129,13 @@ const nodePty: PtySpawn = async (program, size) => {
   return pty.spawn(program.file, [...program.args], { name: program.env.TERM ?? "xterm-256color", cols: size.cols, rows: size.rows, cwd: program.cwd, env: { ...program.env } }) as unknown as PtyProcess;
 };
 
-type Headless = { write(data: string): void; resize(cols: number, rows: number): void; serialize(): string; dispose(): void };
+type Headless = {
+  write(data: string): void;
+  afterWrites(ready: () => void): void;
+  resize(cols: number, rows: number): void;
+  serialize(): string;
+  dispose(): void;
+};
 /** A headless terminal of `size`, its screen serializable (@xterm/headless and its serialize addon, both CommonJS). */
 async function headless(size: { cols: number; rows: number }, scrollback: number): Promise<Headless> {
   const { default: xterm } = await import("@xterm/headless");
@@ -139,6 +145,7 @@ async function headless(size: { cols: number; rows: number }, scrollback: number
   term.loadAddon(serialize as never);
   return {
     write: (data) => term.write(data),
+    afterWrites: (ready) => term.write("", ready),
     resize: (cols, rows) => term.resize(cols, rows),
     serialize: () => serialize.serialize(),
     dispose: () => term.dispose(),
@@ -153,7 +160,13 @@ function sizeOf(value: { cols?: unknown; rows?: unknown } | undefined): { cols: 
   return { cols, rows };
 }
 
-type Viewer = { readonly ws: WebSocket; readonly decoder: StringDecoder; size: { cols: number; rows: number } };
+type Replay = { readonly chunks: Buffer[]; bytes: number };
+type Viewer = {
+  readonly ws: WebSocket;
+  readonly decoder: StringDecoder;
+  size: { cols: number; rows: number };
+  replay?: Replay;
+};
 type Terminal = {
   readonly id: string;
   readonly proc: PtyProcess;
@@ -186,14 +199,23 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
   // Terminals being started: the stop waits for each and ends it with the rest.
   const starting = new Set<Promise<unknown>>();
 
+  const drop = (viewer: Viewer, t: Terminal | undefined, bytes: number) => {
+    counts.dropped += 1;
+    log?.(`pty-host: a viewer of terminal ${t?.id ?? "?"} fell ${bytes} bytes behind and was let go`);
+    viewer.ws.terminate();
+  };
   const send = (viewer: Viewer, data: string | Buffer, t: Terminal | undefined) => {
     if (viewer.ws.readyState !== viewer.ws.OPEN) return;
     viewer.ws.send(data, { binary: typeof data !== "string" });
-    if (viewer.ws.bufferedAmount > bufferMax) {
-      counts.dropped += 1;
-      log?.(`pty-host: a viewer of terminal ${t?.id ?? "?"} fell ${viewer.ws.bufferedAmount} bytes behind and was let go`);
-      viewer.ws.terminate();
-    }
+    if (viewer.ws.bufferedAmount > bufferMax) drop(viewer, t, viewer.ws.bufferedAmount);
+  };
+  const sendLive = (viewer: Viewer, data: Buffer, t: Terminal) => {
+    const replay = viewer.replay;
+    if (!replay) return send(viewer, data, t);
+    if (viewer.ws.readyState !== viewer.ws.OPEN) return;
+    replay.bytes += data.length;
+    if (replay.bytes > bufferMax) return drop(viewer, t, replay.bytes);
+    replay.chunks.push(data);
   };
   const control = (viewer: Viewer, message: Record<string, unknown>, t?: Terminal) => send(viewer, JSON.stringify(message), t);
 
@@ -245,24 +267,29 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       if (stopping) return;
       const bytes = Buffer.from(data, "utf8");
       counts.bytesOut += bytes.length * t.viewers.size;
-      for (const viewer of t.viewers) send(viewer, bytes, t);
+      for (const viewer of t.viewers) sendLive(viewer, bytes, t);
     });
     proc.onExit(({ exitCode, signal }) => {
       t.ended = { code: exitCode, ...(signal ? { signal } : {}) };
       counts.exited += 1;
       terms.delete(id);
       log?.(`pty-host: terminal ${id}'s CLI ended (${signal ? `signal ${signal}` : `exit ${exitCode}`})`);
-      for (const viewer of t.viewers) {
-        // A CLI the stop ended (the pane parking, the runner restarting) is not its conversation's end: its viewers are
-        // let go as the session stops, with no `exit`, and a client attaches again to the pane that goes on.
-        if (stopping) {
-          viewer.ws.close(1001, "the session is stopping");
-          continue;
+      const closeViewers = () => {
+        for (const viewer of t.viewers) {
+          // A CLI the stop ended (the pane parking, the runner restarting) is not its conversation's end: its viewers
+          // are let go as the session stops, with no `exit`, and a client attaches again to the pane that goes on.
+          if (stopping) {
+            viewer.ws.close(1001, "the session is stopping");
+            continue;
+          }
+          control(viewer, { t: "exit", code: exitCode, ...(signal ? { signal } : {}) }, t);
+          viewer.ws.close(1000, "the CLI ended");
         }
-        control(viewer, { t: "exit", code: exitCode, ...(signal ? { signal } : {}) }, t);
-        viewer.ws.close(1000, "the CLI ended");
-      }
-      screen.dispose();
+        screen.dispose();
+      };
+      // Let a snapshot already in the write queue reach its viewer before the exit frame.
+      if (!stopping && [...t.viewers].some((viewer) => viewer.replay)) screen.afterWrites(closeViewers);
+      else closeViewers();
     });
     log?.(`pty-host: terminal ${id} runs ${program.file} (pid ${proc.pid}) at ${size.cols}x${size.rows}`);
     return t;
@@ -307,6 +334,7 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     ws.on("close", () => {
       clearTimeout(helloBy);
       t?.viewers.delete(viewer);
+      delete viewer.replay;
       if (touched) opts.touch?.end(Date.now());
     });
     ws.on("error", () => ws.terminate());
@@ -348,6 +376,11 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       viewer.size = sizeOf(message) ?? DEFAULT_SIZE;
       const which = typeof message.pty === "string" ? message.pty : "last";
       const resume = typeof message.resume === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(message.resume) ? message.resume : undefined;
+      const attachFailed = (error: unknown) => {
+        log?.(`pty-host: an attach failed: ${(error as Error)?.message ?? String(error)}`);
+        control(viewer, { t: "error", message: "the terminal could not be started" });
+        ws.close(1011, "the terminal could not be started");
+      };
       void (async () => {
         if (stopping) return ws.close(1001, "the session is stopping");
         let chosen: Terminal | undefined;
@@ -363,23 +396,32 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
           control(viewer, { t: "exit", code: chosen.ended.code, ...(chosen.ended.signal ? { signal: chosen.ended.signal } : {}) });
           return ws.close(1000, "the CLI ended");
         }
-        t = chosen;
-        t.lastUsed = Date.now();
-        fit(t, viewer.size);
-        t.viewers.add(viewer);
+        const terminal = chosen;
+        t = terminal;
+        terminal.lastUsed = Date.now();
+        fit(terminal, viewer.size);
+        viewer.replay = { chunks: [], bytes: 0 };
+        terminal.viewers.add(viewer);
         touched = true;
+        // Serialize inside this write callback, before xterm parses later writes. Live chunks read after the cut
+        // wait in the viewer's replay buffer until its snapshot has been sent.
+        terminal.screen.afterWrites(() => {
+          const replay = viewer.replay;
+          if (!replay || stopping || ws.readyState !== ws.OPEN) return;
+          try {
+            const frame = Buffer.from(`\x1bc${terminal.screen.serialize()}`, "utf8");
+            control(viewer, { t: "ready", v: PTY_WIRE, pty: terminal.id, cols: terminal.size.cols, rows: terminal.size.rows, viewers: terminal.viewers.size }, terminal);
+            keep(snapshotBytes, frame.length);
+            send(viewer, frame, terminal);
+            keep(attachMs, Date.now() - asked);
+            for (const chunk of replay.chunks) send(viewer, chunk, terminal);
+            delete viewer.replay;
+          } catch (error) {
+            attachFailed(error);
+          }
+        });
         opts.touch?.start();
-        control(viewer, { t: "ready", v: PTY_WIRE, pty: t.id, cols: t.size.cols, rows: t.size.rows, viewers: t.viewers.size }, t);
-        // The screen as it is, after a full reset of the viewer's terminal, so what it showed before is not under it.
-        const frame = Buffer.from(`\x1bc${t.screen.serialize()}`, "utf8");
-        keep(snapshotBytes, frame.length);
-        send(viewer, frame, t);
-        keep(attachMs, Date.now() - asked);
-      })().catch((error: unknown) => {
-        log?.(`pty-host: an attach failed: ${(error as Error)?.message ?? String(error)}`);
-        control(viewer, { t: "error", message: "the terminal could not be started" });
-        ws.close(1011, "the terminal could not be started");
-      });
+      })().catch(attachFailed);
     });
   });
 

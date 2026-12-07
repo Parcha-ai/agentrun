@@ -41,8 +41,12 @@ async function viewer(h, hello = {}, token = h.token) {
   const v = { ws, controls: [], screen: "", frames: 0, closed: undefined, waiters: [] };
   const settle = () => (v.waiters = v.waiters.filter((w) => !w()));
   ws.on("message", (data, binary) => {
-    if (binary) (v.screen += data.toString("utf8")), (v.frames += 1);
-    else v.controls.push(JSON.parse(data.toString("utf8")));
+    if (binary) {
+      const text = data.toString("utf8");
+      if (v.frames === 0) v.firstFrame = text;
+      v.screen += text;
+      v.frames += 1;
+    } else v.controls.push(JSON.parse(data.toString("utf8")));
     settle();
   });
   ws.on("close", (code, reason) => ((v.closed = { code, reason: reason.toString() }), settle()));
@@ -108,7 +112,7 @@ test("a second viewer is sent the screen as it is in its first frame, then both 
   assert.equal(h.terminals().length, 1);
 });
 
-test("an attaching viewer receives output before and during its snapshot once, in order", { timeout: 30_000 }, async (t) => {
+async function pauseRenderer(t) {
   const { default: xterm } = await import("@xterm/headless");
   const write = xterm.Terminal.prototype.write;
   const delayed = [];
@@ -122,6 +126,11 @@ test("an attaching viewer receives output before and during its snapshot once, i
     for (const pending of delayed.splice(0)) pending();
   };
   t.after(release);
+  return { pause: () => { hold = true; }, release };
+}
+
+test("an attaching viewer receives output before and during its snapshot once, in order", { timeout: 30_000 }, async (t) => {
+  const renderer = await pauseRenderer(t);
   let viewers = 0;
   const second = Promise.withResolvers();
   const { h } = await host(t, "stty -echo; printf 'START\\n'; exec cat", {
@@ -129,7 +138,7 @@ test("an attaching viewer receives output before and during its snapshot once, i
   });
   const a = await viewer(h);
   await a.sees("START");
-  hold = true;
+  renderer.pause();
   a.type("before-b\r");
   await a.sees("before-b");
 
@@ -137,14 +146,43 @@ test("an attaching viewer receives output before and during its snapshot once, i
   await second.promise;
   a.type("during-cut\r");
   await a.sees("during-cut");
-  release();
+  renderer.release();
 
   await b.control("ready");
   await b.sees("during-cut");
+  assert.match(b.firstFrame, /before-b/);
+  assert.doesNotMatch(b.firstFrame, /during-cut/);
   assert.deepEqual(b.screen.match(/before-b|during-cut/g), ["before-b", "during-cut"]);
   a.type("after-cut\r");
   await b.sees("after-cut");
   assert.deepEqual(b.screen.match(/before-b|during-cut|after-cut/g), ["before-b", "during-cut", "after-cut"]);
+});
+
+test("a terminal ending during attach sends the snapshot and buffered output before exit", { timeout: 30_000 }, async (t) => {
+  const renderer = await pauseRenderer(t);
+  let viewers = 0;
+  const attached = Promise.withResolvers();
+  const exited = Promise.withResolvers();
+  const { h } = await host(t, "stty -echo; printf 'START\\n'; IFS= read -r line; printf '%s\\n' \"$line\"; exit 3", {
+    touch: { start: () => { if (++viewers === 2) attached.resolve(); }, end: () => {} },
+    log: (line) => { if (line.includes("'s CLI ended")) exited.resolve(); },
+  });
+  const a = await viewer(h);
+  await a.sees("START");
+  renderer.pause();
+  const b = await viewer(h);
+  await attached.promise;
+  a.type("final line\r");
+  await exited.promise;
+  renderer.release();
+
+  await b.control("ready");
+  await b.sees("final line");
+  assert.deepEqual(await b.control("exit"), { t: "exit", code: 3 });
+  assert.ok(b.firstFrame.startsWith("\x1bc"));
+  assert.doesNotMatch(b.firstFrame, /final line/);
+  assert.equal(b.screen.match(/final line/g)?.length, 1);
+  assert.deepEqual(b.controls.map(({ t }) => t), ["ready", "exit"]);
 });
 
 test("the terminal takes the size of its latest active viewer, and the CLI is told", async (t) => {
