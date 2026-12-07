@@ -16,6 +16,7 @@ import { runHash } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
+import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { fauxLoops, until } from "./runner-support.mjs";
 import { withEnv } from "./support.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
@@ -164,6 +165,58 @@ test("a provider whose keys aren't here, or whose vendor ends its own computers,
   const swept = await sweepServerComputers({ store: store(), computers: computers([keyless, vendor], { DAYTONA_KEY: "k" }), now: () => NOW });
   assert.deepEqual(swept, []);
   assert.deepEqual([keyless.released, vendor.released], [[], []]);
+});
+
+test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
+  const daytona = provider("daytona", [{ name: "ended", labels: labels("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor" });
+  const release = daytona.made.release;
+  let attempts = 0;
+  daytona.made.release = async () => ({ ok: false, error: { code: ++attempts < 3 ? "unreachable" : "refused", message: "the vendor did not release the computer" } });
+  assert.equal((await daytona.made.release({ id: "ended", name: "ended" }, "delete")).ok, false);
+  const deps = {
+    store: store({ ...RUNS, "run-mine": { ...RUNS["run-mine"], revisionId: "rev" }, "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW } }),
+    computers: computers([daytona], { DAYTONA_KEY: "k" }),
+    now: () => NOW,
+  };
+  const log = [];
+  await runEndComputers({
+    store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, settings: { get: async () => undefined }, agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "daytona" } } }) } },
+    computers: { ...deps.computers, launch() {}, launches: () => false },
+    log: (line) => log.push(line), retryMs: 1,
+  })({ runId: "run-mine", epoch: 1 });
+  assert.equal(attempts, 3, "the claim release and both run-end attempts failed");
+  assert.match(log.join("\n"), /its computers could not be let go/);
+  assert.deepEqual(daytona.released, []);
+
+  daytona.made.release = release;
+  const controls = [
+    { name: "live", labels: labels("run-live", 2), deadline: PAST },
+    { name: "parked", labels: labels("run-parked", 2) },
+    { name: "foreign", labels: labels("run-elsewhere", 1), deadline: PAST },
+    { name: "newer", labels: labels("run-mine", 2) },
+    { name: "unknown-epoch", labels: { "agentrun.run": "run-mine" }, deadline: PAST },
+    { name: "purged", labels: labels("run-purged", 1), deadline: PAST },
+  ];
+  daytona.computers.push(...controls);
+  await sweepServerComputers(deps);
+  await sweepServerComputers(deps);
+  assert.deepEqual(daytona.released, [["ended", "delete"]]);
+  assert.deepEqual(daytona.computers, controls);
+});
+
+test("the vendor sweep rechecks the terminal run after marking a kept computer", async (t) => {
+  const real = await openSqliteStore({ dataDir: dataDir(t), role: "server" });
+  t.after(() => real.close());
+  const kept = { provider: "daytona", kind: "sandbox", id: "kept", name: "kept", epoch: 1, until: NOW + 60_000 };
+  await real.settings.put(keptKeyOf("run-mine"), kept);
+  const daytona = provider("daytona", [{ name: "kept", labels: labels("run-mine", 1) }], { lifetime: "vendor" });
+  const db = store();
+  const get = db.runs.get;
+  db.runs.get = async (id) => (await readKept(real.settings, id))?.ending ? { ...await get(id), purgedAt: NOW } : get(id);
+  const [one] = await sweepServerComputers({ store: { ...db, settings: real.settings }, computers: computers([daytona], { DAYTONA_KEY: "k" }), now: () => NOW });
+  assert.equal((await readKept(real.settings, "run-mine")).ending, true);
+  assert.equal(one.swept.ok, false);
+  assert.deepEqual(daytona.released, []);
 });
 
 test("the janitor sweeps at its start and then on its interval; a failing provider is said once and the others are swept", async (t) => {
