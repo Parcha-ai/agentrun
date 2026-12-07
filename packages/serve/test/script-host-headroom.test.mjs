@@ -121,11 +121,12 @@ for (const language of ["javascript", "python"]) {
   });
 }
 
-// What the backstop guards against, so a failed start is known when it comes: under a limit far below the host's
-// reservations its engine's Worker can't start, the host dies before it is ready, and the script fails in words. Nothing
-// passes, and nothing hangs.
+// What the backstop guards against, so a failed start is known when it comes: under an address space too small for
+// Node's own reservations the host dies before it is ready, and the script fails in words. Nothing passes, and nothing
+// hangs. 512 MiB is below what Node needs on either architecture; a limit between that and the host's peak is no fixed
+// failure, since Node 24 shrinks its reservations to fit (a Python host starts under 2 GiB on arm64, not on x64).
 test("a Python host started under too little address space fails its script, never completes it", { skip: linuxOnly, timeout: 60_000 }, async () => {
-  const { answer, peaks } = await runIn(standIn(2 * GiB), "python");
+  const { answer, peaks } = await runIn(standIn(512 * 2 ** 20), "python");
   assert.notEqual(answer.structured, "done");
   assert.equal(answer.isError, true, answer.text);
   assert.match(answer.text, /can't jail scripts/);
