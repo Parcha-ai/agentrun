@@ -745,6 +745,13 @@ export interface ModelProxyHooks {
   note?(model: string, request?: NoteRequest): string | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
+  /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
+   *  measures nothing of the request (no input bound, no provider or local token count, no comparison with the session's
+   *  last billed request; a host's note still goes, unmeasured) and keeps no earlier body; `beforeRequest` is asked with no
+   *  `inputTokensMax`.
+   *  A run without a cap holds nothing, so those figures would only cost the runner CPU that grows with the transcript.
+   *  Absent: measured, as before. */
+  measures?(): boolean;
   /** The host's cut of what a request carries (ModelPort.cutRequest): every string of the body its policy shaped (each
    *  value, each object's name, and a number's digits) passes through it before anything reads the body (cutBody), so
    *  the provider is sent, and the request is measured, counted and booked on, the cut body alone. A cut that throws
@@ -1876,7 +1883,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       say(`model proxy (${policy.id}): the body could not be serialized`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return refuseChecked(500, "the body could not be serialized");
     }
-    let inputTokensMax = inputTokensMaxOf(policy, body, sent, say);
+    /** Whether the host has a cap to judge this request against (`ModelProxyHooks.measures`). Without one nothing below
+     *  measures the body: no input bound, no count, no comparison with the session's last billed request. */
+    const measuring = hooks.measures?.() ?? true;
+    let inputTokensMax = measuring ? inputTokensMaxOf(policy, body, sent, say) : undefined;
     /** Its byte bound, kept: a note adds to the bound what it adds to this. */
     const byteBound = inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
@@ -2004,7 +2014,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // (policy.inputAfter), when that is below its bound so far.
     // The session's last billed request on this model, of this request's conversation where the policy names one.
     let billedKey = asked;
-    try {
+    // Read only for a measured request: an unmeasured one neither reads nor keeps a billed body.
+    if (measuring) try {
       const conversation = host === undefined ? policy.conversationOf?.(body) : undefined;
       if (typeof conversation === "string") billedKey = `${asked}\u0000${conversation}`;
     } catch (error) {
@@ -2088,11 +2099,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         try {
           const withNote = policy.addNote(body, note);
           const withNoteSent = JSON.stringify(withNote);
-          const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
-          if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
-          if (inputTokensMax !== undefined) {
-            inputTokensMaxWithoutNote = inputTokensMax;
-            inputTokensMax += grown - byteBound;
+          // Measured only for a host with a cap (`measuring`): without one the note goes as it is, unmeasured.
+          if (measuring) {
+            const grown = inputTokensMaxOf(policy, withNote, withNoteSent, say);
+            if (grown === undefined || byteBound === undefined || grown < byteBound) throw new Error("the body with the note could not be measured");
+            if (inputTokensMax !== undefined) {
+              inputTokensMaxWithoutNote = inputTokensMax;
+              inputTokensMax += grown - byteBound;
+            }
           }
           plain = body;
           plainSent = sent;
@@ -2803,7 +2817,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const read = !unread && Number.isSafeInteger(billedInput) && billedInput > 0;
         turnSpan.open({ ...(read ? { inputTokens: billedInput, outputTokens: usage.output } : inputTokensMax === undefined ? {} : { inputTokens: inputTokensMax }), ...(calls === undefined ? {} : { calls }) });
       }
-      if (answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
+      if (measuring && answered?.ok && !stoppedByClient && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(noteSent && plain ? { clientBody: plain } : {}) });
         if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);

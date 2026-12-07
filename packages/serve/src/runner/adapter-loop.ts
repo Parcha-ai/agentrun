@@ -3172,6 +3172,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
         const chats = new Map<number, ReturnType<RunTrace["request"]>>();
         const counted: typeof port = {
+          // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
+          measures: () => capNow() !== undefined,
           beforeRequest: async (request) => {
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
