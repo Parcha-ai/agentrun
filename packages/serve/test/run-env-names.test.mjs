@@ -2,7 +2,7 @@
 // entry) and secrets.ts, through static imports and dynamic ones (a literal, or a const of the file naming one; any other
 // is listed below, with why).
 //
-// Every variable that code reads by name is on the list (forRun), a secret (a run's come on its pipe, fd 3), or named
+// Every variable that code reads by name (a *_ENV table's names included) is on the list (forRun), a secret (a run's come on its pipe, fd 3), or named
 // below as no run's, with why: a setting missing from the list would be cut from the run that reads it, so this fails
 // first. Every name on the list is read by that code, or by the package named beside it in PACKAGE_SETTINGS: a name no
 // code of the run reads is a name the list need not pass. No name on it is a secret's, key-shaped, the platform's, or
@@ -118,16 +118,51 @@ const READS = [
   new RegExp(`envValue\\([^,]+,\\s*["'\`]${N}["'\`]`, "g"),
   new RegExp(`\\bEnv\\(\\s*["'\`]${N}["'\`]`, "g"),
 ];
+const NAME = new RegExp(`^${N}$`);
 const printer = ts.createPrinter({ removeComments: true });
 
-/** Each variable name the files read (as env.NAME, env["NAME"], a *_ENV constant naming it, envValue(env, "NAME") or
- *  Env("NAME")), comments left out, with the files that read it. */
+/** Folders whose *_ENV tables name settings no run's process reads, each with why. Only shrinks. */
+const TABLES_NOT_A_RUNS = {
+  "computer/src/conformance/": "the conformance CLI's own settings (COMPUTER_* and AGENTRUN_COMPUTER_LIVE_*): its --provider modules read them in the CLI's process, never in a run's",
+};
+
+/** The variable names a `*_ENV` table names: each string value, a variable's name, of an object literal given to a const
+ *  whose name ends in _ENV (as it is, `as const`, `satisfies`, or in Object.freeze). Code reads them by the table's field
+ *  (envValue(env, TABLE[field])), which no pattern in READS sees. */
+function tableNames(source) {
+  const found = [];
+  const unwrap = (node) => {
+    while (node) {
+      if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
+      else if (ts.isCallExpression(node) && node.arguments.length === 1 && node.expression.getText(source) === "Object.freeze") node = node.arguments[0];
+      else return node;
+    }
+    return node;
+  };
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && /_ENV$/.test(node.name.text) && node.initializer) {
+      const table = unwrap(node.initializer);
+      if (table && ts.isObjectLiteralExpression(table)) {
+        for (const property of table.properties) if (ts.isPropertyAssignment(property) && ts.isStringLiteral(property.initializer) && NAME.test(property.initializer.text)) found.push(property.initializer.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** Each variable name the files read (as env.NAME, env["NAME"], a *_ENV constant or table naming it, envValue(env,
+ *  "NAME") or Env("NAME")), comments left out, with the files that read it. */
 function readNames(files) {
   const where = new Map();
+  const add = (name, file) => where.set(name, [...(where.get(name) ?? []), file]);
   for (const file of files) {
     const path = join(PACKAGES, file);
-    const text = printer.printFile(ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true));
-    for (const re of READS) for (const match of text.matchAll(re)) where.set(match[1], [...(where.get(match[1]) ?? []), file]);
+    const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+    const text = printer.printFile(source);
+    for (const re of READS) for (const match of text.matchAll(re)) add(match[1], file);
+    if (!Object.keys(TABLES_NOT_A_RUNS).some((folder) => file.startsWith(folder))) for (const name of tableNames(source)) add(name, file);
   }
   return where;
 }
@@ -179,6 +214,8 @@ const SERVICE_LINK = /_SERVICE_HOST$|_SERVICE_PORT(_[A-Z0-9_]+)?$|_PORT_\d+_(TCP
 test("the scan reaches the code a run's process loads, and names every module it imports but those listed with why", () => {
   assert.ok(REACH.files.length > 500 && REACH.files.includes("serve/src/workflow/runner.ts") && REACH.files.includes("run-adapters-codex/src/harness.ts"), `the files a run's process loads (${REACH.files.length})`);
   assert.ok(READ.size > 100 && READ.has("AGENTRUN_MAX_RUNS") && READ.has("ANTHROPIC_BASE_URL"), `the names they read (${READ.size})`);
+  assert.ok(READ.has("AGENTRUN_ARCHIL_REGION"), "a *_ENV table's names are read (archil-settings.ts ARCHIL_SETTINGS_ENV)");
+  for (const folder of Object.keys(TABLES_NOT_A_RUNS)) assert.ok(REACH.files.some((file) => file.startsWith(folder)), `${folder} is named as no run's tables, yet a run's code loads nothing there: take it off`);
   const unnamed = [...REACH.unnamed].map((one) => one.replace(/\s+/g, " "));
   assert.deepEqual(unnamed.filter((one) => !(one in DYNAMIC)), [], "a dynamic import the scan can't name: name its module, or list it with why");
   assert.deepEqual(Object.keys(DYNAMIC).filter((one) => !unnamed.includes(one)), [], "listed as a dynamic import the scan can't name, yet none is there: take it off the list");
