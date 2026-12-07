@@ -1,24 +1,25 @@
 // A runner-shaped process for the OOM kill's choice (runner-oom-victim.test.mjs), run in a cgroup with a memory limit
 // of its own: it holds `ballast` MiB (a runner's store, channels and its runs' journals: more than any one process of its
 // runs), and starts `runs` runs' processes through the runner's own child loops (run-child-host.ts childLoops, process
-// isolation), each a stand-in that takes `grow` MiB, 16 MiB at a time, and holds it. Their sum takes the cgroup past its
-// limit, and the kernel's OOM kill takes a process. Each run's process waits to grow until the fixture reads a line on
-// its stdin, so what the cgroup holds before any run grows (the runner and its runs' processes as they start: their
-// baselines, which differ from host to host) is read first, and the limit can be set from it. It prints one JSON line per
-// event: {up} with each run's pid and the cgroup's memory.current in MiB once every run's process is up, {ended, run,
-// error} as each run's start settles, and {alive} once every run settled (the runs left are ended after `holdMs`): a
-// runner the OOM kill took prints no {alive}, and exits on SIGKILL.
+// isolation), each a stand-in that, once told, takes some MiB, 16 MiB at a time, and holds it. Their sum takes the cgroup
+// past its limit, and the kernel's OOM kill takes a process. The runs' processes wait to grow until a line on this
+// process's stdin says how many MiB each takes, so what the cgroup holds before any grows (the runner and its runs'
+// processes as they start: Node baselines, which differ from host to host) is read first, and the sizes set from it.
+// It prints one JSON line per event: {up} with each run's pid, this process's RSS (rssMib) and the cgroup's
+// memory.current (heldMib) once every run's process is up, {ended, run, error} as each run's start settles, and {alive}
+// once every run settled (the runs left are ended `holdMs` after they were told to grow): a runner the OOM kill took
+// prints no {alive}, and exits on SIGKILL.
 //
-//   node oom-runner.mjs <data dir> <runs> <grow MiB> <ballast MiB> <hold ms>
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+//   node oom-runner.mjs <data dir> <runs> <ballast MiB> <hold ms>    stdin: <MiB each run grows>
+import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-const [data, runsText, growText, ballastText, holdText] = process.argv.slice(2);
+const [data, runsText, ballastText, holdText] = process.argv.slice(2);
 const runs = Number(runsText);
 const ballast = Buffer.alloc(Number(ballastText) * 1024 * 1024, 1);
 const say = (fields) => process.stdout.write(`${JSON.stringify(fields)}\n`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const go = new Promise((resolve) => createInterface({ input: process.stdin }).once("line", resolve));
+const told = new Promise((resolve) => createInterface({ input: process.stdin }).once("line", resolve));
 
 const { openSqliteStore } = await import("../../dist/store/index.js");
 const { childLoops } = await import("../../dist/runner/run-child-host.js");
@@ -27,8 +28,10 @@ const { heldRedactor } = await import("../../dist/runner/redact.js");
 
 const store = await openSqliteStore({ file: `${data}/store.sqlite`, role: "server" });
 await store.agents.create({ id: "agent", name: "Held" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
-// A run's process says it is up (a file named for its pid), then grows once the file `grow` is there.
-const grow = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(`${data}/up-`)} + process.pid, ""); const held = []; const step = () => { if (held.length * 16 < ${Number(growText)}) { held.push(Buffer.alloc(16 * 1024 * 1024, 1)); setTimeout(step, 40); } }; const wait = () => (fs.existsSync(${JSON.stringify(`${data}/grow`)}) ? step() : setTimeout(wait, 20)); wait(); setInterval(() => held.length, 60000);`;
+// A run's process says it is up (a file named for its pid), then, once the file `grow` is there, takes the MiB it names.
+const up = JSON.stringify(`${data}/up-`);
+const go = JSON.stringify(`${data}/grow`);
+const grow = `const fs = require("node:fs"); fs.writeFileSync(${up} + process.pid, ""); const held = []; let mib; const step = () => { if (held.length * 16 < mib) { held.push(Buffer.alloc(16 * 1024 * 1024, 1)); setTimeout(step, 40); } }; const wait = () => { try { mib = Number(fs.readFileSync(${go}, "utf8")); step(); } catch { setTimeout(wait, 20); } }; wait(); setInterval(() => held.length, 60000);`;
 const loops = [];
 for (let i = 0; i < runs; i++) {
   const id = `run-${i}`;
@@ -54,12 +57,16 @@ const score = (pid) => {
 };
 const upFiles = () => readdirSync(data).filter((name) => name.startsWith("up-")).length;
 for (let tries = 0; tries < 400 && (loops.some(({ loop }) => !loop.processes()) || upFiles() < runs); tries++) await sleep(25);
-// What this cgroup holds with every run's process up and none grown, in MiB.
 const cgroup = `/sys/fs/cgroup${readFileSync("/proc/self/cgroup", "utf8").trim().split("::")[1]}`;
-const heldMib = Math.round(Number(readFileSync(`${cgroup}/memory.current`, "utf8")) / 2 ** 20);
-say({ up: loops.map(({ id, loop }) => ({ run: id, pid: loop.processes()?.root ?? null, oom_score_adj: score(loop.processes()?.root) })), runner: { pid: process.pid, oom_score_adj: score("self") }, heldMib });
-await go;
-writeFileSync(`${data}/grow`, "");
+const mib = (bytes) => Math.round(bytes / 2 ** 20);
+say({
+  up: loops.map(({ id, loop }) => ({ run: id, pid: loop.processes()?.root ?? null, oom_score_adj: score(loop.processes()?.root) })),
+  runner: { pid: process.pid, oom_score_adj: score("self"), rssMib: mib(process.memoryUsage().rss) },
+  heldMib: mib(Number(readFileSync(`${cgroup}/memory.current`, "utf8"))),
+});
+// Written whole, then named: a run's process never reads it half written.
+writeFileSync(`${data}/grow.next`, String(Number(await told)));
+renameSync(`${data}/grow.next`, `${data}/grow`);
 await sleep(Number(holdText));
 for (const { loop } of loops) await loop.endFor("the test is over").catch(() => undefined);
 await Promise.all(loops.map(({ started }) => started));
