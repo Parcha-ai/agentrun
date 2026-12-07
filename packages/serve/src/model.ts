@@ -161,7 +161,8 @@ export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string)
  *  Messages or OpenAI's Responses (wires.ts routedId): never a default the host shares with pi (AGENT_MODEL, a tier's),
  *  which would move a harness off its own vendor's default; a run names it, or the harness's own variable. */
 const sharedDefaultOff = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => {
-  if (!id.startsWith("openrouter/")) return false;
+  // Behind serve's gateway no model is translated (provider.ts): its defaults are the gateway's, as before.
+  if (env.AGENT_MODEL_BASE_URL || !id.startsWith("openrouter/")) return false;
   const wire = factsOf(env, harness)?.wire;
   return (wire === "anthropic-messages" || wire === "openai-responses") && routedId(wire, id);
 };

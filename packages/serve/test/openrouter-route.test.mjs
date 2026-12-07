@@ -215,6 +215,9 @@ test("or-9: on OpenRouter's key alone, the host's AGENT_MODEL named on OpenRoute
   // host's AGENT_MODEL (pi's too): it keeps its own vendor's, as before.
   assert.equal(hostModel(codexHost, "default", "claude-agent"), "anthropic/claude-sonnet-5.5");
   assert.equal(hostModel(claudeHost, "default", "codex"), "openai/gpt-6.1-terra");
+  // Behind serve's gateway nothing is translated, and the host's AGENT_MODEL is the gateway's model for codex, as before.
+  const gatewayHost = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:4000/v1", AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openrouter/anthropic/claude-sonnet-5.5" };
+  assert.equal(hostModel(gatewayHost, "default", "codex"), "openrouter/anthropic/claude-sonnet-5.5", "the gateway's model, not skipped");
   // The harness's own variable names one for it alone: that one is its default, on the route.
   const ownHost = { ...claudeHost, AGENT_MODEL_CODEX: "openrouter/anthropic/claude-sonnet-5.5" };
   assert.equal(hostModel(ownHost, "default", "codex"), "openrouter/anthropic/claude-sonnet-5.5");
