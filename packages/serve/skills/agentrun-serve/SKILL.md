@@ -369,6 +369,24 @@ levels, default model and console address. The other tools:
 
 A refusal comes back as a tool error holding the server's `error`: `code`, `message`, and for a `422` each field to fix.
 
+### Get a computer
+
+For a machine of your own (a sandbox to build or test in, a desktop, a phone), with no agent on it:
+
+1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks means no provider's keys are
+   saved here: each `skipped` row says which key; tell the person, never guess one.
+2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
+   `isolation` only when the work needs them). It waits until one is up and answers its `id`; `tried` says what came of
+   any provider that couldn't. If the call is cut off, call it again with the same key: you get the same computer.
+3. `computers_call` with `{"id": "...", "method": "exec.run", "params": {"argv": ["sh", "-c", "..."]}}`, and
+   `files.read`, `files.write` or `process.start` for long work.
+4. `computers_release` with `{"id": "..."}` once you are done. It is billed until then.
+
+The CLI calls the same routes (`GET /v2/computers/providers`, `POST /v2/computers/held` and the rest): `agentrun
+computers providers --kind sandbox`, `agentrun computers start --kind sandbox --idempotency-key <key>`, `agentrun
+computers call <id> --body '{"method":"exec.run","params":{"argv":["uname","-a"],"timeoutMs":10000}}'` (the route
+takes `timeoutMs` as given: name one), `agentrun computers list` and `agentrun computers release <id>`.
+
 ## 4. Create an agent
 
 Look for one first with `agents_list` and inspect the server's templates through `GET /v2/templates` or the

@@ -30,6 +30,7 @@ import { RemoteConnectors, verifyRemote, REMOTE_COMPLETION_BODY_BYTES } from './
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { discoverNative } from "./native/discovery.js";
+import { nativeEnvironment } from "./native/environment.js";
 import { isNativeRuntime, NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
 import { connectNative, launchNative, updateNative, verifyConnection } from "./native/connection.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
@@ -100,6 +101,8 @@ import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
+import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
+import { inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -455,7 +458,7 @@ export type ServeOptions = {
   /** The no-cost-words setting (AGENTRUN_NO_COST_WORDS=1): a served Timeline row's words say no cost, for a host that
    *  prices runs its own way; each row's `usage` still carries it (TimelineOptions.costWords). */
   noCostWords?: boolean;
-  /** A test's seam: the table the computer tools rank providers by (default the computer package's ROUTE_TABLE). No
+  /** A test's seam: the table the held computers' routes rank providers by (default the computer package's ROUTE_TABLE). No
    *  environment variable, flag or setting maps onto it. */
   mcpRouteTable?: readonly RouteRow[];
   /** Another Archil control plane than the key's region's, and its fetch, and another maker of a disk's file API: a
@@ -895,6 +898,14 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/runs\/([^/]+)\/start$/, name: "startRun" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/call$/, name: "callRunComputer" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/release$/, name: "releaseRunComputer" },
+  // The held computers (computers-held.ts): a computer from the best provider here, held for its caller. Before
+  // Settings' /computers/{provider}/... routes, so a held computer's id is never taken for a provider's.
+  { method: "GET", pattern: /^\/computers\/providers$/, name: "listComputerProviders" },
+  { method: "POST", pattern: /^\/computers\/held$/, name: "startHeldComputer" },
+  { method: "GET", pattern: /^\/computers\/held$/, name: "listHeldComputers" },
+  { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
+  { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -6604,7 +6615,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "discoverNative": {
         const body=await bodyOf(req);
         if(typeof body.project!=="string" || (body.runtime!==undefined && !isNativeRuntime(body.runtime))) throw new ApiError("input_invalid","Choose the project directory on this source machine and a supported CLI runtime.");
-        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{})}));
+        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{}),env:nativeEnvironment()}));
       }
       case "connectNative": {
         const { source_sync, ...body } = await bodyOf(req);
@@ -7149,6 +7160,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
         if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+      }
+      case "listComputerProviders":
+      case "startHeldComputer":
+      case "listHeldComputers":
+      case "getHeldComputer":
+      case "releaseHeldComputer":
+      case "callHeldComputer": {
+        // The held computers (computers-held.ts): each the routes above, called in process as this caller.
+        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
+        if (found.name === "callHeldComputer") {
+          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
+          const run = await heldRunOf(call, id);
+          return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        }
+        const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
+        const key = req.headers["idempotency-key"];
+        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
+        return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
       }
       case "createPairing":
         return send(res, 201, await attach.createPairing(), { "cache-control": "no-store" });
@@ -8277,13 +8306,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     throw new ApiError("not_found", `no route ${path}`);
   }
 
-  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts). Its computer tools
-  // (mcp-computers.ts) are always there, ranking the providers Settings → Computers lists (--faux's under --faux) on the
-  // measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows each
-  // pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
-  // (registryHere, by the runner's keys): an image its operator names here is one the tools offer and route by.
-  const mcpComputers = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() };
-  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, computers: mcpComputers });
+  // The held computers' routes (computers-held.ts) rank the providers Settings → Computers lists (--faux's under --faux)
+  // on the measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows
+  // each pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
+  // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
+  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
+  // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
+  // are the held computers' routes.
+  const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
     const text = JSON.stringify(body);

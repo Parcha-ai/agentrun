@@ -71,6 +71,8 @@ let db: DatabaseSync | undefined;
 let owner: DatabaseSync | undefined;
 const NORMAL = "PRAGMA synchronous = NORMAL";
 const FULL = "PRAGMA synchronous = FULL";
+/** The most bytes the WAL file keeps once a checkpoint has copied it back (PRAGMA journal_size_limit). */
+const WAL_KEPT_BYTES = 16 * 1024 * 1024;
 let inTx = false;
 let txFull = false;
 
@@ -224,6 +226,7 @@ function handle(request: Request): unknown {
       // page it writes, so a purge (or any delete) leaves no copy in the file's free space once the WAL is checkpointed
       // (sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
       db.exec("PRAGMA secure_delete = ON");
+      db.exec(`PRAGMA journal_size_limit = ${WAL_KEPT_BYTES}`);
       return null;
     }
     case "exec":
