@@ -1467,8 +1467,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const live = runnerLiveOf(deps.env ?? {}, sealKey);
       if (!live) return undefined;
       const own = liveForRun(live, claim.runId);
-      return own.publicKey
-        ? { host: own.host, bind: own.bind, publicKey: own.publicKey.export({ type: "spki", format: "pem" }).toString() }
+      return own.publicKeys
+        ? { host: own.host, bind: own.bind, publicKeys: own.publicKeys.map((key) => key.export({ type: "spki", format: "pem" }).toString()) }
         : { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
     },
   };
@@ -2093,7 +2093,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // is handed back unstarted, for a runner with a slot to claim.
           log(`run ${claim.runId}: handed back unstarted: every free slot of this runner is held by another runner on this data directory; give each runner on one data directory a range of its own (${RUN_SLOT_FIRST_ENV}, --loops)`);
           ready();
-          return { state: "interrupted" };
+          return { state: "interrupted", unstarted: true };
         }
         // A slot is reaped before its first run here too: a runner that died (its locks ended with it) may have left a
         // process of the slot's uid alive, which must never share a user with this run. A reap that does not hold
@@ -2101,7 +2101,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         if (isolation.kind === "uid" && slot !== undefined && !(await reapSlot(isolation, slot, [], log))) {
           await letGo(slot, false, claim.runId);
           ready();
-          return { state: "interrupted" };
+          return { state: "interrupted", unstarted: true };
         }
         if (isolation.kind === "uid" && slot !== undefined) hold = new SlotHold(slot, isolation.helper, log);
         // The slot's take and its first reap (the run-as helper's).

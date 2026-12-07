@@ -2992,6 +2992,61 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "list-fal-models"
+    ],
+    "operationId": "listFalModels",
+    "method": "GET",
+    "path": "/settings/fal/models",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "q",
+        "type": "string",
+        "required": false,
+        "description": "Search text, as fal's catalog searches it (a name, a vendor, a family)."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "enum": [
+          "text-to-image",
+          "image-to-image",
+          "text-to-video",
+          "image-to-video",
+          "video-to-video",
+          "audio-to-video",
+          "text-to-audio",
+          "audio-to-audio",
+          "video-to-audio",
+          "text-to-speech",
+          "speech-to-speech",
+          "speech-to-text",
+          "audio-to-text",
+          "video-to-text"
+        ],
+        "required": false,
+        "description": "One category of fal's catalog."
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "A later page: an answer's `next_cursor`."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing"
+  },
+  {
+    "command": [
+      "local",
       "list-git-hub-repositories"
     ],
     "operationId": "listGitHubRepositories",

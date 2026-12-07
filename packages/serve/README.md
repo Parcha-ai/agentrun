@@ -655,9 +655,11 @@ server's public address, `AGENTRUN_PUBLIC_URL` (the image gives both processes t
 the server, and the server relays its socket to the runner that made it: the runner keeps its own attach hub on a
 private listener (loopback; across hosts, its `AGENTRUN_RUNNER_LIVE_HOST`, which the server's `AGENTRUN_RUNNER_HOSTS`
 must list; runners that are replicas with no host name of their own give both an IPv4 block instead, below), and the server reaches it only with a proof for that machine's token, that runner and a
-time within 10 seconds, taken once: signed with the server's Ed25519 key (`AGENTRUN_RELAY_SIGNING_KEY`) for a runner
-that holds the public key (`AGENTRUN_RELAY_PUBLIC_KEY`), which takes no other proof, else an HMAC under a key derived from
-the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart). A dial it cannot relay (its runner gone, not answering, or restarted since) is
+time within 10 seconds, taken once: signed with the server's Ed25519 or ML-DSA-65 key (`AGENTRUN_RELAY_SIGNING_KEY`) for
+a runner that holds public keys (`AGENTRUN_RELAY_PUBLIC_KEY`: one or more, up to 4, each Ed25519 or ML-DSA-65, their SPKI
+PEMs one after another), which takes a proof good under any of them and no other proof, else an HMAC under a key derived
+from the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart, which also says how the
+server's key changes with no dial or live view refused). A dial it cannot relay (its runner gone, not answering, or restarted since) is
 answered 503 in words that name the run, `a dial for run <run> (machine <machine>)`, and never the machine's token. The
 runner's create, waiting for that machine, ends at once in the same words and deletes it; the run makes a new machine at
 its next claim. A runner apart with no public address refuses such a create, naming the fix above,
@@ -2698,7 +2700,9 @@ is used in its place.
 - **The agent's models.** An agent lists the models it may use and the price of one job of each in its own tool settings,
   `definition.tool_settings.fal.models` (`{"fal-ai/flux/schnell": 0.003}`), set to what the gateway charges for each
   route. The gateway's owner sends that list with the agent, so a price change is a new revision. A model not listed is
-  refused unsent. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
+  refused unsent. `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists the ids to pick from: a short
+  featured order, then fal's own catalog of image, video and audio models, searched with `q` or narrowed by `category`,
+  read with no key. It suggests no price: each model's price is still the one written in the list. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
   query or a trailing slash is refused.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.

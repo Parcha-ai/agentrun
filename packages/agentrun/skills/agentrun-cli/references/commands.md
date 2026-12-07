@@ -983,6 +983,17 @@ Settings → Computers: the kinds of computer this server offers, each provider 
 
 Route: `GET /computers`.
 
+### `agentrun local list-fal-models`
+
+The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing.
+
+Route: `GET /settings/fal/models`.
+
+- `--q STRING` (string): Search text, as fal's catalog searches it (a name, a vendor, a family).
+- `--category text-to-image|image-to-image|text-to-video|image-to-video|video-to-video|audio-to-video|text-to-audio|audio-to-audio|video-to-audio|text-to-speech|speech-to-speech|speech-to-text|audio-to-text|video-to-text` (string, one of these): One category of fal's catalog.
+- `--cursor STRING` (string): A later page: an answer's `next_cursor`.
+- `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
+
 ### `agentrun local list-git-hub-repositories`
 
 The repositories this server's GitHub App is installed on.
