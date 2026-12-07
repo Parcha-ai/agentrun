@@ -70,11 +70,15 @@ test('ignores file globs and still checks concrete paths in emphasis', (t) => {
       '// The installed dependency ships dist/*.d.ts and *.types.ts.',
       '// The build reads packages/*/src/examples.ts.',
       '// See *./removed.ts*.',
+      '/*./also-removed.ts*/',
     ].join('\n'),
   });
   const result = repo.run('--base', repo.base);
   assert.equal(result.status, 1);
-  assert.equal(result.stderr.trim(), `${file}:3 A comment cites "./removed.ts", which has no tracked target. Fix the cite or state the current guarantee.`);
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    `${file}:3 A comment cites "./removed.ts", which has no tracked target. Fix the cite or state the current guarantee.`,
+    `${file}:4 A comment cites "./also-removed.ts", which has no tracked target. Fix the cite or state the current guarantee.`,
+  ]);
 });
 
 test('a baseline survives line moves, and an edited citation points to the exact row to delete', (t) => {

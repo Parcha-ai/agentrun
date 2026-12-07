@@ -10,7 +10,8 @@ import { isMain } from './is-main.mjs';
 const BASELINE = 'scripts/check-comment-cites.baseline.txt';
 const SOURCE = /^(?:packages\/[^/]+\/src\/|apps\/console\/src\/)/;
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
-const PATH = /(?<![\w./@-])[\w./-]+\.(?:tsx?|mjs|md|sh)(?![\w/-]|\.[\w-])/g;
+// Keep wildcards with their paths so a glob suffix stays part of the pattern.
+const PATH = /(?<![\w./@-])(?:[\w./-][\w./*-]*|\*+(?=\.)[\w.]*)\.(?:tsx?|mjs|md|sh)(?![\w/-]|\.[\w-])/g;
 const REPO_PATH = /^\/?(?:\.github|apps|changes|connector|docs|examples|packages|python|scripts|spec)\//;
 const RUNTIME_PATH = /^(?:\.?\/)?(?:desk|dist|inputs|node_modules|outputs|tmp|work)\//;
 const URLS = /\b(?:https?|file):\/\/[^\s)>`"']+/g;
@@ -55,6 +56,7 @@ function* comments(ast) {
 }
 
 function missing(file, target, context, tracked, basenames) {
+  if (target.includes('*')) return false;
   const folder = posix.dirname(file);
   const root = file.match(SOURCE)[0];
   if (REPO_PATH.test(target)) return !tracked.has(posix.normalize(target.replace(/^\//, '')));
@@ -84,7 +86,7 @@ function scan(cwd) {
       for (const match of text.matchAll(RULING)) {
         add('ruling', match[1].replace(/,\s*/g, ', '), match.index);
       }
-      const withoutUrls = text.replace(URLS, (url) => ' '.repeat(url.length));
+      const withoutUrls = '  ' + text.slice(2).replace(URLS, (url) => ' '.repeat(url.length));
       for (const match of withoutUrls.matchAll(PATH)) {
         const target = match[0];
         if (missing(file, target, text.slice(0, match.index), tracked, basenames)) add('file', target, match.index);

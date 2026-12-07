@@ -19,7 +19,6 @@ apps/console/src/workflowNodeForm.test.tsx	file	workflow-ui/components/NodeForm.
 packages/client/src/workflows.ts	file	learn/replay-calls.ts	2c003457e2bb44598c557be535f0bb5cc1a30bd8e8aefa0c0fcabe03d3b30859
 packages/computer/src/agent37.ts	file	../host.ts	9041b6e80c7a661ba7498b1cd5e9479bf76d0019665d851a9e6d38b58dcf9cfd
 packages/computer/src/boxd.ts	file	../host.ts	df8db3e5b459696db1136db64674f1ac6bb72471fcd89d6c0ccb43d68da63511
-packages/computer/src/boxd.ts	file	.d.ts	66d46b05319aaaabe42b3cd07dc17540779e6ce036013d26a4287b09ce130ec0
 packages/computer/src/boxd.ts	file	errors.d.ts	41963b3cbd1d2a17363eb65f2ff7fa7fb1176364242fbd4d166049cfd3c7c892
 packages/computer/src/boxd.ts	file	exec.d.ts	39bb17ffc8cc7cd882616084fec11660b2bed9a6445708cfdda39791ca5ef188
 packages/computer/src/boxd.ts	file	exec.d.ts	f1a40207eecce424b2588c95608a1c492c5ced397039393ff68e4bb1ac5e6ebe
