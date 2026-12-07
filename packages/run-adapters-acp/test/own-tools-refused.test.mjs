@@ -403,7 +403,7 @@ for (const [how, mode] of [['writable by its group', 0o770], ['writable by its g
   });
 }
 
-test('privateSessionDir: this user\'s own directory is made 0700 through its descriptor; another user\'s, a link, a file or nothing is refused, in the words the refusal names', async () => {
+test('privateSessionDir: this user\'s own directory is made 0700 through its descriptor; another user\'s, a link, a file, nothing, or a refused change of mode is refused, in the words the refusal names', async () => {
   const { privateSessionDir } = await import('../dist/harness.js');
   assert.equal(typeof privateSessionDir, 'function', 'harness.js exports privateSessionDir');
   const dir = scratch();
@@ -427,6 +427,33 @@ test('privateSessionDir: this user\'s own directory is made 0700 through its des
   writeFileSync(file, '');
   assert.equal(privateSessionDir(file, uid), 'not a directory', 'a file: refused');
   assert.equal(privateSessionDir(join(dir, 'gone'), uid), 'not a directory', 'nothing there: refused');
+  const shut = join(dir, 'shut');
+  mkdirSync(shut, { mode: 0o700 });
+  chmodSync(shut, 0o770);
+  const eperm = () => {
+    throw Object.assign(new Error('EPERM: operation not permitted, fchmod'), { code: 'EPERM' });
+  };
+  assert.equal(privateSessionDir(shut, uid, eperm), 'writable by others', 'a change of mode the kernel refuses: refused');
+  assert.equal(lstatSync(shut).mode & 0o7777, 0o770, 'and left as it was');
+  const swapped = join(dir, 'swapped');
+  const seen = [];
+  mkdirSync(swapped, { mode: 0o700 });
+  chmodSync(swapped, 0o770);
+  // The name swapped for a link between the open and the change: the change goes through the descriptor, to the folder
+  // that was opened, never to what the name points at now.
+  const elsewhere = join(dir, 'elsewhere');
+  mkdirSync(elsewhere, { mode: 0o700 });
+  chmodSync(elsewhere, 0o770);
+  const { fchmodSync, renameSync } = await import('node:fs');
+  assert.equal(privateSessionDir(swapped, uid, (fd, mode) => {
+    renameSync(swapped, `${swapped}-moved`);
+    symlinkSync(elsewhere, swapped);
+    seen.push(mode);
+    fchmodSync(fd, mode);
+  }), undefined, 'the opened folder is held');
+  assert.deepEqual(seen, [0o700]);
+  assert.equal(lstatSync(`${swapped}-moved`).mode & 0o7777, 0o700, 'the folder that was opened is 0700');
+  assert.equal(lstatSync(elsewhere).mode & 0o7777, 0o770, 'what the name points at now is untouched');
 });
 
 test('recipeProblems takes ownTools "refused" and work "fresh", and names any other value', () => {
