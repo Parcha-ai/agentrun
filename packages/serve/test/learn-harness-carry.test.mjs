@@ -164,10 +164,11 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
   assert.deepEqual([servedC.path, servedC.first_choice, servedC.workflow?.digest], ["workflow", "served", digest], JSON.stringify(servedC).slice(0, 800));
 
   // Back on codex, a run by hand: its claim settles the pi run's audit (an audit's row is written at the agent's next
-  // claim, runner/learned-first.ts settleAudits).
+  // claim, runner/learned-first.ts settleAudits, which skips one whose shadow has not ended: each is waited for first).
+  const served = [servedA, servedB, servedC].map((run) => run.run_id);
+  for (const run of served) await until(async () => (await api("GET", `/runs/audit.${run}`)).body.status, (status) => status === "completed", `the audit shadow of ${run} ends`);
   await move("codex");
   const { view: later } = await byHand("Compare the two tickets.", "codex, by hand again");
-  const served = [servedA, servedB, servedC].map((run) => run.run_id);
   const rows = await until(() => audits(api), (all) => all.length >= 3, "each served run, on each harness, is audited");
   assert.deepEqual(rows.map((row) => [row.run, row.shadow_run, row.digest, row.source, row.agreed]), served.map((run) => [run, `audit.${run}`, digest, "shadow", true]), "one ledger for the workflow, whichever harness served");
   assert.equal((await serving(api)).audit.rows, 3, "the hold rule reads every harness's audits");
