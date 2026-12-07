@@ -3672,6 +3672,13 @@ export interface operations {
       };
     };
   };
+  getMcpServerComposioId: {
+    body: never;
+    answer: {
+      name: string;
+      composio_server_id: string | null;
+    };
+  };
   getModelGateway: {
     body: never;
     answer: {

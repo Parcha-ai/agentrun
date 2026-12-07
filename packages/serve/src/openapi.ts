@@ -3872,9 +3872,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/settings/mcp-server-names": {
     get: {
       operationId: "listMcpServerNames", tags: ["local"], summary: "The names of the MCP servers saved here, and nothing else of them",
-      description: "Each saved server's name once, sorted: no URL, auth type, header, token, tool or Composio record. Served with the server's token, also on an API-only server (`AGENTRUN_API_ONLY=1`), which serves no other settings route.",
+      description: "Each saved server's name once, sorted: no URL, auth type, header, token, tool or Composio record. Served with the server's token, also on an API-only server (`AGENTRUN_API_ONLY=1`).",
       responses: { "200": json({ type: "object", additionalProperties: false, required: ["names"], properties: { names: { type: "array", items: { type: "string" } } } }, "The saved servers' names."), ...errors(401, 429, 500) },
       "x-agentrun-serve": "mcpservernames/1",
+    },
+  },
+  "/settings/mcp-servers/{name}/composio-id": {
+    get: {
+      operationId: "getMcpServerComposioId", tags: ["local"], summary: "The Composio identity of one saved MCP server",
+      description: "Returns the saved server's name and its Composio server ID, or null when it was not saved through the Composio preset. No URL, credential, user or account is returned. The API-only profile serves this read to its token so a backend can check which Composio auth configuration a run's selected account must use.",
+      parameters: [MCP_NAME],
+      responses: { "200": json(closed({ name: { type: "string" }, composio_server_id: { type: ["string", "null"] } }), "The saved server's Composio identity."), ...errors(401, 404, 429, 500) },
+      "x-agentrun-serve": "mcpservercomposioid/1",
     },
   },
   "/settings/mcp-servers": {
