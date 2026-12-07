@@ -71,8 +71,9 @@ export async function serverInArchilMode(store: { settings: Pick<Settings, "get"
 }
 
 /** Why a runner on `dataDir` can't serve the runs its store holds now, or undefined while it can. Any runner, on either
- *  store and whatever its disk, can't while its claim would be refused a local run folder (local-run-folders.ts
- *  localRunFolderRefusal: an API-only server with no Archil settings, or settings that don't load). On Postgres,
+ *  store and whatever its disk, can't while Archil settings that don't load refuse every claim (local-run-folders.ts
+ *  localRunFolderRefusal). An API-only server with no settings is refused per claim instead (runArchilSettings), so a
+ *  claim that keeps no run's folder still runs. On Postgres,
  *  a runner whose `dataDir` is not the server's disk can't while the server keeps runs' folders on that disk (Mode 1: the
  *  server holds no Archil settings, saved or in its environment), whatever this runner's environment holds; nor while the
  *  server is in Mode 2 by its own environment and this runner holds no Archil settings, so its claim would keep the run's

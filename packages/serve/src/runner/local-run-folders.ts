@@ -70,8 +70,9 @@ export const UNSTAMPED_PAUSE = `No server has said in this store whether it is A
  *  LocalRunFolderRefused, in words: settings that don't load (a saved row that does not read, a variable set without the
  *  region) on any server, or none set on an API-only server. The one pick of a run's mode on every claim path (the pi and
  *  CLI specs, a run's own process's host, a workflow run, a pane, a moved project's placement) and the server's reads of a
- *  run's folder and its uploads. */
-export async function runArchilSettings(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<ArchilSettings | undefined> {
+ *  run's folder and its uploads. `noFolder`: the claim keeps no run's folder at all (a computer held with no agent), so
+ *  having no settings refuses nothing: no run's files reach a local disk either way. Settings that don't load still refuse. */
+export async function runArchilSettings(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}, options: { readonly noFolder?: boolean } = {}): Promise<ArchilSettings | undefined> {
   let settings: ArchilSettings | undefined;
   try {
     settings = await loadArchilSettings(store, env);
@@ -80,7 +81,7 @@ export async function runArchilSettings(store: { readonly settings: Pick<Setting
     if (error instanceof ArchilSettingsEnvInvalid) throw new LocalRunFolderRefused(error.message);
     throw error;
   }
-  if (settings !== undefined) return settings;
+  if (settings !== undefined || options.noFolder === true) return settings;
   if ((await apiOnlySaid(store)) === true) throw new LocalRunFolderRefused(apiOnlyWords(noneWhy(env)));
   return undefined;
 }
@@ -126,11 +127,15 @@ export async function runFoldersLocal(store: { readonly settings: Pick<Settings,
   return (await loadArchilSettings(store, env).catch(() => null)) === undefined;
 }
 
-/** Why a runner can't claim now because a claim would be refused a local run folder (runArchilSettings), or undefined
- *  while it can: its claim gate's words (runner.ts claimGate), so queued runs wait, and fail, in them. */
+/** Why a runner can't claim now, or undefined while it can: its claim gate's words (runner.ts claimGate), so queued runs
+ *  wait, and fail, in them. Only what refuses every claim: Archil settings that don't load (a saved row that does not
+ *  read, a variable set without the region), which even a claim that keeps no run's folder reads. An API-only server
+ *  with no settings is no refusal here: each claim that would keep a run's folder is refused at its own pick
+ *  (runArchilSettings), before any folder is made, while one that keeps none (a computer held with no agent) still runs.
+ *  A gate's refusal would fail every queued run (server.ts's sweep), those too. */
 export async function localRunFolderRefusal(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<string | undefined> {
   try {
-    await runArchilSettings(store, env);
+    await runArchilSettings(store, env, { noFolder: true });
     return undefined;
   } catch (error) {
     if (error instanceof LocalRunFolderRefused) return error.message;

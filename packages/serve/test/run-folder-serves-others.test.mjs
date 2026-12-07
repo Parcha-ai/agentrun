@@ -136,7 +136,8 @@ test("a runner of an API-only server decides from the store's stamp alone: with 
   const runnerEnv = { PATH: process.env.PATH };
   const { runArchilSettings } = await import("../dist/runner/local-run-folders.js");
   await assert.rejects(runArchilSettings(store, runnerEnv), /This server is API-only/, "a claim's pick refuses: never Mode 1");
-  for (const kind of ["postgres", "sqlite"]) assert.match(String(await diskFreeRefusal(store, data, runnerEnv, kind)), /API-only/, `the claim gate refuses on ${kind}, on the server's disk`);
+  // The refusal is each claim's own, never the runner's gate: a claim that keeps no run's folder still runs.
+  for (const kind of ["postgres", "sqlite"]) assert.equal(await diskFreeRefusal(store, data, runnerEnv, kind), undefined, `the claim gate lets it claim on ${kind}, on the server's disk`);
 });
 
 /** The claim paths a run's mode is picked on: a pi run on the runner (adapter-run-spec.ts), a CLI harness's run
@@ -166,11 +167,12 @@ for (const { path, options, agent: extra } of CLAIM_PATHS) {
   });
 }
 
-test("the runner beside an API-only server's store, with no Archil settings, claims nothing and says why: GET /health reads degraded in its words", { timeout: 60_000 }, async (t) => {
+test("the runner beside the server, with Archil settings saved in a row that doesn't read, claims nothing and says why: GET /health reads degraded in its words", { timeout: 60_000 }, async (t) => {
   noArchil(t);
   const { runnerBeside } = await import("../dist/runner/beside.js");
   const server = await serve(t, { runner: false });
   await server.store.settings.put(API_ONLY, said(true));
+  await server.store.settings.put(ARCHIL_SETTINGS_KEY, { region: "", s3Url: "https://s3.example.test" });
   // The CLI start's runner beside the server (runner/beside.ts), its environment with no Archil settings.
   const runner = await runnerBeside(server.data, { env: { PATH: process.env.PATH } });
   t.after(() => runner.close());
@@ -183,8 +185,24 @@ test("the runner beside an API-only server's store, with no Archil settings, cla
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.equal(health.status, "degraded");
-  assert.match(health.runner_refused, /API-only/);
-  assert.match(health.runner_refused, /AGENTRUN_ARCHIL_REGION/);
+  assert.match(health.runner_refused, /do not read/);
+});
+
+test("the runner beside an API-only server's store, with no Archil settings, is not refused at its gate: a run that keeps a folder is refused at its own claim, in words, with no local run folder", { timeout: 120_000 }, async (t) => {
+  noArchil(t);
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const server = await serve(t, { runner: false });
+  await server.store.settings.put(API_ONLY, said(true));
+  const runner = await runnerBeside(server.data, { env: { PATH: process.env.PATH } });
+  t.after(() => runner.close());
+  const { run_id: runId } = await startRun(server.api, "beside", "Hi.");
+  await follow(server.api, runId, ["completed", "failed", "input_required"], { deadlineMs: 90_000 });
+  const view = (await server.api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "failed", `the claim is refused: ${JSON.stringify({ status: view.status, error: view.error })}`);
+  assert.match(JSON.stringify(view.error), /API-only/);
+  assert.deepEqual(runFolders(server.data), [], "no local run folder");
+  const health = (await server.api("GET", "/health")).body;
+  assert.notEqual(health.checks?.runner, "refused", `the runner itself is not refused: ${JSON.stringify(health)}`);
 });
 
 test("a run in a process of its own on a server that is not API-only runs in its local folder (Mode 1), its process reading the stamp", { timeout: 120_000 }, async (t) => {
@@ -233,11 +251,24 @@ const runnerData = (t, shared) => {
   return dir;
 };
 
-test("a runner of an API-only server, with no Archil settings, claims nothing: on the server's disk or on SQLite", async (t) => {
+test("a claim that keeps no run's folder (a computer held with no agent) on an API-only server's store with no Archil settings is refused neither at its pick nor at the runner's gate; one that keeps a folder is refused at its pick, naming a blank variable", async (t) => {
+  const { runArchilSettings } = await import("../dist/runner/local-run-folders.js");
   const apiOnly = storeSaying({ [API_ONLY]: said(true) });
-  assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, true), {}, "postgres")), /API-only/, "a runner on the server's disk refuses");
-  assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, false), {}, "sqlite")), /API-only/, "a runner on a SQLite store refuses");
-  assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, true), { [ARCHIL_SETTINGS_ENV.region]: "" }, "postgres")), /AGENTRUN_ARCHIL_REGION is set blank/, "a runner with a blank variable refuses, naming it");
+  const blank = { [ARCHIL_SETTINGS_ENV.region]: "" };
+  // The held computer's claim: no folder, so no settings refuse nothing, and nothing lands on a local disk either way.
+  assert.equal(await runArchilSettings(apiOnly, {}, { noFolder: true }), undefined, "a claim with no folder is not refused");
+  assert.equal(await runArchilSettings(apiOnly, blank, { noFolder: true }), undefined, "nor beside a blank variable");
+  // The runner's gate refuses only what refuses every claim, so it never fails a held computer's queued run.
+  assert.equal(await diskFreeRefusal(apiOnly, runnerData(t, true), {}, "postgres"), undefined, "a runner on the server's disk claims");
+  assert.equal(await diskFreeRefusal(apiOnly, runnerData(t, false), {}, "sqlite"), undefined, "a runner on a SQLite store claims");
+  assert.equal(await diskFreeRefusal(apiOnly, runnerData(t, true), blank, "postgres"), undefined, "a runner with a blank variable claims");
+  // A claim that keeps a run's folder is refused at its own pick, in words.
+  await assert.rejects(runArchilSettings(apiOnly, {}), /This server is API-only/, "a claim with a folder is refused");
+  await assert.rejects(runArchilSettings(apiOnly, blank), /AGENTRUN_ARCHIL_REGION is set blank/, "naming the blank variable");
+  // Settings saved in a row that doesn't read refuse every claim, a held computer's too, and the gate says so.
+  const malformed = storeSaying({ [API_ONLY]: said(true), [ARCHIL_SETTINGS_KEY]: { region: "", s3Url: "https://s3.example.test" } });
+  await assert.rejects(runArchilSettings(malformed, {}, { noFolder: true }), /do not read/, "a row that doesn't read refuses even a claim with no folder");
+  assert.match(String(await diskFreeRefusal(malformed, runnerData(t, true), {}, "postgres")), /do not read/, "the gate refuses on a row that doesn't read");
   // A server that is not API-only, serving others or not: its runners keep Mode 1 (local run folders).
   const own = storeSaying({ [API_ONLY]: said(false) });
   assert.equal(await diskFreeRefusal(own, runnerData(t, true), {}, "postgres"), undefined, "not API-only, shared disk");
