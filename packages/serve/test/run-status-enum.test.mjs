@@ -64,3 +64,35 @@ test("the final stored run states preserve both SQL orders", async () => {
   assert.ok(FINAL_RUN_STATES.every(isFinalRunState));
   assert.ok(["queued", "working", "running", "paused", "parked", "completed", "cancelled", undefined].every(state => !isFinalRunState(state)));
 });
+
+test("the TypeScript client shares the wire status sets", async () => {
+  const client = fileURLToPath(new URL("../../client/src", import.meta.url));
+  const problems = [];
+  const entries = await readdir(client, { recursive: true, withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.tsx?$/.test(entry.name) || entry.name.endsWith(".d.ts")) continue;
+    const path = join(entry.parentPath, entry.name);
+    const file = relative(client, path).split(sep).join("/");
+    if (file === "run-status.ts") continue;
+    for (const { key, line } of statusSets(await readFile(path, "utf8"), file)) {
+      problems.push(`client/src/${file}:${line} repeats ${key}. Use run-status.ts.`);
+    }
+  }
+  assert.deepEqual(problems.sort(), []);
+});
+
+test("the CLI and Python client use the same terminal and person-wait members", async () => {
+  const { TERMINAL, PERSON_WAIT } = await import("@parcha/agentrun-client/run-status");
+  const readers = [
+    ["CLI", "../../agentrun/lib/follow.mjs", /^const (TERMINAL|PERSON) = new Set\(\[([^\n]*)\]\);$/gm],
+    ["Python", "../../../python/agentrun/_live.py", /^(TERMINAL|PERSON) = frozenset\(\{([^\n]*)\}\)$/gm],
+  ];
+  for (const [reader, path, literal] of readers) {
+    const source = await readFile(new URL(path, import.meta.url), "utf8");
+    const sets = new Map([...source.matchAll(literal)].map(([, name, members]) => [name, JSON.parse(`[${members}]`)]));
+    for (const [name, expected] of [["TERMINAL", TERMINAL], ["PERSON", PERSON_WAIT]]) {
+      assert.ok(sets.has(name), `${reader} must declare ${name} as a literal set`);
+      assert.deepEqual(sets.get(name).sort(), [...expected].sort(), `${reader} ${name} differs from the wire status set`);
+    }
+  }
+});
