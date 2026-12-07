@@ -106,13 +106,21 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   const liveCalls = [];
   const healthCalls = [];
   const callsByPath = new Map([["/v2/live", liveCalls], ["/v2/health", healthCalls]]);
+  const { promise: feedCanStart, resolve: allowFeed } = Promise.withResolvers();
+  const { promise: feedReady, resolve: firstFeedReadDone } = Promise.withResolvers();
   const { promise: feedRead, resolve: feedReadStarted } = Promise.withResolvers();
   const deny = (what) => {
     requestCalls.getStore()?.push(what);
     if (what === "runs.changedSince") feedReadStarted();
     throw new Error(`the store was called: ${what}`);
   };
-  const guarded = (what, fn, self) => (...args) => (broken ? deny(what) : fn.apply(self, args));
+  const guarded = (what, fn, self) => (...args) => {
+    if (broken) return deny(what);
+    const result = fn.apply(self, args);
+    if (what === "runs.changesHead") return result.then(async (head) => { await feedCanStart; return head; });
+    if (what === "runs.changedSince") return result.then((page) => { firstFeedReadDone(); return page; });
+    return result;
+  };
   const throwing = async (options) => {
     const real = await openStore(options);
     // Every part, and every part of a part (the readiness reads' agents and runners on Postgres), its calls guarded.
@@ -132,6 +140,7 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
     });
   };
   if (PG_URL) await onPostgresSchema(4);
+  t.after(() => allowFeed());
   const listener = await listenFirst({ host: "127.0.0.1", port: 0, data: tmpdir(), env: {} });
   assert.ok(listener);
   const server = await serve(t, { runner: false, openStore: throwing, listener }).catch((error) => {
@@ -143,9 +152,12 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   listener.on("request", (req, res) => {
     const dispatch = () => requestCalls.run(callsByPath.get(req.url), () => handle(req, res));
     if (req.url !== "/v2/live") return dispatch();
-    // Hold the live request while the run-change feed reads the broken store.
-    broken = true;
-    void feedRead.then(dispatch);
+    // Let startup finish before breaking the store, even when the live request arrived first.
+    allowFeed();
+    void feedReady.then(() => {
+      broken = true;
+      return feedRead;
+    }).then(dispatch);
   });
   assert.equal((await get(server, "/v2/health")).status, 200, "health reads the store while it works");
   try {
