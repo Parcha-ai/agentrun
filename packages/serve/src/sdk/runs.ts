@@ -6,7 +6,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { inspectWorkflow, resolveSchemaForWorkflow } from "@parcha/agentrun-dsl";
 import { ApiError, invalid } from "../errors.js";
 import { canonical, isObject, cliLearningOf, learningSettingForBody, type AgenticBody } from "../store/agent-body.js";
-import type { Claim, LearningAt, RunOrigin, Store, SettingsGuard } from "../store/store.js";
+import { RunPurged, type Claim, type LearningAt, type RunOrigin, type Store, type SettingRow, type SettingsGuard } from "../store/store.js";
+import { Unanswered } from "../store/postgres/connection.js";
 import type { AgentEntry } from "../agents-store.js";
 import { uuidv7 } from "../ids.js";
 import { launchBody, type RunLaunch } from "../run-launch.js";
@@ -175,26 +176,39 @@ export async function sdkInbox(store: Pick<Store, "settings">, runId: string): P
 const unwritten = (inbox: SdkInbox): boolean =>
   inbox.learning_writers === undefined && (inbox.learning_commits !== undefined || !!inbox.learning_workflows?.length || !!inbox.learning_check);
 
+type SdkCopyCleanup = "clean" | "cleared" | "retry";
+
+async function clearSdkCopy(store: Pick<Store, "settings" | "runs">, row: SettingRow, agentId: string, runId: string): Promise<SdkCopyCleanup> {
+  let value = row.value;
+  for (let attempts = 0; ; attempts++) {
+    if (!isObject(value)) return "clean";
+    const inbox = value as unknown as SdkInbox;
+    if (!inbox.learning_workflows?.length && !inbox.learning_check) return "clean";
+    const legacy = unwritten(inbox);
+    if (!legacy && !inbox.learning_writers?.includes(runId)) return "clean";
+    if (legacy && (await store.runs.get(inbox.run_id))?.agentId !== agentId) return "clean";
+    // Check the final reread too: the competing write may have cleared the copy.
+    if (attempts === 20) return "retry";
+    const { learning_check: _check, ...rest } = inbox;
+    const cleared = { ...rest, learning_workflows: [], ...(legacy ? { learning_commits: inbox.learning_commits ?? {} } : {}) };
+    if (await store.settings.replaceIf(row.key, value, cleared)) return "cleared";
+    value = await store.settings.get(row.key);
+  }
+}
+
 /** What every SDK run's inbox holds of run `runId`'s text, gone (its purge; `agentId` the run's agent): an inbox whose
  *  workflows or check draft it wrote (`learning_writers` names it) keeps none of them, its writers kept, so its receipt
  *  answers 410 purged. An inbox that names no writers (unwritten) is emptied by the purge of any run of its own agent,
  *  since the run may be one of them, its learning_commits kept, so its receipt is refused still. A run of another agent
- *  never wrote that agent's learning, so its purge writes no row of such an inbox. Run after the run's purge committed,
- *  and a start checks its writers after its inbox is written (start), so one of the two always sees the other: no
- *  inbox keeps a purged run's workflow text. */
+ *  never wrote that agent's learning, so its purge writes no row of such an inbox. The purge checks again after its
+ *  tombstone commits, and an SDK start checks its writers after writing its inbox. An unfinished cleanup is retryable. */
 export async function forgetSdkCopies(store: Pick<Store, "settings" | "runs">, agentId: string, runId: string): Promise<void> {
+  let needsRetry = false;
   for (const row of await store.settings.all({ prefix: keyOf("") })) {
-    for (let value = row.value, retry = 0; retry < 20; retry++) {
-      if (!isObject(value)) break;
-      const inbox = value as unknown as SdkInbox;
-      if (!inbox.learning_workflows?.length && !inbox.learning_check) break;
-      const legacy = unwritten(inbox);
-      if (!legacy && !inbox.learning_writers?.includes(runId)) break;
-      if (legacy && (await store.runs.get(inbox.run_id))?.agentId !== agentId) break;
-      const { learning_check: _check, ...rest } = inbox;
-      if (await store.settings.replaceIf(row.key, value, { ...rest, learning_workflows: [], ...(legacy ? { learning_commits: inbox.learning_commits ?? {} } : {}) })) break;
-      value = await store.settings.get(row.key);
-    }
+    if ((await clearSdkCopy(store, row, agentId, runId)) === "retry") needsRetry = true;
+  }
+  if (needsRetry) {
+    throw new ApiError("unavailable", "SDK evidence changed concurrently. Send the DELETE again to finish it.", { retry_after_ms: 5_000 });
   }
 }
 
@@ -462,45 +476,41 @@ export class SdkRuns {
         ...(caller !== undefined ? { caller } : {}),
       };
       const now = Date.now();
+      const inbox: SdkInbox = {
+        run_id: runId,
+        created_at: now,
+        expires_at: now + (cli ? SDK_MAX_OPEN_MS : SDK_OPEN_MS),
+        batches: [],
+        learning_workflows: workflows,
+        // An inbox with learning always names its writers, even when the list is empty.
+        ...(workflows.length || check ? { learning_writers: writers } : {}),
+        ...(check ? { learning_check: check } : {}),
+        ...(redacted ? { check_redacted: true } : {}),
+        ...(cli && cleanedInput !== input ? { evidence_incomplete: true } : {}),
+      };
       try {
-        await this.store.settings.put(keyOf(runId), {
-          run_id: runId,
-          created_at: now,
-          expires_at: now + (cli ? SDK_MAX_OPEN_MS : SDK_OPEN_MS),
-          batches: [],
-          learning_workflows: workflows,
-          // Named whenever it holds learning, none too: an inbox without the key is an earlier server's (unwritten).
-          ...(workflows.length || check ? { learning_writers: writers } : {}),
-          ...(check ? { learning_check: check } : {}),
-          ...(redacted ? { check_redacted: true } : {}),
-          ...(cli && cleanedInput !== input ? { evidence_incomplete: true } : {}),
-        } satisfies SdkInbox);
-        // A writer purged since the selection read it (the purge's own scrub of inboxes, forgetSdkCopies, runs after it
-        // commits, so it sees this inbox unless this read sees the purge): the start is refused, its inbox removed.
-        if (writers.length && (await purgedRows(this.store, writers)).size)
-          throw new ApiError("unavailable", "The agent's learning changed while this run started: start it again.", { retry_after_ms: 1_000 });
         await this.store.runs.create(
           { id: runId, agentId: entry.agent.id, revisionId: revision.id, ...(cli ? { expectedCurrent, settingsGuards: sourceGuards } : {}), ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(startedAt !== undefined ? { startedAt } : {}) },
           { body: launchBody(launch) },
+          { key: keyOf(runId), value: inbox, unpurgedRuns: writers },
         );
       } catch (error) {
-        await this.store.settings.remove(keyOf(runId));
-        // The reservation comes first because the launch it is created with withholds the champion from a check's turn.
-        // No turn ran, so the check waits for the next one, the release uncounted: never a hold of a draft never compared.
-        if (check) {
+        if (await this.store.runs.get(runId)) return runId;
+        const known = origin && await this.store.runOfOrigin(origin.key);
+        // An unanswered commit can still land after the read. Keep its reservation for the run or the check's deadline.
+        if (check && known?.runId !== runId && !(error instanceof Unanswered)) {
           const record = promotionOf(await promotionsOf(this.store.learning, entry.agent.id).catch(() => []), check.workflow.name, check.digest);
           if (record?.decided === "replaying" && record.replay_id === check.id) await releaseSdkCheck(checkDeps, record, "its start could not be admitted", false).catch(() => undefined);
         }
         // Two source hooks may admit the same immutable prompt window under different transport keys.
         // The store's origin constraint chooses one; recover its receipt (the run it chose) without creating another run.
-        if (origin) {
-          const known = await this.store.runOfOrigin(origin.key);
-          if (known) {
-            if (known.fingerprint !== origin.fingerprint)
-              throw new ApiError("idempotency_mismatch", "The key was used with another SDK start.");
-            return known.runId;
-          }
+        if (known && origin) {
+          if (known.fingerprint !== origin.fingerprint)
+            throw new ApiError("idempotency_mismatch", "The key was used with another SDK start.");
+          return known.runId;
         }
+        if (error instanceof RunPurged)
+          throw new ApiError("unavailable", "The agent's learning changed while this run started: start it again.", { retry_after_ms: 1_000 });
         throw error;
       }
       return runId;

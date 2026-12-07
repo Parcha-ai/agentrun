@@ -1,5 +1,6 @@
-// agy sends each of a turn's requests with room for at least 32,768 output tokens (its policy's outputShare), so a run
-// whose model budget cannot pay for one such request would be refused at its first step. It is refused at its start
+// agy sends each of a turn's requests with room for at least 17,408 output tokens (its policy's least at HIGH thinking,
+// none of it seen yet: 1,024 for the answer and 16,384 for thinking), so a run whose model budget cannot pay for one such
+// request would be refused at its first step. It is refused at its start
 // instead, in plain words naming what it needs (cap-short.ts shareShortOf). Its model budget is its cap, and under limits
 // no more than its model key holds (other_usd and the allowances of providers that charge no time); its first request
 // is priced with the agent's prompt and the run's input (by their bytes on Gemini, the cap's own bound for it).
@@ -20,12 +21,55 @@ const GATEWAY = "https://gateway.invalid";
 const AGY = { model: "gemini-4-neon", instructions: "Answer." };
 const envOf = async (t) => ({ [DATA_ENV]: join(await scratch(t), "agents"), AGENT_MODEL_BASE_URL: GATEWAY });
 
-test("agy on Gemini 4 Neon: $0.50 for model requests cannot pay for one request at 32,768 output tokens; $1 can", async (t) => {
+test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request at 17,408 output tokens; $0.30 and $0.50 can", async (t) => {
   const env = await envOf(t);
-  const short = await shareShortOf(env, "agy", AGY, 0.5);
-  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.5, leastUsd: 0.55 });
-  assert.match(short?.message ?? "", /^This run's budget for model requests \(\$0\.50\) cannot pay for one request on gemini-4-neon: each of agy's requests is sent with room for at least 32,768 output tokens, which costs up to \$0\.55 there\. Give the run at least \$0\.55 for model requests\.$/);
-  assert.equal(await shareShortOf(env, "agy", AGY, 1), undefined);
+  const short = await shareShortOf(env, "agy", AGY, 0.25);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.25, leastUsd: 0.3 });
+  assert.equal(short?.message, "This run's budget for model requests ($0.25) cannot pay for one request on gemini-4-neon: each of agy's requests is sent with room for at least 17,408 output tokens, which costs up to $0.30 there. Give the run at least $0.30 for model requests.");
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.3), undefined);
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.5), undefined, "refused at 32,768 tokens before ($0.55)");
+});
+
+// An agy pane's first prompt goes with agy's own system prompt and tools (AGY_PANE_BASE_INPUT_TOKENS, measured on its
+// pinned build, its tool prompt in it), at HIGH whatever the revision says (a pane runs `<model>-high`), with its title
+// request beside it at its own least (AGY_TITLE: 3,072 output tokens at LOW), on the pane's route (agyPricedRoute).
+test("an agy pane run's start counts its first prompt as its pane sends it, agy's own prompt and tools and its title beside it, at the pane's price: $0.30 is refused at $0.37 (it was let start and its first prompt refused), $0.37 starts", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "agy", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(short?.message, "This run's budget for model requests ($0.30) cannot pay for its first prompt on gemini-4-neon: agy sends it with room for at least 17,408 output tokens, beside its title request, which costs up to $0.37 there. Give the run at least $0.37 for model requests.");
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.37, "", undefined, "agy"), undefined);
+  // $0.37: 17,408 output tokens and 7,508 of input at $16.50 and $3.30 a million ($0.312), and the title's 3,072 and 800
+  // ($0.053): what a fresh dogfood run needed on its first prompt ($0.32 beside the title's hold).
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.3), undefined, "a headless run's start is as it was");
+  assert.equal((await shareShortOf(env, "agy", { ...AGY, thinking: "low" }, 0.3, "", undefined, "agy"))?.leastUsd, 0.37, "a pane runs HIGH whatever the revision says");
+  // On the pane's route: its price is the one the pane's cap holds each request at.
+  const dear = { ...env, AGENT_MODEL_PRICE: "6.6,33,0.66,0" };
+  assert.equal((await shareShortOf(dear, "agy", AGY, 0.3, "", undefined, "agy"))?.leastUsd, 0.74);
+});
+
+// A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
+// checked at all: pi's policy shares no output).
+test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  const env = await envOf(t);
+  const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
+  assert.equal(await shareShortOf(env, "pi", AGY, 0.37, "", undefined, "agy"), undefined);
+});
+
+// The pane's driver runs its launch's model (runner/pane-drivers.ts agyDriver: launch.model, as the server resolves it), so
+// a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
+// least, never at agy's own default's (Neon's $0.37).
+test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  const env = await envOf(t);
+  const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
+  const bare = { instructions: "Answer." };
+  assert.equal(await shareShortOf(env, "pi", bare, 0.2, "", undefined, "agy", hydrogen), undefined, "Neon's $0.37 refused it before");
+  const short = await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", hydrogen);
+  assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.1, leastUsd: 0.19 });
+  assert.match(short?.message ?? "", /on gemini-4-hydrogen:/);
+  // A launch model the pane cannot price says nothing here (the run's other checks name it), never another model's figure.
+  assert.equal(await shareShortOf(env, "pi", bare, 0.1, "", undefined, "agy", { provider: "agent-model", modelId: "no-such-model" }), undefined);
 });
 
 const revisionOf = () => ({ id: "r1", agentId: "a1", kind: "agentic", body: { instructions: "Answer.", harness: "agy", model: "gemini-4-neon", tools: [], skills: {} }, createdAt: 0 });
@@ -61,17 +105,17 @@ test("a run of agy whose cap cannot pay for one request is refused at its start,
   const env = await envOf(t);
   const store = await storeWithAgy(t);
   const asked = [];
-  await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), { input: { content: "hi" }, max_cost_usd: 0.5 }), (error) => {
+  await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), { input: { content: "hi" }, max_cost_usd: 0.25 }), (error) => {
     assert.equal(error.code, "input_invalid", error.message);
     // Its reason and both figures as numbers, so a caller says what to change without reading the words.
-    assert.deepEqual(error.extra.details, { reason: "model_budget_short", model_budget_usd: 0.5, least_usd: 0.55 });
+    assert.deepEqual(error.extra.details, { reason: "model_budget_short", model_budget_usd: 0.25, least_usd: 0.3 });
     assert.deepEqual(schemaProblems(DOC, INVALID_DETAILS, error.extra.details), [], "the document gives these details");
     assert.deepEqual(error.extra.fields.map(({ field, reason }) => ({ field, reason })), [{ field: "max_cost_usd", reason: "invalid" }]);
     assert.ok(JSON.stringify(error.details ?? error).includes("max_cost_usd"), JSON.stringify(error.details));
     assert.ok(JSON.stringify(error.details ?? error).includes("cannot pay for one request on gemini-4-neon"), JSON.stringify(error.details));
     return true;
   });
-  assert.deepEqual(asked, [0.5]);
+  assert.deepEqual(asked, [0.25]);
   assert.equal((await store.runs.list({})).length, 0, "no run is made");
 });
 
@@ -79,20 +123,20 @@ test("a run on its own model key whose limits keep most of its cap for computer 
   const env = await envOf(t);
   const store = await storeWithAgy(t);
   const asked = [];
-  // $2.50 in all, $2 of it for time, on a key of its own: the key holds $0.50, too little for one request.
-  const limited = { input: { content: "hi" }, limits: { time_usd: 2, other_usd: 0.5, allowances: [] } };
+  // $2.25 in all, $2 of it for time, on a key of its own: the key holds $0.25, too little for one request.
+  const limited = { input: { content: "hi" }, limits: { time_usd: 2, other_usd: 0.25, allowances: [] } };
   await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), limited, { ownModelKey: true }), (error) => {
     assert.equal(error.code, "input_invalid", error.message);
     assert.equal(error.extra.details.reason, "model_budget_short");
-    assert.equal(error.extra.details.model_budget_usd, 0.5, "the budget the key holds, not the cap");
+    assert.equal(error.extra.details.model_budget_usd, 0.25, "the budget the key holds, not the cap");
     assert.ok(JSON.stringify(error.details ?? error).includes("\"limits\""), JSON.stringify(error.details));
     return true;
   });
-  assert.deepEqual(asked, [0.5]);
+  assert.deepEqual(asked, [0.25]);
   // The same limits on the server's own keys: no key budget, the cap is the measure, and the run starts.
   const run = await startRun(store, startDeps(env, asked), entryOf(), limited);
   assert.equal(run.state, "queued");
-  assert.deepEqual(asked, [0.5, 2.5]);
+  assert.deepEqual(asked, [0.25, 2.25]);
 });
 
 test("a run of agy whose cap pays for one request starts", async (t) => {
@@ -107,9 +151,9 @@ test("a run of agy whose cap pays for one request starts", async (t) => {
 
 test("the run's input counts toward its first request: a long one tips a run the floor alone would let start", async (t) => {
   const env = await envOf(t);
-  // 32,768 output tokens on Neon cost $0.54; with a 20,000-byte input the first request needs some $0.61.
-  assert.equal(await shareShortOf(env, "agy", AGY, 0.6, "hi"), undefined);
-  assert.match((await shareShortOf(env, "agy", AGY, 0.6, "x".repeat(20_000)))?.message ?? "", /costs up to \$0\.6\d there/);
+  // 17,408 output tokens on Neon cost $0.29; with a 20,000-byte input the first request needs some $0.37.
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.35, "hi"), undefined);
+  assert.match((await shareShortOf(env, "agy", AGY, 0.35, "x".repeat(20_000)))?.message ?? "", /costs up to \$0\.37 there/);
 });
 
 test("under limits, the time budget is no model budget, but a model allowance is", async () => {
@@ -149,4 +193,34 @@ test("on a run with rates, the start check prices its first request at its rate,
   assert.deepEqual(asked, [{ modelUsd: 0.1, rated: true }]);
   // Through the gateway its first request names no charger yet, so it counts at the highest rate given: at 8, $0.10 is short.
   await assert.rejects(startRun(store, deps, entryOf(), rated({ google: 0.1, daytona: 8 })), (error) => error.extra?.details?.reason === "model_budget_short");
+});
+
+test("a pane start of an agent whose pane of the same CLI is live joins it before any check of a new run's: a cap too short for agy's first request is not refused, nothing is priced or made", async (t) => {
+  const env = await envOf(t);
+  // An agy agent on a sandbox, as a pane's agent is.
+  const paneBody = { ...revisionOf().body, computer: { kind: "sandbox", provider: "docker" } };
+  const { store } = await storeOn(t, { clock: { now: Date.now() } });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
+  const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });
+  const paneDeps = (asked) => ({ ...startDeps(env, asked), pinnedOf: async () => ({ revision: { ...revisionOf(), body: paneBody }, version: 1 }) });
+  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
+  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: { pane: "agy" } });
+  const asked = [];
+  const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 });
+  assert.deepEqual([joined.id, joined.existing], [live.id, true], JSON.stringify(joined));
+  assert.deepEqual(asked, [], "a join prices no start: the live run's cap is its own");
+  assert.deepEqual((await store.runs.list({})).map((row) => row.id), ["pane-1"], "no run is made");
+
+  // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
+  const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
+  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
+  // A start naming anything a check guards (here a repo; a file, a disk, a revision alike) is not joined early: it goes
+  // through every check of a start, the cap's first, as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // The pane ended: a start is a new run's again, its cap checked.
+  const claim = await store.claim("pane-1", "runner-t");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
 });

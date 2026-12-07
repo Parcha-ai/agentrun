@@ -27,7 +27,10 @@ export const GROUNDBOX = defineProvider({
 	network: ["none", "open", "allow"],
 	// A linux computer, or a desktop (create()'s kind: "desktop"): the box image's Xvfb and xfwm4, started through computerd
 	// over the exec, as on E2B and boxd. Groundbox's own desktop (desktop: true, its own X server and Chrome) is not used.
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its spec names one.
 	prepareImage: true,
 	load: () => import("../groundbox.js"),

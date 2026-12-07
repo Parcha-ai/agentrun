@@ -18,6 +18,10 @@
 // The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
 // (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
 // the server's own git and GitHub calls, since the agent never holds a GitHub token.
+import { auditData } from "../onepassword/audit.js";
+import { leaseFor } from "../onepassword/lease.js";
+import { paneSecrets } from "../onepassword/pane-secrets.js";
+import { SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -25,9 +29,10 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
@@ -35,6 +40,7 @@ import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
+import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -114,6 +120,14 @@ export type WebUnder = { readonly ending: AbortSignal; readonly calls: Set<Promi
 /** How long the run's end waits for its paid web requests to settle once they are stopped, before it settles any still
  *  open at its hold itself. */
 const PAID_SETTLE_MS = 10_000;
+/** How long a claim waits for the values granted to its agent (pane-secrets.ts prime) before it serves the pane anyway. */
+const PRIME_MS = 10_000;
+
+/** The run's workspace as a section source is told it: none where the run and its agent have none. */
+async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{ workspace?: string }> {
+  const workspace = await store.runs.workspace(runId);
+  return typeof workspace === "string" ? { workspace } : {};
+}
 
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
@@ -322,15 +336,29 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const archilSettings = await loadArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
             const noExec = noExecRegionOf(archilSettings);
+            // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
+            // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
+            const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId);
+            // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
+            // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
+            if (paneDisk !== undefined && launch.archilDisk?.kind === "launch" && launch.archilDisk.diskId !== paneDisk) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk));
+            const diskOfRun = paneDisk !== undefined ? { launch: { kind: "launch" as const, diskId: paneDisk } } : launch.archilDisk ? { launch: launch.archilDisk } : {};
             const archil = archilSettings === undefined
               ? undefined
-              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
+            // The workspace's and the agent's AGENTS.md on the workspace disk, read from here on, beside the pane's setup (its
+            // first read on a cold disk takes seconds), and awaited where its instructions are put together.
+            const layersRead = paneDisk !== undefined && archil !== undefined
+              ? instructionLayers(archil.disk, run.agentId, (line) => host.log?.(`pane ${claim.runId}: ${line}`))
+              : undefined;
             // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
             // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
             const ws = archil === undefined
               ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, folder: "agent", agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+              : await openRunWorkspace({ mode: 2, folder: "agent", ...(paneDisk !== undefined ? { view: true } : {}), agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+            // A pane folder found held at the mount: taken over from a dead box by the server alone, never forced.
+            const archilTakeOver = paneDisk !== undefined && archil !== undefined ? paneTakeOver(archil, { signal: held.signal }) : undefined;
             holds.hold({ ws });
 
             // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
@@ -343,7 +371,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
@@ -554,7 +582,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -615,7 +643,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const next = turn + 1;
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
-                  if (answer && "refuse" in answer) throw new Error(answer.refuse);
+                  // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
+                  // and a CLI's policy that answers it in its client's words (agy's) names the raise from its figures.
+                  if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
                   turn = next;
@@ -630,7 +660,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     clock.work.end(Date.now());
                     throw error;
                   }
-                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}) };
+                  // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
+                  return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
                 });
                 admitting = admit.catch(() => undefined);
                 return admit;
@@ -664,8 +695,31 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               drop: () => host.store.agentAttaches.drop(claim, cli),
             };
             const paneLog = (line: string) => host.log?.(`pane ${claim.runId}: ${line}`);
+            // The keys the owner granted this agent, for a command that asks for them: read through the claim's one lease
+            // (shared with its MCP servers'), each value carried into the run's redactor before the command starts, each
+            // grant or refusal on the run's root by name.
+            const sealKey = host.sealKey;
+            const secrets = sealKey
+              ? paneSecrets({
+                  agentId: run.agentId,
+                  settings: host.store.settings,
+                  lease: () => leaseFor(claim, { store: host.store, sealKey, env: host.env }),
+                  carry: (values) => deps.redact.carry(claim.runId, values),
+                  audit: (lines) => void appendAll(SECRET_AUDIT, lines.map((line) => auditData(line, Date.now()))).catch((error: unknown) => paneLog(`a key's grant could not be journaled: ${(error as Error)?.message ?? error}`)),
+                })
+              : undefined;
+            // Every value granted to the agent, cut from the start (pane-secrets.ts prime): one an earlier claim's command
+            // saved in the agent's workspace is shown to no one. Bounded, so a slow 1Password never holds the pane back.
+            if (secrets) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const primed = await Promise.race([secrets.prime(), new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), PRIME_MS); })]);
+              clearTimeout(timer);
+              if (!primed) paneLog(`the keys granted to this agent were not read in ${PRIME_MS / 1000} s: a value saved in its workspace by an earlier command is not cut until a command asks for it`);
+              else if (primed.unread.length) paneLog(`not read to cut from the pane's output: ${primed.unread.join(", ")}`);
+            }
             const common = {
               runId: claim.runId,
+              ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
               hooks,
@@ -677,12 +731,26 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
               log: paneLog,
-              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository.
-              instructions: [typeof body.instructions === "string" ? body.instructions.trim() : "", repoNote.note].filter(Boolean).join("\n\n"),
+              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository,
+              // then the sections the runner's sources generate for this claim (pane-instructions.ts).
+              instructions: composePaneInstructions({
+                agent: typeof body.instructions === "string" ? body.instructions : "",
+                repoNote: repoNote.note,
+                // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.
+                ...(layersRead !== undefined ? { layers: await layersRead } : {}),
+                generated: await generatedSections(
+                  host.instructionSections ?? [],
+                  { runId: claim.runId, agentId: run.agentId, cli, epoch: claim.epoch, ...(await paneWorkspace(host.store, claim.runId)) },
+                  paneLog,
+                ),
+              }),
             };
             // A pane MCP tool call may push or check out a branch (CHECKOUT_MS each way), so it gets their time and some.
             const mcpTimeoutSec = Math.ceil(CHECKOUT_MS / 1000) * 2 + 30;
             const mcp = paneMcp ? { name: PANE_MCP_NAME, url: paneMcp.url, token: paneMcp.token, tokenEnv: PANE_MCP_TOKEN_ENV, tools: paneMcp.tools, timeoutSec: mcpTimeoutSec, servers: paneMcp.servers } : undefined;
+            // What the CLI is told, said once per start (sizes and which parts, never the words): a pane that misses a layer
+            // shows it here.
+            paneLog(`${driver.name} is told ${Buffer.byteLength(common.instructions)} bytes of instructions: ${layersRead === undefined ? "no workspace disk" : `workspace disk layers ${common.instructions.includes(LAYERS_LEAD) ? "in" : "none"}`}`);
             session = await driver.start({ common, home: sessionHome, previous, restored: sizes, model: model.model, prepared: await prepared, ...(mcp ? { mcp } : {}), host, run: paneRun, journal: (kind, data) => append(kind, data) });
             clock.touched(Date.now());
 

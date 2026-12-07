@@ -28,7 +28,7 @@ export const LOOPBACK_ROUTES = [
 	{ family: "inet", dst: "127.255.255.255/32", type: "broadcast", table: 255, iface: "lo" },
 	{ family: "inet6", dst: "::1/128", type: "local", table: 255, iface: "lo" },
 ];
-const STDIN_VERBS = new Set(["mount", "revoke"]);
+const STDIN_VERBS = new Set(["mount", "revoke", "view"]);
 /** What start says, as its script does, when a session bus would not close: init is then never started. */
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
@@ -646,6 +646,8 @@ export function fakeHost({
 				if (answered.exitCode === 0) {
 					if (verb === "mount" || verb === "revoke") m.box.mounted = { disk: argv[2], region: argv[3], folder: argv[4] };
 					if (verb === "serve") m.box.served = true;
+					// The view script's argv: sh -c VIEW sh <disk> <region> <view> <at> <archil>.
+					if (verb === "view") m.box.view = { disk: argv[4], region: argv[5] };
 					if (verb === "checkin") Object.assign(m.box, { mounted: undefined, served: false });
 				}
 				if (answered.output) proc.out.push(answered.output);

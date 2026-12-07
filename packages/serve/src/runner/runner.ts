@@ -8,6 +8,7 @@
 //   signal aborted, and the journal handed to it refuses every later commit (ClaimLost) before it reaches the store;
 // - the store refuses any write under an epoch another claim moved past (Fenced): the backstop for a runner that froze.
 import { randomUUID } from "node:crypto";
+import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -34,7 +35,8 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
-import { cutCarriedWrites, heldRedactor, mustSeed, processSecretRedactor, type Redact } from "./redact.js";
+import { cutCarriedWrites, headCut, heldRedactor, mustSeed, processSecretRedactor, type Redact, SHOWN_HEAD_CHARS } from "./redact.js";
+import { carriedCutAlready, carriedUse, cutOffLoop } from "./run-cut-pool.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
@@ -542,7 +544,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const emit = (event: RunnerEvent) => {
     try {
       // An error's text is cut of every secret the runner holds before anyone hears it.
-      onEvent(event.type === "error" ? { ...event, message: redact(event.message) } : event);
+      onEvent(event.type === "error" ? { ...event, message: headCut(redact, event.message, SHOWN_HEAD_CHARS) } : event);
     } catch {
       // A listener's throw is its own.
     }
@@ -704,9 +706,16 @@ export function startRunner(options: RunnerOptions): Runner {
     /** The commit that carries the final patch, while it waits for its census: a commit asked after it waits for it, so
      *  the run's commits land in the order they were asked. */
     let ending: Promise<unknown> | undefined;
+    // A stage the runner makes itself (its run's end, a summary cut to a head, headCut) is small, and cut here; a stage
+    // from the run's process comes cut already (carriedCutAlready), and a commit is cut off the event loop
+    // (run-cut-pool.ts cutOffLoop): a commit holds what the run's tools returned, megabytes of it at times.
     const carriedOut = <T>(given: T): T => {
       const carried = redact.carried(runId);
-      return carried ? cutCarriedWrites(given, carried) : given;
+      return carried && !carriedCutAlready(given) ? cutCarriedWrites(given, carried) : given;
+    };
+    const carriedOffLoop = async <T>(given: T): Promise<T> => {
+      const carried = redact.carried(runId);
+      return carried ? cutOffLoop([carriedUse(carried)], ([cut]) => cutCarriedWrites(given, cut!)) : given;
     };
     return new Proxy(journal, {
       get(target, property) {
@@ -745,7 +754,7 @@ export function startRunner(options: RunnerOptions): Runner {
             // it waits for the renew's answer, and is written under the claim it keeps, or refused with the claim lost.
             while (fence.reviving) await fence.reviving;
             if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
-            const sent = [carriedOut(args[0]), ...args.slice(1)];
+            const sent = [await carriedOffLoop(args[0]), ...args.slice(1)];
             const revives = fence.revives;
             try {
               return (await value.apply(target, sent)) as { stored?: number };
@@ -1030,7 +1039,7 @@ export function startRunner(options: RunnerOptions): Runner {
    */
   const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled" }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
-    const data = { ...given, summary: redact(given.summary) };
+    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS) };
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
     let mayWithdraw = data.state === "stopped";
     // A run whose journal holds no conversation never sent a request: its end carries a cost of $0, as a loop's end does.
@@ -1120,7 +1129,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "error", runId: claim.runId, step: "end", message: `run ${claim.runId} ended without withdrawing: journal unreadable or refusing (after ${tries} tries; the last: ${why})` });
       // On its row alone, so no outcome 'stopped' (endRun): a run whose journal never took its end is never reopened.
       const end = stopEnd(stop.kind === "cancel");
-      await store.runs.update(claim, { state: end.state, summary: redact(end.summary), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim.runId)) }, { take: [stop.id] });
+      await store.runs.update(claim, { state: end.state, summary: headCut(redact, end.summary, SHOWN_HEAD_CHARS), ...(end.outcome === "cancelled" ? { outcome: end.outcome } : {}), ...cost, ...(await censusFor(claim.runId)) }, { take: [stop.id] });
       landed();
       await releaseStopped(claim, stop);
       return;
@@ -1361,6 +1370,9 @@ export function startRunner(options: RunnerOptions): Runner {
         runs.delete(claim.runId);
         redact.dropCarried(claim.runId);
       }
+      // Its 1Password lease, by its own epoch, whether or not the run was claimed again meanwhile: every value it read
+      // is forgotten, and a later claim's lease is its own.
+      dropLease(claim);
     }
   };
 
@@ -1788,7 +1800,7 @@ export function startRunner(options: RunnerOptions): Runner {
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
-          await store.runs.update(claim, { state: "failed", summary: redact(message(error)), ...(await censusFor(claim.runId)) }).catch(() => {});
+          await store.runs.update(claim, { state: "failed", summary: headCut(redact, message(error), SHOWN_HEAD_CHARS), ...(await censusFor(claim.runId)) }).catch(() => {});
           await store.flush().catch(() => {});
           await release(claim, {}).catch(() => {});
         }

@@ -704,6 +704,7 @@ export interface components {
       at_rest: "sealed";
       harnesses: string[];
       composio_key_envs?: string[];
+      composio_max_tools?: number;
       composio_per_run: boolean;
     };
     tool_permissions?: boolean;
@@ -865,6 +866,7 @@ export interface components {
   };
   MessageCreate: {
     content: string;
+    question_asked_at?: string;
     said?: string;
     learn?: boolean;
     model_key?: string;
@@ -1109,6 +1111,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -1386,6 +1393,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      image?: string;
+      gpu?: {
+        type: string;
+        count: number;
+      };
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -2875,6 +2887,25 @@ export interface operations {
       workspace_id: "local";
     };
   };
+  ensureWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
+      } | null;
+      made: boolean;
+      created: string[];
+    };
+  };
   finishChatGPTSignIn: {
     body: {
       redirect_url: string;
@@ -4040,6 +4071,16 @@ export interface operations {
       learning: unknown;
     };
   };
+  getSecretGrants: {
+    body: never;
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+  };
   getSlack: {
     body: never;
     answer: {
@@ -4740,6 +4781,23 @@ export interface operations {
       image?: string;
     };
   };
+  getWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: {
+        disk_id: string;
+        pending: boolean;
+        folders: string[];
+        desk: string;
+        agents: {
+          agent_id: string;
+          folder: string;
+          instructions: string;
+        }[];
+      } | null;
+    };
+  };
   getWrapped: {
     body: never;
     answer: {
@@ -5294,6 +5352,7 @@ export interface operations {
               diskMb: number;
             };
             mounts?: string[];
+            images?: string[];
             fence?: "netns" | "userns-netns";
             why?: string;
           };
@@ -6367,6 +6426,20 @@ export interface operations {
       }[];
     };
   };
+  listWorkspaceDiskFiles: {
+    body: never;
+    answer: {
+      files: {
+        path: string;
+        size_bytes: number;
+        modified_at: components["Timestamp"];
+        content_type?: string | null;
+        unreadable?: true;
+      }[];
+      complete: boolean;
+      truncated: boolean;
+    };
+  };
   mcpOAuthCallback: {
     body: never;
     answer: never;
@@ -6568,6 +6641,22 @@ export interface operations {
       hosts: string[];
     };
   };
+  putSecretGrants: {
+    body: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+    answer: {
+      grants: {
+        agent: string;
+        name: string;
+        reference: string;
+      }[];
+    };
+  };
   putToolSettings: {
     body: {
       read?: {
@@ -6765,6 +6854,10 @@ export interface operations {
     answer: unknown;
   };
   readRunFile: {
+    body: never;
+    answer: never;
+  };
+  readWorkspaceDiskFile: {
     body: never;
     answer: never;
   };
@@ -7432,6 +7525,7 @@ export interface operations {
           diskMb: number;
         };
         mounts?: string[];
+        images?: string[];
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -8564,6 +8658,18 @@ export interface operations {
   };
   writeHomeFile: {
     body: never;
+    answer: {
+      path: string;
+      size_bytes: number;
+      modified_at: components["Timestamp"];
+      content_type?: string | null;
+      unreadable?: true;
+    };
+  };
+  writeWorkspaceDiskFile: {
+    body: {
+      content: string;
+    };
     answer: {
       path: string;
       size_bytes: number;

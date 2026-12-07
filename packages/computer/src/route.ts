@@ -1,20 +1,40 @@
-// The router's choice of a computer: for what a run asks (a setting kind, GPUs, a computer kept between runs, fast or
-// cheap), which providers can give it, in the order to try them, and why each other one can't. A provider is offered by
-// the rules Settings offers it by (kinds.ts servingRefusals and configurationOf, provider.ts checkGpu), so the router
-// never picks one a save would refuse; whether it can run here (its keys, its network) is the caller's word, ready(id).
+// The router's choice of a computer: for what a run asks (a setting kind, an image, GPUs, an isolation at least, a
+// computer kept between runs, fast or cheap), which providers can give it, in the order to try them, and why each other
+// one can't. A provider is offered by the rules Settings offers it by (kinds.ts servingRefusals and configurationOf,
+// provider.ts checkGpu), read off its descriptor's configurations alone, so the router never picks one a save would
+// refuse; whether it can run here (its keys, its network) is the caller's word, ready(id).
 // The order is read from a table of measurements, each row one provider's kind measured from one place on one day: its
-// boot time, its round trip, its price, its last conformance pass. A measured provider whose kind passed no conformance
-// within maxAgeDays is dropped. A provider with no row is offered last, unmeasured: the table says nothing of it, fast
-// or slow, passing or not. Rows measured from the caller's region rank before the others, since a round trip measured
-// from elsewhere is not the caller's. Pure: no I/O, no clock (now comes in), no environment.
-import { configurationOf, type ProviderEntry, servingRefusals } from "./kinds.js";
-import { checkGpu, type GpuSpec } from "./provider.js";
+// boot time, its round trip, its price, its last conformance pass. The table is a prior that ranks providers, and its age
+// is its own: a pass counts when it is within maxAgeDays of the table's sweep (sweptAt, its newest measurement), never of
+// the clock, so the answer is the same however old the install that ships the table is. A measured provider whose last
+// pass is older than that is dropped (it fell out of the sweeps); one the sweep measured with no pass is offered after
+// every other, demoted, saying why. A provider with no row is offered after every measured one that passed, unmeasured:
+// the table says nothing of it, fast or slow, passing or not. Rows measured from the caller's region rank before the
+// others, since a round trip measured from elsewhere is not the caller's. Pure: no I/O, no clock, no environment.
+import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
+import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
 
-/** What a run asks of its computer. region: where the caller is, by the names the table's measuredFrom uses. */
+/**
+ * Isolation as a need reads it, weakest first: a container shares the host's kernel; gVisor puts a kernel of its own,
+ * in user space, between the programs and the host's; a microVM and a VM each run a guest kernel behind a hypervisor,
+ * one level, as the lighter monitor is no thinner a wall; a machine is hardware of its own. host is none of these, so
+ * no need asks for it. A computer meets a need at its level or above.
+ */
+export const ISOLATION_RANK: Readonly<Record<Isolation, number>> = { host: 0, container: 1, gvisor: 2, microvm: 3, vm: 3, machine: 4 };
+/** The isolations a request may need, weakest first. */
+export const ISOLATION_NEEDS = ["container", "gvisor", "microvm", "vm", "machine"] as const satisfies readonly Isolation[];
+
+/**
+ * What a run asks of its computer. image: one the provider offers for the kind by name (kinds.ts imageChoicesOf, as an
+ * agent's setting names it: the operator's image here, namedImage, among them); absent, the kind's default. isolation: the least it may have (ISOLATION_RANK). region: where the
+ * caller is, by the names the table's measuredFrom uses.
+ */
 export interface RouteRequest {
 	readonly kind: ComputerSettingKind;
+	readonly image?: string;
 	readonly gpu?: GpuSpec;
+	readonly isolation?: (typeof ISOLATION_NEEDS)[number];
 	readonly persistent?: boolean;
 	/** fast: least boot time, then least round trip. cheap: least price an hour (an unknown one after every known), then least boot time. */
 	readonly prefer: "fast" | "cheap";
@@ -41,17 +61,18 @@ export interface RouteRow {
 }
 
 export interface RouteOptions {
-	readonly now: Date;
-	/** The oldest conformance pass, in days before now, that still counts. */
+	/** The oldest conformance pass that still counts, in days before the table's newest measuredAt (sweptAt). */
 	readonly maxAgeDays: number;
 }
 
 /**
  * A provider picked. Measured: the row its rank was read from, whole (the numbers, where and when they were measured),
- * and whether that place is the request's region. Unmeasured: no row of its kind, so it ranks after every measured one.
+ * and whether that place is the request's region; demoted, when the sweep measured its kind but has no conformance pass
+ * of it on record: why it ranks after every unmeasured one. Unmeasured: no row of its kind, so it ranks after every
+ * measured one that passed.
  */
 export type RoutePick =
-	| { readonly provider: string; readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow }
+	| { readonly provider: string; readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow; readonly demoted?: string }
 	| { readonly provider: string; readonly unmeasured: true };
 
 /** A provider not picked, and why, in one sentence. */
@@ -65,26 +86,39 @@ const DAY_MS = 86_400_000;
 /** The providers that can give what `request` asks, best first (the fallback order), and each one that can't, with why. */
 export function routeComputer(request: RouteRequest, candidates: RouteCandidates, table: readonly RouteRow[], options: RouteOptions): { picks: RoutePick[]; skipped: RouteSkip[] } {
 	const measured: Extract<RoutePick, { unmeasured: false }>[] = [];
+	const demoted: Extract<RoutePick, { unmeasured: false }>[] = [];
 	const unmeasured: RoutePick[] = [];
 	const skipped: RouteSkip[] = [];
+	const sweptAt = latest(table)?.measuredAt;
 	for (const entry of candidates.providers) {
 		const rows = table.filter((row) => row.provider === entry.id && row.kind === request.kind);
-		const reason = offerRefusal(request, entry) ?? candidates.ready(entry.id) ?? (rows.length > 0 ? conformanceRefusal(request.kind, rows, options) : undefined);
+		const conformance = rows.length > 0 ? conformanceOf(request.kind, rows, sweptAt, options) : undefined;
+		const reason = offerRefusal(request, entry) ?? candidates.ready(entry.id) ?? conformance?.stale;
 		if (reason !== undefined) skipped.push({ provider: entry.id, reason });
 		else if (rows.length === 0) unmeasured.push({ provider: entry.id, unmeasured: true });
 		else {
 			const why = latest(rows.filter((row) => row.measuredFrom === request.region)) ?? latest(rows)!;
-			measured.push({ provider: entry.id, unmeasured: false, inRegion: request.region !== undefined && why.measuredFrom === request.region, why });
+			const inRegion = request.region !== undefined && why.measuredFrom === request.region;
+			if (conformance?.unpassed === undefined) measured.push({ provider: entry.id, unmeasured: false, inRegion, why });
+			else demoted.push({ provider: entry.id, unmeasured: false, inRegion, why, demoted: conformance.unpassed });
 		}
 	}
 	const order = request.prefer === "fast" ? fastOrder : cheapOrder;
-	measured.sort((a, b) => Number(b.inRegion) - Number(a.inRegion) || order(a.why, b.why) || byId(a.provider, b.provider));
+	const rank = (a: Extract<RoutePick, { unmeasured: false }>, b: Extract<RoutePick, { unmeasured: false }>) => Number(b.inRegion) - Number(a.inRegion) || order(a.why, b.why) || byId(a.provider, b.provider);
+	measured.sort(rank);
+	demoted.sort(rank);
 	unmeasured.sort((a, b) => byId(a.provider, b.provider));
-	return { picks: [...measured, ...unmeasured], skipped };
+	return { picks: [...measured, ...unmeasured, ...demoted], skipped };
 }
 
-/** Why Settings would not offer `entry` for `request`: it serves no such kind, gives no such GPUs, or keeps no computer. */
-function offerRefusal(request: RouteRequest, entry: ProviderEntry): string | undefined {
+/**
+ * Why Settings would not offer `entry` for `request`: it serves no such kind, offers no such image, gives no such GPUs
+ * (or none from the image the computer starts from: gpu.images), isolates less than asked, or keeps no computer. Each is the configuration's the request's image selects, as the
+ * claim reads it (configurationOf, by selectingImage): the kind's default where it names none, or names the operator's
+ * image here (`entry` as a server has it: namedImage). A caller that names its provider asks this alone, the
+ * provider's readiness being the run's to refuse.
+ */
+export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, entry: ProviderEntry): string | undefined {
 	const { kind } = request;
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	if (serving.length === 0) {
@@ -94,27 +128,47 @@ function offerRefusal(request: RouteRequest, entry: ProviderEntry): string | und
 		const nearest = entry.capabilities.map((one) => servingRefusals(one, kind)).sort((a, b) => a.length - b.length)[0] ?? [];
 		return `${entry.label}: ${nearest.join("; ")}`;
 	}
-	if (request.gpu !== undefined) {
-		// Only a sandbox takes GPUs (serve's computerIssues), and the ones it gives are its sandbox configuration's (sandboxGpu).
-		if (kind !== "sandbox") return `only a sandbox computer takes a gpu, not a ${kind} one`;
-		const offered = serving.find((one) => one.gpu !== undefined)?.gpu;
-		const [refused] = checkGpu(request.gpu, offered === undefined ? {} : { gpu: offered });
-		if (refused !== undefined) return `${entry.label}: ${refused.message}`;
+	const configuration = configurationOf(serving, selectingImage(entry, request.image), entry.defaultImage?.[kind]);
+	if (configuration === undefined) {
+		const images = imageChoicesOf(entry, serving, kind);
+		return `${entry.label} has no ${kind} image ${JSON.stringify(request.image)}: ${images.length === 0 ? `it offers none to choose` : `its ${kind} images are ${images.join(", ")}`}`;
 	}
-	// A kept computer is the default configuration's to keep, as Settings' save reads it (persistenceIssues).
-	if (request.persistent === true && configurationOf(serving, undefined, entry.defaultImage?.[kind])?.persistence === undefined) {
-		return `${entry.label}'s default ${kind} keeps no computer for an agent between runs: it declares no persistence`;
+	if (request.gpu !== undefined) {
+		// Only a sandbox takes GPUs (serve's computerIssues).
+		if (kind !== "sandbox") return `only a sandbox computer takes a gpu, not a ${kind} one`;
+		const [refused] = checkGpu(request.gpu, configuration.gpu === undefined ? {} : { gpu: configuration.gpu });
+		if (refused !== undefined) return `${entry.label}: ${refused.message}`;
+		// The image and the GPUs together: where the provider makes GPU computers from some images alone (gpu.images, as
+		// its check() reads them: Daytona's GPU snapshot or its default), the one this computer starts from is among them.
+		const images = configuration.gpu?.images;
+		const image = startingImage(entry, configuration, kind);
+		if (images !== undefined && image !== undefined && !images.includes(image)) return `${entry.label}: a GPU computer here starts from ${images.join(" or ")} alone, not ${JSON.stringify(image)}`;
+	}
+	if (request.isolation !== undefined) {
+		// A GPU computer's isolation is its GPUs', where they say one (Modal's run on gVisor).
+		const isolation = (request.gpu !== undefined ? configuration.gpu?.isolation : undefined) ?? configuration.isolation;
+		if (ISOLATION_RANK[isolation] < ISOLATION_RANK[request.isolation]) return `${entry.label}: its ${kind}${request.gpu !== undefined ? " with GPUs" : ""} is isolated by ${isolation}, less than ${request.isolation}`;
+	}
+	// A kept computer is the selected configuration's to keep, as Settings' save reads it (persistenceIssues).
+	if (request.persistent === true && configuration.persistence === undefined) {
+		return `${entry.label}'s ${request.image === undefined ? "default" : JSON.stringify(request.image)} ${kind} keeps no computer for an agent between runs: it declares no persistence`;
 	}
 	return undefined;
 }
 
-/** Why a measured provider's kind does not count as passing: no pass on record, or its latest is older than maxAgeDays. */
-function conformanceRefusal(kind: string, rows: readonly RouteRow[], { now, maxAgeDays }: RouteOptions): string | undefined {
+/**
+ * A measured provider's kind as its conformance passes read: unpassed, the sweep measured it with no pass on record (it
+ * is offered, demoted); stale, its latest pass is more than maxAgeDays before the table's sweep, sweptAt (it is
+ * skipped); neither, it passed. A table with no readable measuredAt has no sweep to judge a pass's age by: any counts.
+ */
+function conformanceOf(kind: string, rows: readonly RouteRow[], sweptAt: string | undefined, { maxAgeDays }: RouteOptions): { unpassed?: string; stale?: string } {
 	const passes = rows.flatMap((row) => (row.conformancePassedAt !== undefined && Number.isFinite(Date.parse(row.conformancePassedAt)) ? [row.conformancePassedAt] : []));
-	if (passes.length === 0) return `its ${kind} has no conformance pass on record`;
+	if (passes.length === 0) return { unpassed: `its ${kind} has no conformance pass on record` };
 	const last = passes.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a));
-	const days = (now.getTime() - Date.parse(last)) / DAY_MS;
-	return days <= maxAgeDays ? undefined : `its ${kind} last passed conformance on ${last}, ${Math.floor(days)} days ago, more than ${maxAgeDays}`;
+	const swept = sweptAt === undefined ? Number.NaN : Date.parse(sweptAt);
+	if (!Number.isFinite(swept)) return {};
+	const days = (swept - Date.parse(last)) / DAY_MS;
+	return days <= maxAgeDays ? {} : { stale: `its ${kind} last passed conformance on ${last}, ${Math.floor(days)} days before the table's newest measurement (${sweptAt}), more than ${maxAgeDays}` };
 }
 
 /** The row measured last (an unreadable date the oldest); of two at one time, the first in the table. */

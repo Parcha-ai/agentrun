@@ -14,7 +14,7 @@ export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn"] as const;
+export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
@@ -28,6 +28,7 @@ const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
 export const BODY_FIELDS = {
   createAgent: DEFINITION_BODY_FIELDS,
+  writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
@@ -62,6 +63,7 @@ export const BODY_FIELDS = {
   saveComposioServer: ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"],
   startMcpOAuth: ["url", "scopes", "client_id", "client_secret", "toolkit"],
   putMcpPrivateHosts: ["hosts"],
+  putSecretGrants: ["grants"],
   connectGitHub: ["org", "contents"],
   scanForSuggestions: ["repo", "start", "run_id", "scan"],
   createSuggestedAgent: ["name"],

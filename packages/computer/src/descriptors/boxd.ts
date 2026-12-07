@@ -20,8 +20,8 @@ export const BOXD = defineProvider({
 	network: ["none"],
 	// Each configuration names the kind its create() options build: the provider's default is linux.
 	capabilities: [
-		{ ...SANDBOX, options: { kind: "linux" } },
-		{ ...LINUX_DESKTOP, options: { kind: "desktop" } },
+		{ ...SANDBOX, isolation: "microvm", options: { kind: "linux" } },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
 	],
 	// A sandbox starts from boxd's own image. A desktop has no default: it starts from the snapshot its prepareImage()
 	// builds once in the key's org (agentrun-desktop-<hash>), boxd's own image with a stock app added.

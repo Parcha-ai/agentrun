@@ -8,7 +8,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -697,26 +697,27 @@ test("only a gateway's spent-budget refusal ends the run: another error answer g
 });
 
 // agy sends up to two of a turn's requests at once, and a gateway holds each one's output priced in full before it sends
-// it: each asks the run's cap for its share of what is left (AGY_OUTPUT_SHARE), at most 65,535 output tokens and at least
-// 32,768, past the 32,000 a gateway host lists for Gemini 4 Neon.
+// it: each asks the run's cap for its share of what is left (AGY_OUTPUT_SHARE), at most 65,535 output tokens, past the
+// 32,000 a gateway host lists for Gemini 4 Neon, and at least its least (geminiOutputLeast: 17,408 at HIGH, unseen).
 const NEON_CAP = Object.freeze({ id: MODEL, api: 'gemini-generate', price: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 }, outputCeiling: 32_000 });
 const capped = (capUsd) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => NEON_CAP });
 
 test("a turn's request asks the cap for agy's output share, and leaves with the output it was sized to", async (t) => {
   const sizes = [];
-  for (const capUsd of [10, 1.5, 1]) {
+  for (const capUsd of [10, 1, 0.6]) {
     const asks = [];
     const { origin, post, turn } = await started(t, { asks, before: capped(capUsd) });
     const answer = await post(turn, agyBody());
     assert.equal(answer.status, 200, answer.text);
-    assert.deepEqual(asks[0].outputShare, { inFlight: 2, least: 32_768, most: 65_535 });
+    assert.deepEqual(asks[0].outputShare, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
     sizes.push(origin.requests[0].body.generationConfig.maxOutputTokens);
   }
-  const [roomy, half, floor] = sizes;
+  const [roomy, dollar, less] = sizes;
   assert.equal(roomy, 65_535, 'with room: the share\'s ceiling, past the 32,000 the host lists');
-  assert.ok(half > 32_768 && half < 65_535, `$1.50: what half of it buys, ${half}`);
-  assert.equal(floor, 32_768, '$1: never below the floor');
-  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 2, least: 32_768, most: 65_535 });
+  // All the run has left, less its input and the 4,096 output tokens kept back for a title: $1 buys about 55,000.
+  assert.ok(dollar > 50_000 && dollar < 65_535, `$1: what it buys beside a title, ${dollar}`);
+  assert.ok(less > 17_408 && less < dollar, `$0.60: what it buys beside a title, ${less}`);
+  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
 });
 
 test("a pane's agy: tools kept from each of its MCP servers (the sandbox's and agentrun's), and its tool rater's models sent on the session's model", () => {
@@ -801,4 +802,159 @@ test("a reply agy cut off (Esc) is put back as the model's turn in its next requ
   const call = [user("Read it")];
   await turn(call, [sse([{ text: "Plan", thought: true }, { functionCall: { name: agyToolName("read"), args: { path: "a" } } }])], { hang: true, abort: true });
   assert.deepEqual(await turn([...call, user("Stop")], [sse([{ text: "Stopped." }])]), [...call, user("Stop")]);
+});
+
+test("a turn the run's cap refused is answered as the model's answer in the words the policy is given (a pane's agy): a stream on the streamed path, the JSON on the whole one; with no words, or none given, it is refused as before", () => {
+  const refusal = { message: 'spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap, and the next step needs at least $0.63. Raise the cap to at least $1.07 to continue.', figures: { spentUsd: 0.44, needsUsd: 0.63, leastCapUsd: 1.07 } };
+  const said = [];
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'], capWords: (r) => (said.push(r), r.figures ? `raise to ${r.figures.leastCapUsd}` : undefined) });
+  const answer = { candidates: [{ content: { role: 'model', parts: [{ text: 'raise to 1.07' }] }, finishReason: 'STOP', index: 0 }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } };
+  const streamed = policy.capRefusalAnswer(refusal, { path: `/v1beta/models/${MODEL}:streamGenerateContent` });
+  assert.deepEqual(streamed, { contentType: 'text/event-stream', body: `data: ${JSON.stringify(answer)}\r\n\r\n` });
+  assert.deepEqual(streamFailureOf(streamed.body), undefined, 'a stream that ends clean, never a failure');
+  assert.deepEqual(policy.capRefusalAnswer(refusal, { path: `/v1beta/models/${MODEL}:generateContent` }), { contentType: 'application/json', body: JSON.stringify(answer) });
+  assert.deepEqual(said[0], refusal, 'the words are made from the refusal as the proxy read it');
+  assert.equal(policy.capRefusalAnswer({ message: 'spend_cap_reached: raising the cap does not add to it' }, { path: `/v1beta/models/${MODEL}:generateContent` }), undefined, 'no words: refused as before');
+  assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).capRefusalAnswer, undefined, 'a headless run (no words given) is refused, and its run ends in those words');
+  assert.deepEqual(geminiAnswer('x', '/v1beta/models/m:generateContent'), { contentType: 'application/json', body: JSON.stringify({ ...answer, candidates: [{ ...answer.candidates[0], content: { role: 'model', parts: [{ text: 'x' }] } }] }) });
+});
+
+// agy's least output, as codex's (its policy's outputLeast): 1,024 tokens for the answer and its thinking level's allowance
+// (GEMINI_THINKING_ALLOWED; a request naming none thinks at HIGH, Gemini's default), that allowance shrunk to twice the
+// most thinking the session's answers have reported (their usage's thoughtsTokenCount). Each request still asks for its
+// share of what the run has left, up to 65,535: the least is only what it may be cut to near the cap.
+const rowBody = () => agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: `${'context so far. '.repeat(1_625)}Say just the word alive.` }] }] } });
+
+test("a run that has spent $0.44 of its $1 cap sends agy's next step (once refused for a $0.63 hold): with its least, 17,408 output tokens at HIGH, not 32,768", async (t) => {
+  const asks = [];
+  const { origin, post, turn } = await started(t, { asks, before: (request) => capped(1)({ ...request, spentUsd: 0.44 }) });
+  const answer = await post(turn, rowBody());
+  assert.equal(answer.status, 200, `sent, not refused: ${answer.text}`);
+  assert.ok(asks[0].inputTokensMax > 26_000 && asks[0].inputTokensMax < 29_000, `its input bound, as the refused step's: ${asks[0].inputTokensMax}`);
+  assert.equal(asks[0].outputTokensLeast, 1_024 + 16_384, 'its least: the answer and HIGH thinking');
+  // What is left ($0.56), less its input and a title's 4,096 tokens, buys about 24,000: more than its least.
+  const sent = origin.requests[0].body.generationConfig.maxOutputTokens;
+  assert.ok(sent > 17_408 && sent < 26_000, `it goes with what the cap leaves it beside a title: ${sent}`);
+  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 1, least: 1_024, most: 65_535, beside: 4_096 });
+});
+
+test("agy's least is its answer and its thinking level's allowance, shrunk to twice the most thinking the session's answers reported (thoughtsTokenCount, as Gemini's usage frame writes it)", async (t) => {
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  const at = (thinkingLevel) => ({ contents: [], generationConfig: { maxOutputTokens: 65_536, ...(thinkingLevel ? { thinkingConfig: { thinkingLevel, includeThoughts: true } } : {}) } });
+  assert.deepEqual(GEMINI_THINKING_ALLOWED, { LOW: 2_048, MEDIUM: 8_192, HIGH: 16_384 });
+  assert.deepEqual(['LOW', 'MEDIUM', 'HIGH', undefined].map((level) => policy.outputLeast(at(level))), [3_072, 9_216, 17_408, 17_408]);
+  assert.equal(policy.outputLeast(at('HIGH'), { most: 1_500 }), 4_024, 'twice the most seen');
+  assert.equal(policy.outputLeast(at('LOW'), { most: 5_000 }), 3_072, 'never past its level\'s allowance');
+  assert.equal(policy.outputLeast(at('HIGH'), { most: 0 }), 1_024, 'a model seen not to think');
+  // Through the proxy: the first answer's usage frame, as Gemini 4 Neon writes it, reports 1,500 tokens of thinking; the
+  // next request's least is 1,024 + 3,000.
+  const usage = { promptTokenCount: 2_210, candidatesTokenCount: 41, totalTokenCount: 3_751, thoughtsTokenCount: 1_500, promptTokensDetails: [{ modality: 'TEXT', tokenCount: 2_210 }] };
+  const asks = [];
+  const { post, turn } = await started(t, { asks, origin: { usage }, before: capped(10) });
+  for (let i = 0; i < 2; i++) assert.equal((await post(turn, agyBody())).status, 200);
+  assert.deepEqual(asks.map((ask) => ask.outputTokensLeast), [17_408, 4_024]);
+  // An answer whose usage says it thought none (thoughtsTokenCount 0): the next request's least is its answer's alone.
+  const none = [];
+  const unthinking = await started(t, { asks: none, origin: { usage: { ...usage, thoughtsTokenCount: 0, totalTokenCount: 2_251 } }, before: capped(10) });
+  for (let i = 0; i < 2; i++) assert.equal((await unthinking.post(unthinking.turn, agyBody())).status, 200);
+  assert.deepEqual(none.map((ask) => ask.outputTokensLeast), [17_408, 1_024]);
+});
+
+// agy's title request as its pinned build (1.5.14) sends it with a conversation's first prompt, beside the turn's: the
+// title generator's prompt and the person's words, LOW thinking, 65,536 output tokens asked, no tools field.
+const TITLE_PROMPT = "You are a conversation title generator. Respond with ONLY a short conversation title (3-5 words, title-cased, no prefix) describing the USER's intent.";
+const titleBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Say just the word alive.' }] }], systemInstruction: { role: 'user', parts: [{ text: TITLE_PROMPT }] }, generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: 'LOW' }, maxOutputTokens: 65_536 } });
+/** A turn's request with `bytes` of the person's words: its input bound about that and agy's own. */
+const stepBody = (bytes) => agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: `${'context. '.repeat(Math.ceil(bytes / 9))}Say just the word alive.` }] }] } });
+/** agy's share before this change: two requests in flight, each asking what half the run has left buys (its title too). */
+const BEFORE_SHARE = Object.freeze({ inFlight: 2, least: 1_024, most: 65_535 });
+/** The cap's judgement of `request` (as the proxy asked the run to admit it) on a run of `capUsd` that has spent
+ *  `spentUsd`, with `held` (USD) in flight, under `share` (the one it was asked with when none is named). */
+const judgedAt = (request, { capUsd, spentUsd = 0, held = [], share }) => capped(capUsd)({ ...request, spentUsd, inFlight: held.map((holdUsd) => ({ model: MODEL, holdUsd })), ...(share ? { outputShare: share } : {}) });
+
+test("a fresh run (B): agy's title request, sent with the first prompt beside its turn, holds only its own least, never half the run, so a $0.40 run sends its first prompt (refused before); $0.30 still cannot, and its start says so", async (t) => {
+  const seen = [];
+  // agy sends the turn 40 ms after its title, before the title is answered: no thinking is seen yet (its usage says none).
+  const usage = { promptTokenCount: 120, candidatesTokenCount: 4, totalTokenCount: 124 };
+  const { origin, post, turn } = await started(t, { origin: { usage }, before: (request) => (seen.push(request), capped(10)(request)) });
+  assert.equal((await post(turn, titleBody())).status, 200);
+  assert.equal((await post(turn, stepBody(5_300))).status, 200);
+  const [title, step] = seen;
+  assert.deepEqual(title.outputShare, { inFlight: 1, least: 1_024, most: 3_072 }, 'the title: its own least, an answer and LOW thinking');
+  assert.equal(origin.requests[0].body.generationConfig.maxOutputTokens, 3_072, 'and it goes out with that much');
+  assert.deepEqual(step.outputShare, AGY_OUTPUT_SHARE, 'the turn: its share');
+  assert.ok(step.inputTokensMax > 7_000 && step.inputTokensMax < 8_500, `a first step's input bound, as a dogfood run's: ${step.inputTokensMax}`);
+  for (const capUsd of [0.4, 0.3]) {
+    // Before: the title asked what half the run had left, and held it while the turn's request was judged.
+    const titleBefore = await judgedAt(title, { capUsd, share: BEFORE_SHARE });
+    assert.ok(Math.abs(titleBefore.holdUsd - capUsd / 2) < 0.001, `before, the title held half of $${capUsd}: ${titleBefore.holdUsd}`);
+    const stepBefore = await judgedAt(step, { capUsd, held: [titleBefore.holdUsd], share: BEFORE_SHARE });
+    assert.ok('refuse' in stepBefore, `before, $${capUsd} refused the first prompt: ${JSON.stringify(stepBefore)}`);
+    // Now: the title holds its least (3,072 output tokens and its input), and the turn is judged beside that.
+    const titleNow = await judgedAt(title, { capUsd });
+    assert.ok(titleNow.holdUsd < 0.056 && titleNow.outputTokensMax === 3_072, `the title holds its least: ${JSON.stringify(titleNow)}`);
+    const stepNow = await judgedAt(step, { capUsd, held: [titleNow.holdUsd] });
+    if (capUsd === 0.4) assert.ok(!('refuse' in stepNow) && stepNow.outputTokensMax > 17_408, `$0.40 sends it, past its least: ${JSON.stringify(stepNow)}`);
+    else assert.ok('refuse' in stepNow && stepNow.figures.needsUsd > 0.3 - titleNow.holdUsd, `$0.30 cannot pay for its least beside the title: ${JSON.stringify(stepNow)}`);
+  }
+});
+
+test("a long ask near a small cap (C): agy's turn asks all the run has left less a title's 4,096 tokens, not half of it, and a cut names the cap that gives the step twice the output it was cut at, not twice its whole worst case", async (t) => {
+  const seen = [];
+  const results = [];
+  // A first answer that thought 512 tokens (as a dogfood run's earlier one-word turns had): the long ask's least is 1,024 + 1,024.
+  const usage = { promptTokenCount: 2_210, candidatesTokenCount: 4, totalTokenCount: 2_726, thoughtsTokenCount: 512 };
+  const { origin, post, turn } = await started(t, { origin: { usage }, before: (request) => (seen.push(request), results.push(capped(seen.length === 1 ? 10 : 0.3)({ ...request, spentUsd: 0.02 })), results.at(-1)) });
+  assert.equal((await post(turn, agyBody())).status, 200);
+  assert.equal((await post(turn, stepBody(12_700))).status, 200);
+  const [, step] = seen;
+  assert.equal(step.outputTokensLeast, 2_048, 'its least, the thinking seen');
+  assert.ok(step.inputTokensMax > 14_500 && step.inputTokensMax < 15_700, `the input bound a dogfood run's cut reproduces at: ${step.inputTokensMax}`);
+  // Before: half of the $0.28 left, less its input, bought about 5,460 tokens (a dogfood run saw 5,463), and $0.19 stayed idle.
+  const before = await judgedAt(step, { capUsd: 0.3, spentUsd: 0.02, share: BEFORE_SHARE });
+  assert.ok(before.outputTokensMax > 5_300 && before.outputTokensMax < 5_650, `before: ${before.outputTokensMax}`);
+  // Now: all of it but 4,096 output tokens kept back for a title: about 9,850.
+  const now = await results[1];
+  const sent = origin.requests[1].body.generationConfig.maxOutputTokens;
+  assert.equal(sent, now.outputTokensMax);
+  assert.ok(sent > 9_500 && sent < 10_200, `now: ${sent}`);
+  // Its cut's figure: the run's $0.02, the cut answer's own bill (at most its hold: its input and the output it was cut
+  // at, billed before the step is asked again), the title's 4,096 tokens, and this step at twice its output: about $0.68,
+  // where the doubled worst case (65,535 output tokens, twice) said $2.11.
+  const cutBill = (step.inputTokensMax * 3.3 + sent * 16.5) / 1e6;
+  const twice = (step.inputTokensMax * 3.3 + 2 * sent * 16.5) / 1e6;
+  assert.equal(now.capCut.capUsd, 0.3);
+  assert.ok(now.capCut.raiseToUsd > 0.3 && Math.abs(now.capCut.raiseToUsd - (0.02 + cutBill + (4_096 * 16.5) / 1e6 + twice)) < 0.015, `twice its cut beside its bill, what it holds and keeps back: ${JSON.stringify(now.capCut)}`);
+  assert.ok(now.capCut.raiseToUsd < 0.75, `well under the $2.11 the doubled worst case said: ${now.capCut.raiseToUsd}`);
+});
+
+test("a pane's agy answer the run's cap cut (MAX_TOKENS on the output the cap left) ends clean, in the cap's words and the figure to raise to, so agy shows it and never asks again; any other answer is passed as it came", async () => {
+  const cut = { capUsd: 1, raiseToUsd: 1.42 };
+  const said = [];
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'], capCutWords: (c, tokens) => (said.push([c, tokens]), `cut at ${tokens}, raise to ${c.raiseToUsd}`) });
+  const usage = { promptTokenCount: 2_210, candidatesTokenCount: 8, totalTokenCount: 19_626, thoughtsTokenCount: 17_408 };
+  const first = { candidates: [{ content: { role: 'model', parts: [{ text: 'The answer starts' }] }, index: 0 }] };
+  const last = { candidates: [{ content: { role: 'model', parts: [{ text: ' and goes' }] }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
+  const stream = `data: ${JSON.stringify(first)}\r\n\r\ndata: ${JSON.stringify(last)}\r\n\r\n`;
+  const read = async (response) => ({ status: response.status, type: response.headers.get('content-type'), text: await response.text() });
+  // Streamed, in pieces that split an event.
+  const pieces = [stream.slice(0, 30), stream.slice(30, 120), stream.slice(120)];
+  const body = new ReadableStream({ start(c) { for (const piece of pieces) c.enqueue(new TextEncoder().encode(piece)); c.close(); } });
+  const streamed = await read(policy.capCutAnswer(new Response(body, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }));
+  const ended = { candidates: [{ content: { role: 'model', parts: [{ text: ' and goes' }, { text: '\n\ncut at 17416, raise to 1.42' }] }, finishReason: 'STOP', index: 0 }], usageMetadata: usage };
+  assert.deepEqual(streamed, { status: 200, type: 'text/event-stream', text: `data: ${JSON.stringify(first)}\r\n\r\ndata: ${JSON.stringify(ended)}\r\n\r\n` });
+  assert.deepEqual(said, [[cut, 17_416]], 'the words are told the cut and the output it billed');
+  assert.deepEqual(geminiUsage(streamed.text), geminiUsage(stream), 'booked at the usage the provider reported, as it came');
+  // Whole, and with no part at all (all of it thinking).
+  const empty = { candidates: [{ content: { role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
+  const whole = await read(policy.capCutAnswer(new Response(JSON.stringify(empty), { headers: { 'content-type': 'application/json' } }), cut, { path: `/v1beta/models/${MODEL}:generateContent` }));
+  assert.deepEqual(JSON.parse(whole.text).candidates[0], { content: { role: 'model', parts: [{ text: 'cut at 17416, raise to 1.42' }] }, finishReason: 'STOP', index: 0 });
+  // A call the cut left is dropped, never run: its words alone end the answer.
+  const called = { candidates: [{ content: { role: 'model', parts: [{ text: 'Running it.' }, { functionCall: { name: 'mcp_agentrun_files_bash', args: { command: 'rm -rf bui' } }, thoughtSignature: 'c2ln' }] }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
+  const calledOut = await read(policy.capCutAnswer(new Response(`data: ${JSON.stringify(called)}\r\n\r\n`, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }));
+  assert.deepEqual(JSON.parse(calledOut.text.slice(6)).candidates[0].content.parts, [{ text: 'Running it.' }, { text: '\n\ncut at 17416, raise to 1.42' }]);
+  // An answer that ended on its own is passed byte for byte.
+  const clean = stream.replace('MAX_TOKENS', 'STOP');
+  assert.equal((await read(policy.capCutAnswer(new Response(clean, { headers: { 'content-type': 'text/event-stream' } }), cut, { path: `/v1beta/models/${MODEL}:streamGenerateContent` }))).text, clean);
+  assert.equal(geminiPolicy({ model: MODEL, tools: ['echo'] }).capCutAnswer, undefined, 'a headless run (no words given) has the cut told to its harness, as before');
 });
