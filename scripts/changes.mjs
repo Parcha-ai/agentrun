@@ -629,6 +629,44 @@ export async function movedPython(root, base, dir = 'python') {
   return { was: before, now: after };
 }
 
+async function checkPostgresUpgradeAdvice(root, base, fragments) {
+  const directory = 'packages/serve/src/store/postgres/migrations';
+  const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
+  const added = (await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', mergeBase, '--', directory])).split('\0');
+  const advice = [];
+  for (const path of added) {
+    const file = path.slice(directory.length + 1);
+    if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(file)) continue;
+    const sql = await readFile(join(root, path), 'utf8');
+    if (Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql)) {
+      advice.push(`Back up your Postgres store before upgrading: this release applies ${file}.`);
+    }
+  }
+  if (!advice.length) return;
+  const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
+  const lines = new Set(fragments.filter(({ file, kind, packages }) => changed.has(`changes/${file}`)
+    && kind === 'breaking' && packages.includes('@parcha/agentrun-serve')).flatMap(({ body }) => openingParagraphLines(body)));
+  const missing = advice.filter(line => !lines.has(line));
+  if (missing.length) throw new Error(missing.map(line => `Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`).join('\n'));
+}
+
+// The release notes summarize the first paragraph of each breaking entry.
+function openingParagraphLines(body) {
+  const lines = body.split(/\r?\n/).map(line => line.trim());
+  const boundary = lines.findIndex(line => !line || /^(?:[-*+]|\d+[.)])\s/.test(line));
+  return boundary === -1 ? lines : lines.slice(0, boundary);
+}
+
+function hasRunnerBreakingHeader(sql) {
+  for (const raw of sql.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!line.startsWith('--')) return false;
+    if (line === '-- runners: breaking') return true;
+  }
+  return false;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const option = name => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : undefined; };
@@ -642,6 +680,7 @@ async function main() {
     const given = option('--base');
     if (!given || /^0+$/.test(given)) { console.log(`Changes: ${fragments.length} fragment(s) valid. No base commit given, so the Unreleased sections were not compared.`); return; }
     const base = await checkBase(root, given);
+    await checkPostgresUpgradeAdvice(root, base, fragments);
     const { fold: isFold, edited } = await unreleasedEdits(root, base);
     assert.deepEqual(edited, [], `An Unreleased section is edited in ${edited.join(', ')}. Add a fragment in changes/ instead (see CONTRIBUTING.md); only the release fold edits it.`);
     const { release } = await releaseCommit(root, base);

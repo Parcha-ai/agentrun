@@ -243,7 +243,7 @@ const bareName = (full: string): string => full.replace(/:[^:/]*$/, "").split("/
 /** The most pages of E2B's snapshots a sweep's listing reads (MachineBake.images). */
 const SNAPSHOT_PAGES = 50;
 
-/** E2B's sandboxes as a MachineHost (../host.ts). */
+/** E2B's sandboxes as a MachineHost (./host.ts). */
 class E2BHost implements MachineHost {
 	readonly descriptor = E2B;
 	readonly facts: HostFacts;

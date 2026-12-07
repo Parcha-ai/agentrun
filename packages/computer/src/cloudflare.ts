@@ -77,7 +77,7 @@ function nameOf(id: string): string {
 	return id;
 }
 
-/** Cloudflare's containers, through the relay, as a dial MachineHost (../host.ts): no exec, no upload, no extend. */
+/** Cloudflare's containers, through the relay, as a dial MachineHost (./host.ts): no exec, no upload, no extend. */
 class CloudflareHost implements MachineHost {
 	readonly descriptor = CLOUDFLARE;
 	readonly facts: HostFacts = {

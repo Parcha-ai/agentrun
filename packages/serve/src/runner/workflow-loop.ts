@@ -141,9 +141,8 @@ export interface WorkflowHostHooks {
 /** A paused run's words, its row's summary while it waits for a resume. */
 export const PAUSED_WORDS = "Paused.";
 
-/** Whether a revision runs on the workflow loop (the runner's dispatch picks it by the revision's kind): a workflow
- *  revision does, an agentic one does not. */
-export const isWorkflowRevision = (revision: { readonly kind: string }): boolean => revision.kind === "workflow";
+// Whether a revision runs on this loop is the dispatch switch's to say (harness-loops.ts isWorkflowRevision), which
+// imports this module only for a run that does.
 
 /** What a claim's spec is built from beside the claim: the runner's one redactor (LoopDeps.redact), which holds the keys
  *  the claim opens from the store (redact.ts holdClaimed). */
@@ -314,7 +313,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       journal.stage({ ...(staged.run ? { run: staged.run, effect: id } : {}), ...(staged.take?.length ? { take: staged.take.map((command) => ({ command, effect: id })) } : {}) });
     }
     const result = await journal.commit([writes], () => {}, context);
-    if (result.stored === 0) throw result.refused;
+    if (result.kind === "refused" && result.stored === 0) throw result.refused;
   };
 
   /** The run's one warning of its workflow's reserved names (reservedNamesNote), a phase row on its root (HOST_PHASE): the

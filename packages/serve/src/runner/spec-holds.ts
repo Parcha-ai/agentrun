@@ -1,6 +1,7 @@
 // What a run's spec holds from its claim until its release: the run's tools, its pull request's checkout, its computer,
 // its Archil mount credential and its Workspace, each kept here as the spec builder makes it (adapter-run-spec.ts and
-// cli-run-spec.ts). The spec's release lets them go, in that order, each step's failure logged and the next still taken.
+// cli-run-spec.ts). A computer's release returns its outcome to the caller. The remaining steps still run and report
+// their own failures.
 // A builder that throws part-way never hands the loop a spec to release, so specBuilt lets go what was made by then, the
 // same way, and throws the builder's own error unchanged: a credential minted for the run is revoked and a computer made
 // for it let go, never left to the credential's 24 h ttl or the computer's lifetime. Each is let go at most once.
@@ -11,6 +12,7 @@
 // nothing: unknown is never taken for held. Background processes are ended either way, but where the computer they run
 // on is kept at a park, or left at a lost claim for the runner's next claim of the run.
 import type { ParkCause } from "../workspace/computer-kept.js";
+import { logLine } from "../print.js";
 
 /** One part a spec holds, by how it is let go. */
 type Held = {
@@ -45,11 +47,16 @@ type Held = {
 
 const words = (error: unknown): string => (error as Error)?.message ?? String(error);
 
+export type ClaimReleaseOutcome =
+  | { readonly kind: "none" | "released" | "kept" | "left" }
+  | { readonly kind: "failed"; readonly reason: string };
+
 /** The parts a run's spec holds, and their one release. */
 export class SpecHolds {
   #held: Held = {};
   #log: (line: string) => void = () => {};
-  #released: Promise<void> | undefined;
+  #released: Promise<ClaimReleaseOutcome> | undefined;
+  #releaseReported = false;
   #checkoutEnded: Promise<void> | undefined;
   #toolsEnded: Promise<void> | undefined;
 
@@ -72,8 +79,15 @@ export class SpecHolds {
    *  of a computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
    *  leaves such a computer running for the runner's next claim of the run instead, the same way (ClaimComputer.leave):
    *  that claim may take it back with what runs on it. */
-  release(how?: { readonly parked?: ParkCause }): Promise<void> {
+  release(how?: { readonly parked?: ParkCause }): Promise<ClaimReleaseOutcome> {
     return (this.#released ??= this.#releaseAll(how?.parked));
+  }
+
+  /** Report a failed release once through the spec's redacted log. */
+  reportRelease(outcome: ClaimReleaseOutcome): void {
+    if (outcome.kind !== "failed" || this.#releaseReported) return;
+    this.#releaseReported = true;
+    this.#log(logLine("claim_computer_release_failed", { level: "warn", reason: outcome.reason }));
   }
 
   /** The tools' end, once: the run's background commands stopped, scratch swept while the claim still holds. The end and
@@ -122,7 +136,7 @@ export class SpecHolds {
     return (this.#checkoutEnded = ending);
   }
 
-  async #releaseAll(parked: ParkCause | undefined): Promise<void> {
+  async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
     const { computer, archil, ws, scratch, keys } = this.#held;
     const log = this.#log;
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true;
@@ -143,7 +157,10 @@ export class SpecHolds {
     // removed here, with no tools' end).
     if (kept) await (this.#checkoutEnded ?? this.#held.checkout?.end())?.catch((error: unknown) => log(words(error)));
     else await this.endCheckout();
-    await computer?.release().catch((error: unknown) => log(`the run's computer could not be let go: ${words(error)}`));
+    const failed = await computer?.release().then(
+      () => undefined,
+      (error: unknown) => ({ kind: "failed", reason: words(error) } as const),
+    );
     if (!kept) {
       await archil?.revoke().catch(async (error: unknown) => {
         log(`the run's Archil mount credential could not be revoked: ${words(error)} (its remove is left for the janitor's next pass)`);
@@ -153,6 +170,7 @@ export class SpecHolds {
     await ws?.end().catch((error: unknown) => log(`the run's workspace end failed: ${words(error)}`));
     await scratch?.sweep().catch((error: unknown) => log(`the run's scratch folder could not be swept: ${words(error)}`));
     keys?.release();
+    return failed ?? { kind: parkedHere ? "kept" : left ? "left" : computer ? "released" : "none" };
   }
 
   /** What the spec would have handed the loop, let go: only a build that throws calls it. */
@@ -172,7 +190,7 @@ export async function specBuilt<T>(build: (holds: SpecHolds) => Promise<T>): Pro
   try {
     return await build(holds);
   } catch (error) {
-    await holds.release();
+    holds.reportRelease(await holds.release());
     holds.releasePassed();
     throw error;
   }

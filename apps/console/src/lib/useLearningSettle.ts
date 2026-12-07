@@ -1,9 +1,8 @@
 import { useEffect, useRef } from "react";
 import { underWay } from "./learning";
+import { isTerminalStatus } from "./run-status";
 import type { Run } from "./v2";
 
-/** A run in one of these has ended: its learning may still be deciding what to keep. */
-const ENDED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 /** The waits between reads: 2 s, doubling to 16 s at most, and about two minutes of waiting in all. */
 export const SETTLE = { firstMs: 2_000, maxMs: 16_000, totalMs: 120_000 };
 
@@ -15,13 +14,13 @@ export const SETTLE = { firstMs: 2_000, maxMs: 16_000, totalMs: 120_000 };
  *  `moved`: called each time the ended run's learning moves on (not for the first record the page has), so the page reads
  *  its timeline again and the timeline's learning row says what the header says. */
 export function useLearningSettle(run: Pick<Run, "status" | "learning"> | null | undefined, reread: () => unknown, moved?: () => unknown, waits = SETTLE): void {
-  const active = !!run && ENDED.has(run.status) && underWay(run.learning);
+  const ended = !!run && isTerminalStatus(run.status);
+  const active = ended && underWay(run.learning);
   const read = useRef(reread);
   read.current = reread;
   const onMoved = useRef(moved);
   onMoved.current = moved;
   const state = run?.learning?.state;
-  const ended = !!run && ENDED.has(run.status);
   const seen = useRef(state);
   useEffect(() => {
     const was = seen.current;

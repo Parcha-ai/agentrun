@@ -27,6 +27,7 @@ const VENDORS = {
 		capabilities: {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: ["open"],
 			isolation: "vm",
 			os: "linux",
@@ -71,6 +72,7 @@ const VENDORS = {
 		capabilities: {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: ["open"],
 			isolation: "vm",
 			os: "linux",
@@ -118,6 +120,78 @@ const value = (result, what) => {
 	assert.ok(result.ok, `${what}: ${result.ok ? "" : `${result.error.code}: ${result.error.message}`}`);
 	return result.value;
 };
+
+test("Kernel recovery lists only active browsers of a run, with no unfiltered fallback", async () => {
+	const vendor = VENDORS.kernel;
+	const calls = [];
+	const provider = await vendor.make({ fetch: async (input) => {
+		const query = new URL(input).searchParams;
+		calls.push(Object.fromEntries(query));
+		const offset = query.get("offset");
+		const rows = query.get("status") === "active" ? [
+			{ session_id: `owned-${offset}`, created_at: "2026-01-01T00:00:00Z", tags: { "agentrun.run": "run-1" } },
+			{ session_id: `foreign-${offset}`, tags: { "agentrun.run": "run-2" } },
+		] : [];
+		return Response.json(rows, { headers: offset === "0" ? { "x-has-more": "true", "x-next-offset": "100" } : {} });
+	} });
+	const listed = value(await provider.listForRecovery("run-1"), "recovery list");
+	assert.deepEqual(listed.map(({ ref }) => ref.id), ["owned-0", "owned-100"]);
+	assert.deepEqual(calls, [0, 100].map((offset) => ({ status: "active", "tags[agentrun.run]": "run-1", limit: "100", offset: String(offset) })));
+	assert.equal((await provider.listForRecovery("run with spaces")).ok, false);
+	assert.equal(calls.length, 2, "no request when the run filter cannot be sent");
+});
+
+test("Kernel recovery won't delete from an incomplete list or retry a refused mutation", async () => {
+	const calls = [];
+	const provider = await VENDORS.kernel.make({ fetch: async (input, { method }) => {
+		const url = new URL(input);
+		calls.push(method);
+		if (method === "DELETE") return Response.json({}, { status: 429 });
+		return Response.json([], { headers: { "x-has-more": "true", "x-next-offset": String(Number(url.searchParams.get("offset")) + 100) } });
+	} });
+	const released = await provider.release({ id: "fixture", name: "fixture" }, "delete", { oneAttempt: true });
+	assert.equal(released.error.code, "limit");
+	assert.deepEqual(calls.splice(0), ["DELETE"]);
+	const listed = await provider.listForRecovery("run-1");
+	assert.equal(listed.ok, false);
+	assert.deepEqual(calls, ["GET", "GET"]);
+});
+
+test("Browserbase recovery lists both live statuses for one run and one project", async () => {
+	const calls = [];
+	const projectId = "fixture-project";
+	const vendor = VENDORS.browserbase;
+	const provider = await vendor.make({ fetch: async (input) => {
+		const query = new URL(input).searchParams;
+		const status = query.get("status");
+		calls.push([status, query.get("q")]);
+		const mine = { id: "mine", projectId, status, userMetadata: { agentrun_run: "run-1" } };
+		return Response.json([mine, { ...mine, id: "elsewhere", projectId: "other-project" }, { ...mine, id: "other-run", userMetadata: { agentrun_run: "run-2" } }, { ...mine, id: "unknown-project", projectId: undefined }]);
+	} }, { projectId });
+	const listed = value(await provider.listForRecovery("run-1"), "recovery list");
+	assert.deepEqual(listed.map(({ ref }) => ref.id), ["mine"]);
+	assert.deepEqual(calls, ["PENDING", "RUNNING"].map((status) => [status, "user_metadata['agentrun_run']:'run-1'"]));
+	assert.equal((await provider.listForRecovery("run with spaces")).ok, false);
+	assert.equal(calls.length, 2, "an unqueryable run sends no request");
+	const gateway = await vendor.make({ fetch: async () => assert.fail("the gateway's project is unknown") }, { projectId, env: { BROWSERBASE_BASE_URL: BROWSERBASE_URL } });
+	assert.equal(gateway.listForRecovery, undefined);
+});
+
+test("Browserbase recovery leaves a partial status list unusable and sends a refused release only once", async () => {
+	const calls = [];
+	const provider = await VENDORS.browserbase.make({ fetch: async (input, { method }) => {
+		const status = new URL(input).searchParams.get("status");
+		calls.push(status ?? method);
+		return status === "PENDING" ? Response.json([{ id: "mine", projectId: "fixture-project", status, userMetadata: { agentrun_run: "run-1" } }]) :
+			Response.json({}, { status: 429 });
+	} }, { projectId: "fixture-project" });
+	const released = await provider.release({ id: "fixture", name: "fixture" }, "delete", { oneAttempt: true });
+	assert.equal(released.error.code, "limit");
+	assert.deepEqual(calls.splice(0), ["POST"]);
+	const listed = await provider.listForRecovery("run-1");
+	assert.equal(listed.error.code, "limit");
+	assert.deepEqual(calls, ["PENDING", "RUNNING"]);
+});
 
 test("a browser is a kind: linux, daemon none, Core cdp; its groups are the protocol's", () => {
 	assert.deepEqual(KIND_SHAPES.browser, { os: ["linux"], daemon: ["none"] });
@@ -190,6 +264,25 @@ for (const [id, vendor] of Object.entries(VENDORS)) {
 		const empty = await provider.list({});
 		assert.equal(empty.ok, false, "list by no label at all is refused: the vendor's account holds sessions no provider made");
 		assert.equal(empty.error.code, "invalid");
+	});
+
+	test(`${id}: a server marker and a long run label round trip through browser metadata`, async () => {
+		const fake = vendor.fake();
+		const provider = await vendor.make(fake);
+		const run = "r".repeat(128);
+		const server = "0123456789ab";
+		const scope = { "agentrun.run": run, "agentrun.epoch": "2" };
+		const labels = { ...scope, "agentrun.run.server": server, "agentrun.session": "session-1" };
+		const marked = spec({ labels });
+		assert.deepEqual(provider.check(marked), []);
+		const created = value(await provider.create(marked, newRequest()), "create and read back");
+		const { body } = vendor.creates(fake)[0];
+		const sent = body.userMetadata ?? body.tags;
+		assert.equal(sent[id === "browserbase" ? "agentrun_run_server" : "agentrun.run.server"], server);
+		assert.equal(Object.keys(sent).length, 6, "four caller labels plus the create and attempt labels");
+		const listed = value(await provider.list(scope), "list by run and epoch");
+		assert.deepEqual(listed.map((info) => ({ ref: info.ref, labels: info.labels })), [{ ref: created, labels }]);
+		assert.equal(value(await provider.attach({ labels: scope }), "attach by run and epoch").id, created.id);
 	});
 
 	test(`${id}: connect hands over the vendor's signed CDP URL, and a client that answers hello and ping from the vendor`, async () => {

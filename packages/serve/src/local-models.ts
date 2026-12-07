@@ -15,48 +15,50 @@ export type ToolsAs = "native" | "text";
  *  `_VERTEX_PRICE` is what Vertex bills on any other endpoint (regional or multi-region), 10% over it
  *  (https://cloud.google.com/vertex-ai/generative-ai/pricing, "Non-global", read 2026-12-02). The google-vertex
  *  provider calls the location it is given, so its entries carry the non-global price: a hold on a `global` call errs
- *  10% high, never low. Argon and Carbon cost this from 2026-12-01; before, both were at a promotional $2 / $10, the
- *  price pi-ai 1.5.2 still lists for Argon. */
-const GEMINI_4_NEON_PRICE = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+ *  10% high, never low. Argon and Carbon cost this from 2026-12-01; before, both were at a promotional $2 / $10. pi-ai 1.8.0
+ *  lists the list price under every provider, google-vertex's included, so Vertex's non-global price is set over it
+ *  (PRICE_OVERRIDES). */
 const GEMINI_4_NEON_VERTEX_PRICE = { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 };
 const GEMINI_4_ARGON_PRICE = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
 const GEMINI_4_ARGON_VERTEX_PRICE = { input: 4.4, output: 22, cacheRead: 0.22, cacheWrite: 0 };
-const GEMINI_4_CARBON_PRICE = { ...GEMINI_4_ARGON_PRICE };
 const GEMINI_4_CARBON_VERTEX_PRICE = { ...GEMINI_4_ARGON_VERTEX_PRICE };
-const GEMINI_4_HYDROGEN_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
 const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
-/** Google's limits for every Gemini 4 model (https://aistudio.google.com/docs/models, read 2026-12-02): a 1M-token
- *  context and 64K tokens of output. */
-const GEMINI_4_CONTEXT = 1_048_576;
-const GEMINI_4_OUTPUT = 65_536;
 
 /** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
  *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
  *  (https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-03). The model gateway bills it at this
  *  price on both of its routes (OpenAI's and Azure AI Foundry's). A cache write is input, at the input price, as OpenAI
- *  bills it. pi-ai 1.5.2 and 1.7.0 still list $4 / $20 / $0.40, OpenAI's price cut, which ran at least to 2026-11-21 and
- *  is over. */
+ *  bills it. pi-ai 1.8.0 still lists $4 / $20 / $0.40 on OpenAI's and Azure's providers, OpenAI's price cut, which ran at
+ *  least to 2026-11-21 and is over (its OpenRouter entry has the current price, with a cache write at 1.25x input). */
 export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 10 }] };
 
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
- *  tools (`toolsAs`, absent: native). pi-ai 1.5.0 lists particle-ai/particle-1 at
- *  OpenRouter's current promotional price ($0.05 input, $0.003 cache read, $0.50 output). A run's cap holds each request
+ *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
+ *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
  *  at its worst case, priced from the catalog, before it is sent, and a hold must never price below what can be billed:
  *  the promotion can end before the catalog follows. So the hold takes Particle's list price, and so does the booking:
  *  a request that answers is booked at pi-ai's calculateCost on this same catalog entry, its list price, not at what
  *  OpenRouter bills during the promotion. */
-export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs }[] = [
+export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,
-  // and 0-30% of it is cached); with its tools as text, 76-92% of a review's input is read from the cache.
-  { provider: "openrouter", id: "particle-ai/particle-1", cost: { ...PARTICLE_1_PRICE }, toolsAs: "text" },
-  // Gemini 4 Argon: pi-ai 1.5.2 lists the promotional price that ended 2026-11-30 ($2 / $10) under every provider, half
-  // of what Google bills since; Google's own providers and OpenRouter (which bills Google's price) take the current one.
+  // and 0-30% of it is cached); with its tools as text, 76-92% of a review's input is read from the cache. Its output
+  // ceiling is Particle's own, 131,072 tokens (particle-provider.ts, and pi-ai 1.5.2's entry): pi-ai 1.8.0 gives the
+  // entry 90% of its context (943,718), its default where OpenRouter names no ceiling, which would ask for, and hold a
+  // cap for, seven times the output Particle sends.
+  { provider: "openrouter", id: "particle-ai/particle-1", cost: { ...PARTICLE_1_PRICE }, toolsAs: "text", maxTokens: 131_072 },
+  // Gemini 4 Argon: the promotional price that ended 2026-11-30 ($2 / $10) was half of what Google bills since; Google's
+  // own providers and OpenRouter (which bills Google's price) take the current one, as pi-ai 1.8.0 lists it too (on
+  // OpenRouter with a cache write Google does not bill). On google-vertex each Gemini 4 model takes Vertex's non-global
+  // price, 10% over the list price pi-ai gives it.
   { provider: "google", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_PRICE } },
   { provider: "google-vertex", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_VERTEX_PRICE } },
   { provider: "openrouter", id: "google/gemini-4-argon", cost: { ...GEMINI_4_ARGON_PRICE } },
-  // GPT-5.6 Sol: pi-ai lists OpenAI's ended price cut ($4 / $20) under every provider. OpenAI's own provider, Azure's and
-  // OpenRouter's (each bills OpenAI's price) take the current one. A gateway id names no provider and is priced at the
+  { provider: "google-vertex", id: "gemini-4-neon", cost: { ...GEMINI_4_NEON_VERTEX_PRICE } },
+  { provider: "google-vertex", id: "gemini-4-carbon", cost: { ...GEMINI_4_CARBON_VERTEX_PRICE } },
+  { provider: "google-vertex", id: "gemini-4-hydrogen", cost: { ...GEMINI_4_HYDROGEN_VERTEX_PRICE } },
+  // GPT-5.6 Sol: pi-ai lists OpenAI's ended price cut ($4 / $20) under OpenAI's and Azure's providers. OpenAI's own
+  // provider, Azure's and OpenRouter's (each bills OpenAI's price) take the current one. A gateway id names no provider and is priced at the
   // highest entry listed (model.ts listedPrice), OpenAI's, so a run on the gateway is held and booked at its price.
   { provider: "openai", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
@@ -65,20 +67,34 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
  *  does not name (its price `tiers`, which pi-ai's calculateCost prices a request at once its input passes one) never
- *  survives, so a later catalog's promotional tier cannot price a hold below the list price. An override's `toolsAs`
- *  rides on the entry beside it. */
+ *  survives, so a later catalog's promotional tier cannot price a hold below the list price. An override's `toolsAs` and
+ *  `maxTokens` (the model's own output ceiling, where the catalog's is a default) ride on the entry beside it. */
 const priced = <M extends { id: string }>(list: readonly M[], overrides: typeof PRICE_OVERRIDES): readonly M[] =>
   list.map((model) => {
     const override = overrides.find((entry) => entry.id === model.id);
-    return override ? { ...model, cost: { ...override.cost }, ...(override.toolsAs ? { toolsAs: override.toolsAs } : {}) } : model;
+    return override ? { ...model, cost: { ...override.cost }, ...(override.toolsAs ? { toolsAs: override.toolsAs } : {}), ...(override.maxTokens ? { maxTokens: override.maxTokens } : {}) } : model;
+  });
+
+/** The models of pi-ai's catalog that must reason, by provider and id: OpenRouter's `reasoning.mandatory` (GET
+ *  https://openrouter.ai/api/v1/models, read 2026-11-16), where pi-ai's entry still maps thinking off to an effort.
+ *  pi-ai 1.8.0 maps ERNIE 5.5 Flash Preview (free)'s off to "none", which OpenRouter refuses with "Reasoning is
+ *  mandatory for this endpoint and cannot be disabled" on every request; serve maps it to null (mustReasoned), as
+ *  ADDED_MODELS' `mustReason` does. */
+export const MUST_REASON: readonly { readonly provider: string; readonly id: string }[] = [
+  { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free" },
+];
+
+/** `list` with each model `ids` names reasoning, its thinking off mapped to no effort (thinkingLevelMap `off: null`, as
+ *  pi-ai's catalog maps Claude Sonnet 5.5's): pi-ai then never sends it `reasoning: {effort: "none"}`, and the model
+ *  reasons at its default. */
+const mustReasoned = <M extends { id: string }>(list: readonly M[], ids: readonly string[]): readonly M[] =>
+  list.map((model) => {
+    if (!ids.includes(model.id)) return model;
+    const levels = (model as { thinkingLevelMap?: Record<string, string | null> | null }).thinkingLevelMap;
+    return { ...model, reasoning: true, thinkingLevelMap: { ...levels, off: null } };
   });
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
-
-/** OpenAI's list prices of GPT-6.2 Sol and Astra, USD per million tokens, with the higher price of a request whose input
- *  passes 272k tokens, as pi-ai 1.7.0's catalog gives them (openai and openrouter's openai/ entries alike). */
-const GPT_6_2_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] };
-const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] };
 
 /** Models serve lists that pi-ai's catalog does not, each a copy of `like` (a catalog entry on the same provider and wire:
  *  its api, base URL, compat, reasoning settings and thinking levels) under its own id, name, input, context window,
@@ -93,38 +109,10 @@ const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  for this endpoint and cannot be disabled", and the model reasons at its default. A model that lists `reasoning` among
  *  its supported parameters need not reason (Ling 3.2 Flash): only `mandatory` says so.
  *
- *  GPT-6.2 Sol and Astra, on OpenAI's provider and OpenRouter's, until the pi-ai serve installs lists them (1.7.0 does):
- *  the model gateway serves them, and a gateway model is priced from this catalog (model.ts gatewayPrices), so without
- *  them a capped run on either is refused at launch. Each is a copy of GPT-6.1 Sol on the same provider, whose context
- *  window, output ceiling, input kinds and thinking levels pi-ai 1.7.0 gives GPT-6.2 too, at its own list price.
- *
- *  Gemini 4 Neon, Carbon and Hydrogen on Google's providers (google, google-vertex), which pi-ai 1.5.2 does not list
- *  (it lists Gemini 4 Argon alone): the model gateway serves them, so without a price a capped run on one is refused at
- *  launch. Each is a copy of Gemini 4 Argon on the same provider (its wire and thinking levels), at Google's limits and
- *  its own price: the list price on google, Vertex's non-global price on google-vertex. A gateway id names no provider,
- *  so it takes the higher of the two (model.ts listedPrice), what a gateway calling Vertex off `global` is billed.
- *
- *  The same three on OpenRouter (google/...), which pi-ai 1.5.2 does not list either: with no model gateway set, agy runs
- *  a Gemini model OpenRouter serves (provider.ts providerFor, gemini-4-neon its default), and a model with no price is
- *  booked at an unknown cost, after which a capped run's every request is refused. Each is a copy of OpenRouter's Gemini
- *  4 Argon at Google's limits and its list price, which OpenRouter bills (GET https://openrouter.ai/api/v1/models, read
- *  2026-12-05: prompt, completion and input_cache_read). */
+ *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
+ *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
-  { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free", like: "inclusionai/ling-3.1-flash", name: "Baidu: ERNIE 5.5 Flash Preview (free)", input: ["text"], contextWindow: 1_024_000, maxTokens: 921_600, cost: ZERO, mustReason: true },
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
-  { provider: "openai", id: "gpt-6.2-sol", like: "gpt-6.1-sol", name: "GPT-6.2 Sol", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_2_SOL_PRICE, mustReason: false },
-  { provider: "openai", id: "gpt-6.2-astra", like: "gpt-6.1-sol", name: "GPT-6.2 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
-  { provider: "openrouter", id: "openai/gpt-6.2-sol", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_SOL_PRICE, mustReason: false },
-  { provider: "openrouter", id: "openai/gpt-6.2-astra", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
-  { provider: "google", id: "gemini-4-neon", like: "gemini-4-argon", name: "Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_PRICE, mustReason: false },
-  { provider: "google", id: "gemini-4-carbon", like: "gemini-4-argon", name: "Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_PRICE, mustReason: false },
-  { provider: "google", id: "gemini-4-hydrogen", like: "gemini-4-argon", name: "Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_PRICE, mustReason: false },
-  { provider: "google-vertex", id: "gemini-4-neon", like: "gemini-4-argon", name: "Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_VERTEX_PRICE, mustReason: false },
-  { provider: "google-vertex", id: "gemini-4-carbon", like: "gemini-4-argon", name: "Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_VERTEX_PRICE, mustReason: false },
-  { provider: "google-vertex", id: "gemini-4-hydrogen", like: "gemini-4-argon", name: "Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_VERTEX_PRICE, mustReason: false },
-  { provider: "openrouter", id: "google/gemini-4-neon", like: "google/gemini-4-argon", name: "Google: Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_PRICE, mustReason: false },
-  { provider: "openrouter", id: "google/gemini-4-carbon", like: "google/gemini-4-argon", name: "Google: Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_PRICE, mustReason: false },
-  { provider: "openrouter", id: "google/gemini-4-hydrogen", like: "google/gemini-4-argon", name: "Google: Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_PRICE, mustReason: false },
 ];
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
@@ -154,18 +142,20 @@ export function isFree(model: { id: string; api?: string; cost?: ModelPrice | nu
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }
 
-/** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES on the built-in providers' entries,
- *  and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
+/** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
+ *  entries, and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
 export function withLocalModels<M extends MutableModels>(models: M): M {
   models.setProvider(particleProvider());
-  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS].map((entry) => entry.provider))) {
+  for (const providerId of new Set([...PRICE_OVERRIDES, ...ADDED_MODELS, ...MUST_REASON].map((entry) => entry.provider))) {
     const own = models.getProvider(providerId);
     if (!own) continue;
     const overrides = PRICE_OVERRIDES.filter((entry) => entry.provider === providerId);
     const adds = ADDED_MODELS.filter((entry) => entry.provider === providerId);
+    const reasons = MUST_REASON.filter((entry) => entry.provider === providerId).map((entry) => entry.id);
+    const local = <L extends { id: string }>(list: readonly L[]) => added(mustReasoned(priced(list, overrides), reasons), adds);
     const listed: Provider = Object.assign(Object.create(own) as Provider, {
-      getModels: () => added(priced(own.getModels(), overrides), adds),
-      ...(own.getAllModels ? { getAllModels: () => added(priced(own.getAllModels!(), overrides), adds) } : {}),
+      getModels: () => local(own.getModels()),
+      ...(own.getAllModels ? { getAllModels: () => local(own.getAllModels!()) } : {}),
     });
     models.setProvider(listed);
   }

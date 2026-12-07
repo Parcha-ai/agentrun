@@ -270,7 +270,7 @@ async function sandboxOf(api: Rest, idOrName: string, signal?: AbortSignal): Pro
 	return typeof sb?.id === "string" ? ok(sb) : vendorFail("daytona", `GET /sandbox/${idOrName}: no sandbox in the answer`);
 }
 
-/** Daytona's sandboxes as a MachineHost (../host.ts). */
+/** Daytona's sandboxes as a MachineHost (./host.ts). */
 class DaytonaHost implements MachineHost {
 	/**
 	 * Daytona's descriptor, the registry's, as the constructor gives it with the mounts of the keys this provider was made
