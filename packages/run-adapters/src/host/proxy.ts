@@ -1095,8 +1095,10 @@ export interface ModelProxy {
   /** A process of the session's that calls the provider (the harness process the host started): with `peers`, a request
    *  under the session's key is admitted only from such processes, never from their children. Pinned by its start time
    *  when called, so a later process that takes its pid is not it. Call it as soon as the process is spawned, before it can
-   *  connect: a check waits for every pin asked before it. */
-  admitProcess(pid: number): void;
+   *  connect: a check waits for every pin asked before it. A pid the host learns only after it spawns something (the
+   *  harness a wrapper it started forks) is given as a promise, asked as soon as the wrapper is spawned: each check waits
+   *  for it too, so it must settle (undefined: no process). */
+  admitProcess(pid: number | Promise<number | undefined>): void;
   /** The harness opened its next turn: once the proxy has told it a turn's answer stopped (onCut, onFiltered), it refuses
    *  the session's answer requests, unsent and unbooked, until this is called. */
   openTurn(): void;
@@ -2883,8 +2885,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!minted) sideKeys.set(label, (minted = randomBytes(32).toString("base64url")));
       return minted;
     },
-    admitProcess: (pid: number) => {
-      pins.push(pinOf(pid).catch(() => undefined));
+    admitProcess: (pid: number | Promise<number | undefined>) => {
+      pins.push(Promise.resolve(pid).then((known) => (known === undefined ? undefined : pinOf(known))).catch(() => undefined));
     },
     openTurn: () => {
       stopTold = undefined;
