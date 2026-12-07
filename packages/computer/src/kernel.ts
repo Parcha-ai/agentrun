@@ -64,6 +64,7 @@ import {
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
 import { httpsBase } from "./hosted/rest.js";
 import type { KindCapabilities } from "./kinds.js";
+import { RUN_LABEL } from "./labels.js";
 import {
 	type AttachedComputer,
 	type BrowserFeatures,
@@ -79,6 +80,7 @@ import {
 	type NetworkPolicy,
 	type NetworkSpec,
 	type Refusal,
+	type ReleaseContext,
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
@@ -211,6 +213,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 		return {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: [...KERNEL.network],
 			isolation: "vm",
 			os: "linux",
@@ -425,7 +428,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 
 	/** The request's browsers, deleted ones included, for a lost create's recovery (recoverCreate, leftToConverge). */
 	async #requestBrowsers(request: string, signal: AbortSignal): Promise<Result<MadeBrowser[]>> {
-		const made = await this.#browsers({ [CREATE_LABEL]: request }, signal, true);
+		const made = await this.#browsers({ [CREATE_LABEL]: request }, signal, "history");
 		return made.ok ? ok(made.value.map((row) => ({ ...heldOf(row), live: row.deleted === undefined }))) : made;
 	}
 
@@ -499,17 +502,21 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 	 * browser still starting, which bills), and a row with deleted_at is dropped here; so list and attach show a starting
 	 * browser, as Browserbase lists a PENDING session, and a lost create's recovery misses none. The match is the
 	 * provider's own, so a lane that drops the filter never hands back another's. A page that cannot be read fails the
-	 * whole list: a release trusts it. `withDeleted` keeps the deleted rows too, marked deleted (#requestBrowsers).
+	 * whole list: a release trusts it. History keeps the deleted rows too. Recovery lists active browsers only, which
+	 * keeps the vendor's 24-hour limit on tagged history queries out of recovery.
 	 */
-	async #browsers(labels: Record<string, string>, signal?: AbortSignal, withDeleted = false): Promise<Result<KernelRow[]>> {
+	async #browsers(labels: Record<string, string>, signal?: AbortSignal, mode: "live" | "history" | "recovery" = "live"): Promise<Result<KernelRow[]>> {
 		const problem = labelsProblem(labels);
 		if (problem) return fail("invalid", problem);
 		if (Object.keys(labels).length === 0) return fail("invalid", "list and attach take at least one label: a Kernel organization holds browsers this provider did not make");
 		const first = Object.entries(labels).find(queryable);
+		if (mode === "recovery" && first === undefined) return fail("invalid", "a recovery list needs a run label Kernel can query");
+		const pagesLimit = mode === "recovery" ? 2 : MAX_PAGES;
 		const found = new Map<string, KernelRow>();
 		const call = "GET /browsers";
-		for (let offset = 0, pages = 0; pages < MAX_PAGES; pages++) {
-			const query = new URLSearchParams({ status: "all", ...(first === undefined ? {} : { [`tags[${first[0]}]`]: first[1] }), limit: "100", offset: String(offset) });
+		for (let offset = 0, pages = 0; pages < pagesLimit; pages++) {
+			if (mode === "recovery" && signal?.aborted) return fail("aborted", "the recovery list was cut");
+			const query = new URLSearchParams({ status: mode === "recovery" ? "active" : "all", ...(first === undefined ? {} : { [`tags[${first[0]}]`]: first[1] }), limit: "100", offset: String(offset) });
 			let page: RestReply;
 			try {
 				page = await this.#request("GET", "/browsers", { query, ...(signal ? { signal } : {}) });
@@ -521,7 +528,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 			if (!Array.isArray(page.json)) return vendorFailure("kernel", NAME, call, new BrowserVendorError(NAME, call, page.status, "not_a_list"));
 			for (const row of page.json as KernelBrowser[]) {
 				const id = text(row?.session_id);
-				if (id === "" || (!withDeleted && row.deleted_at) || !carries(row.tags, labels)) continue;
+				if (id === "" || (mode !== "history" && row.deleted_at) || !carries(row.tags, labels)) continue;
 				const before = found.get(id);
 				// A browser listed twice (pages shifted under the read) reads as deleted once either row says so: a delete is
 				// never undone.
@@ -537,11 +544,19 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 			if (!Number.isInteger(next) || next <= offset) return vendorFail("kernel","Kernel reported more browsers without the next page's offset");
 			offset = next;
 		}
-		return vendorFail("kernel",`Kernel kept answering more pages of browsers past ${MAX_PAGES}`);
+		return vendorFail("kernel",`Kernel kept answering more pages of browsers past ${pagesLimit}`);
 	}
 
 	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
-		const found = await this.#browsers(labels, signal);
+		return this.#list(labels, signal, "live");
+	}
+
+	async listForRecovery(runId: string, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
+		return this.#list({ [RUN_LABEL]: runId }, signal, "recovery");
+	}
+
+	async #list(labels: Record<string, string>, signal: AbortSignal | undefined, mode: "live" | "recovery"): Promise<Result<ComputerInfo[]>> {
+		const found = await this.#browsers(labels, signal, mode);
 		if (!found.ok) return found;
 		// Kernel's timeout is idle time, not a wall clock: no deadline to read.
 		return ok(found.value.map(({ id, tags, createdAt }) => ({ ref: refOf(id), labels: tags, deadline: undefined, state: "running", network: "open", ...createdOf(createdAt) })));
@@ -586,7 +601,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 	}
 
 	/** Deletes the browser and waits until Kernel reads it as gone; one already deleted or unknown is released. */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal }: CallContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, oneAttempt }: ReleaseContext = {}): Promise<Result<void>> {
 		if (how !== "delete") return fail("refused", `a Kernel browser is released with "delete"; it cannot be stopped and kept, so ${String(how)} is refused and the browser is left as it is`);
 		const id = ref?.id;
 		const problem = idProblem(id, NAME);
@@ -594,13 +609,13 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 		// The request's browser is ended here: a later create of it is refused exists, never made again.
 		const request = this.#requestOf.get(id);
 		if (request !== undefined) this.#requests.end(request);
-		const released = await this.#releaseBrowser(id, signal);
+		const released = await this.#releaseBrowser(id, signal, oneAttempt);
 		if (released.ok) this.#requestOf.delete(id);
 		return released;
 	}
 
 	/** Deletes the browser and waits until Kernel reads it as gone; the request it was made for is not ended. */
-	async #releaseBrowser(id: string, signal?: AbortSignal): Promise<Result<void>> {
+	async #releaseBrowser(id: string, signal?: AbortSignal, oneAttempt = false): Promise<Result<void>> {
 		const released = await releaseConfirmed({
 			request: async () => {
 				try {
@@ -613,6 +628,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 			running: () => this.#alive(id, signal),
 			confirm: this.#confirm,
 			sleep: this.#sleep,
+			oneAttempt,
 			stillRunning: `Kernel session ${id} still running after its delete`,
 		});
 		if (released.ok) {

@@ -3,7 +3,7 @@
 // route answers today — the same status codes, words and shapes. A run's files are read through the run's Workspace
 // (workspace/, not a run directory the server owns); its browser state and its timeline read the run's launch, revision and
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
-// the store (live/stream.ts watchRun) and the viewer handover, which the runner publishes.
+// the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -16,6 +16,7 @@ import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
 import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
+import { GRAPH_TERMINAL } from "./run-status.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
@@ -253,8 +254,6 @@ export async function runBrowserState(store: RunReadsStore, runId: string, deps:
 
 /** Every store-path run's graph as served, part by part: one LRU by bytes across runs, as the file path's (runs.ts). */
 const graphParts = new PartCache(GRAPH_CACHE_BYTES);
-/** The statuses a run ends in: its graph never reads paused in one. */
-const FINISHED: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "stopped", "escalated"]);
 
 /** A workflow run's graph (getRunGraph): its nodes, decisions and calls, from its journal over the store (graph-view's
  *  runGraph, the store path). An agentic run has none (404, the route's words); a run whose output is withheld is refused
@@ -286,7 +285,7 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   // asked neither reads paused by its status. A finished one never does, by its end or its status (a status can read
   // finished a moment before its end is written): a pause that raced the end is taken by no step. A refused pause or
   // resume writes no command (runs-over-store.ts pauseOrResume), so only an accepted one counts.
-  const finished = ended || FINISHED.has(status);
+  const finished = ended || GRAPH_TERMINAL.has(status);
   const asked = finished ? undefined : (await store.commands(runId, 0)).filter((command) => command.kind === "pause" || command.kind === "resume").at(-1);
   const paused = !finished && (asked ? asked.kind === "pause" : status === "paused");
   return servedGraphView(await runGraph({
@@ -349,7 +348,7 @@ export const TIMELINE_LOGS_BUDGET = 64 * 1024 * 1024;
  *  polls (as the old live run's log was across a process's life), synced from the run's journal on each read. `page` is the
  *  old route's page, byte-identical, with the long-poll wait: it returns at once when the page changed, the run is final, or
  *  `waitMs` passed; else it re-reads the journal every `pollMs` until one of those. The route frames the SSE stream around it,
- *  and the live wake can come from watchRun in place of the poll; the page itself is the same either way.
+ *  and uses timelineWake to know when to re-read the page.
  *
  *  Not folded in here: the learning row's freshness (the old rowsNow re-read of a learning row approved or retired since) —
  *  the switch/store-view applies it to the rows, as it owns the learning view. */

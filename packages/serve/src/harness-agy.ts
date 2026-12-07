@@ -11,7 +11,7 @@ export const AGY_ID = "agy";
 /** agy as an owner-installed harness: its pin, its install line and its not-installed code are its package's. */
 export const AGY = ownerInstalled({ id: AGY_ID, label: "Antigravity", pin: (acp) => acp.AGY_PIN!, installLine: (acp) => acp.AGY_INSTALL!, notInstalled: (acp) => acp.AGY_NOT_INSTALLED! });
 
-export const { hidden: agyHidden, missing: agyMissing } = AGY;
+export const { hidden: agyHidden, missing: agyMissing, ownedLook: agyOwnedLook } = AGY;
 
 /** The gateway's Gemini models agy runs (its package's AGY_MODELS), the first its default; none without the package. */
 export const agyModels = (): readonly string[] => acpPackage()?.AGY_MODELS ?? [];

@@ -103,7 +103,7 @@ export const claudeAgentSubject = {
   name: "claude-agent through the runner",
   process: { module: import.meta.url, export: "claudeAgentSubject" },
   createLoop: (setup) => createAdapterLoop(claudeAgentSpec(setup), { restartLimit: MAX_RESTARTS }),
-  // What its adapter declares (steer false, rerunsStarted false, recoversCutAnswers 3): the suite derives the cases those
+  // What its adapter declares (steer, ownToolSearch, recoversCutAnswers 3): the suite derives the cases those
   // rule out.
   facts,
   unsupported: {

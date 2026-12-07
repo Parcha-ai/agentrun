@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { fixtureVersions, withSeededRelease } from "./load-release-store.mjs";
+import { selectedFixtures, withSeededRelease } from "./load-release-store.mjs";
 
 const output = resolve(process.argv[2] ?? dirname(fileURLToPath(import.meta.url)));
 const url = process.env.AGENTRUN_TEST_PG_URL;
@@ -67,14 +67,14 @@ try {
   if (Math.floor(Number(server_version_num) / 10000) !== 17) throw new Error("The release fixtures use Postgres 17");
   await client.query("SET standard_conforming_strings = on; SET bytea_output = 'hex'; SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres'; SET TimeZone = 'UTC'");
   await mkdir(output, { recursive: true });
-  for (const version of fixtureVersions) {
+  for (const { version, seed } of selectedFixtures("postgres", process.argv.slice(3))) {
     const schema = `release_${randomBytes(8).toString("hex")}`;
     try {
       await withSeededRelease(version, { url, schema }, async () => {
         const data = await dataStatements(client, schema);
         const dump = [schemaSection(schema, "pre-data"), data, schemaSection(schema, "post-data")].join("\n\n") + "\n";
         await writeFile(join(output, `store-postgres-v${version}.sql`), dump.replaceAll(schema, canonicalSchema));
-      });
+      }, seed);
     } finally {
       await client.query(`DROP SCHEMA IF EXISTS ${identifier(schema)} CASCADE`);
     }

@@ -1073,11 +1073,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1216,6 +1211,55 @@ export interface components {
         detail: string;
       }[];
     };
+    learning_receipt?: {
+      text: string;
+      items: ({
+        kind: "off";
+        why: "agent" | "server" | "use" | "other_disk";
+      } | {
+        kind: "dropped";
+        reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+      } | {
+        kind: "corrections_added";
+        count: number;
+      } | {
+        kind: "workflow_compiled";
+        workflow: string | null;
+        kept: boolean;
+      } | {
+        kind: "workflow_served";
+        workflow: string;
+        served_usd: number | null;
+        by_hand_usd: number | null;
+      } | {
+        kind: "workflow_handed_back";
+        workflow: string;
+      } | {
+        kind: "workflow_called";
+        workflow: string;
+        checked: boolean;
+      } | {
+        kind: "workflow_checking";
+        workflow: string;
+      } | {
+        kind: "workflow_held";
+        workflow: string;
+        reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+        recompiling: boolean;
+        agreed?: number;
+        disagreed?: number;
+        of?: number;
+        served_usd?: number;
+        by_hand_usd?: number;
+      } | {
+        kind: "runs_until";
+        what: "compile";
+        n: number;
+      } | {
+        kind: "learning_cost_usd";
+        usd: number | null;
+      })[];
+    } | null;
     path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
     workflow?: {
       name: string | null;
@@ -1524,11 +1568,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {
@@ -2932,6 +2971,18 @@ export interface operations {
       } | null;
       made: boolean;
       created: string[];
+    };
+  };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
     };
   };
   finishChatGPTSignIn: {

@@ -374,7 +374,7 @@ function tunnelOf(ws: WebSocketLike, host: string): { duplex: Duplex; opened: Pr
 	return { duplex, opened };
 }
 
-/** Agent37's instances as a MachineHost (../host.ts). */
+/** Agent37's instances as a MachineHost (./host.ts). */
 class Agent37Host implements MachineHost {
 	readonly descriptor = AGENT37;
 	readonly facts: HostFacts;

@@ -1,4 +1,5 @@
 import { LABEL_KEY, MAX_LABEL_VALUE, MAX_LABELS } from "../run-labels.js";
+import { TERMINAL } from "../run-status.js";
 import { MCP_TOOL_KEY_PATTERN } from "../tool-names.js";
 import { SDK_RUNTIMES, SDK_PLATFORM_MAX_LENGTH, SDK_PLATFORM_PATTERN } from "./runtimes.js";
 
@@ -184,7 +185,7 @@ export const SDK_PATHS = {
       requestBody: body(
         object(
           {
-            status: { enum: ["completed", "failed", "cancelled"] },
+            status: { enum: [...TERMINAL] },
             answer: { ...text, maxLength: 128000 },
             error: { ...text, maxLength: 8000 },
             model: { ...text, maxLength: 256 },
