@@ -52,6 +52,7 @@ import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
 import type { ShareShort } from "./cap-short.js";
 import { callerNow, triggerCaller } from "./run-caller.js";
+import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, isObject, type Json } from "./validate.js";
 
@@ -608,6 +609,9 @@ export interface StartDeps {
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
   launchDiskOf?(agentId: string, named: string | undefined): Promise<LaunchDisk | undefined>;
+  /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
+   *  paneDiskOf): its workspace's, made and available; undefined when there is none, or the server is in Mode 1. */
+  paneDiskOf?(agentId: string): Promise<string | undefined>;
   /** A run's title from its input (server.ts workflowTitle), for a workflow run's title. */
   workflowTitle(name: string, input: Record<string, unknown>): string;
   /** Every secret this server never shows, for the title's redaction (server.ts serverSecrets). */
@@ -1212,6 +1216,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
   const archilDisk = deps.launchDiskOf ? await deps.launchDiskOf(entry.agent.id, named) : undefined;
+  // A pane runs on its workspace's disk where the workspace has one: a disk the start names beside it is refused here,
+  // never moved to the workspace's disk at the claim (runner/pane-loop.ts says the same for a disk made since).
+  if (pane !== undefined && archilDisk?.kind === "launch" && deps.paneDiskOf) {
+    const workspaceDisk = await deps.paneDiskOf(entry.agent.id);
+    if (workspaceDisk !== undefined && workspaceDisk !== archilDisk.diskId) throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(archilDisk.diskId, workspaceDisk), fix: "Remove archil_disk." }]);
+  }
   // The run's learning start, decided here: a run learns when the server's learning is on and its revision says so; then
   // its seed is read now and its # Learned text pinned in the launch for the runner to put in the prompt. A seed that
   // cannot be read starts it with nothing (seed null); the end state is the runner's. Its learning is its disk's: a run on

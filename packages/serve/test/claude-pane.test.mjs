@@ -221,6 +221,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     path: process.env.PATH,
     // An output bound below Claude Code's own and the pane's: every request the CLI sends asks for no more.
     outputTokens: 8_000,
+    // The pane's instructions (pane-loop.ts composePaneInstructions: the agent's, the workspace's and the agent's
+    // AGENTS.md on the workspace disk): every request the CLI sends carries them in its system prompt.
+    instructions: "When asked for the workspace word, say BANANA-PANE-MARK.",
     // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
     // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
@@ -290,6 +293,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // refusal there never reaches the fake model above, so it is read from the session's log.
   assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  const systemOf = (r) => (typeof r.body.system === "string" ? r.body.system : (r.body.system ?? []).map((block) => block.text ?? "").join("\n"));
+  assert.ok(answers.length > 0 && answers.every((r) => systemOf(r).includes("BANANA-PANE-MARK")), `the pane's instructions in every answer's system prompt: ${JSON.stringify(answers.map((r) => systemOf(r).slice(-400)))}`);
   // CLAUDE_CODE_MAX_OUTPUT_TOKENS held: the CLI asked for at most the pane's bound in every request, answer and side
   // request alike, so the run's cap holds at most that much output for each.
   const asked = model.messages().map((r) => r.body.max_tokens);
