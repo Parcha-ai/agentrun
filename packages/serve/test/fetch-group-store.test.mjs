@@ -43,9 +43,12 @@ test("Postgres migration 0040 adds runs.fetch_group to a store at 0039: a run ke
 
   const store = await openPostgresStore({ url: PG_URL, schema });
   t.after(() => store.close());
-  assert.deepEqual([(await store.schemaState()).version, await column()], [40, 1], "this build's server takes it to 40, adding the column");
+  // This build's server takes it to its latest (40 or later), adding the column on the way.
+  const latest = migrationsIn().at(-1).version;
+  assert.ok(latest >= 40);
+  assert.deepEqual([(await store.schemaState()).version, await column()], [latest, 1], `this build's server takes it to ${latest}, adding the column`);
   assert.deepEqual((await sql.query("SELECT name, runners_breaking FROM schema_migrations WHERE version = 40")).rows, [{ name: "run_fetch_group", runners_breaking: false }]);
-  assert.deepEqual(await runnerFloorOf(sql, schema), { version: 40, runnerFloor: 39 }, "additive: the floor stays where the panes put it");
+  assert.deepEqual(await runnerFloorOf(sql, schema), { version: latest, runnerFloor: 39 }, "additive: the floor stays where the panes put it");
   assert.deepEqual((await sql.query("SELECT id, state, fetch_group FROM runs")).rows, [{ id: "run-kept", state: "ended", fetch_group: null }], "the kept run, as it was, with no group");
   assert.equal(await store.runs.fetchScope("run-kept"), null, "counted alone, as before the migration");
 

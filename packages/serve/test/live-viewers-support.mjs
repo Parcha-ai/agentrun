@@ -4,7 +4,8 @@
 // - put is a runner's, fenced by its claim: a claim whose epoch is not the run's, or whose lease has run out, writes nothing
 //   and answers false. It upserts on (run_id, kind, tag), `at` stamped by the store's clock;
 // - drop is fenced by the claim's epoch: a stale one drops nothing (and says nothing, as run_live's drop); with no kind the
-//   whole run, a kind with no tag that kind's rows, a kind and a tag that one row;
+//   whole run, a kind with no tag that kind's rows, a kind and a tag that one row. An expected ID scopes the drop to
+//   that exact viewer in the claim's epoch;
 // - of() is the server's: newest first, and only the rows of the run's epoch, under a live claim (claimed_until >= now),
 //   written by the run's runner, each carrying its kind. A lapsed or lost claim's rows read as none.
 // Rows are kept as given; `received` is every put's input, as the store got it, for a test to search for a token.
@@ -32,12 +33,17 @@ export function fakeLiveViewersStore({ start = 1_000 } = {}) {
       ofRun(claim.runId).set(keyOf(v.kind, v.tag), { kind: v.kind, tag: v.tag, ...(v.host ? { host: v.host } : {}), port: v.port, id: v.id, sealed: v.sealed, at: now, runner: claim.runner, epoch: claim.epoch });
       return true;
     },
-    async drop(claim, kind, tag) {
+    async drop(claim, kind, tag, expectedId) {
+      if (expectedId !== undefined && (kind === undefined || tag === undefined)) throw new TypeError("a viewer ID requires a kind and tag");
       if (!epochHolds(claim)) return;
       if (kind === undefined) return void rows.delete(claim.runId);
       const run = rows.get(claim.runId);
       if (!run) return;
-      for (const [key, row] of run) if (row.kind === kind && (tag === undefined || row.tag === tag)) run.delete(key);
+      for (const [key, row] of run) {
+        if (row.kind !== kind || (tag !== undefined && row.tag !== tag)) continue;
+        if (expectedId !== undefined && (row.id !== expectedId || row.epoch !== claim.epoch)) continue;
+        run.delete(key);
+      }
     },
     async of(runId) {
       const held = claims.get(runId);

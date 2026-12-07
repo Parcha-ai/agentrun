@@ -357,7 +357,7 @@ export const CODEX = {
       const body = { input: { content: values.task ?? "Codex session" }, pane: "codex", ...(effort ? { effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
       // The default agent, chosen with no checkout to go by: a server without it is told how to name one.
       const missing = values.agent === undefined && !repo ? noAgentHint("codex", "AGENTRUN_CODEX_AGENT") : undefined;
-      const started = await startPane({ cli, target, io, agent, body, missing });
+      const started = await startPane({ cli, target, io, say: "agentrun codex", agent, body, missing });
       runId = started.runId;
       joined = started.existing;
       // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.

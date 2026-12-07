@@ -148,18 +148,21 @@ export type Triggered = { source: string; text: string };
  *  learning queue), which the agent's reset watermark is set in too: a seed read at or before it predates the reset. */
 export type Seed = { sha: string | null; corrections: string; workflows: LearnedWorkflow[]; at?: number };
 /** A workflow the agent learned, as a run may run it: its name, the line its README says what it does with, and its
- *  workflow.json whole. */
-export type LearnedWorkflow = { name: string; description: string; workflow: string };
+ *  workflow.json whole. `draft`: an unchecked draft the agent may call (runner/promotion.ts toolFlowsFor), no revision of
+ *  it promoted yet; its line in the tool's description says so (workflowLine). */
+export type LearnedWorkflow = { name: string; description: string; workflow: string; draft?: true };
 /** The most bytes the `learned_workflow` tool's description gives its workflows, each one's line (workflowLine)
  *  together: every harness sends the description with each request, so it never grows with what an agent learned. */
 export const LEARNED_WORKFLOWS_BUDGET = 8 * 1024;
 /** A learned workflow's line in the `learned_workflow` tool's description: its name, its input's fields (inputFields;
  *  none for a workflow whose input names no schema) and what its README says it does. One line: the tool's own line says
  *  once that `*` marks a required field. */
-export const workflowLine = ({ name, description, workflow }: Pick<LearnedWorkflow, "name" | "description"> & { workflow?: string }): string => {
+export const workflowLine = ({ name, description, workflow, draft }: Pick<LearnedWorkflow, "name" | "description" | "draft"> & { workflow?: string }): string => {
   const fields = inputFields(workflow);
-  return `- ${name}${fields ? ` ${fields}` : ""}: ${description || "(no description)"}`;
+  return `- ${name}${draft ? ` ${DRAFT_MARK}` : ""}${fields ? ` ${fields}` : ""}: ${description || "(no description)"}`;
 };
+/** What marks an unchecked draft's line (workflowLine). */
+export const DRAFT_MARK = "(unchecked draft)";
 
 /** The most of a field's description a workflow's input line carries. */
 const FIELD_DESCRIPTION = 60;
@@ -275,7 +278,9 @@ export function chooseWorkflows(seed: Seed, shown: Shown): { flows: LearnedWorkf
       if (!shown.holds(flow.name)) left.push(flow.name);
       continue;
     }
-    const bytes = Buffer.byteLength(`${workflowLine(flow)}\n`, "utf8");
+    // Counted as a draft's line (its DRAFT_MARK), the longest it may be given as: whether it is one is the claim's to say
+    // after this choice (runner/promotion.ts toolFlowsFor).
+    const bytes = Buffer.byteLength(`${workflowLine({ ...flow, draft: true })}\n`, "utf8");
     if (bytes > room) left.push(flow.name);
     else (room -= bytes), flows.push(flow);
   }

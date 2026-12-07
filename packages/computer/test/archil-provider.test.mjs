@@ -655,6 +655,58 @@ test("on the fake, the module's own cases, the provider group's Core cases and t
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
 
+test("server-scoped Archil takeover leaves another server's lower epoch", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const here = "0123456789ab";
+	const there = "fedcba987654";
+	const local = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+	const foreign = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, there) }));
+	const legacy = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1) }));
+	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
+	assert.equal(vendor.records.get(local.id).status, "deleted");
+	assert.equal(vendor.records.get(legacy.id).status, "deleted");
+	assert.equal(vendor.records.get(foreign.id).status, "running");
+	made(await provider.release(current, "delete"));
+	made(await provider.release(foreign, "delete"));
+});
+
+for (const foreignEpoch of [1, 3]) {
+	test(`Archil leaves a folder held by another server at epoch ${foreignEpoch}`, async () => {
+		let mounts = 0;
+		const mount = () => mounts++ === 0 ? { exitCode: 0, output: "" } : { exitCode: 1, output: `mount failed: ${DISK}:/${FOLDER} has an outstanding delegation` };
+		const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount } } });
+		const here = "0123456789ab";
+		const there = "fedcba987654";
+		const foreign = made(await create(provider, archilSpec({ labels: runLabels(RUN, foreignEpoch, there) })));
+		// Releasing our older computer would force immediately. Without one, the held mount would force on retry.
+		if (foreignEpoch === 1) made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+		const result = await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) }));
+		assert.equal(vendor.records.get(foreign.id).status, "running");
+		assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0, "the holder's folder must not be revoked");
+		assert.equal(result.error?.code, "refused");
+		assert.ok(result.error.message.includes(FOLDER));
+		assert.match(result.error.message, /held by another server/);
+		assert.ok(!result.error.message.includes(there));
+		made(await provider.release(foreign, "delete"));
+	});
+}
+
+test("Archil can force a mount while another server holds a different run's folder", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const otherRun = "r9876543210";
+	const foreign = made(await create(provider, archilSpec({
+		labels: runLabels(otherRun, 1, "fedcba987654"),
+		mount: { ...ARCHIL_MOUNT, folder: FOLDER.replace(RUN, otherRun) },
+	})));
+	const here = "0123456789ab";
+	made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1);
+	assert.equal(vendor.records.get(foreign.id).status, "running");
+	made(await provider.release(current, "delete"));
+	made(await provider.release(foreign, "delete"));
+});
+
 test("create with an agent's workspace on a workspace disk (view): the helper mounts it, the package's view script mounts the whole disk at /ws as root (the token on its stdin alone), and attach reads both back; a held folder is taken over through the create's own takeover with this provider's listing, never forced", async () => {
 	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
 	let mounts = 0;

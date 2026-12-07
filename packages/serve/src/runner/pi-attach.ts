@@ -53,6 +53,7 @@ import { boxWrite } from "./pi-box.js";
 import { servePath } from "../serve-file.js";
 import { SESSION_STATUS } from "./pi-session-status.js";
 import { dialogAnswer, lineMask } from "../onepassword/screen-mask.js";
+import { proxyLogLine } from "./proxy-log.js";
 
 /** The tools the session's pi offers its model: pi's own four, every one run in the sandbox through the bridge. */
 export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
@@ -411,7 +412,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
         redact,
-        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`pi-attach model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine("pi-attach model: ", message, detail)) } : {}),
       },
       proxyKey,
     );

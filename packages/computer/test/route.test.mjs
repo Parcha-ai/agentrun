@@ -1,14 +1,15 @@
 // The router's choice of a computer (route.ts), over fake providers made the way Settings' own are (defineProvider,
 // entryOf) and a table of made-up measurements: which providers are offered for a request, by the rules Settings offers
 // them by, the order they are tried in, fast or cheap, the caller's region first and the unmeasured last, and why each
-// one dropped was dropped. No vendor, no clock, no environment.
+// one dropped was dropped. No vendor, no environment, and no clock: a pass's age is the table's own (its newest row),
+// which the shipped table's case proves with the clock mocked a year apart.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
-import { defineProvider, entryOf, ISOLATIONS, PROVIDERS } from "../dist/index.js";
+import { defineProvider, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
 import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
@@ -19,8 +20,7 @@ const KEEPS = { keepsState: true, resume: false };
 const entry = (id, capabilities, more = {}) =>
 	entryOf(defineProvider({ id, label: id.toUpperCase(), keys: [], metered: true, mounts: [], network: ["none"], capabilities, load: async () => ({}), ...more }));
 
-const NOW = new Date("2026-12-05T12:00:00Z");
-const OPTIONS = { now: NOW, maxAgeDays: 7 };
+const OPTIONS = { maxAgeDays: 7 };
 const PASSED = "2026-12-03T00:00:00Z";
 const row = (provider, more = {}) => ({ provider, kind: "sandbox", measuredFrom: "us-east", measuredAt: "2026-12-04T00:00:00Z", bootMs: 1000, rttMs: 50, conformancePassedAt: PASSED, ...more });
 const everyone = (providers) => ({ providers, ready: () => undefined });
@@ -84,25 +84,88 @@ test("ready's refusal skips a provider in the caller's words; a kind refusal is 
 	assert.deepEqual(asked, ["a", "b"]);
 });
 
-test("a measured provider needs a conformance pass within maxAgeDays; the latest of its rows counts", () => {
-	const providers = [entry("fresh", [SANDBOX]), entry("stale", [SANDBOX]), entry("never", [SANDBOX]), entry("edge", [SANDBOX]), entry("mixed", [SANDBOX])];
+test("a measured provider needs a conformance pass within maxAgeDays of the table's newest row; the latest of its rows counts", () => {
+	const providers = [entry("fresh", [SANDBOX]), entry("stale", [SANDBOX]), entry("edge", [SANDBOX]), entry("mixed", [SANDBOX])];
 	const table = [
 		row("fresh"),
 		row("stale", { conformancePassedAt: "2026-11-20T00:00:00Z" }),
-		row("never", { conformancePassedAt: undefined }),
 		row("edge", { conformancePassedAt: "2026-11-28T12:00:00Z" }),
 		row("mixed", { conformancePassedAt: "2026-10-01T00:00:00Z", measuredFrom: "eu-west" }),
 		row("mixed", { conformancePassedAt: "2026-12-01T00:00:00Z" }),
+		// The sweep's newest row, of a kind and provider no request here asks: it alone dates the table.
+		row("elsewhere", { kind: "desktop", measuredAt: "2026-12-05T00:00:00Z" }),
 	];
 	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table, OPTIONS);
 	assert.deepEqual(ids(picks), ["edge", "fresh", "mixed"]);
 	assert.deepEqual(reasons(skipped), {
-		stale: "its sandbox last passed conformance on 2026-11-20T00:00:00Z, 15 days ago, more than 7",
-		never: "its sandbox has no conformance pass on record",
+		stale: "its sandbox last passed conformance on 2026-11-20T00:00:00Z, 15 days before the table's newest measurement (2026-12-05T00:00:00Z), more than 7",
 	});
+	// The same table a day older (its newest row gone): edge is still within 7 days, stale is 14 days out.
+	const older = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table.slice(0, -1), OPTIONS);
+	assert.match(reasons(older.skipped).stale, /14 days before the table's newest measurement \(2026-12-04T00:00:00Z\)/);
+	assert.deepEqual(ids(older.picks), ["edge", "fresh", "mixed"]);
+});
+
+test("a pass more than maxAgeDays older than the table's newest row is skipped, however the rows are dated against the clock", () => {
+	const providers = [entry("kept", [SANDBOX]), entry("dropped", [SANDBOX])];
+	const table = [
+		row("kept", { measuredAt: "2030-01-20T00:00:00Z", conformancePassedAt: "2030-01-20T00:00:00Z" }),
+		row("dropped", { measuredAt: "2030-01-01T00:00:00Z", conformancePassedAt: "2030-01-01T00:00:00Z" }),
+	];
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table, { maxAgeDays: 14 });
+	assert.deepEqual(ids(picks), ["kept"], "a table dated in the future still judges by its own dates");
+	assert.deepEqual(reasons(skipped), { dropped: "its sandbox last passed conformance on 2030-01-01T00:00:00Z, 19 days before the table's newest measurement (2030-01-20T00:00:00Z), more than 14" });
+	// Exactly maxAgeDays counts.
+	const edge = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), [table[0], row("dropped", { measuredAt: "2030-01-06T00:00:00Z", conformancePassedAt: "2030-01-06T00:00:00Z" })], { maxAgeDays: 14 });
+	assert.deepEqual(ids(edge.picks), ["dropped", "kept"], "one rank, by id");
+	assert.deepEqual(edge.skipped, []);
+});
+
+test("a row the sweep measured with no pass is offered after every unmeasured provider, demoted saying why", () => {
+	const providers = [entry("passed", [SANDBOX]), entry("never", [SANDBOX]), entry("unread", [SANDBOX]), entry("blank", [SANDBOX]), entry("slowblank", [SANDBOX])];
+	const table = [
+		row("passed", { bootMs: 5000 }),
+		row("never", { conformancePassedAt: undefined, bootMs: 900 }),
+		row("unread", { conformancePassedAt: "not a date", bootMs: 100 }),
+		row("slowblank", { kind: "desktop" }),
+	];
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(skipped, []);
+	assert.deepEqual(ids(picks), ["passed", "blank", "slowblank", "unread", "never"], "passed, then unmeasured by id, then demoted by their own rank");
+	assert.deepEqual(picks.at(-1), { provider: "never", unmeasured: false, inRegion: false, why: table[1], demoted: "its sandbox has no conformance pass on record" });
+	assert.equal(picks[0].demoted, undefined, "a pick that passed carries no demotion");
 	// A pass on another kind's row is no pass for this one.
 	const other = routeComputer({ kind: "sandbox", prefer: "fast" }, everyone([entry("x", [SANDBOX, DESKTOP])]), [row("x", { conformancePassedAt: undefined }), row("x", { kind: "desktop" })], OPTIONS);
-	assert.deepEqual(reasons(other.skipped), { x: "its sandbox has no conformance pass on record" });
+	assert.deepEqual(other.picks.map((pick) => [pick.provider, pick.demoted]), [["x", "its sandbox has no conformance pass on record"]]);
+	// A refusal of the provider's own (its kind, its keys) still skips it, before any demotion.
+	const keyless = routeComputer({ kind: "sandbox", prefer: "fast" }, { providers, ready: (id) => (id === "never" ? "NEVER needs NEVER_KEY" : undefined) }, table, OPTIONS);
+	assert.deepEqual(reasons(keyless.skipped), { never: "NEVER needs NEVER_KEY" });
+});
+
+test("the shipped table ranks the same however long after its sweep the clock reads: from the US, modal and daytona lead the sandboxes", (t) => {
+	const route = ([kind, region]) => routeComputer({ kind, prefer: "fast", ...(region === undefined ? {} : { region }) }, everyone(PROVIDERS), ROUTE_TABLE, { maxAgeDays: 14 });
+	const at = (iso) => {
+		mock.timers.enable({ apis: ["Date"], now: new Date(iso) });
+		try {
+			assert.equal(new Date().toISOString(), new Date(iso).toISOString(), "the clock is mocked");
+			return [["sandbox", "us"], ["sandbox"], ["desktop"], ["browser"]].map(route);
+		} finally {
+			mock.timers.reset();
+		}
+	};
+	t.after(() => mock.timers.reset());
+	const sweep = at("2026-12-06T00:00:00Z");
+	const later = at("2027-06-01T00:00:00Z");
+	assert.deepEqual(later, sweep);
+	const [sandbox] = later;
+	assert.deepEqual(ids(sandbox.picks).slice(0, 2), ["modal", "daytona"]);
+	assert.ok(!sandbox.skipped.some((skip) => /conformance/.test(skip.reason)), JSON.stringify(sandbox.skipped));
+	// maritime's row has no pass: offered, after every unmeasured sandbox, with why.
+	const maritime = sandbox.picks.find((pick) => pick.provider === "maritime");
+	assert.ok(maritime, JSON.stringify(sandbox));
+	assert.equal(sandbox.picks.at(-1), maritime);
+	assert.equal(maritime.demoted, "its sandbox has no conformance pass on record");
+	assert.ok(sandbox.picks.some((pick) => pick.unmeasured), "an unmeasured sandbox ranks before it");
 });
 
 test("fast ranks by boot then round trip; cheap by price, an unknown price after every known, then boot", () => {

@@ -258,6 +258,10 @@ importers:
         version: link:../dsl
 
   packages/computer:
+    devDependencies:
+      e2b:
+        specifier: 2.63.0
+        version: 2.63.0
     optionalDependencies:
       '@boxd-sh/sdk':
         specifier: 0.3.1
@@ -265,9 +269,6 @@ importers:
       disk:
         specifier: 1.15.1
         version: 1.15.1(zod@4.6.6)
-      e2b:
-        specifier: 2.63.0
-        version: 2.63.0
       modal:
         specifier: 0.11.1
         version: 0.11.1
@@ -469,6 +470,9 @@ importers:
       '@opentelemetry/sdk-trace':
         specifier: 3.1.1
         version: 3.1.1(@opentelemetry/api@1.10.0)
+      '@parcha/agentrun-client':
+        specifier: 0.1.0-beta.83
+        version: link:../client
       '@parcha/agentrun-computer':
         specifier: 0.1.0-beta.83
         version: link:../computer

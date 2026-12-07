@@ -54,9 +54,8 @@ test("the default recipe is serve's box recipe, moved: python:3.12-slim pinned b
 	assert.match(DEFAULT_DOCKER_IMAGE, /^agentrun-computer:[0-9a-f]{12}$/);
 });
 
-test("the default recipe's Node is the server image's release, checked against its sha256 for each architecture before it is unpacked, the same as the box image's and the media image's", () => {
-	const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
-	assert.equal(DOCKER_NODE_VERSION, serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1], "the server image's Node");
+test("the default recipe's Node is a release from nodejs.org (the server image's runner runs Node 26; computers keep Node 24), checked against its sha256 for each architecture before it is unpacked, the same as the box image's and the media image's", () => {
+	assert.match(DOCKER_NODE_VERSION, /^24\.\d+\.\d+$/, "Node 24, the floor's major");
 	for (const sum of Object.values(DOCKER_NODE_SHA256)) assert.match(sum, /^[0-9a-f]{64}$/);
 	assert.ok(DOCKER_RECIPE.includes(`amd64) arch=x64; sum=${DOCKER_NODE_SHA256.amd64} ;;`), "x64's tarball on amd64");
 	assert.ok(DOCKER_RECIPE.includes(`arm64) arch=arm64; sum=${DOCKER_NODE_SHA256.arm64} ;;`), "arm64's on arm64");

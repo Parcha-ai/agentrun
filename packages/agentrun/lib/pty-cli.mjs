@@ -51,7 +51,7 @@ export async function ptyPane(spec, { values, args, env, io, cli, target }) {
   const agent = values.agent ?? (repo ? await repoAgent({ cli, target, io, repo, name: spec.name, harness: spec.harness ?? spec.pane, fallback }) : fallback);
   if (!ID.test(agent)) throw cli.fail(REFUSED, `${spec.agentEnv} ${agent}: not an id.`);
   const body = { input: { content: values.task ?? `${spec.label} session` }, pane: spec.pane, ...(values.effort ? { effort: values.effort } : {}), ...(cap !== undefined ? { max_cost_usd: cap } : {}) };
-  const { runId, existing } = await startPane({ cli, target, io, agent, body });
+  const { runId, existing } = await startPane({ cli, target, io, say, agent, body });
   io.stderr.write(existing ? `${say}: joining run ${runId}, the agent's live ${spec.label}\n` : `${say}: run ${runId}\n`);
   const capLine = existing ? await sayCapKept({ cli, target, io, say, runId, cap }) : undefined;
   return { runId, hello: ptyHello(values, args, existing), ...(capLine ? { capLine } : {}) };

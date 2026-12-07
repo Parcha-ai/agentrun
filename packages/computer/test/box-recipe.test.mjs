@@ -12,7 +12,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ARCHIL_HELPER, ARCHIL_SYNC_SOCKET, ARCHIL_TOOL_USER, ARCHIL_TOOL_UID, DAEMON_IN_COMPUTER } from "../dist/index.js";
+import { ARCHIL_HELPER, ARCHIL_SYNC_SOCKET, ARCHIL_TOOL_USER, ARCHIL_TOOL_UID, DAEMON_IN_COMPUTER, DOCKER_NODE_VERSION } from "../dist/index.js";
 
 const box = (name) => new URL(`../box/${name}`, import.meta.url);
 const read = (name) => readFileSync(box(name), "utf8");
@@ -79,11 +79,10 @@ test("install.sh is POSIX shell that stops at the first failure, runs its steps 
   ]);
 });
 
-test("the image's Node is the server image's release from nodejs.org, pinned by sha256 for each architecture, not Debian's nodejs and npm", () => {
-  const serve = readFileSync(new URL("../../serve/docker/Dockerfile", import.meta.url), "utf8");
-  const version = serve.match(/^ARG NODE_VERSION=(\S+)$/m)?.[1];
-  assert.ok(version, "the server image pins a Node version");
-  assert.match(INSTALL, new RegExp(`^NODE_VERSION=${version.replace(/\./g, "\\.")}$`, "m"), "the same Node as the server's image");
+test("the image's Node is a release from nodejs.org, the one the default Docker recipe pins, by sha256 for each architecture, not Debian's nodejs and npm", () => {
+  // The server image runs Node 26 for the runner (see its Dockerfile); the computers' boxes keep the Node 24 LTS the default Docker recipe pins.
+  const version = /^NODE_VERSION=(\S+)$/m.exec(INSTALL)?.[1];
+  assert.equal(version, DOCKER_NODE_VERSION, "the same Node as the default Docker recipe");
   for (const arch of ["AMD64", "ARM64"]) assert.match(INSTALL, new RegExp(`^NODE_SHA256_${arch}=[0-9a-f]{64}$`, "m"), arch);
   const packages = step("packages");
   assert.ok(packages.includes('amd64) sum="$ARCHIL_SHA256_AMD64"; node_arch=x64; node_sum="$NODE_SHA256_AMD64" ;;'), "x64's tarball on amd64");

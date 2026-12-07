@@ -45,6 +45,7 @@
   },
   "files": [
     "dist",
+    "!dist/runner-bundle",
     "launcher",
     "harnesses",
     "skills",
@@ -55,7 +56,7 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-page.mjs && node scripts/prune-types.mjs",
+    "build": "rm -rf dist && tsc -p tsconfig.json && node scripts/copy-page.mjs && node scripts/prune-types.mjs && node scripts/bundle-runner.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "node --test --test-concurrency=8 --import=./test/fixtures/sqlite-guard-register.mjs 'test/*.test.mjs'",
@@ -77,6 +78,7 @@
     "@opentelemetry/resources": "3.1.1",
     "@opentelemetry/sdk-logs": "3.1.1",
     "@opentelemetry/sdk-trace": "3.1.1",
+    "@parcha/agentrun-client": "0.1.0-beta.83",
     "@parcha/agentrun-computer": "0.1.0-beta.83",
     "@parcha/agentrun-decisions": "0.1.0-beta.83",
     "@parcha/agentrun-dsl": "0.1.0-beta.83",

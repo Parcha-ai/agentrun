@@ -708,6 +708,16 @@ jobs:
         run: >-
           node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
           test/pack-stage.test.mjs
+      # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
+      # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
+      # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
+      # AppArmor switch for unprivileged user namespaces off; elsewhere they skip.
+      - name: The image's install held in a user namespace that maps no root (packages/serve, as root)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo env "PATH=$PATH" AGENTRUN_TEST_WRITES_ETC=1 AGENTRUN_TELEMETRY=0 node --test test/baked-userns.test.mjs
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),

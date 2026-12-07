@@ -14,6 +14,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createHash, randomBytes } from "node:crypto";
 import { agent, answerFlow, client, FAUX, flowAgent, follow, serve, startServe } from "./support.mjs";
+import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { workflow } from "./learn-format-support.mjs";
 import { landWorkflows } from "./learned-workflow-seed-support.mjs";
@@ -80,6 +81,12 @@ test("a runs list shows each run as the run's own read does, field by field, in 
     return started.body.run_id;
   };
   const held = (file) => ({ content: `Answer once ${join(data, file)} exists.` });
+  // Working can precede the first model request. Keep both reads on the same side of that write.
+  const workingWithRequest = (runId) => until(async () => {
+    const { status, body } = await api("GET", `/runs/${runId}`);
+    assert.equal(status, 200, JSON.stringify(body));
+    return body.status === "working" && body.cost.tokens?.requests === 1;
+  }, "the working run has recorded its first model request", 30_000);
 
   const completed = await start("one", { content: "What is six times seven?" });
   await follow(api, completed, ["completed"]);
@@ -110,7 +117,7 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   await writeFile(join(data, "paused"), "");
   for (const end = Date.now() + 30_000; (await api("GET", `/runs/${paused}`)).body.status !== "paused"; await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, "the workflow reads paused");
   const working = await start("one", held("go"));
-  await follow(api, working, ["working"]);
+  await workingWithRequest(working);
   // The one place is the working run's (the paused run parked and let it go): this one waits for it.
   const queued = await start("one", { content: "What is two plus two?" });
 
@@ -135,7 +142,7 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   // A run that asks its person a question: the ask is its journal's, and the list says input_required as its read does.
   assert.equal((await api("POST", "/agents", agent("asks", { tools: ["ask_person"] }))).status, 201);
   const asks = await start("asks", { content: `Pick a region once ${join(data, "ask")} exists.` });
-  await follow(api, asks, ["working"]);
+  await workingWithRequest(asks);
   await sameAsViews(api, await everyItem(api, "/runs?agent=asks"), "before its ask");
   await writeFile(join(data, "ask"), "");
   for (const end = Date.now() + 30_000; (await api("GET", `/runs/${asks}`)).body.status !== "input_required"; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, "the run asks");

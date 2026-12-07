@@ -68,6 +68,7 @@ import {
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
 import { httpsBase, keyBase } from "./hosted/rest.js";
 import type { KindCapabilities } from "./kinds.js";
+import { RUN_LABEL } from "./labels.js";
 import {
 	type AttachedComputer,
 	type BrowserFeatures,
@@ -83,6 +84,7 @@ import {
 	type NetworkPolicy,
 	type NetworkSpec,
 	type Refusal,
+	type ReleaseContext,
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
@@ -148,6 +150,7 @@ export function browserbaseLabelsProblem(labels: unknown): string | undefined {
 /** A session as Browserbase answers it; only what the provider reads. */
 export interface BrowserbaseSession {
 	id: string;
+	projectId?: string;
 	status?: string;
 	/** The signed CDP URL: a secret. */
 	connectUrl?: string;
@@ -368,6 +371,9 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 * ended on its own (its timeout, the vendor) is refused exists, as one released here is, never made again.
 	 */
 	readonly #madeFor = new Map<string, string>();
+	// Include a day of run ends to allow for late session creation and a missed sweep.
+	readonly recoveryLookbackMs = 24 * 60 * 60_000;
+	readonly listForRecovery?: NonNullable<ComputerProvider["listForRecovery"]>;
 
 	constructor({ apiKey, projectId, apiUrl, env = {}, fetch: fetcher, confirm = DEFAULT_CONFIRM, sleep = defaultSleep, cleanupMs = RECOVER_MS }: BrowserbaseProviderOptions) {
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("set options.apiKey to a Browserbase API key: the provider reads no environment");
@@ -375,6 +381,13 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		this.#connectBase = connectBaseOf(env.BROWSERBASE_CONNECT_BASE_URL?.trim() || undefined);
 		const behindGateway = Boolean(gateway || this.#connectBase);
 		this.#projectId = behindGateway ? undefined : projectId || undefined;
+		const project = this.#projectId;
+		if (project !== undefined) {
+			this.listForRecovery = async (runId, { signal } = {}) => {
+				if (!queryable([RUN_LABEL, runId])) return fail("invalid", "a recovery list needs a run label Browserbase can query");
+				return this.#list({ [RUN_LABEL]: runId }, signal, project);
+			};
+		}
 		const base = apiUrl || gateway;
 		this.#api = browserbaseRest({ apiKey, ...(base ? { apiUrl: base } : {}), ...(this.#projectId ? { projectId: this.#projectId } : {}), ...(fetcher ? { fetch: fetcher } : {}) });
 		this.#urls = memoryUrls();
@@ -401,6 +414,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		return {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: [...BROWSERBASE.network],
 			isolation: "vm",
 			os: "linux",
@@ -731,7 +745,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	 * statuses are asked in a session's own order (LIFECYCLE), so every session there when the read starts is found, and a
 	 * session found in two answers reads as the later one says.
 	 */
-	async #sessions(labels: Record<string, string>, signal?: AbortSignal, statuses: ReadonlySet<SessionStatus> = LIVE): Promise<Result<BrowserbaseSession[]>> {
+	async #sessions(labels: Record<string, string>, signal?: AbortSignal, statuses: ReadonlySet<SessionStatus> = LIVE, project?: string): Promise<Result<BrowserbaseSession[]>> {
 		const problem = browserbaseLabelsProblem(labels);
 		if (problem) return fail("invalid", problem);
 		if (Object.keys(labels).length === 0) return fail("invalid", "list and attach take at least one label: a Browserbase project holds sessions this provider did not make");
@@ -744,6 +758,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 				if (asked.length === 0) continue;
 				const pages = await Promise.all(asked.map((status) => this.#api.list({ status, ...(q === undefined ? {} : { q }) }, signal)));
 				for (const s of pages.flat()) {
+					if (project !== undefined && s?.projectId !== project) continue;
 					// A later group's row wins: a session only moves forward, so one answered RUNNING and then COMPLETED has ended.
 					if (typeof s?.id === "string" && statuses.has(s.status as SessionStatus) && carries(metadataLabels(s.userMetadata), labels)) found.set(s.id, s);
 				}
@@ -755,7 +770,11 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	}
 
 	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
-		const found = await this.#sessions(labels, signal);
+		return this.#list(labels, signal);
+	}
+
+	async #list(labels: Record<string, string>, signal?: AbortSignal, project?: string): Promise<Result<ComputerInfo[]>> {
+		const found = await this.#sessions(labels, signal, LIVE, project);
 		if (!found.ok) return found;
 		return ok(found.value.map((s) => ({ ref: refOf(s), labels: fromMetadata(s.userMetadata), deadline: deadlineOf(s), state: "running", network: "open", ...createdOf(s.createdAt ?? s.startedAt) })));
 	}
@@ -799,7 +818,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 	}
 
 	/** Asks Browserbase to release the session and waits until it reads as ended; one already ended or unknown is released. */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal }: CallContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, oneAttempt }: ReleaseContext = {}): Promise<Result<void>> {
 		if (how !== "delete") return fail("refused", `a Browserbase session is released with "delete"; it cannot be stopped and kept, so ${String(how)} is refused and the session is left as it is`);
 		const id = ref?.id;
 		const problem = idProblem(id, NAME);
@@ -807,13 +826,13 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		// The request's session is ended here: a later create of it is refused exists, never made again.
 		const request = this.#requestOf.get(id);
 		if (request !== undefined) this.#requests.end(request);
-		const released = await this.#releaseSession(id, signal);
+		const released = await this.#releaseSession(id, signal, oneAttempt);
 		if (released.ok) this.#requestOf.delete(id);
 		return released;
 	}
 
 	/** Asks Browserbase to release the session and waits until it reads as ended; the request it was made for is not ended. */
-	async #releaseSession(id: string, signal?: AbortSignal): Promise<Result<void>> {
+	async #releaseSession(id: string, signal?: AbortSignal, oneAttempt = false): Promise<Result<void>> {
 		const released = await releaseConfirmed({
 			request: async () => {
 				try {
@@ -825,6 +844,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 			running: () => this.#alive(id, signal),
 			confirm: this.#confirm,
 			sleep: this.#sleep,
+			oneAttempt,
 			stillRunning: `Browserbase session ${id} still running after a release request`,
 		});
 		if (released.ok) this.#urls.delete(id);

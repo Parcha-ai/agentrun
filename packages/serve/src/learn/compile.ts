@@ -1,4 +1,4 @@
-// Compile: once an agent has its definition's `compile_after` completed agent runs (learning-setting.ts, default 20) and
+// Compile: once an agent has its definition's `draft_after` completed agent runs (learning-setting.ts, default 3) and
 // no learned workflow, its run's end asks one more turn in the same session: the whole job as one workflow draft, from
 // its last runs (each run's input, tool calls, answer and what the person said after it). A workflow its promotion holds
 // asks the same turn for its next revision, once per hold: the check that held a first draft (runner/promotion.ts) gives
@@ -19,6 +19,7 @@ import { listed } from "../learning-words.js";
 import { jointSaid } from "./field-check.js";
 import { excerptShown, redactSecrets } from "./secrets.js";
 import { isShadowRun } from "./audit.js";
+import { workflowCallsIn } from "../learning-cost.js";
 import type { Problem } from "./check.js";
 
 /** The info word that opens a workflow draft's block in a compile answer: ````workflow <name>, fenced with four backticks
@@ -119,7 +120,12 @@ export type CompileAsk = {
   readonly tools: readonly string[];
   readonly described?: readonly { readonly name: string; readonly does: string }[];
   readonly judges: boolean;
-} & ({ readonly mode: "new" } | {
+} & ({
+  readonly mode: "new";
+  /** The agent drafts early (learning-setting.ts draftsEarly): its first draft is offered to it as a tool until its check
+   *  passes, never run first (DRAFT_LINE). */
+  readonly draft?: true;
+} | {
   readonly mode: "revise"; readonly workflow: string; readonly current?: string;
   /** The commit of main `current` was read at: the revision's conflict base (its merge refuses a change to the workflow
    *  on main after this read, never one before it, which the revision was written over). Never told the model. */
@@ -209,10 +215,20 @@ export const cutRun = (run: { readonly metrics?: unknown }) => (run.metrics as {
  *  not complete: the answer it ended on is not one to learn from, and it counts toward no compile. */
 export const completedRun = (run: { readonly id: string; readonly state: string; readonly outcome: string | null; readonly metrics?: unknown }) => run.state === "ended" && (run.outcome === null || run.outcome === "completed") && !cutRun(run) && !isShadowRun(run.id);
 /** Whether a store run is a completed run of the agent's own (completedRun), not one its learned workflow answered alone
- *  nor a check's replay run (nor an audit's shadow, completedRun): what compile_after counts. */
+ *  nor a check's replay run (nor an audit's shadow, completedRun): what draft_after and serve_after count. One answered
+ *  alone by an unchecked draft the agent called itself (draftAnswered) is the agent's own: its agent chose to rely on
+ *  the draft, and a draft it relies on must still reach its check. */
 export const agentRun = (run: { readonly id: string; readonly state: string; readonly outcome: string | null; readonly metrics?: unknown }) => {
   const path = (run.metrics as { path?: unknown } | null | undefined)?.path;
-  return completedRun(run) && path !== "workflow" && path !== "replay";
+  return completedRun(run) && path !== "replay" && (path !== "workflow" || draftAnswered(run.metrics));
+};
+
+/** Whether a run's recorded calls (metrics.workflow_calls) say the agent itself called an unchecked draft that answered
+ *  (its call's `draft`: learned-workflow.ts, runner/promotion.ts toolFlowsFor), and no workflow the platform served
+ *  first ran: a run the platform served first stays the workflow's, never the agent's own. */
+export const draftAnswered = (metrics: unknown): boolean => {
+  const calls = workflowCallsIn(metrics);
+  return !calls.some((call) => call.caller === "platform" && call.outcome !== "refused") && calls.some((call) => call.caller === "agent" && call.draft === true && call.outcome === "answered");
 };
 
 /** The first page of the agent's runs lastRunsOf reads; each page after it is OWN_PAGE_GROWTH times the one before,
@@ -250,16 +266,18 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
  *  newest first (lastRunsOf: runs its workflow served since never push them out of the read). The one read of what
  *  compile_after counts and of a check's inputs. `caller`: only the runs started for that caller (run-caller.ts), as a
  *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
- *  caller's (an agent-wide count). */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null): Promise<RunRow[]> => {
+ *  caller's (an agent-wide count). `upTo`: only the runs started at or before it (a run's receipt counts the runs up to
+ *  its own, so it reads the same however many runs came after). */
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }): Promise<RunRow[]> => {
   if (caller === null) return [];
   const since = await sinceReset(store, agentId);
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
+  const before = (row: RunRow) => upTo === undefined || row.startedAt <= upTo.startedAt;
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or
  *  waiting for its owner's OK), and it has `compileAfter` completed
- *  agent runs (its definition's compile_after, learning-setting.ts), the ending one counted. */
+ *  agent runs (its definition's draft_after, learning-setting.ts draftAfterOf: its first draft), the ending one counted. */
 export const compileDue = (facts: { readonly completed: boolean; readonly runs: number; readonly workflows: number; readonly compileAfter: number }): boolean =>
   facts.completed && facts.workflows === 0 && facts.runs >= facts.compileAfter;
 
@@ -479,6 +497,10 @@ export const OUTPUT_FORMAT = "Its output is the job's answer in the output forma
 /** What the compile turn is told of the agent's output schema, shown whole after it. */
 export const SHAPE_LINE = "The workflow's final output must be this object: this agent's output schema. A run it serves answers with its output shaped to it, and an output that can't be (one field where it asks for more) hands every run back. Make the schema its `output` names this one, every field, and have its last node write the whole object: the host's dry run holds its answer to it.";
 
+/** What a first compile's turn is told its workflow does when it is an early draft (CompileAsk `draft`): offered to the
+ *  agent as a tool until its check passes, never run first before then. */
+export const DRAFT_LINE = "until its check passes, it is a draft offered to you as a tool (learned_workflow) on later runs, which you may call; it answers alone, or ends on an escalate node and hands the case back to you with what it found.";
+
 /** The compile turn's message. */
 export function compilePrompt(ask: CompileAsk): string {
   if (ask.mode === "revise" && !WORKFLOW_NAME.test(ask.workflow)) throw new Error("the workflow asked to be revised must be a workflow's name");
@@ -488,7 +510,7 @@ export function compilePrompt(ask: CompileAsk): string {
     ? [
         COMPILE_OPENS.new,
         "This agent has done this job enough times to write it down. Compile the whole job, from the run's input to its answer, into one workflow:",
-        sdk ? "Write a reusable job the caller can choose for a matching later task." : "on later runs it runs first, before you, and answers alone, or ends on an escalate node and hands the case back to you with what it found.",
+        sdk ? "Write a reusable job the caller can choose for a matching later task." : ask.draft ? DRAFT_LINE : "on later runs it runs first, before you, and answers alone, or ends on an escalate node and hands the case back to you with what it found.",
         "Do the steps the runs below took, the way they took them, keeping every correction your owner gave. Name it for the job.",
         OUTPUT_FORMAT,
       ]

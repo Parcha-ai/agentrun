@@ -10,7 +10,7 @@ AgentRun runs as two kinds of process on one store:
   process. The image's default command runs the server with `--no-runner` and one runner as two processes in a single
   container (as on Render).
 - **A runner** claims runs from the store and runs them, many at once, as many as its host's memory holds by each run's
-  harness (a claude-agent run 288 MB, a pi run 128 MB; its host's memory is its container's limit when it has one, so
+  harness and its own process (a claude-agent run 296 MB, a pi run 136 MB; its host's memory is its container's limit when it has one, so
   give each runner on a shared host its own) and at most `--loops` (default `AGENTRUN_MAX_RUNS`, else as
   many pi runs as its host's memory holds, as the server's `--max-runs`); the rest wait queued. Run as many runners as
   you need; each one holds a run under a claim it renews every 10 s. A runner that stops lets each busy run finish its
@@ -393,10 +393,12 @@ A runner says it is ready in one line once it can claim runs, then what memory i
 
 ```
 Runner runner-1 ready: store sqlite schema v<N>, <N> loops
-Runner runner-1 memory: <N> MiB for runs, each weighed by its harness
+Runner runner-1 memory: <N> MiB for runs, each weighed by its harness; memory.oom.group <0|1|unknown>
 ```
 
-The memory is its host's, or its container's limit, less 128 MiB kept for the process itself. From then it writes its
+The memory is its host's, or its container's limit, less 128 MiB kept for the process itself. `memory.oom.group 1` says
+the container's OOM kill takes every process in it at once (Kubernetes sets it on cgroup v2 since 1.28): there the
+runner's own end at 92% of the limit is what keeps it and its other runs, since no process score does. From then it writes its
 heartbeat, `/data/runner-<name>.alive`, as its loop turns. `runner --check --data /data --name <name>` checks the
 runner's environment ([The runner's environment](#the-runners-environment-runner---check)) and that the heartbeat is
 younger than 20 s, and exits 0 only when both hold: that is a runner's health check.
@@ -515,7 +517,7 @@ up), is started again if it exits with an error, and is given 45 s to stop: its 
 stuck loop after it, or a browser's release up to 40 s from the SIGTERM.
 
 **Memory.** Each runner container is limited to 2 GB (`mem_limit`), and a runner budgets its runs from that limit:
-1920 MiB, six claude-agent runs or fifteen pi runs at once, the rest queued. Without a limit, each runner would read
+1920 MiB, six claude-agent runs, seven Codex runs or fourteen pi runs at once, the rest queued. Without a limit, each runner would read
 the whole host's memory and budget all of it, so two runners on one host could take twice what it holds. Set
 `AGENTRUN_RUNNER_MEMORY` in `.env` (`1g`, `4g`, ...) so the runners' limits together, with room for the server, fit
 the host: about 5 GB for the default two. `docker compose logs runner-1` shows the budget each runner read
@@ -532,20 +534,37 @@ one Docker host. To spread runners over machines, use a Postgres store.
 the server, which reaches the runner's viewer. Each runner names the host the server reaches it at
 (`AGENTRUN_RUNNER_LIVE_HOST`; its viewers listen there, or on `AGENTRUN_RUNNER_LIVE_BIND`), and the server dials only
 the hosts in its `AGENTRUN_RUNNER_HOSTS`. Every request the server makes of a runner's viewer carries the server's
-proof for that run's viewer, and a runner takes no other. Give the server an Ed25519 key to sign it with and each runner
-the public key alone, so that a runner can make no proof another runner takes:
+proof for that run's viewer, and a runner takes no other. Give the server an Ed25519 or ML-DSA-65 key to sign it with
+and each runner the public key alone, so that a runner can make no proof another runner takes:
 
 ```sh
 openssl genpkey -algorithm ed25519 -out relay-signing.pem
+# or ML-DSA-65 (OpenSSL 3.5 or newer), its 32-byte seed alone: 128 bytes of PEM, where the default form is 5.6 KB
+openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only -out relay-signing.pem
 openssl pkey -in relay-signing.pem -pubout -out relay-public.pem
 # server:  AGENTRUN_RELAY_SIGNING_KEY="$(cat relay-signing.pem)"   (a secret: the server's alone)
 # runners: AGENTRUN_RELAY_PUBLIC_KEY="$(cat relay-public.pem)"     (not a secret)
 ```
 
+The server takes an ML-DSA-65 private key in any of OpenSSL's PKCS#8 forms; the seed-only one is the smallest secret to
+hold. An ML-DSA-65 proof is 3,309 bytes, so its header is about 6.6 KB, within the 16 KB of request headers Node
+takes by default: a proxy between the server and its runners must let a header that size through.
+
 A runner with `AGENTRUN_RELAY_PUBLIC_KEY` takes the signed proof alone. A runner without it takes the older proof, an
 HMAC under a key derived from the seal key, which the server always sends too. To move a deployment over, give the
 server its signing key first, then each runner the public key; old and new runners work side by side meanwhile.
-`runner --check` says whether the public key parses, and warns where a runner holds the signing key. The hop is plain
+
+`AGENTRUN_RELAY_PUBLIC_KEY` may hold more than one public key (up to 4, each Ed25519 or ML-DSA-65, their PEMs one after
+another), and a runner takes a proof good under any of them. That is how the server's key changes (from Ed25519 to
+ML-DSA-65, or to a new key of the same type) with no live view or dial refused:
+
+1. Give each runner the old and the new public key: `AGENTRUN_RELAY_PUBLIC_KEY="$(cat relay-public-old.pem relay-public.pem)"`.
+2. Once every runner holds both, give the server the new signing key.
+3. Once the server signs with the new key, give each runner the new public key alone.
+
+A runner refuses, at its start and in `runner --check`, a value that holds a private key, text outside its PEM blocks,
+a key that is neither Ed25519 nor ML-DSA-65, the same key twice, or more than 4 keys. `runner --check` says how many
+public keys a runner holds and their types, and warns where a runner holds the signing key. The hop is plain
 HTTP: keep the server and its runners on a
 private network of their own, as this stack does. The attach relay's `ws://` hop, from the server to the runner that
 made a dial computer, carries that machine's bearer token over the same private network, so the same rule covers it.
@@ -609,6 +628,8 @@ token in the list as an entry (`old:<its secret>`) at step 1, since a server giv
 file.
 
 ## Upgrading from an earlier server
+
+Back up your Postgres store before upgrading to a release that applies a runner-breaking migration. Follow [Back up and restore](../packages/serve/README.md#back-up-and-restore).
 
 There is no upgrade in place. The earlier server kept its agents in `/data/store.sqlite`, under the same name as the new
 store's file, and the new server refuses to start on a data directory that holds one, saying so. Then either:

@@ -1,4 +1,4 @@
-// The background tools (background.ts) run commands in the run's box as bash does, so bash's permission holds them:
+// The kernel's background tools run commands in the run's box as bash does, so bash's permission holds them:
 // each maps to bash's settings key (tool-gate.ts settingsKeyOf), on every harness and under claude-agent's
 // mcp__hands__ names, and none of them is a settings key of its own. bash: deny refuses bash and all five, saying they
 // follow bash's setting. bash: allow runs them. Under bash: ask only the calls that start or feed a process ask
@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BACKGROUND_TOOLS } from "../dist/background.js";
+import { BACKGROUND_TOOLS } from "@parcha/agentrun-kernel/kernel";
 import { permissionFrom } from "../dist/tool-gate.js";
 import { builtinKeyOf, runnerGate } from "./gate-support.mjs";
 import { loadToolSettings, settingsIssues, TOOL_SETTINGS_KEY } from "../dist/tool-plane.js";

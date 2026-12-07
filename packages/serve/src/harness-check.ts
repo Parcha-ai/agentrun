@@ -30,6 +30,7 @@ import { AGENT_VARS, installHolds, loadRecipe, recipeInstall, RecipeRefused, rec
 import { recipeEntryOf } from "./harness-recipe-entry.js";
 import { providerModels } from "./model.js";
 import { capModelOf } from "./runner/cli-run-spec.js";
+import { helperEnv } from "./helper-env.js";
 import { keyShaped } from "./secret-name.js";
 import { secretRedactor } from "./runner/redact.js";
 import { hostSecrets, SECRET_NAMES } from "./secrets.js";
@@ -134,7 +135,7 @@ async function killAgent(pid: number, binary: string): Promise<boolean> {
     parent = Number(readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[1]);
   } catch {
     // Not Linux: ps says the command and the parent.
-    const ps = spawnSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8" }).stdout?.trim() ?? "";
+    const ps = spawnSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", env: helperEnv() }).stdout?.trim() ?? "";
     parent = Number(ps.split(/\s+/)[0]);
     cmdline = ps.slice(ps.indexOf(" ") + 1);
   }

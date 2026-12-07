@@ -161,17 +161,17 @@ export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkou
 
 /** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
  *  with the agent's live pane (one pane an agent), which this CLI joins. A refused start fails the command with the
- *  server's words (a live pane of the other CLI's says how to reach or stop it); `missing`, said after them when the
- *  server has no such agent. */
-export async function startPane({ cli, target, io, agent, body, missing }) {
+ *  server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the command:
+ *  "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+export async function startPane({ cli, target, io, say, agent, body, missing }) {
   const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
   if (made.refused) {
     const words = `${made.refused.code}: ${made.refused.message}`;
     const next = missing && made.refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
-    throw cli.fail(1, `The run was not started: ${words}${next}`);
+    throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
   }
   const runId = made.answer?.run_id;
-  if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
+  if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, `${say}: the server started a run and named no run id.`);
   return { runId, existing: made.answer?.existing === true };
 }
 

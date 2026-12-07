@@ -8,10 +8,11 @@ import { join } from "node:path";
 import { runLocal } from "../lib/cli.mjs";
 
 /** A server on `token` with `agents` (one page), their creation, a pane's start (answered `existing: true` when
- *  `existing`; 404 for an agent named in `missing`), and, when `run` is given, a run's read: `run.cap` its cap (null for
+ *  `existing`; 404 for an agent named in `missing`; `refuse` ({ status, code, message }) the refusal every other start
+ *  gets), and, when `run` is given, a run's read: `run.cap` its cap (null for
  *  none), `run.status` the status it answers instead (a refused read), or `run.stall` no answer at all. `seen.requests` in order; the bodies of
  *  `seen.agents` and `seen.runs`. */
-export async function projectServer(t, token, { agents = [], existing = false, missing = [], run } = {}) {
+export async function projectServer(t, token, { agents = [], existing = false, missing = [], refuse, run } = {}) {
   const seen = { requests: [], agents: [], runs: [] };
   const listed = [...agents];
   const server = createServer(async (req, res) => {
@@ -37,6 +38,7 @@ export async function projectServer(t, token, { agents = [], existing = false, m
     if (req.method === "POST" && start) {
       seen.runs.push({ agent: decodeURIComponent(start[1]), body: JSON.parse(body) });
       if (missing.includes(decodeURIComponent(start[1]))) return json(404, { error: { code: "not_found", message: `no agent ${decodeURIComponent(start[1])}` } });
+      if (refuse) return json(refuse.status, { error: { code: refuse.code, message: refuse.message } });
       return json(existing ? 200 : 201, { run_id: "run-7", status: existing ? "running" : "queued", ...(existing ? { existing: true } : {}) });
     }
     res.writeHead(404).end();

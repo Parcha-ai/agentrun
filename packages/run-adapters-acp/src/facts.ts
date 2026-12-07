@@ -47,13 +47,12 @@ export interface AcpFacts {
   readonly label: string;
   /** A message mid-turn waits for the turn's end: ACP has no steer. */
   readonly steer: false;
-  /** A call the agent started is never run again: one cut off is reported interrupted, never repeated. */
-  readonly rerunsStarted: false;
   /** An answer cut at the output limit (stopReason max_tokens) ends the turn. */
   readonly recoversCutAnswers: 0;
 }
 
-/** The facts of the ACP harness `id`. */
+/** The facts of the ACP harness `id`. A call the agent started and the log ended is answered from it on a resume; one
+ *  cut off before its end runs again only when it is replay-safe (resumeUnstartedCalls), so rerunsStarted is not false. */
 export function acpFacts(id: string, label = id): AcpFacts {
-  return Object.freeze({ id, label, steer: false, rerunsStarted: false, recoversCutAnswers: 0 } as const);
+  return Object.freeze({ id, label, steer: false, recoversCutAnswers: 0 } as const);
 }

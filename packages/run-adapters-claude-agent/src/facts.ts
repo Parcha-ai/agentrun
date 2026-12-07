@@ -13,9 +13,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // turn: the session's steer() places it, the harness sends it to the CLI at priority `next`, and the CLI takes it as a
   // queued command. One that comes as the turn ends starts the next turn.
   steer: true,
-  // A call that started is never run again (one cut off the CLI answers "[Tool call interrupted]"; one that ended gets its
-  // recorded result); only the model calls again.
-  rerunsStarted: false,
+  // A call that started and ended gets its recorded result on a resume, never run again. One cut off before its end runs
+  // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls, before the CLI starts again); one
+  // that may not run twice the CLI answers "[Tool call interrupted]". So rerunsStarted is not false.
   // Its own tool search defers an MCP server's tools (ENABLE_TOOL_SEARCH, on under the kernel's defersCatalog), so the host offers no tools_search or tools_call beside it.
   ownToolSearch: true,
   // An answer its output limit cut, the CLI resumes itself in the same turn ("Output token limit hit. Resume directly"),

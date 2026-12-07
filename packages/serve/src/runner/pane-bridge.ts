@@ -22,7 +22,7 @@ import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask } from "../onepassword/screen-mask.js";
-import { secretAsk, secretPrelude } from "../onepassword/secret-command.js";
+import { secretExec } from "../onepassword/secret-command.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -105,24 +105,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
       // A command that asks for keys gets them in its own process's environment in the sandbox, and the shell function
       // that runs it: resolved here, on the runner, before the sandbox is asked anything. A refusal runs nothing.
-      const ask = secretAsk(body.command);
-      let env: Record<string, string> | undefined;
-      let prelude = "";
-      if (ask) {
-        // One line, naming the fix: 1Password's own words may hold a line break.
-        const refuse = (words: string) => (output(Buffer.from(`agentrun-secret: ${words.replace(/\s+/g, " ")}\n`)), { exitCode: 2 });
-        if ("refused" in ask) return refuse(ask.refused);
-        if (!opts.secrets) return refuse("this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does");
-        const secrets = opts.secrets;
-        if (ask.keys.length) {
-          const got = await secrets.grant(ask.keys);
-          if ("refused" in got) return refuse(got.refused);
-          env = got.env;
-        }
-        prelude = secretPrelude(await secrets.names());
-      }
-      const command = prelude + (opts.command ? opts.command(body.command) : body.command);
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+      const asked = await secretExec(body.command, opts.secrets);
+      if (asked && "refused" in asked) return (output(Buffer.from(`${asked.refused}\n`)), { exitCode: 2 });
+      const command = (asked?.prelude ?? "") + (opts.command ? opts.command(body.command) : body.command);
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, asked?.env) }));
     },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).

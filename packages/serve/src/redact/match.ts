@@ -1223,7 +1223,7 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
  *  string is covered there too. The cuts' cursor only goes forward within a pass: each cut is passed once a pass. A
  *  join is the same for every view that reads it: holds builds each kind once per text. With `main`, its parts are read
  *  as main's reading reads them (partsOf); its `differs`, how main's reading reads the text otherwise. */
-function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false): Join {
+function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false, propertyNamesOnly = false): Join {
   const parts: Part[] = [];
   let differs: number;
   if (kind === "again") {
@@ -1239,8 +1239,9 @@ function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly S
   // them reads whole; the pass over all of them reads them as they stand. Where it left one out and main's reading
   // pairs the quotes as this one does, a fourth pass reads the values as main's does, with the operators: all main's
   // reading reads, without a second join (holds).
-  const passes: ((part: Part) => boolean)[] = [(part) => !part.name && !part.joins, (part) => part.name, () => true];
-  if (differs === OPERATES) passes.push((part) => !part.name);
+  const names = (part: Part) => part.name;
+  const passes = propertyNamesOnly ? [names] : [(part: Part) => !part.name && !part.joins, names, () => true];
+  if (!propertyNamesOnly && differs === OPERATES) passes.push((part) => !part.name);
   for (const pass of passes) {
     let cut = 0;
     for (const part of parts) {
@@ -2194,9 +2195,10 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
  *  form encoded, an NFKC variant, its hex in any case, a hex identifier folded (`fold`), split across two strings of a
  *  JSON text (joinOf; a "+" after its head or a quote of its own in it too), or split there at its own "," or ":"
  *  (`joined`). With `cuts`, a value whose every character the view read comes from inside the cuts is not held: it is
- *  cut in place. A U+FFFF in `text` is nothing to the views (SEPARATOR); with `separated`, each one is the caller's
+ *  cut in place. `propertyNamesOnly` reads the property-name pass of each join. A U+FFFF in `text` is nothing to the
+ *  views (SEPARATOR); with `separated`, each one is the caller's
  *  mark and separates there in every view. */
-export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean } = {}): boolean {
+export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean } = {}): boolean {
   const folds = fold ? needles.folds : [];
   if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
   const has = familiesOf(text, needles);
@@ -2214,11 +2216,11 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
   const joinFor = (kind: JoinKind, main = false): Join => {
     const key = main ? `${kind} main` : kind;
     let join = joins.get(key);
-    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main)));
+    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
     return join;
   };
   for (const spec of VIEWS) {
-    if (!spec.when(has)) continue;
+    if ((propertyNamesOnly && !spec.join) || !spec.when(has)) continue;
     // A join is read as this reading reads it and, where main's reading pairs its quotes otherwise (PAIRS), as main's
     // reads it too, each of the two joins of `both` alone: what either reading finds is held. Where they differ only
     // in an operator, the join's fourth pass is main's (joinOf).

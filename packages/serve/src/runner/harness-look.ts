@@ -7,9 +7,14 @@
 // each folder above it, and its pass of the harness's binary there (claude-agent's CLI: its sha256 and `--version`). The
 // process reads no file of the install: it walks it once by stat and holds it to that look (bakedHolds), and keeps the
 // binary's pass while the binary is the file the runner checked. A process handed no look, or a look for another claim,
-// is refused.
+// is refused. Where the runner saw the install root's alone (rootAlone, with every entry's stat line and the seal's), and
+// says on this channel which slot uid it started the process as (slotUid), a process that is that uid, in a user
+// namespace of it alone (its uid map exactly that one line), holds the install by every stat line but the owner, which
+// it can't see there (harness-install.ts slotWithoutOwners, heldWithoutOwners).
 import type { Claim } from "../store/store.js";
-import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "../harness-install.js";
+import { dirname, isAbsolute, normalize } from "node:path";
+import { rootNamedIn } from "@parcha/agentrun-kernel/host";
+import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins, heldWithoutOwners, slotWithoutOwners } from "../harness-install.js";
 import { type HarnessEntry, harnessOf } from "../harness-table.js";
 
 /** What a runner hands a claim's process of the claim's harness install (held.ts harnessLook): the claim it was taken
@@ -19,19 +24,24 @@ export type HarnessLook = {
   readonly claim: { readonly runId: string; readonly epoch: number };
   readonly baked?: BakedSeen | { readonly why: string };
   readonly vouch?: string;
+  /** The uid the runner started the claim's process as, through its run-as helper (a slot's: run-child-host.ts): the
+   *  walled flag a process holds itself to its runner's look without owners by, with its own uid map. Never read from the
+   *  environment; none where the runner started it as its own user. */
+  readonly slotUid?: number;
 };
 
 /** The runner's look for `claim`, of `entry`'s install (the harness its run's launch or revision names): the image's
  *  install checked against its seal now (bakedCheck, the image's root as `env` and the image name it), and its binary's
  *  pass where the entry vouches for one. */
-export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env): Promise<HarnessLook> {
-  const look = { claim: { runId: claim.runId, epoch: claim.epoch } };
-  if (!entry?.installs || !entry.pins) return look;
-  const found = await bakedCheck(entry.installs, await entry.pins(), env);
+export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch" | "ownedLook"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number): Promise<HarnessLook> {
+  const look = { claim: { runId: claim.runId, epoch: claim.epoch }, ...(slotUid !== undefined ? { slotUid } : {}) };
+  // An npm install's look (bakedCheck), else an owner-installed harness's (agy's: archiveBakeLook), else none.
+  const found = entry?.installs && entry.pins ? await bakedCheck(entry.installs, await entry.pins(), env) : entry?.ownedLook ? await entry.ownedLook(env) : undefined;
   if (!found) return look;
   if ("why" in found) return { ...look, baked: { why: found.why } };
-  const vouch = await entry.vouch?.(found.at).catch(() => undefined);
-  return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId }, ...(vouch ? { vouch } : {}) };
+  const vouch = await entry?.vouch?.(found.at).catch(() => undefined);
+  const rootAlone = found.rootAlone === true && found.seal !== undefined && found.entries !== undefined ? { rootAlone: true as const, seal: found.seal, entries: found.entries } : {};
+  return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId, ...rootAlone }, ...(vouch ? { vouch } : {}) };
 }
 
 /** A runner's start: the image's installs of the harnesses that install on first use checked against their seals, and
@@ -58,6 +68,28 @@ export function heldHarnessLook(look: HarnessLook | undefined, claim: Pick<Claim
   if (look.claim.runId !== claim.runId || look.claim.epoch !== claim.epoch) return { found: { why: OTHER_CLAIM } };
   if (!look.baked) return { found: undefined };
   if ("why" in look.baked) return { found: { why: look.baked.why } };
-  const found = bakedHolds(entry, pins, env, look.baked);
+  const found = bakedHolds(entry, pins, env, look.baked, slotOf(look));
   return "at" in found && look.vouch ? { found, vouch: look.vouch } : { found };
+}
+
+/** The slot uid a look names (HarnessLook.slotUid), when it is a whole positive number; else none. */
+const slotOf = (look: HarnessLook): number | undefined => (typeof look.slotUid === "number" && Number.isInteger(look.slotUid) && look.slotUid > 0 ? look.slotUid : undefined);
+
+/** The claim's look at the image's install of an owner-installed harness (agy's), in its own process, from its runner's
+ *  `look`: refused where there is none or it is another claim's. Where this process can't see owners (slotWithoutOwners:
+ *  the look's slot uid is this process's and its uid map maps that uid alone), the runner's verdict is the one taken: its
+ *  refusal is this claim's, and a look that found the install root's alone is held to every entry's stat line but the
+ *  owner (heldWithoutOwners), the harness's own check then taking it in place of one by owners and never recomputing its
+ *  bake (harness-install.ts archiveBakeAt, archiveBakeChanged). `found` undefined: the harness's own check is made, by
+ *  owners, as before (where that can't see root's files as root's, it refuses). */
+export function heldOwnedLook(look: HarnessLook | undefined, claim: Pick<Claim, "runId" | "epoch">): { found: BakedFound } {
+  if (!look || typeof look !== "object" || !look.claim) return { found: { why: NO_LOOK } };
+  if (look.claim.runId !== claim.runId || look.claim.epoch !== claim.epoch) return { found: { why: OTHER_CLAIM } };
+  const slotUid = slotOf(look);
+  if (slotUid === undefined || !slotWithoutOwners(slotUid) || !look.baked) return { found: undefined };
+  if ("why" in look.baked) return { found: { why: look.baked.why } };
+  const seen = look.baked;
+  const root = rootNamedIn();
+  if (root === undefined || typeof seen.at !== "string" || !isAbsolute(seen.at) || normalize(seen.at) !== seen.at || dirname(seen.at) !== root) return { found: { why: "its runner looked at another install than the one this image names" } };
+  return { found: heldWithoutOwners(seen, slotUid) };
 }

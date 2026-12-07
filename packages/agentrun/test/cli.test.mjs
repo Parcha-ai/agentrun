@@ -87,6 +87,16 @@ test("API commands identify the CLI and preserve an explicit User-Agent", async 
   assert.deepEqual(requests.map((request) => request.headers["user-agent"]), [`agentrun-cli/${version}`, "custom-cli/1"]);
 });
 
+test("computers start --wait is its body's wait field, sent once: never the run wait that runs start --wait adds", async (t) => {
+  const { env } = scratch(t);
+  const { base, requests } = await listener(t, () => [201, "application/json", JSON.stringify({ id: "computer-1", provider: "faux-desktop", kind: "desktop" })]);
+  const target = { ...env, AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") };
+  const done = await run(target, ["computers", "start", "--kind", "desktop", "--wait"]);
+  assert.equal(done.code, 0, done.err);
+  assert.equal(JSON.parse(done.out).id, "computer-1", done.out);
+  assert.deepEqual(requests.map((one) => [one.method, one.url, JSON.parse(one.body.toString("utf8"))]), [["POST", "/v2/computers/held", { kind: "desktop", wait: true }]]);
+});
+
 test("CLI capture API commands resolve their documented noun and verb through the public bin", async (t) => {
   const { env } = scratch(t);
   const server = await listener(t, () => [200, "application/json", '{"received":true}']);

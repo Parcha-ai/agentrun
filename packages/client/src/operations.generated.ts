@@ -289,6 +289,8 @@ export type DefinitionInput = {
   };
   approvals?: "ask" | "never";
   learning?: boolean | {
+    draft_after?: number;
+    serve_after?: number;
     compile_after?: number;
     agree_min?: number;
     alone_min?: number;
@@ -395,6 +397,7 @@ export type RunSummary = {
       minutes: number;
       until?: string;
       why?: "timeout" | "lost";
+      agent?: false;
     };
   };
   sdk?: {
@@ -594,6 +597,7 @@ export type RunSummary = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -885,6 +889,7 @@ export type Run = {
       minutes: number;
       until?: string;
       why?: "timeout" | "lost";
+      agent?: false;
     };
   };
   learning?: {
@@ -973,6 +978,56 @@ export type Run = {
       detail: string;
     }>;
   };
+  learning_receipt?: {
+    text: string;
+    items: Array<{
+      kind: "off";
+      why: "agent" | "server" | "use" | "other_disk";
+    } | {
+      kind: "dropped";
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+    } | {
+      kind: "corrections_added";
+      count: number;
+    } | {
+      kind: "workflow_compiled";
+      workflow: string | null;
+      kept: boolean;
+      draft?: true;
+    } | {
+      kind: "workflow_served";
+      workflow: string;
+      served_usd: number | null;
+      by_hand_usd: number | null;
+    } | {
+      kind: "workflow_handed_back";
+      workflow: string;
+    } | {
+      kind: "workflow_called";
+      workflow: string;
+      checked: boolean;
+    } | {
+      kind: "workflow_checking";
+      workflow: string;
+    } | {
+      kind: "workflow_held";
+      workflow: string;
+      reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+      recompiling: boolean;
+      agreed?: number;
+      disagreed?: number;
+      of?: number;
+      served_usd?: number;
+      by_hand_usd?: number;
+    } | {
+      kind: "runs_until";
+      what: "compile" | "draft" | "check";
+      n: number;
+    } | {
+      kind: "learning_cost_usd";
+      usd: number | null;
+    }>;
+  } | null;
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
     name: string | null;
@@ -985,6 +1040,7 @@ export type Run = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -1136,6 +1192,8 @@ export type RunCreate = {
   workflow_first?: boolean;
   learning?: "use" | {
     settings?: {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -2829,6 +2887,232 @@ export type StartCliLearningRunResponse = {
   };
 };
 
+/** Send a held computer one protocol call (POST /computers/held/{id}/call). */
+export type CallHeldComputerBody = {
+  method: "apps.install" | "apps.launch" | "apps.list" | "apps.terminate" | "deadline.extend" | "exec.run" | "files.list" | "files.mkdir" | "files.move" | "files.read" | "files.remove" | "files.stat" | "files.write" | "hello" | "input.actions" | "mount.sync" | "ping" | "process.list" | "process.read" | "process.resize" | "process.signal" | "process.start" | "process.wait" | "process.write" | "screen.read" | "screen.shot" | "screen.watch" | "tar.pull.begin" | "tar.pull.end" | "tar.pull.read" | "tar.push.begin" | "tar.push.end" | "tar.push.write" | "ui.act" | "ui.observe";
+  params?: Record<string, unknown>;
+};
+export type CallHeldComputerResponse = {
+  ok: true;
+  value: unknown;
+} | {
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+    [key: string]: unknown;
+  };
+};
+
+/** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+export type ExecHeldComputerBody = {
+  argv: Array<string>;
+  cwd?: string;
+  env?: Record<string, string>;
+};
+export type ExecHeldComputerResponse = {
+  id: Id;
+  process_id: string;
+  pid: number | null;
+};
+
+/** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
+export type GetHeldComputerResponse = {
+  id: Id;
+  provider: string | null;
+  kind: string | null;
+  state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+  until: string | null;
+  image: string | null;
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  run_status: RunStatus;
+  tried?: Array<{
+    provider: string;
+    run_id: Id;
+    outcome: string;
+    code?: string;
+    reason?: string;
+    left?: string;
+  }>;
+} | {
+  id: Id;
+  kind: "sandbox" | "desktop" | "phone";
+  state: "starting";
+  provider: string;
+  tried: Array<{
+    provider: string;
+    run_id: Id;
+    outcome: string;
+    code?: string;
+    reason?: string;
+    left?: string;
+  }>;
+};
+
+/** The computers held for you now (GET /computers/held). */
+export type ListHeldComputersResponse = {
+  computers: Array<{
+    id: Id;
+    provider: string | null;
+    kind: string | null;
+    state: string;
+    until: string | null;
+  }>;
+};
+
+/** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
+export interface ListComputerProvidersParams {
+  kind?: "sandbox" | "desktop" | "phone";
+  prefer?: "fast" | "cheap";
+  region?: string;
+  image?: string;
+  isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+  gpu_type?: string;
+  gpu_count?: number;
+}
+export type ListComputerProvidersResponse = {
+  kind: "sandbox" | "desktop" | "phone";
+  picks: Array<{
+    provider: string;
+    unmeasured: boolean;
+    in_region: boolean;
+    boot_ms: number | null;
+    rtt_ms: number | null;
+    usd_per_hour: number | null;
+    measured_from: string | null;
+    measured_at: string | null;
+    age_days: number | null;
+    conformance_passed_at: string | null;
+    demoted: string | null;
+    isolation: string | null;
+    gpu: {
+      types: Array<string>;
+      max: number;
+      isolation?: string;
+      images?: Array<string>;
+    } | null;
+    images: Array<string>;
+  }>;
+  skipped: Array<{
+    provider: string;
+    reason: string;
+  }>;
+} | {
+  kinds: Array<{
+    kind: "sandbox" | "desktop" | "phone";
+    picks: Array<{
+      provider: string;
+      unmeasured: boolean;
+      in_region: boolean;
+      boot_ms: number | null;
+      rtt_ms: number | null;
+      usd_per_hour: number | null;
+      measured_from: string | null;
+      measured_at: string | null;
+      age_days: number | null;
+      conformance_passed_at: string | null;
+      demoted: string | null;
+      isolation: string | null;
+      gpu: {
+        types: Array<string>;
+        max: number;
+        isolation?: string;
+        images?: Array<string>;
+      } | null;
+      images: Array<string>;
+    }>;
+    skipped: Array<{
+      provider: string;
+      reason: string;
+    }>;
+  }>;
+};
+
+/** Let a held computer go (DELETE /computers/held/{id}). */
+export type ReleaseHeldComputerResponse = {
+  id: Id;
+  released: true;
+  run_status: RunStatus;
+};
+
+/** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
+export type StartHeldComputerBody = {
+  kind: "sandbox" | "desktop" | "phone";
+  provider?: string;
+  needs?: {
+    gpu?: {
+      type: string;
+      count: number;
+    };
+    image?: string;
+    isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+  };
+  prefer?: "fast" | "cheap";
+  region?: string;
+  hold_minutes?: number;
+  max_cost_usd?: number;
+  wait?: boolean;
+};
+export interface StartHeldComputerParams {
+  "Idempotency-Key"?: string;
+}
+export type StartHeldComputerResponse = {
+  id: Id;
+  provider: string;
+  kind: "sandbox" | "desktop" | "phone";
+  until: string | null;
+  image: string | null;
+  gpu: {
+    type: string;
+    count: number;
+  } | null;
+  why: {
+    provider: string;
+    unmeasured: boolean;
+    in_region: boolean;
+    boot_ms: number | null;
+    rtt_ms: number | null;
+    usd_per_hour: number | null;
+    measured_from: string | null;
+    measured_at: string | null;
+    age_days: number | null;
+    conformance_passed_at: string | null;
+    demoted: string | null;
+    isolation: string | null;
+    gpu: {
+      types: Array<string>;
+      max: number;
+      isolation?: string;
+      images?: Array<string>;
+    } | null;
+    images: Array<string>;
+  } | "named" | "replayed";
+  tried: Array<{
+    provider: string;
+    run_id: Id;
+    outcome: string;
+    code?: string;
+    reason?: string;
+    left?: string;
+  }>;
+} | {
+  id: Id;
+  kind: "sandbox" | "desktop" | "phone";
+  state: "starting";
+  provider: string;
+  tried: Array<{
+    provider: string;
+    run_id: Id;
+    outcome: string;
+    code?: string;
+    reason?: string;
+    left?: string;
+  }>;
+};
+
 /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
 export type CompleteRemoteCommandBody = {
   lease_token: string;
@@ -4222,6 +4506,24 @@ export type ListComputersResponse = {
     host_tools?: Array<string>;
     shell_note?: string;
   }>;
+};
+
+/** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+export interface ListFalModelsParams {
+  q?: string;
+  category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+  cursor?: string;
+}
+export type ListFalModelsResponse = {
+  models: Array<{
+    id: string;
+    name: string;
+    category: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    featured?: true;
+    retires_at?: string;
+    replacement?: string;
+  }>;
+  next_cursor?: string;
 };
 
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
@@ -8427,6 +8729,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listCliLearning: {"method":"GET","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollRemoteConnector: {"method":"POST","path":"/connectors/enrollment","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   grantSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/grant","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8501,6 +8810,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listComposioTriggers: {"method":"GET","path":"/settings/mcp-servers/{name}/composio/triggers","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerChoices: {"method":"GET","path":"/computers/{provider}/choices","pathParams":["provider"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputers: {"method":"GET","path":"/computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listFalModels: {"method":"GET","path":"/settings/fal/models","pathParams":[],"multiSegment":[],"query":["q","category","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listGitHubRepositories: {"method":"GET","path":"/integrations/github/repositories","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMarketplaceTemplates: {"method":"GET","path":"/marketplace/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServerNames: {"method":"GET","path":"/settings/mcp-server-names","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8715,6 +9025,22 @@ export function resources(call: Call) {
       /** Register one prompt window from an existing CLI session (POST /cli-learning/connections/{connection_id}/runs). */
       start: (connectionId: string, body: StartCliLearningRunBody, params: StartCliLearningRunParams, options?: RequestOptions): Promise<StartCliLearningRunResponse> => call("startCliLearningRun", [connectionId], body, params, options),
     },
+    computers: {
+      /** Send a held computer one protocol call (POST /computers/held/{id}/call). */
+      call: (id: string, body: CallHeldComputerBody, options?: RequestOptions): Promise<CallHeldComputerResponse> => call("callHeldComputer", [id], body, undefined, options),
+      /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+      exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
+      /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
+      get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
+      /** The computers held for you now (GET /computers/held). */
+      list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
+      /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
+      providers: (params?: ListComputerProvidersParams, options?: RequestOptions): Promise<ListComputerProvidersResponse> => call("listComputerProviders", [], undefined, params, options),
+      /** Let a held computer go (DELETE /computers/held/{id}). */
+      release: (id: string, options?: RequestOptions): Promise<ReleaseHeldComputerResponse> => call("releaseHeldComputer", [id], undefined, undefined, options),
+      /** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
+      start: (body: StartHeldComputerBody, params?: StartHeldComputerParams, options?: RequestOptions): Promise<StartHeldComputerResponse> => call("startHeldComputer", [], body, params, options),
+    },
     connectors: {
       /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */
       completeRemoteCommand: (connectorId: string, commandId: string, body: CompleteRemoteCommandBody, options?: RequestOptions): Promise<CompleteRemoteCommandResponse> => call("completeRemoteCommand", [connectorId, commandId], body, undefined, options),
@@ -8868,6 +9194,8 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
+      /** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+      listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
       /** The marketplace's templates: every package on marketplace.agentrun.ai, each with the package here that it is (GET /marketplace/templates). */

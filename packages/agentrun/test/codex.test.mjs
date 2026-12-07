@@ -436,7 +436,7 @@ test("agentrun codex outside a GitHub checkout, on a server with no agent codex:
   // An agent the person named: the server's words alone, as before.
   const named = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--agent", "named"], { cwd: join(dir, "plain") });
   assert.equal(named.code, 1, named.err);
-  assert.match(named.err, /not_found: no agent named/);
+  assert.match(named.err, /agentrun codex: the run was not started: not_found: no agent named/);
   assert.doesNotMatch(named.err, /GitHub/);
 });
 
