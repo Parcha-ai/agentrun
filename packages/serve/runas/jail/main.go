@@ -7,7 +7,7 @@
 //
 // On one locked thread it refuses uid 0 and mixed ids, has the kernel kill it when its caller goes (--parent, the
 // caller's own pid: if that is no longer its parent, the caller is gone and nothing runs), drops every capability, caps
-// the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536), starts a session of its own, marks
+// the uid's tasks (RLIMIT_NPROC at the kernel's count plus --threads, 1 to 65536, held to the hard limit in force), starts a session of its own, marks
 // every descriptor above 2 close-on-exec, sets its limits (CPU time always: --cpu, 900 s by default, 1 to 86400; no
 // core, file writes, locked memory, real-time or raised priority, or POSIX message queues), sets no_new_privs, confines
 // the file system with Landlock (read and execute beneath the --read paths, nothing else), loads a seccomp filter

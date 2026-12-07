@@ -405,3 +405,57 @@ func lateThreadsHelper(args []string) int {
 	fmt.Printf("threads %d\n", n)
 	return 0
 }
+
+// A headroom past the hard RLIMIT_NPROC in force (a CI runner's, say) can't be set by an unprivileged jail: the program
+// runs under that hard limit instead, which still bounds the uid. util-linux's prlimit lowers the hard limit and execs
+// the jail, the jail's caller this test. (A hard limit at or below the uid's tasks stops the jail's own runtime first.)
+func TestTheThreadHeadroomIsHeldToTheHardLimit(t *testing.T) {
+	prlimit, err := exec.LookPath("prlimit")
+	if err != nil {
+		t.Skip("no prlimit here")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := kernelTasks()
+	if err != nil || n == 0 {
+		t.Skipf("the uid's tasks can't be counted here: %d, %v", n, err)
+	}
+	var was syscall.Rlimit
+	if err := syscall.Getrlimit(rlimitNproc, &was); err != nil {
+		t.Fatal(err)
+	}
+	if was.Max < n+1000 {
+		t.Skipf("the hard RLIMIT_NPROC here (%d) is below the uid's %d tasks + 1000", was.Max, n)
+	}
+	hard := n + 1000
+	run := func(hard uint64) (string, string, int) {
+		limit := fmt.Sprintf("--nproc=%d:%d", hard, hard)
+		args := append(append([]string{limit, "--", jailBinary(t), "exec", "--parent", caller}, hostFlags...), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "nproc")
+		cmd := exec.Command(prlimit, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return stdout.String(), stderr.String(), exit.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return stdout.String(), stderr.String(), 0
+	}
+	if stdout, stderr, code := run(hard); code != 0 || strings.TrimSpace(stdout) != fmt.Sprintf("nproc %d", hard) {
+		t.Errorf("--threads 65536 under a hard RLIMIT_NPROC of the uid's tasks + 1000 (%d): exit %d, %q, %q; want it run under that hard limit", hard, code, stdout, stderr)
+	}
+}
+
+// nprocHelper is the `nproc` helper: it prints its hard RLIMIT_NPROC.
+func nprocHelper() int {
+	var now syscall.Rlimit
+	if err := syscall.Getrlimit(rlimitNproc, &now); err != nil {
+		return 3
+	}
+	fmt.Printf("nproc %d\n", now.Max)
+	return 0
+}

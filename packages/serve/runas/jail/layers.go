@@ -197,11 +197,23 @@ func capThreads(headroom uint64) (string, error) {
 		// A process started under a limit of 1, beside this one: the kernel is not holding this uid to RLIMIT_NPROC.
 		return "", errors.New("RLIMIT_NPROC is not enforced here: a process starts under a limit of 1")
 	}
-	limit := n + headroom
+	// A limit above the hard one in force can't be set without CAP_SYS_RESOURCE: the program gets the hard limit, which
+	// already bounds the uid, so long as it leaves room above the uid's tasks.
+	var now syscall.Rlimit
+	if err := syscall.Getrlimit(rlimitNproc, &now); err != nil {
+		return "", err
+	}
+	limit, held := n+headroom, ""
+	if limit > now.Max {
+		if now.Max <= n {
+			return "", fmt.Errorf("the hard RLIMIT_NPROC %d leaves no room above the uid's %d tasks", now.Max, n)
+		}
+		limit, held = now.Max, fmt.Sprintf(", held to the hard limit %d", now.Max)
+	}
 	if err := syscall.Setrlimit(rlimitNproc, &syscall.Rlimit{Cur: limit, Max: limit}); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("RLIMIT_NPROC %d (the uid's %d tasks + %d)", limit, n, headroom), nil
+	return fmt.Sprintf("RLIMIT_NPROC %d (the uid's %d tasks + %d%s)", limit, n, headroom, held), nil
 }
 
 // kernelTasks finds how many tasks the kernel counts against this uid's RLIMIT_NPROC: one less than the lowest soft

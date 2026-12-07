@@ -179,6 +179,7 @@ for (const [file, names] of COMPUTED_READS) {
 const NOT_FOR_RUN = {
   AGENTRUN_SECRETS_FD: "where a run's keys come from: childEnv sets it for the run, never from the runner's",
   AGENTRUN_SECRETS_LEN: "how long a run's keys are: childEnv sets it for the run, never from the runner's",
+  AGENTRUN_CODE_MODE_HOST_JAIL: "the jail Codex's code-mode host wrapper runs its host under: the Codex adapter sets it for Codex's app-server alone (host-jail.ts), from AGENTRUN_SCRIPT_JAIL, never from the runner's",
   DOCKER_HOST: "the docker daemon the runner's computers start on: a run's process starts no container (its computer is the runner's, run-child-deps.ts computerForClaim), and the daemon is root's",
   DOCKER_CONTEXT: "the docker CLI's context, as DOCKER_HOST",
   DOCKER_CONFIG: "the docker CLI's config folder, which holds its registry credentials: as DOCKER_HOST",
