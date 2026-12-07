@@ -119,13 +119,17 @@ const (
 	dnModify  = 0x2  // DN_MODIFY
 )
 
-// mmap of anonymous memory takes MAP_PRIVATE alone: RLIMIT_DATA, the jail's bound on the program's writable memory,
-// counts private writable mappings, never shared ones, so a shared anonymous mapping (MAP_SHARED, or
-// MAP_SHARED_VALIDATE) is refused. Every file mapping runs: a shared writable one needs a descriptor open to write,
-// which Landlock refuses outside the program's own reads.
+// mmap of anonymous memory takes MAP_PRIVATE alone, and no mapping grows down: RLIMIT_DATA, the jail's bound on the
+// program's writable memory, counts private writable mappings that are no stack, never shared ones nor one growing down
+// (MAP_GROWSDOWN, which the kernel counts as a stack and bounds by RLIMIT_STACK only as it grows, never as it is
+// mapped), so a shared anonymous mapping (MAP_SHARED, or MAP_SHARED_VALIDATE) is refused, and so is MAP_GROWSDOWN on
+// any mapping (the kernel refuses it on a file's already). Thread stacks take MAP_STACK, which is counted. Every other
+// file mapping runs: a shared writable one needs a descriptor open to write, which Landlock refuses outside the
+// program's own reads.
 const (
-	mapAnonymous = 0x20 // MAP_ANONYMOUS, on amd64 and arm64 alike
-	mapType      = 0x03 // MAP_SHARED | MAP_PRIVATE: MAP_SHARED_VALIDATE is both
+	mapAnonymous = 0x20  // MAP_ANONYMOUS, on amd64 and arm64 alike
+	mapGrowsDown = 0x100 // MAP_GROWSDOWN, on amd64 and arm64 alike
+	mapType      = 0x03  // MAP_SHARED | MAP_PRIVATE: MAP_SHARED_VALIDATE is both
 	mapPrivate   = 0x02
 )
 
@@ -302,6 +306,7 @@ func program(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfJeq, prSetPdeathsig, "eperm", "allow")
 	p.label("check mmap")
 	p.emit(bpfLdAbs, offArg0+24, "", "") // flags, args[3]
+	p.emit(bpfJset, mapGrowsDown, "eperm", "")
 	p.emit(bpfJset, mapAnonymous, "", "allow")
 	p.emit(bpfAndK, mapType, "", "")
 	p.emit(bpfJeq, mapPrivate, "allow", "eperm")
