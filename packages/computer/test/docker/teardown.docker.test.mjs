@@ -14,6 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import { VOLUME_SUBPATH_ENGINE } from "../../dist/index.js";
+import { observeCutoff } from "./cutoff-observer.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -156,25 +157,7 @@ describe("a test file that is cut off leaves no container or volume it made", { 
 		const flags = how === "crash" ? ["--import", join(dir, "crash.mjs")] : [];
 		const run = spawn(process.execPath, [...flags, "--test", "--test-timeout=900000", join(HERE, `${file}.docker.test.mjs`)], { env, stdio: "ignore" });
 		const ended = new Promise((resolve) => run.once("exit", (code, signal) => resolve({ code, signal })));
-		let finished = false;
-		ended.then(() => {
-			finished = true;
-		});
-		const bound = Date.now() + 240_000;
-		let seen = false;
-		let notYet = false;
-		let atCut = [];
-		while (!finished && Date.now() < bound) {
-			const names = namesIn(log).containers;
-			// Early: cut off as soon as a name is logged, while the slowed `docker run` has not made its container yet.
-			if (early ? names.length > 0 : names.length >= logged && names.some(exists)) {
-				seen = true;
-				notYet = !names.some(exists);
-				atCut = names;
-				break;
-			}
-			await sleep(200);
-		}
+		const { seen, notYet, atCut } = await observeCutoff({ ended, readNames: () => namesIn(log).containers, exists, early, logged });
 		for (const name of namesIn(log).containers) everything.containers.add(name);
 		if (seen && how !== "crash") run.kill("SIGTERM");
 		const exit = await Promise.race([ended, sleep(120_000, undefined, { ref: false }).then(() => undefined)]);
