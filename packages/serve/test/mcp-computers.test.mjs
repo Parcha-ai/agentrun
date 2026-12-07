@@ -379,7 +379,7 @@ test("computers_providers: with needs, only the providers that give them are pic
   assert.equal(offers.modal.gpu.max, 8);
   assert.ok(offers.modal.gpu.types.includes("A100-80GB") && offers.modal.gpu.types.includes("H100"), JSON.stringify(offers.modal));
   assert.equal(offers.modal.gpu.isolation, "gvisor", "a GPU computer's own isolation");
-  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1 });
+  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1, images: ["daytona-gpu", "default"] });
   assert.deepEqual([offers.daytona.isolation, offers.e2b.isolation, offers.e2b.gpu, offers.e2b.images], ["container", "microvm", null, []]);
 
   const h100 = (await server.tool("computers_providers").run({ kind: "sandbox", gpu: { type: "H100", count: 2 } }, server.context)).structuredContent;
@@ -444,8 +444,22 @@ test("computers_providers and computers_start: an image the operator names here 
   const named = (await server.tool("computers_start").run({ kind: "sandbox", provider: "e2b", image: "my-template" }, server.context)).structuredContent;
   assert.deepEqual([named.provider, named.image], ["e2b", "my-template"], JSON.stringify(named));
   assert.deepEqual(server.bodies[0].definition.computer, { kind: "sandbox", provider: "e2b", image: "my-template" }, "the run's setting names it, as an agent's may");
-  const auto = (await server.tool("computers_start").run({ kind: "sandbox", image: "my-snapshot", gpu: { type: "H100", count: 1 } }, server.context)).structuredContent;
-  assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", "my-snapshot", { type: "H100", count: 1 }], "the snapshot selects the default configuration, its GPUs with it");
+  const auto = (await server.tool("computers_start").run({ kind: "sandbox", image: "my-snapshot" }, server.context)).structuredContent;
+  assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", "my-snapshot", null], "the snapshot selects the default configuration");
+  assert.deepEqual(plain.picks.find((one) => one.provider === "daytona").gpu.images, ["daytona-gpu", "default"], "the images its GPU computers start from");
+
+  // Daytona's GPU computers start from its GPU snapshot or its default alone (its check()), and every Daytona computer
+  // here starts from the operator's snapshot: an H100 from it, or from no image named, is no Daytona's.
+  const made = server.bodies.length;
+  const h100 = { type: "H100", count: 1 };
+  const fromSnapshot = await server.tool("computers_start").run({ kind: "sandbox", image: "my-snapshot", gpu: h100 }, server.context);
+  assert.equal(fromSnapshot.structuredContent.error.code, "computer_unavailable", JSON.stringify(fromSnapshot.structuredContent));
+  assert.equal(fromSnapshot.structuredContent.error.details.skipped.find((one) => one.provider === "daytona").reason, 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
+  const namedDaytona = await server.tool("computers_start").run({ kind: "sandbox", provider: "daytona", gpu: h100 }, server.context);
+  assert.equal(namedDaytona.structuredContent.error.message, `daytona can't give a sandbox computer with 1 H100: Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"`);
+  assert.equal(server.bodies.length, made, "no run made for either");
+  const gpuPicks = (await server.tool("computers_providers").run({ kind: "sandbox", gpu: h100 }, server.context)).structuredContent;
+  assert.deepEqual(gpuPicks.picks.map((one) => one.provider), ["modal"], JSON.stringify(gpuPicks));
 
   // On the descriptors alone, neither is an image of theirs: the raw view refused what a run here takes.
   const raw = needsServer({ e2b: [UP] });

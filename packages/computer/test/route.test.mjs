@@ -4,9 +4,13 @@
 // one dropped was dropped. No vendor, no environment, and no clock: a pass's age is the table's own (its newest row),
 // which the shipped table's case proves with the clock mocked a year apart.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { mock } from "node:test";
+import { DaytonaProvider } from "../dist/daytona.js";
 import { defineProvider, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
-import { ISOLATION_NEEDS, ISOLATION_RANK, routeComputer } from "../dist/route.js";
+import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
 const DESKTOP = { kind: "desktop", groups: ["screen", "input.pointer", "input.keys"], isolation: "vm" };
@@ -276,6 +280,33 @@ test("over the real providers: an H100 is Daytona's or Modal's, as their descrip
 	assert.deepEqual([reasons(vm.skipped).daytona, reasons(vm.skipped).modal], ["Daytona: its sandbox with GPUs is isolated by container, less than vm", "Modal: its sandbox with GPUs is isolated by gvisor, less than vm"]);
 	// Every real configuration declares one, so a need is read off each provider with no vendor call.
 	for (const one of PROVIDERS) for (const configuration of one.capabilities) assert.ok(ISOLATIONS.includes(configuration.isolation), `${one.id}: ${configuration.isolation}`);
+});
+
+test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none", (t) => {
+	const gpu = { type: "H100", count: 1 };
+	const daytona = PROVIDERS.find((one) => one.id === "daytona");
+	const dir = mkdtempSync(join(tmpdir(), "route-daytona-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const daemonPath = join(dir, "computerd");
+	writeFileSync(daemonPath, "a stand-in for computerd\n");
+	const provider = new DaytonaProvider({ apiKey: "daytona_fake_route_key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
+	// The image serve starts a Daytona sandbox from (computer-deps.ts computerSpecOf): the operator's snapshot, else the
+	// kind's default. The router says yes exactly where check() takes that image with the GPUs, the image asked or not.
+	for (const named of [undefined, "my-snapshot", "daytona-gpu", "default"]) {
+		const entry = named === undefined ? daytona : { ...daytona, namedImage: named };
+		const checked = provider.check({ image: named ?? daytona.defaultImage.sandbox, lifetimeMs: 600_000, network: "none", gpu });
+		for (const asked of named === undefined ? [undefined] : [undefined, named]) {
+			const refused = offerRefusal({ kind: "sandbox", gpu, ...(asked === undefined ? {} : { image: asked }) }, entry);
+			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() ${JSON.stringify(checked)}`);
+		}
+	}
+	const snapshot = { ...daytona, namedImage: "my-snapshot" };
+	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot", gpu }, snapshot), 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
+	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot" }, snapshot), undefined, "with no GPU, the snapshot is one of Daytona's");
+	const routed = routeComputer({ kind: "sandbox", image: "my-snapshot", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS);
+	assert.deepEqual(routed.picks, [], "no provider gives an H100 from my-snapshot");
+	// Modal's GPU computers take any of its images, and E2B gives none: only Daytona declares the images its GPUs start from.
+	assert.deepEqual(PROVIDERS.flatMap((one) => one.capabilities.filter((configuration) => configuration.gpu?.images !== undefined).map(() => one.id)), ["daytona"]);
 });
 
 test("over the real providers: each one is picked or skipped with a reason, and a browser is never a sandbox", () => {

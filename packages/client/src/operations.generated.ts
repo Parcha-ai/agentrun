@@ -4164,6 +4164,7 @@ export type ListComputersResponse = {
           diskMb: number;
         };
         mounts?: Array<string>;
+        images?: Array<string>;
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -4649,6 +4650,7 @@ export type SaveComputerKeysResponse = {
       diskMb: number;
     };
     mounts?: Array<string>;
+    images?: Array<string>;
     fence?: "netns" | "userns-netns";
     why?: string;
   };
