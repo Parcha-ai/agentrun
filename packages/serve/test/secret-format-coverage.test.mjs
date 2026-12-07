@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactedAnswer, redactedCall } from "../dist/key-refusal.js";
+import { scanned } from "../dist/redact/match.js";
 import { unstorable } from "../dist/learn/check.js";
+import { redactSecrets } from "../dist/learn/secrets.js";
 import { scrub } from "../dist/secret-cut.js";
 
 const word = (length) => "a7P3k1wQ9gY8u6V0".repeat(Math.ceil(length / 16)).slice(0, length);
@@ -71,3 +73,11 @@ for (const [id, value] of samples) {
     });
   }
 }
+
+test("reading repeated credential prefixes stays within the work envelope", () => {
+  const prefix = "pypi-AgEIcHlwaS5vcmc";
+  const repeated = `${prefix}-`.repeat(50_000);
+  scanned.chars = 0;
+  assert.equal(redactSecrets(`before ${repeated} after`, [], Number.POSITIVE_INFINITY), "before [redacted] after");
+  assert.ok(scanned.chars <= 128 * repeated.length);
+});
