@@ -3794,6 +3794,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class RunSummarySdk(TypedDict):
@@ -6859,6 +6860,7 @@ class _RunComputerHeldRequired(TypedDict):
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class _RunLearningRequired(TypedDict):

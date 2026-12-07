@@ -395,6 +395,7 @@ export type RunSummary = {
       minutes: number;
       until?: string;
       why?: "timeout" | "lost";
+      agent?: false;
     };
   };
   sdk?: {
@@ -885,6 +886,7 @@ export type Run = {
       minutes: number;
       until?: string;
       why?: "timeout" | "lost";
+      agent?: false;
     };
   };
   learning?: {

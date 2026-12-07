@@ -259,6 +259,10 @@ export interface ComputerForClaimDeps {
   /** The run needs its computer at the claim (a held run, whose owner calls it before the agent starts; a checkout made
    *  through it): a sandbox is started then, never at its first call. */
   readonly startNow?: true;
+  /** The run is a computer held with no agent (run-launch.ts hold.agent false, POST /v2/computers/held): its computer
+   *  holds no run's folder, in either mode, on any provider (resolve-computer.ts resolveComputer noFolder), so nothing of
+   *  this machine or the run's disk is mounted in it. */
+  readonly noFolder?: true;
   /** Told when the claim attaches a computer an earlier claim kept at its park, whose run folder is mounted under that
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
@@ -1958,7 +1962,7 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
-  const resolved = await resolveComputer(setting, deps.mode, kinds, side);
+  const resolved = await resolveComputer(setting, deps.mode, kinds, side, { noFolder: deps.noFolder === true });
   if ("refused" in resolved) throw unavailable(resolved.refused);
   if (resolved.kind === "none") return { computer: undefined, release: noop };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.

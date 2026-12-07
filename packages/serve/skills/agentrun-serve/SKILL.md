@@ -371,7 +371,9 @@ A refusal comes back as a tool error holding the server's `error`: `code`, `mess
 
 ### Get a computer
 
-For a machine of your own (a sandbox to build or test in, a desktop, a phone), with no agent on it:
+For a machine of your own (a sandbox to build or test in, a desktop, a phone), with no agent on it. It mounts nothing
+of the server, so any provider whose keys are saved serves one (a Modal, Daytona or E2B sandbox, a GPU one too) on a
+laptop server as well; files go in and out through `computers_call` (`files.write`, `files.read`):
 
 1. `computers_providers` with `{"kind": "sandbox"}`: the picks, best first. No picks means no provider's keys are
    saved here: each `skipped` row says which key; tell the person, never guess one.
