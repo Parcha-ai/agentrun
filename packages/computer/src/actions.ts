@@ -57,15 +57,18 @@ export const UI_CLICK_GAP_MS = 60;
 export const UI_SCROLL_GAP_MS = 30;
 /** How long a phone reads its window back after a ui.act step for a sign it landed: phoned's Settle.SIGN_MS. */
 export const UI_SIGN_MS = 400;
+/** How long a phone's ui.act type step waits, in the foreground, for the field it types into to take the focus: 10
+ *  reads 50 ms apart (UiDriver.java). */
+export const UI_TYPE_FOCUS_MS = 500;
 
 /** How long a ui.act's steps hold a phone at least: after each step, UI_SIGN_MS waiting for a sign it landed (a scroll
  *  that moves nothing waits for none); each drag's ms (DEFAULT_DRAG_MS when it names none); and, when the act allows the
  *  foreground (where a phone touches instead of asking the app), a right click's UI_RIGHT_CLICK_MS, UI_CLICK_GAP_MS
- *  between a click's taps, and a scroll's swipe: its larger of |dx| and |dy| in ms, DEFAULT_DRAG_MS at least, then
- *  UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer (its swipes move device pixels), so a scroll counts at
- *  least this. Without the foreground those steps are the app's own actions, which hold no touch. Not counted: a step
- *  that brings another app in front reads that app's window for up to the act's settle (MAX_SETTLE_MS) instead. A step
- *  that is not an object counts 0. */
+ *  between a click's taps, UI_TYPE_FOCUS_MS for a field typed into to take the focus, and a scroll's swipe: its larger of
+ *  |dx| and |dy| in ms, DEFAULT_DRAG_MS at least, then UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer
+ *  (its swipes move device pixels), so a scroll counts at least this. Without the foreground those steps are the app's
+ *  own actions, which hold no touch. Not counted: the keystrokes of a typed text, and a step that brings another app in
+ *  front, which reads that app's window for up to MAX_SETTLE_MS instead. A step that is not an object counts 0. */
 export function actStepsMs(steps: unknown, foreground: boolean): number {
 	if (!Array.isArray(steps)) return 0;
 	return steps.reduce<number>((sum, step) => {
@@ -77,6 +80,7 @@ export function actStepsMs(steps: unknown, foreground: boolean): number {
 			return move === 0 ? sum : sum + UI_SIGN_MS + (foreground ? Math.max(DEFAULT_DRAG_MS, move) + UI_SCROLL_GAP_MS : 0);
 		}
 		if ("click" in one && foreground) return sum + UI_SIGN_MS + (one.button === "right" ? UI_RIGHT_CLICK_MS : typeof one.count === "number" && one.count > 1 ? (one.count - 1) * UI_CLICK_GAP_MS : 0);
+		if ("type" in one && foreground && one.into !== undefined) return sum + UI_SIGN_MS + UI_TYPE_FOCUS_MS;
 		return sum + UI_SIGN_MS;
 	}, 0);
 }

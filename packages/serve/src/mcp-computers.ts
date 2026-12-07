@@ -19,7 +19,7 @@
 // retry with that key moves the same start on; computers_list lists the starts still on their way as stored, moving none;
 // computers_call asks the computer to wait EXEC_MS at most; computers_release answers its release requested once it
 // outlives startMs.
-import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS } from "@parcha/agentrun-computer";
+import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK, WALK_MS } from "./computers-held.js";
@@ -189,24 +189,36 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
     const budget = actBudget(given);
     if (budget.total > EXEC_MS) {
       const words = `ui.act runs its steps, settles and then waits for its expect, one after the other: here ${budget.words}, ${budget.total} ms in all, more than the ${EXEC_MS} ms a call here waits (a client such as Claude Code cuts a tool call that answers nothing for 60 s). Nothing was sent`;
-      if (budget.steps + budget.settle > EXEC_MS) throw new ArgumentError("params.steps", "too_long", `${words}: split the steps into acts whose steps take ${EXEC_MS - MAX_SETTLE_MS} ms or less`);
-      throw new ArgumentError("params.expect.timeoutMs", "too_long", `${words}: give expect.timeoutMs ${Math.max(0, EXEC_MS - budget.steps - budget.settle)} or less (it is ${DEFAULT_EXPECT_MS} when left out), then act again with steps [] and the expect (timeoutMs ${EXEC_MS - MAX_SETTLE_MS} or less) to wait for the rest`);
+      if (budget.steps + budget.settle > EXEC_MS) throw new ArgumentError("params.steps", "too_long", `${words}: split the steps into acts whose steps take ${EXEC_MS - budget.settle} ms or less`);
+      const rest = EXEC_MS - settleMs([], budget.window);
+      throw new ArgumentError("params.expect.timeoutMs", "too_long", `${words}: give expect.timeoutMs ${Math.max(0, EXEC_MS - budget.steps - budget.settle)} or less (it is ${DEFAULT_EXPECT_MS} when left out), then act again with steps [] and the expect (timeoutMs ${rest} or less) to wait for the rest`);
     }
   }
   return { params: given };
 }
 
+/** How long a phone's ui.act settles after its steps, at most (UiDriver.java): it reads one final view, settling its
+ *  window (MAX_SETTLE_MS) and, for a window expect, the app's main window too (MAX_SETTLE_MS more); a verified set holds
+ *  SET_HOLD_MS and reads that view again; and with no window expect it first waits for the window of an app that came
+ *  in front (MAX_SETTLE_MS, follow). */
+function settleMs(steps: readonly Json[], window: boolean): number {
+  const set = steps.some((one) => "set" in one);
+  const final = window ? 2 * MAX_SETTLE_MS : MAX_SETTLE_MS;
+  return (window ? 0 : MAX_SETTLE_MS) + (set ? 2 * final + SET_HOLD_MS : final);
+}
+
 /** How long a ui.act may take, its parts one after the other: what its steps hold a phone for (actStepsMs: each step's
- *  wait for a sign, its drags' ms, and in the foreground its right clicks, a click's tap gaps and its scrolls' swipes), one settle (MAX_SETTLE_MS)
- *  and a set's hold (SET_HOLD_MS) after its steps, and its expect's timeoutMs (DEFAULT_EXPECT_MS when left out). */
-function actBudget(given: Json | undefined): { steps: number; settle: number; expect: number; total: number; words: string } {
+ *  wait for a sign, its drags' ms, and in the foreground its right clicks, a click's tap gaps, a typed field's focus and
+ *  its scrolls' swipes), its settle after them (settleMs), and its expect's timeoutMs (DEFAULT_EXPECT_MS when left out). */
+function actBudget(given: Json | undefined): { steps: number; settle: number; expect: number; total: number; window: boolean; words: string } {
   const steps = Array.isArray(given?.steps) ? given.steps.filter(isObject) : [];
   const held = actStepsMs(steps, given?.foreground === true);
-  const settle = MAX_SETTLE_MS + (steps.some((one) => "set" in one) ? SET_HOLD_MS : 0);
   const expect = isObject(given?.expect) ? given.expect : undefined;
+  const window = isObject(expect?.window);
+  const settle = settleMs(steps, window);
   const wait = expect === undefined ? 0 : typeof expect.timeoutMs === "number" ? expect.timeoutMs : DEFAULT_EXPECT_MS;
   const said = expect === undefined ? "no expect" : `expect ${wait} ms${typeof expect.timeoutMs === "number" ? "" : " (its default)"}`;
-  return { steps: held, settle, expect: wait, total: held + settle + wait, words: `steps ${held} ms (each step up to ${UI_SIGN_MS} for a sign it landed; a drag ${DEFAULT_DRAG_MS} when it names no ms; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settling up to ${settle} ms, ${said}` };
+  return { steps: held, settle, expect: wait, total: held + settle + wait, window, words: `steps ${held} ms (each step up to ${UI_SIGN_MS} for a sign it landed; a drag ${DEFAULT_DRAG_MS} when it names no ms; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, ${UI_TYPE_FOCUS_MS} for a field typed into to take the focus, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settling up to ${settle} ms (${MAX_SETTLE_MS} for each window it reads, and for a set ${SET_HOLD_MS} and the reads again), ${said}` };
 }
 
 /** An exec.run's answer, said when its timeoutMs stopped the command: what was killed, and where longer work goes. */
@@ -437,7 +449,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
