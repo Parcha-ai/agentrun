@@ -260,8 +260,8 @@ export class RunStorage implements Journal {
   }
 
   /** One transaction of the store's connection, its work stepping only its own statements (it holds every other call). */
-  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>): Promise<R> {
-    return this.#db.transaction((tx) => work(tx));
+  #transaction<R>(work: (tx: SqliteExecutor) => Promise<R>, options: { readonly lazy?: boolean } = {}): Promise<R> {
+    return this.#db.transaction((tx) => work(tx), options);
   }
 
   /** The run whose journal this is. */
@@ -329,6 +329,11 @@ export class RunStorage implements Journal {
     const taking: number[] = [];
     // Whether a stored batch of this commit writes the staged patch's effect: only then does the patch land.
     let patching = false;
+    // A commit of journal rows alone is lazy (TransactionOptions.lazy): the run's own at once, on the disk at the next
+    // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
+    // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
+    // the run's state, its outbox rows, a person's answer) stays durable.
+    const lazy = staged === undefined && this.#takes.size === 0;
     // Queued at once, with nothing awaited before it (a fresh journal reads its namespace inside the transaction), so a
     // store close asked after this commit waits for it. The transaction holds the store's one connection: its work awaits
     // only its own statements, never a model or a tool.
@@ -400,8 +405,10 @@ export class RunStorage implements Journal {
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
         if (patching) await refuseLeftovers(tx, this.#runId, staged?.run?.state, now, this.#dialect, staged?.run?.keepsEnd === true, staged?.run?.census);
+        // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
+        if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }
-    });
+    }, { lazy });
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     // Ids written now are no longer fresh: a take staged after this cannot name them.
     for (const [index, writes] of batches.entries()) {

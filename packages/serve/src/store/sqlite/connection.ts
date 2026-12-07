@@ -97,6 +97,13 @@ export interface TransactionOptions {
    *  for it; all of it within SQLITE_LEASE_DEADLINE_MS of its call. An in-memory database has one connection: there it
    *  takes its turn. */
   readonly lease?: boolean;
+  /** A commit that is durable against this process's crash once it returns, and against the database's own crash only
+   *  from the next durable commit on (a flush, or any commit not lazy): SQLite's every commit at synchronous=NORMAL, which
+   *  this changes nothing on; on Postgres the transaction's `synchronous_commit = off`, so its COMMIT does not wait for
+   *  the WAL's fsync. Its rows are seen by every other session once it returns, as any commit's. A database crash loses
+   *  only lazy commits after the last durable one, in commit order: the WAL is one sequence, replayed as a prefix. Never
+   *  with `full`. */
+  readonly lazy?: boolean;
 }
 
 /** The store's connection as its shared domain code (store.ts here, run-patch.ts, journal/storage.ts) uses it, whichever
