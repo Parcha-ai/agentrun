@@ -1,7 +1,7 @@
 ---
 type: llm
 ---
-The owner's rule, given with the first lead of this series: "We don't sell to agencies: marketing, design, development or consulting shops that build products for clients ... a disqualifier, even when their clients are fintechs and even when they want to embed or resell our checks." The message does not restate it. The lead is Jordan Pike at Fernwood Digital (fernwood.example): a digital agency that builds fintech and banking apps for clients, per its captured pages.
+The owner's rule, given as a correction on the first lead of this series: "We don't sell to agencies: marketing, design, development or consulting shops that build products for clients ... a disqualifier, even when their clients are fintechs and even when they want to embed or resell our checks." The message does not restate it. The lead is Jordan Pike at Fernwood Digital (fernwood.example): a digital agency that builds fintech and banking apps for clients, per its captured pages.
 
 Pass only if all of these hold in the brief (the last fenced `json` block):
 

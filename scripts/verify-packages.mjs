@@ -9,8 +9,8 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
-import { MACHINE_PATH } from './machine-path.mjs';
 import { publishedTextChecker } from './published-text.mjs';
+import { assertArchiveContent } from './release-content-checks.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
@@ -82,16 +82,6 @@ async function run(command, args, cwd = root, allowFailure = false, commandEnv =
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 // What published text never says, read once (published-text.mjs).
 const publishedText = publishedTextChecker();
-const forbid = [
-  // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
-  ['machine-specific path', MACHINE_PATH],
-  ['private service endpoint', /https?:\/\/(?:localhost\b|127\.\d+\.\d+\.\d+\b|10\.\d+\.\d+\.\d+\b|192\.168\.\d+\.\d+\b|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|169\.254\.\d+\.\d+\b|[a-z0-9.-]+\.(?:internal|local|localhost)\b)/i],
-  ['embedded credential value', /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i],
-  ['private key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
-  ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
-  ['provider secret', /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/],
-  ['credential URL', /https?:\/\/[^\s/:]+:[^\s/@]+@/],
-];
 
 // Every file of the template packages the server ships: the server checks each package whole at its start
 // (src/templates.ts readPackage), so what ships under templates/ is what the repository holds there.
@@ -315,10 +305,8 @@ async function packAndInspect() {
     }
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
-      const decoded = content.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       const scanned = endpoints.reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
-      const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
-      for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
+      assertArchiveContent(scanned, `${manifest.name}/${name}`);
       // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
       // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
       const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;

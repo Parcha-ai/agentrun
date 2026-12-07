@@ -84,6 +84,9 @@ export type PtyHostOptions = {
   readonly spawn?: PtySpawn;
   readonly scrollback?: number;
   readonly viewerBufferMax?: number;
+  /** A mask of what each terminal's CLI draws, made for each terminal (screen-mask.ts streamMask): applied before the
+   *  kept screen or any viewer gets a byte. None: drawn as written. */
+  readonly mask?: () => (chunk: string) => string;
 };
 
 /** One terminal, as the host lists it. */
@@ -227,7 +230,9 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
     const t: Terminal = { id, proc, screen, viewers: new Set(), size, lastUsed: Date.now(), ...(ask.resume ? { resume: ask.resume } : {}) };
     counts.spawned += 1;
     terms.set(id, t);
-    proc.onData((data) => {
+    const masked = opts.mask?.();
+    proc.onData((written) => {
+      const data = masked ? masked(written) : written;
       const at = Date.now();
       if (t.inputAt !== undefined) {
         const ms = at - t.inputAt;

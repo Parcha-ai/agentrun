@@ -233,8 +233,7 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   await host.at?.("run_made_from_gone", runId);
   await host.forgetCopies(run.agentId, runId);
   await purgeOneOrRefuse(host, run.agentId, runId, runId, true);
-  // Again after the purge committed: a copy written meanwhile (an SDK start's inbox, which checks its writers after it is
-  // written) is seen by this pass, or saw the purge itself.
+  // Catch SDK inboxes committed between the first scan and the purge. A later SDK start sees the tombstone.
   await host.forgetCopies(run.agentId, runId);
 }
 
