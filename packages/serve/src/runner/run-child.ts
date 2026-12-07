@@ -125,6 +125,8 @@ channel.expose("loop", async (method, args) => {
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         live: (reader) => void (read = reader),
+        // Its first model request, told to its runner's claim reserve (run-child-host.ts starting).
+        modelAsked: () => channel.post("runner", "asked", []),
         redact: own.redact,
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),

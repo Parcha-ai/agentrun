@@ -30,6 +30,8 @@ function heldTurns() {
     const loop = {
       claim: null,
       finishTurn: () => finishTurn(),
+      /** The run's session sends its first model request: its runner is told (LoopDeps.modelAsked). */
+      ask: () => deps.modelAsked?.(),
       async start(claim) {
         loop.claim = claim;
         loops.set(claim.runId, loop);
@@ -185,9 +187,9 @@ test("a claim that throws after others landed keeps those: the runs already clai
 
 // The claim reserve (memory-pressure.ts claimReserve): the budget above is what the harnesses reserve, and a container
 // can hold less than the runner thinks (a limit hidden from it, runs that grow past their weight). So a claim is made
-// only while what the container holds, with the weight of every run claimed in the last minute that has not had the
-// time to grow, stays under 85% of its limit. A burst of claims made before any of them grew can't take the container
-// past the claim pause's line once they do.
+// only while what the container holds, with what each run still starting has yet to grow to its weight, stays under 85%
+// of its limit. A burst of claims made before any of them grew can't take the container past the claim pause's line once
+// they do. A run is starting until its session sends its first model request, or for a minute at most.
 
 /** A container of `limitMib` holding `used.mib` (a test moves it), as containerMemory reads it. */
 const container = (limitMib, used) => () => ({ usedBytes: used.mib * 2 ** 20, limitBytes: limitMib * 2 ** 20 });
@@ -203,8 +205,10 @@ test("a burst of claims reserves each run's weight against what the container ho
   // 400 + 4 x 288 = 1552 of the 1700 under 85%; a fifth would be 1840. The budget (100 GB) never binds.
   assert.deepEqual(held(), ids.slice(0, 4));
   assert.equal(await state("run-5-heavy"), "queued");
-  // The four grew as they were weighed: what the container holds now is theirs, never counted twice.
+  // The four grew to their weights and sent their first model requests: what the container holds now is theirs, and
+  // nothing more is reserved for them.
   used.mib = 400 + 4 * 288;
+  for (const id of ids.slice(0, 4)) turns.loops.get(id).ask();
   await polls();
   assert.equal(await state("run-5-heavy"), "queued", "still no room: 1552 held");
   turns.loops.get("run-1-heavy").finishTurn();
@@ -213,38 +217,113 @@ test("a burst of claims reserves each run's weight against what the container ho
   await until(() => turns.loops.has("run-5-heavy"), "the fifth claimed once one ended");
 });
 
-test("claimReserve: what the container will hold is the most of what it holds now and, from each claim on, what it held at that claim and the weights claimed since; a run reserves for a minute while held, and nothing where the memory can't be read", async () => {
+test("under steady arrival a run that has sent its first model request reserves nothing more: the runs that replace those ending are claimed as soon as the container has room for them, not a minute after each claim", async (t) => {
+  const { claimReserve } = await import("../dist/runner/memory-pressure.js");
+  const used = { mib: 400 };
+  const reserve = claimReserve({ read: container(2000, used) });
+  const ids = ["run-1-heavy", "run-2-heavy", "run-3-heavy", "run-4-heavy", "run-5-heavy", "run-6-heavy"];
+  const { turns, polls, held, state } = await memoryRunner(t, 100_000, ids, { room: reserve.room, claimed: reserve.claimed });
+  await until(() => turns.loops.size === 4, "four heavy runs claimed");
+  await polls();
+  assert.equal(await state("run-5-heavy"), "queued");
+  // The four are up at 200 MiB each, under their 288 (a run that sent its request may hold less than its weight): 1200 of
+  // the 1700. Not yet asked, each still reserves its whole weight here (its tree unknown): 1200 + 4 x 288 is past the line.
+  used.mib = 400 + 4 * 200;
+  await polls();
+  assert.equal(await state("run-5-heavy"), "queued", "still starting: their weights reserved");
+  // They send their first model requests: 1700 - 1200 = 500 of room, a fifth fits (288) and a sixth then does not.
+  for (const id of ids.slice(0, 4)) turns.loops.get(id).ask();
+  await until(() => turns.loops.has("run-5-heavy"), "the fifth claimed once the four asked");
+  await polls();
+  assert.deepEqual(held(), ids.slice(0, 5));
+  assert.equal(await state("run-6-heavy"), "queued", "the fifth's own weight is reserved while it starts");
+});
+
+test("claimReserve: a run still starting reserves its weight less what its tree holds now; nothing once it asked, a minute after its claim, or once no longer held; and nothing where the memory can't be read", async () => {
   const { claimReserve, MEMORY_REFUSE_PCT, MEMORY_RESERVE_MS } = await import("../dist/runner/memory-pressure.js");
   assert.equal(MEMORY_RESERVE_MS, 60_000);
   assert.equal(MEMORY_REFUSE_PCT, 85);
+  const MiB = 2 ** 20;
   const used = { mib: 300 };
   const clock = { now: 0 };
-  const reserve = claimReserve({ read: container(1000, used), now: () => clock.now });
+  const trees = new Map();
+  const reads = [];
+  const reserve = claimReserve({ read: container(1000, used), now: () => clock.now, grown: (root) => (reads.push(root), trees.get(root)) });
   const line = 850;
-  assert.equal(reserve.room(new Set()), line - 300, "no run starting: 85% less what it holds");
+  assert.equal(reserve.room(new Map()), line - 300, "no run starting: 85% less what it holds");
   reserve.claimed("a", 200);
   reserve.claimed("b", 200);
-  const held = new Set(["a", "b"]);
-  assert.equal(reserve.room(held), line - 700, "two runs claimed at 300: 300 + 400");
-  // They grow: 100 of their 400 shows; still 700 expected, never 300 + 100 + 400.
-  used.mib = 400;
-  assert.equal(reserve.room(held), line - 700);
-  // A third claimed at 400 (a and b grown 100 between them): 400 + 200 = 600 is less than 300 + 600 = 900 from a's claim.
+  const held = new Map([["a", { asked: false }], ["b", { asked: false }]]);
+  assert.equal(reserve.room(held), line - 700, "two runs claimed, no process yet: 300 + 400");
+  assert.deepEqual(reads, [], "no tree read before a run has a process");
+  // a's process is up and holds 120 MiB, which the container holds too: a reserves its other 80, never 200 again.
+  held.set("a", { root: 11, asked: false });
+  trees.set(11, 120 * MiB);
+  used.mib = 420;
+  assert.equal(reserve.room(held), line - 420 - 80 - 200);
+  // A tree that can't be read is one that holds nothing yet: the whole weight.
+  held.set("b", { root: 12, asked: false });
+  assert.equal(reserve.room(held), line - 420 - 80 - 200);
+  // a grew past its weight: it reserves nothing, never less than nothing.
+  trees.set(11, 260 * MiB);
+  used.mib = 560;
+  assert.equal(reserve.room(held), line - 560 - 200);
+  // b sends its first model request: it reserves nothing from then on, whatever it holds.
+  held.set("b", { root: 12, asked: true });
+  assert.equal(reserve.room(held), line - 560);
+  held.set("b", { root: 12, asked: false });
+  assert.equal(reserve.room(held), line - 560, "and never again in this claim");
+  // c, claimed now, reserves its weight; no longer held, nothing; a minute after its claim, nothing either.
   reserve.claimed("c", 200);
-  held.add("c");
-  assert.equal(reserve.room(held), line - 900);
-  // They grew past their weights: what it holds is the most.
-  used.mib = 950;
-  assert.equal(reserve.room(held), line - 950);
-  // A run ended (no longer held) reserves nothing; a minute after its claim, neither does a run still held.
-  used.mib = 300;
+  held.set("c", { asked: false });
+  assert.equal(reserve.room(held), line - 560 - 200);
+  trees.set(11, 0);
+  clock.now = 59_999;
+  assert.equal(reserve.room(held), line - 560 - 200 - 200, "a holds nothing now, and within its minute reserves its weight");
   held.delete("a");
-  assert.equal(reserve.room(held), line - 700, "b and c from a base of 300");
+  assert.equal(reserve.room(held), line - 560 - 200, "a no longer held");
   clock.now = 60_000;
-  assert.equal(reserve.room(held), line - 300, "a minute on: grown, or never to grow to its weight");
+  assert.equal(reserve.room(held), line - 560, "a minute after c's claim: grown, or never to grow to its weight");
+  // A tree read that throws counts as none: the whole weight.
+  const throwing = claimReserve({ read: container(1000, used), grown: () => { throw new Error("gone"); } });
+  throwing.room(new Map());
+  throwing.claimed("d", 100);
+  assert.equal(throwing.room(new Map([["d", { root: 5 }]])), line - 560 - 100);
   const blind = claimReserve({ read: () => undefined });
-  assert.equal(blind.room(new Set()), undefined);
+  assert.equal(blind.room(new Map()), undefined);
   blind.claimed("x", 100);
-  assert.equal(blind.room(new Set(["x"])), undefined);
-  assert.equal(claimReserve({ read: () => { throw new Error("cgroup gone"); } }).room(new Set()), undefined);
+  assert.equal(blind.room(new Map([["x", {}]])), undefined);
+  assert.equal(claimReserve({ read: () => { throw new Error("cgroup gone"); } }).room(new Map()), undefined);
+});
+
+test("treeBytes: what the processes under a root hold, by each thread's children, anonymous and shared memory from their status; a process read once, a tree that can't be read undefined", async () => {
+  const { treeBytes } = await import("../dist/runner/memory-pressure.js");
+  const status = (anon, shmem) => `Name:\tx\nRssAnon:\t${anon} kB\nRssFile:\t9999 kB\nRssShmem:\t${shmem} kB\n`;
+  const files = {
+    "/p/10/status": status(1000, 24),
+    "/p/10/task/10/children": "11 ",
+    "/p/10/task/13/children": "12",
+    "/p/11/status": status(2000, 0),
+    "/p/11/task/11/children": "10 ",
+    "/p/12/status": status(500, 12),
+    "/p/12/task/12/children": "",
+    "/p/99/status": status(7777, 0),
+  };
+  const tasks = { "/p/10/task": ["10", "13"], "/p/11/task": ["11"], "/p/12/task": ["12"] };
+  const read = (path) => {
+    if (!(path in files)) throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    return files[path];
+  };
+  const list = (path) => {
+    if (!(path in tasks)) throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    return tasks[path];
+  };
+  // 10, its child 11 (which names 10 back: read once) and 12, its other thread's child; 99 is not under it. File pages
+  // (RssFile) are the page cache's, not counted.
+  assert.equal(treeBytes(10, "/p", read, list), (1000 + 24 + 2000 + 500 + 12) * 1024);
+  assert.equal(treeBytes(12, "/p", read, list), 512 * 1024);
+  assert.equal(treeBytes(42, "/p", read, list), undefined);
+  // This process, read for real: at least its own anonymous memory.
+  const own = Number(/^RssAnon:\s+(\d+)/m.exec((await import("node:fs")).readFileSync("/proc/self/status", "utf8"))?.[1]);
+  if (Number.isFinite(own)) assert.ok(treeBytes(process.pid) >= own * 1024 * 0.5, "its own tree holds its own memory");
 });

@@ -3210,6 +3210,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (firstRequestAt === undefined) {
                 firstRequestAt = stepNow();
                 markOnce("loop.model.request", firstRequestAt);
+                // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
+                try {
+                  deps.modelAsked?.();
+                } catch {
+                  // A runner that could not be told reserves until its minute is out.
+                }
               }
               if (resultAt !== undefined) {
                 markOnce("loop.tool.result", resultAt);

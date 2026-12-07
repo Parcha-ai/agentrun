@@ -335,7 +335,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const opened = await store.schemaState?.().catch(() => undefined);
   if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
-  // run claimed reserves its weight while it starts.
+  // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
   let runner: Runner;
   let seal: Awaited<ReturnType<typeof bootSealKey>> | undefined;

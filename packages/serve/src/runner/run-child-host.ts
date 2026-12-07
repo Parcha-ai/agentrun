@@ -2068,6 +2068,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "asked":
+                // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
+                return void loopDeps.modelAsked?.();
               case "live":
                 latest = (args[0] ?? undefined) as HeldState | undefined;
                 keeps = args[1] === true;
@@ -2198,6 +2201,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     processes(): RunProcesses | undefined {
       if (isolation.kind === "uid") return hold !== undefined && !hold.settled ? { uid: slotId(hold.slot) } : undefined;
       return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? { root: child.pid } : undefined;
+    },
+    // The run's process, the root of the tree the claim reserve reads as it starts: under uid isolation too (the helper
+    // execs into the run's process, so the tree under it is the run's).
+    processRoot(): number | undefined {
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? child.pid : undefined;
     },
     async endFor(cause: string): Promise<void> {
       if (endedFor !== undefined || !started) return;

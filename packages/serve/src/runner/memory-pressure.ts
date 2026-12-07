@@ -155,52 +155,113 @@ export function memoryGate(read: () => ContainerMemory | undefined = containerMe
 // The claim reserve. The gate above reads what the container holds now, and a run holds little of what it will as its
 // claim lands: its process, its harness's CLI and its first turn come seconds later. A burst of claims made before any of
 // them grew (a batch queued at once) all pass the gate, and grow together past the limit. So each run claimed reserves
-// its weight (what its harness reserves, memory-claim.ts) for MEMORY_RESERVE_MS, and a claim is made only while what the
-// container holds, with what the runs still starting will grow by, stays under MEMORY_REFUSE_PCT.
+// what it has not grown into yet of its weight (what its harness reserves, memory-claim.ts), and a claim is made only
+// while what the container holds, with what the runs still starting will grow by, stays under MEMORY_REFUSE_PCT. A run
+// stops reserving once it has sent its first model request (its process, its CLI and its session are up by then) or
+// MEMORY_RESERVE_MS after its claim, whichever is first: a full weight held a fixed minute after every claim kept about
+// three weights reserved under steady arrival (a replacement every 17-20 s) and left a third of a 2 GB runner unused.
 
-/** How long a claimed run's weight is reserved against the container's memory, ms: its process's start, its harness's
- *  CLI and its first turns, slow on a runner of one CPU starting several at once. */
+/** The longest a claimed run reserves against the container's memory, ms, when it sends no model request before: its
+ *  process's start, its harness's CLI and its first turn, slow on a runner of one CPU starting several at once. */
 export const MEMORY_RESERVE_MS = 60_000;
 
+/** What the claim reserve reads of a run its runner holds: its process's pid while it runs (`root`, Loop.processRoot: the
+ *  tree it grows in, whatever its isolation), and whether it has sent its first model request (`asked`,
+ *  LoopDeps.modelAsked). */
+export interface StartingRun {
+  readonly root?: number | undefined;
+  readonly asked?: boolean;
+}
+
+/** The most processes treeBytes reads under one root: a run's tree is its process, its CLI and their tools. */
+const TREE_MOST = 256;
+
+/** What the processes under `root` hold (by parent, `root` among them), bytes: each one's anonymous and shared memory as
+ *  its status says it (memKbOf: RssAnon + RssShmem; a page two of them share counts in each, so it reads high, never
+ *  low), its children from /proc/<pid>/task/<tid>/children. The tree alone is read, never every process on the machine
+ *  (procRows, treeRows): a few small files a process, cheap where a host runs thousands. A run's process is its tree's
+ *  subreaper (subreaper.ts), so what its tools left behind stays under it. Undefined when none of it can be read. */
+export function treeBytes(root: number, proc: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: (path: string) => readonly string[] = (path) => readdirSync(path)): number | undefined {
+  let total: number | undefined;
+  const seen = new Set<number>();
+  const next = [root];
+  for (let pid = next.pop(); pid !== undefined && seen.size < TREE_MOST; pid = next.pop()) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    let status: string;
+    try {
+      status = read(`${proc}/${pid}/status`);
+    } catch {
+      continue;
+    }
+    const kb = memKbOf(undefined, status);
+    if (kb !== undefined && Number.isFinite(kb)) total = (total ?? 0) + kb * 1024;
+    let tasks: readonly string[];
+    try {
+      tasks = list(`${proc}/${pid}/task`);
+    } catch {
+      continue;
+    }
+    for (const tid of tasks) {
+      try {
+        for (const child of read(`${proc}/${pid}/task/${tid}/children`).split(/\s+/)) if (/^\d+$/.test(child)) next.push(Number(child));
+      } catch {
+        // The thread ended while read: its children are gone, or another thread's.
+      }
+    }
+  }
+  return total;
+}
+
 /** The claim reserve (runner.ts claimByMemory): `room` reads the container's memory (`read`) and answers how many MiB the
- *  runner may still claim before MEMORY_REFUSE_PCT of its limit, once the runs it claimed in the last `holdMs` (and still
- *  holds, `held`) grew by their weight; `claimed` reserves a run's weight as its claim lands. What the runs claimed since
- *  a read have grown by already is in the container's memory: the runs claimed from a read on are expected to add their
- *  weights to what the container held at that read, never twice what they hold now. Undefined (no reserve) when the memory
+ *  runner may still claim before MEMORY_REFUSE_PCT of its limit, once the runs still starting grew to their weight;
+ *  `claimed` reserves a run's weight as its claim lands. A run still starting is one claimed in the last `holdMs` that its
+ *  runner still holds (`held`, by run id) and that has not sent its first model request (StartingRun.asked). Each reserves
+ *  what it has not grown into: its weight less what its tree holds now (`grown`, treeBytes of its process; nothing before
+ *  its process runs), since what it holds already is in the container's memory. The trees are read before the container,
+ *  so what they grow by between the two reads is counted once, never left out. Undefined (no reserve) when the memory
  *  cannot be read. */
-export function claimReserve({ read = containerMemory, now = Date.now, holdMs = MEMORY_RESERVE_MS }: { read?: () => ContainerMemory | undefined; now?: () => number; holdMs?: number } = {}): {
-  room(held: ReadonlySet<string>): number | undefined;
+export function claimReserve({ read = containerMemory, now = Date.now, holdMs = MEMORY_RESERVE_MS, grown = (root) => treeBytes(root) }: { read?: () => ContainerMemory | undefined; now?: () => number; holdMs?: number; grown?: (root: number) => number | undefined } = {}): {
+  room(held: ReadonlyMap<string, StartingRun | undefined>): number | undefined;
   claimed(runId: string, mib: number): void;
 } {
-  /** Each run claimed in the last holdMs, in the order claimed: its weight (bytes), when, and what the container held at
-   *  the last read before its claim. */
-  const starting: { runId: string; bytes: number; at: number; base: number }[] = [];
-  let lastUsed: number | undefined;
+  /** Each run still starting: its weight (bytes) and when it was claimed. */
+  const starting = new Map<string, { bytes: number; at: number }>();
+  /** Whether the last room read the container's memory: no run reserves where it can't be read. */
+  let readable = false;
   return {
     room(held) {
+      const cutoff = now() - holdMs;
+      let reserved = 0;
+      for (const [runId, run] of starting) {
+        const state = held.get(runId);
+        if (run.at <= cutoff || !held.has(runId) || state?.asked === true) {
+          starting.delete(runId);
+          continue;
+        }
+        let has = 0;
+        if (state?.root !== undefined) {
+          try {
+            has = grown(state.root) ?? 0;
+          } catch {
+            has = 0;
+          }
+        }
+        reserved += Math.max(0, run.bytes - has);
+      }
       let memory: ContainerMemory | undefined;
       try {
         memory = read();
       } catch {
         memory = undefined;
       }
-      lastUsed = memory?.usedBytes;
+      readable = memory !== undefined;
       if (memory === undefined) return undefined;
-      const cutoff = now() - holdMs;
-      for (let i = starting.length - 1; i >= 0; i--) if (starting[i]!.at <= cutoff || !held.has(starting[i]!.runId)) starting.splice(i, 1);
-      // What the container will hold once the runs still starting grew: of each claim on, what it held before that claim
-      // and the weights of the runs claimed from it; the most of those, and of what it holds now.
-      let expected = memory.usedBytes;
-      let after = 0;
-      for (let i = starting.length - 1; i >= 0; i--) {
-        after += starting[i]!.bytes;
-        expected = Math.max(expected, starting[i]!.base + after);
-      }
-      return ((MEMORY_REFUSE_PCT / 100) * memory.limitBytes - expected) / MIB;
+      return ((MEMORY_REFUSE_PCT / 100) * memory.limitBytes - memory.usedBytes - reserved) / MIB;
     },
     claimed(runId, mib) {
-      if (lastUsed === undefined || !(mib > 0)) return;
-      starting.push({ runId, bytes: mib * MIB, at: now(), base: lastUsed });
+      if (!readable || !(mib > 0)) return;
+      starting.set(runId, { bytes: mib * MIB, at: now() });
     },
   };
 }
