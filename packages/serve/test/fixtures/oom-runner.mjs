@@ -33,9 +33,13 @@ const { heldRedactor } = await import("../../dist/runner/redact.js");
 const store = await openSqliteStore({ file: `${data}/store.sqlite`, role: "server" });
 await store.agents.create({ id: "agent", name: "Held" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
 // A run's process says it is up (a file named for its pid), then, once the file `grow-<its pid>` is there, takes the MiB
-// it names and says it has them (`grown-<its pid>`).
+// it names and says it has them (`grown-<its pid>`). It takes each 16 MiB once the cgroup has room for it, or once it has
+// waited ROOM_WAIT_MS for room: a process the kill took frees its memory in that while, and the next 16 MiB goes into
+// it, never past the limit again before then (which would kill one more); with no process being freed, the wait runs out
+// and the 16 MiB takes the cgroup past its limit, for the kill.
 const at = (name) => `${JSON.stringify(`${data}/${name}-`)} + process.pid`;
-const grow = `const fs = require("node:fs"); fs.writeFileSync(${at("up")}, ""); const held = []; let mib; const step = () => { if (held.length * 16 < mib) { held.push(Buffer.alloc(16 * 1024 * 1024, 1)); setTimeout(step, 40); } else fs.writeFileSync(${at("grown")}, ""); }; const wait = () => { try { mib = Number(fs.readFileSync(${at("grow")}, "utf8")); step(); } catch { setTimeout(wait, 20); } }; wait(); setInterval(() => held.length, 60000);`;
+const ROOM_WAIT_MS = 2_000;
+const grow = `const fs = require("node:fs"); fs.writeFileSync(${at("up")}, ""); const cgroup = "/sys/fs/cgroup" + fs.readFileSync("/proc/self/cgroup", "utf8").trim().split("::")[1]; const room = () => { try { const max = fs.readFileSync(cgroup + "/memory.max", "utf8").trim(); return max === "max" ? Infinity : Number(max) - Number(fs.readFileSync(cgroup + "/memory.current", "utf8")); } catch { return Infinity; } }; const held = []; let mib; let waited = 0; const step = () => { if (held.length * 16 >= mib) return fs.writeFileSync(${at("grown")}, ""); if (room() < 32 * 1024 * 1024 && waited < ${ROOM_WAIT_MS}) { waited += 20; return setTimeout(step, 20); } waited = 0; held.push(Buffer.alloc(16 * 1024 * 1024, 1)); setTimeout(step, 40); }; const wait = () => { try { mib = Number(fs.readFileSync(${at("grow")}, "utf8")); step(); } catch { setTimeout(wait, 20); } }; wait(); setInterval(() => held.length, 60000);`;
 const loops = [];
 let settled = 0;
 for (let i = 0; i < runs; i++) {
