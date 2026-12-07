@@ -1,8 +1,5 @@
-// The stalled case's fence check (conformance/harness.ts fenceHeld), read on the runner process's own events. Once the
-// process went on, its lease run out, the fence is kept in one of two ways, and which one a box shows is its timing:
-// the old loop's write is tried and refused by the fence, by name; or the runner sees its claim lost and stops the loop
-// before it writes at all. Both pass, deterministically; a write of the old epoch that lands fails, saying how long after
-// the claim was lost; and a process that neither tried a write nor said its claim was lost fails.
+// The stalled process can write again after a successful same-epoch revival. Otherwise its writes are refused by the
+// fence or the runner stops the loop when it loses the claim. These traces check all three outcomes in event order.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
