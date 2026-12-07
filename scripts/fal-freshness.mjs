@@ -115,7 +115,8 @@ export async function readCatalogPages({ fetch: get = fetch, now = Date.now, wai
 
 /** fal's unit price and unit for each of `ids` on its pricing API, on `key`, PRICING_BATCH a request: a Map of id to
  *  `{ unit, unitPrice }`, read by serve's own reading of an answer (`priceIn`). An id fal answers no USD price for is not
- *  in it. */
+ *  in it, nor one priced at $0, which serve reads as no price. A read that can't finish (more pages and no cursor, or
+ *  past 100 pages) is an error, never a short map. */
 export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS } = {}) {
   const deadline = now() + deadlineMs;
   const prices = new Map();
@@ -135,11 +136,14 @@ export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = 
       const body = await response.json();
       for (const id of batch) {
         const price = priceIn(body, id);
-        if (price && !prices.has(id)) prices.set(id, price);
+        // $0 is no price to serve (falMeter refuses the job under a cap), so it is none here too.
+        if (price && price.unitPrice > 0 && !prices.has(id)) prices.set(id, price);
       }
-      if (!isObject(body) || body.has_more !== true || typeof body.next_cursor !== 'string' || !body.next_cursor) break;
+      if (!isObject(body) || body.has_more !== true) { cursor = undefined; break; }
+      if (typeof body.next_cursor !== 'string' || !body.next_cursor) throw new Error('fal\'s pricing API said it has more and named no cursor');
       cursor = body.next_cursor;
     }
+    if (cursor) throw new Error('fal\'s pricing API ran past 100 pages for one batch');
   }
   return prices;
 }
@@ -171,7 +175,7 @@ export function diffTable(table, models, now) {
 }
 
 /** Each named endpoint whose price on fal's pricing API (`prices`, readPrices) is not the shape the table decided: none
- *  there (`missing`), a unit it is not priced in here (`unit`), or a rate other than its tiers' base (`rate`). */
+ *  there or $0 (`missing`), a unit it is not priced in here (`unit`), or a rate other than its tiers' base (`rate`). */
 export function priceShape(table, prices) {
   return table.endpoints.flatMap((entry) => {
     const price = prices.get(entry.endpoint);
@@ -224,7 +228,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
   else if (!shape.length) lines.push(`Each of the table's ${table.endpoints.length} endpoints is priced in the unit, and at the base rate, the table decided.`);
   else {
     behind = true;
-    for (const one of shape) lines.push(one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no USD price.` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
+    for (const one of shape) lines.push(one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no price serve can hold a job at (none in USD, or $0).` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
   }
   const offerable = catalogFailed ? undefined : diff.offer.length;
   if (offerable !== undefined) {

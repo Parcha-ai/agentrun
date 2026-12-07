@@ -68,15 +68,23 @@ test('prices are read on the key, 50 endpoints a request, by serve\'s own readin
     fetch: async (url, init) => {
       const named = new URL(url).searchParams.getAll('endpoint_id');
       asked.push([named.length, init.headers.authorization, new URL(url).origin + new URL(url).pathname]);
-      return json({ prices: named.filter((id) => id !== 'fal-ai/m3').map((id) => ({ endpoint_id: id, unit_price: 0.02, unit: id === 'fal-ai/m50' ? 'seconds' : 'images', currency: id === 'fal-ai/m4' ? 'EUR' : 'USD' })), has_more: false });
+      return json({ prices: named.filter((id) => id !== 'fal-ai/m3').map((id) => ({ endpoint_id: id, unit_price: id === 'fal-ai/m5' ? 0 : 0.02, unit: id === 'fal-ai/m50' ? 'seconds' : 'images', currency: id === 'fal-ai/m4' ? 'EUR' : 'USD' })), has_more: false });
     },
     ...clock(),
   });
   assert.deepEqual(asked, [[50, 'Key k-1', FAL_PRICING], [1, 'Key k-1', FAL_PRICING]]);
-  assert.equal(prices.size, 49, 'm3 has no price, m4 none in USD');
+  assert.equal(prices.size, 48, 'm3 has no price, m4 none in USD, m5 $0, which serve reads as none');
+  assert.equal(prices.has('fal-ai/m5'), false);
   assert.deepEqual(prices.get('fal-ai/m0'), { unitPrice: 0.02, unit: 'images' });
   assert.deepEqual(prices.get('fal-ai/m50'), { unitPrice: 0.02, unit: 'seconds' });
   await assert.rejects(readPrices(ids, 'bad', priceIn, { fetch: async () => json({}, 401), ...clock() }), /answered 401/);
+  await assert.rejects(readPrices(ids, 'k', priceIn, { fetch: async () => json({ prices: [], has_more: true }), ...clock() }), /has more and named no cursor/);
+  await assert.rejects(readPrices(ids, 'k', priceIn, { fetch: async () => json({ prices: [], has_more: true, next_cursor: 'n' }), ...clock() }), /past 100 pages/);
+  const paged = [json({ prices: [{ endpoint_id: 'fal-ai/m0', unit_price: 0.01, unit: 'images', currency: 'USD' }], has_more: true, next_cursor: 'p2' }), json({ prices: [{ endpoint_id: 'fal-ai/m1', unit_price: 0.03, unit: 'images', currency: 'USD' }], has_more: false })];
+  const cursors = [];
+  const both = await readPrices(['fal-ai/m0', 'fal-ai/m1'], 'k', priceIn, { fetch: async (url) => { cursors.push(new URL(url).searchParams.get('cursor')); return paged.shift(); }, ...clock() });
+  assert.deepEqual([...both.keys()], ['fal-ai/m0', 'fal-ai/m1']);
+  assert.deepEqual(cursors, [null, 'p2']);
 });
 
 test('serve\'s table names each endpoint with the units it prices it in, and the base its tiers were decided against', () => {
