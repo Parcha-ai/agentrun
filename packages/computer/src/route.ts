@@ -8,7 +8,7 @@
 // within maxAgeDays is dropped. A provider with no row is offered last, unmeasured: the table says nothing of it, fast
 // or slow, passing or not. Rows measured from the caller's region rank before the others, since a round trip measured
 // from elsewhere is not the caller's. Pure: no I/O, no clock (now comes in), no environment.
-import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals } from "./kinds.js";
+import { configurationOf, imageChoicesOf, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
 import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
 
@@ -101,8 +101,8 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 }
 
 /**
- * Why Settings would not offer `entry` for `request`: it serves no such kind, offers no such image, gives no such GPUs,
- * isolates less than asked, or keeps no computer. Each is the configuration's the request's image selects, as the
+ * Why Settings would not offer `entry` for `request`: it serves no such kind, offers no such image, gives no such GPUs
+ * (or none from the image the computer starts from: gpu.images), isolates less than asked, or keeps no computer. Each is the configuration's the request's image selects, as the
  * claim reads it (configurationOf, by selectingImage): the kind's default where it names none, or names the operator's
  * image here (`entry` as a server has it: namedImage). A caller that names its provider asks this alone, the
  * provider's readiness being the run's to refuse.
@@ -127,6 +127,11 @@ export function offerRefusal(request: Omit<RouteRequest, "prefer" | "region">, e
 		if (kind !== "sandbox") return `only a sandbox computer takes a gpu, not a ${kind} one`;
 		const [refused] = checkGpu(request.gpu, configuration.gpu === undefined ? {} : { gpu: configuration.gpu });
 		if (refused !== undefined) return `${entry.label}: ${refused.message}`;
+		// The image and the GPUs together: where the provider makes GPU computers from some images alone (gpu.images, as
+		// its check() reads them: Daytona's GPU snapshot or its default), the one this computer starts from is among them.
+		const images = configuration.gpu?.images;
+		const image = startingImage(entry, configuration, kind);
+		if (images !== undefined && image !== undefined && !images.includes(image)) return `${entry.label}: a GPU computer here starts from ${images.join(" or ")} alone, not ${JSON.stringify(image)}`;
 	}
 	if (request.isolation !== undefined) {
 		// A GPU computer's isolation is its GPUs', where they say one (Modal's run on gVisor).

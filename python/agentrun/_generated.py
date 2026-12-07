@@ -4646,6 +4646,7 @@ class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
 
 class ListComputerProvidersResponseObject1PicksItemGpu(_ListComputerProvidersResponseObject1PicksItemGpuRequired, total=False):
     isolation: str
+    images: list[str]
 
 
 class ListComputerProvidersResponseObject1SkippedItem(TypedDict):
@@ -4685,6 +4686,7 @@ class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDi
 
 class ListComputerProvidersResponseObject2KindsItemPicksItemGpu(_ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired, total=False):
     isolation: str
+    images: list[str]
 
 
 class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
@@ -4764,6 +4766,7 @@ class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
 
 class StartHeldComputerResponseObject1WhyGpu(_StartHeldComputerResponseObject1WhyGpuRequired, total=False):
     isolation: str
+    images: list[str]
 
 
 class _StartHeldComputerResponseObject1TriedItemRequired(TypedDict):
@@ -6454,6 +6457,7 @@ class ListComputersResponseKindsItemProvidersItemGpu(_ListComputersResponseKinds
     region: str
     perGpu: ListComputersResponseKindsItemProvidersItemGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -7508,6 +7512,7 @@ class SaveComputerKeysResponseGpu(_SaveComputerKeysResponseGpuRequired, total=Fa
     region: str
     perGpu: SaveComputerKeysResponseGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
