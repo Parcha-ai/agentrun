@@ -27,7 +27,8 @@ function storeBytes(data) {
 
 test("a run that writes 24 MiB of files grows the store by a bounded multiple of it", { timeout: 300_000 }, async (t) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-fat-"));
-  const canary = `fat-${process.pid}`;
+  // The pid padded, so each secret below is as long on a host with short pids (a token must be 32 characters or more).
+  const canary = `fat-${String(process.pid).padStart(8, "0")}`;
   const secrets = Object.fromEntries(
     SECRET_NAMES.map((name, i) => [
       name,
