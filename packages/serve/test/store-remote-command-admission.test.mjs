@@ -148,11 +148,17 @@ test("admission counts owned active legacy rows and leaves terminal and foreign 
   }
 });
 
-test("a command ID collision leaves the existing owner's row byte-identical", async (t) => {
-  const { store, sql, seed } = await fixture(t);
+test("a command ID collision asks the requester to retry and preserves the existing owner's row", async (t) => {
+  const { store, sql, seed, clock } = await fixture(t);
   await seed("same", "queued", "other-source");
   const read = () => sql.get("SELECT value, connector_id, updated_at FROM settings WHERE key = ?", PREFIX + "same");
   const before = await read();
-  assert.equal(await store.nativeCommands.admit({ command_id: "same", connector_id: CONNECTOR, state: "queued" }), "collision");
+  const admit = store.nativeCommands.admit;
+  assert.equal(await admit({ command_id: "same", connector_id: CONNECTOR, state: "queued" }), "collision");
+  t.mock.method(store.nativeCommands, "admit", (command) => admit({ ...command, command_id: "same" }));
+  const broker = new RemoteConnectors(store, () => clock.now);
+  await assert.rejects(broker.request(binding, "send", {}), {
+    code: "unavailable", status: 503, message: "Could not allocate a remote command ID. Retry the request.",
+  });
   assert.deepEqual(await read(), before);
 });

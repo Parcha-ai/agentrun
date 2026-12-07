@@ -344,7 +344,7 @@ export class RemoteConnectors {
     const command = { command_id: id, connector_id: binding.remote!.connector_id, target_id: binding.remote!.target_id, type, payload, ...(options.sessionKey ? { session_key: options.sessionKey } : {}), created_at: now, deadline_at: now + Math.min(Math.max(options.timeoutMs ?? 180_000,1),600_000), state: 'queued', batches: [] } satisfies Command;
     const admission = await this.store.nativeCommands.admit(command);
     if (admission === 'full') throw new ApiError('home_busy', 'The source connector already has its maximum active requests.');
-    if (admission === 'collision') throw new ApiError('home_busy', 'The remote command ID is already in use. Retry the request.');
+    if (admission === 'collision') throw new ApiError('unavailable', 'Could not allocate a remote command ID. Retry the request.');
     const key = keyOf('command', id);
     let seen = 0;
     try {

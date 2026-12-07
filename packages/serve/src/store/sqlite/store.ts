@@ -365,7 +365,8 @@ async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly
     params.push(filter.prefix, filter.prefix);
   }
   const selection = `SELECT key, value, updated_at FROM settings${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`;
-  // Read the indexed and legacy rows in one snapshot. Verify ownership from the JSON in both branches.
+  // UNION ALL keeps both branches in one snapshot. An OR can make SQLite scan every connector's payload in the namespace.
+  // Null metadata can come from a legacy write. Checking the JSON owner in both branches keeps those rows scoped.
   const query = filter?.connectorId === undefined ? `${selection} ORDER BY key`
     : `${selection} AND connector_id = ? UNION ALL ${selection} AND connector_id IS NULL ORDER BY key`;
   const values = filter?.connectorId === undefined ? params : [...params, filter.connectorId, ...params];
@@ -2770,6 +2771,7 @@ class SqliteStore implements Store {
     this.nativeCommands = {
       admit: async (command) => {
         const owner = command.connector_id;
+        // Command and connector IDs share the same alphabet and length bound.
         if (!validConnectorId(owner) || !validConnectorId(command.command_id)) throw new TypeError("Invalid remote command or connector ID.");
         return db.transaction(async (tx) => {
           await d.lockKey(tx, `native.remote.admit:${owner}`);
