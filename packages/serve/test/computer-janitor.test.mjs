@@ -301,6 +301,68 @@ test("vendor recovery leaves all computers when the store identity is unreadable
   assert.deepEqual(account.released, []);
 });
 
+test("scoped recovery visits two terminal runs per pass and releases one matching session", async () => {
+  const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
+  const rows = [
+    { ...await here.runs.get("run-mine"), startedAt: 30 },
+    { ...RUNS["run-mine"], id: "run-next", state: "stopped", startedAt: 20 },
+    { ...RUNS["run-mine"], id: "run-later", state: "failed", startedAt: 10 },
+  ];
+  const runs = {
+    ...here.runs,
+    get: async (id) => rows.find((run) => run.id === id),
+    list: async ({ state, before, limit }) => {
+      assert.equal(limit, 8);
+      return rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
+    },
+  };
+  const get = account.made.list;
+  const visits = [];
+  account.made.list = async () => assert.fail("scoped recovery never uses the generic list");
+  account.made.listForRecovery = async (runId) => {
+    visits.push(runId);
+    // A vendor that returns another run's rows cannot turn them into candidates.
+    return get();
+  };
+  account.computers.unshift(
+    { name: "wrong-run", labels: stamped("run-later", 1, HERE) },
+    { name: "newer", labels: stamped("run-mine", 2, HERE) },
+    { name: "owner", labels: { ...stamped("run-mine", 1, HERE), ...ownerLabels({ agent: "agent-1" }) } },
+  );
+  account.computers.push({ name: "next", labels: stamped("run-next", 1, HERE) });
+  const release = account.made.release;
+  account.made.release = async (ref, how, context) => {
+    assert.equal(context.oneAttempt, true);
+    return release(ref, how);
+  };
+  const deps = { store: { ...here, runs }, computers: configured, now: () => NOW };
+  const cursor = { state: 0, before: {} };
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["run-mine", "run-next"]);
+  assert.deepEqual(account.released, [["local", "delete"]]);
+  assert.deepEqual(account.computers.map(({ name }) => name), ["wrong-run", "newer", "owner", "foreign", "legacy", "next"]);
+  visits.length = 0;
+  await sweepServerComputers(deps, undefined, cursor);
+  assert.deepEqual(visits, ["run-next", "run-later"]);
+  assert.deepEqual(account.released, [["local", "delete"], ["next", "delete"]]);
+});
+
+test("a rate-limited scoped list ends the provider's pass without a release", async () => {
+  const { account, configured, here } = sharedAccount("kernel", 1, { lifetime: "vendor", listing: "scoped" });
+  const first = { ...await here.runs.get("run-mine"), startedAt: 2 };
+  const second = { ...first, id: "run-second", startedAt: 1 };
+  const calls = [];
+  account.made.listForRecovery = async (run) => {
+    calls.push(run);
+    return { ok: false, error: { code: "limit", message: "too many requests" } };
+  };
+  const runs = { ...here.runs, list: async ({ state }) => state === "ended" ? [first, second] : [] };
+  const [result] = await sweepServerComputers({ store: { ...here, runs }, computers: configured });
+  assert.deepEqual(calls, ["run-mine"]);
+  assert.equal(result.swept.error.code, "limit");
+  assert.deepEqual(account.released, []);
+});
+
 test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
   const stamp = (run, epoch) => stamped(run, epoch, HERE);
   const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
