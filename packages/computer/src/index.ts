@@ -6,7 +6,7 @@ export * from "./attach.js";
 export * from "./mount.js";
 export { SDK_MISSING } from "./vendor-sdk.js";
 export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedStep, type UiActOptions, type UiQuery, UiSession } from "./client.js";
-export { type ActionFailure, type CheckActionsOptions, checkActions, isKey } from "./actions.js";
+export { type ActionFailure, actStepsMs, batchMs, type CheckActionsOptions, checkActions, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, isKey, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "./actions.js";
 export { pullTar, pullTarStream, pushTar, readFile, writeFile, type PulledTar } from "./files.js";
 export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncSink } from "./sync-folder.js";
 export { ByteBudget, type Release, SYNC_BUDGET_BYTES, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
