@@ -1697,12 +1697,17 @@ agentrun computers release "$ID"
   409 `computer_unavailable`, with what it skipped or tried. The answer is 201 once the computer is up: its `id`, the
   provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
-  it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none; a retry
-  that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go the key starts none.
+  it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
+  sent at once too; a retry that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go
+  the key starts none. One start can take minutes (90 s for each provider tried), so the TypeScript client's
+  `computers.start` waits by reading: it sends `wait: false` and reads the start every second until the computer is up,
+  and no request outlives its timeout.
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
+  The id of a start still coming up (the one a 202 answered) lets the whole start go: the provider's run it is on now
+  is let go, and no other provider is tried, by this server or another reading the same start.
   One nobody lets go goes once no call came for `hold_minutes` (30 by default, 120 at most) and no process its owner
   started with `process.start` still runs ([a long command keeps its computer](#for-coding-agents)), and the janitor
   ends any past its deadline.
