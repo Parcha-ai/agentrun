@@ -17,7 +17,7 @@ import { claimSeam, heldServer, letGoSeen, SANDBOX_HELLO } from "./computers-hel
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
-const { computerTools, EXEC_MAX_MS, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
+const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
 const { WALK } = await import("../dist/computers-held.js");
 
 const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
@@ -67,16 +67,21 @@ test("each tool sends exactly its route: its arguments as the route's query, bod
     ["computers_providers", { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu }, { method: "GET", path: "/computers/providers", query: { kind: "sandbox", prefer: "cheap", region: "us", image: "cuda", isolation: "vm", gpu_type: "H100", gpu_count: 2 } }],
     ["computers_providers", {}, { method: "GET", path: "/computers/providers", query: {} }],
     ["computers_start", { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", minutes: 5, max_cost_usd: 2, gpu, image: "cuda", isolation: "gvisor", idempotency_key: "job-1" }, { method: "POST", path: "/computers/held", body: { kind: "sandbox", provider: "modal", prefer: "fast", region: "us", max_cost_usd: 2, needs: { gpu, image: "cuda", isolation: "gvisor" }, hold_minutes: 5 }, headers: { "idempotency-key": "job-1" } }],
-    ["computers_start", { kind: "desktop" }, { method: "POST", path: "/computers/held", body: { kind: "desktop" } }],
     ["computers_call", { id: "run/1", method: "files.list", params: { path: "/" } }, { method: "POST", path: "/computers/held/run%2F1/call", body: { method: "files.list", params: { path: "/" } } }],
-    ["computers_list", {}, { method: "GET", path: "/computers/held" }],
+    ["computers_list", {}, { method: "GET", path: "/computers/held" }, { method: "GET", path: "/runs", query: { label: "agentrun.mcp:computer", limit: 100 } }],
     ["computers_release", { id: "run-1" }, { method: "DELETE", path: "/computers/held/run-1" }],
   ];
-  for (const [name, args, route] of cases) {
+  for (const [name, args, ...routes] of cases) {
     const { sent, context } = recording();
     await tool(name).run(args, context);
-    assert.deepEqual(sent, [route], `${name} ${JSON.stringify(args)}`);
+    assert.deepEqual(sent, routes, `${name} ${JSON.stringify(args)}`);
   }
+  // A start given no idempotency_key is sent under one it made, so a retry can move it on.
+  const { sent, context } = recording();
+  await tool("computers_start").run({ kind: "desktop" }, context);
+  assert.equal(sent.length, 1);
+  assert.deepEqual({ ...sent[0], headers: undefined }, { method: "POST", path: "/computers/held", body: { kind: "desktop" }, headers: undefined });
+  assert.match(sent[0].headers["idempotency-key"], /^mcp-[0-9a-f-]{36}$/);
   // An argument the route can't carry is the tool's to refuse, by its own name, with nothing sent.
   for (const [name, args, field] of [["computers_providers", { gpu: "H100" }, "gpu"], ["computers_providers", { gpu: { type: "H100", count: 1, vram: 80 } }, "gpu"], ["computers_start", { kind: "desktop", gpu: [1] }, "gpu"], ["computers_start", { kind: "desktop", idempotency_key: "k".repeat(201) }, "idempotency_key"]]) {
     const { sent, context } = recording();
@@ -302,7 +307,7 @@ function shotServer(bytes, chunk) {
 }
 
 test("computers_call: an exec.run that names no timeoutMs is sent with EXEC_MS (the computer refuses one without); one it names, and other methods' params, go as given", async () => {
-  assert.deepEqual([EXEC_MS, EXEC_MAX_MS], [120_000, 1_785_000]);
+  assert.equal(EXEC_MS, 50_000);
   const { sent, context } = recording(() => answered({ ok: true, value: {} }));
   const argv = ["sh", "-c", "true"];
   await tool("computers_call").run({ id: "run-1", method: "exec.run", params: { argv } }, context);
@@ -317,7 +322,7 @@ test("computers_call: an exec.run that names no timeoutMs is sent with EXEC_MS (
     { method: "files.list", params: { path: "/" } },
     { method: "process.start", params: { argv } },
   ]);
-  assert.match(tool("computers_call").description, new RegExp(`timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}`));
+  assert.match(tool("computers_call").description, new RegExp(`timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}`));
 });
 
 test("computers_call: a screen shot bigger than its first answer is read whole with screen.read and answered as one image; one over the limit is refused in words", async () => {
