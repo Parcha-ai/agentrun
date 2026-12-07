@@ -985,13 +985,13 @@ Route: `GET /computers`.
 
 ### `agentrun local list-fal-models`
 
-The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing.
+The fal models an agent can pick: priced models alone, read-only; stores nothing.
 
 Route: `GET /settings/fal/models`.
 
-- `--q STRING` (string): Search text, as fal's catalog searches it (a name, a vendor, a family).
-- `--category text-to-image|image-to-image|text-to-video|image-to-video|video-to-video|audio-to-video|text-to-audio|audio-to-audio|video-to-audio|text-to-speech|speech-to-speech|speech-to-text|audio-to-text|video-to-text` (string, one of these): One category of fal's catalog.
-- `--cursor STRING` (string): A later page: an answer's `next_cursor`.
+- `--q STRING` (string): Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key.
+- `--category text-to-image|image-to-image|text-to-video|image-to-video|video-to-video|audio-to-video|text-to-audio|audio-to-audio|video-to-audio|text-to-speech|speech-to-speech|speech-to-text|audio-to-text|video-to-text` (string, one of these): One category of fal's catalog (a server's own fal key alone).
+- `--cursor STRING` (string): A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone).
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
 
 ### `agentrun local list-git-hub-repositories`

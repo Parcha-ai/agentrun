@@ -73,7 +73,7 @@ import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_EN
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
-import { falCatalogModels } from "./fal-catalog.js";
+import { falModelOptions } from "./fal-catalog.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -957,7 +957,7 @@ export const ROUTES: readonly Route[] = [
   // The prices this server meters computer and browser time at, as its meters read them (prices.ts).
   { method: "GET", pattern: /^\/settings\/prices$/, name: "getPrices" },
   { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
-  // The fal models an agent can pick (fal-catalog.ts): a featured order, then fal's public catalog, read with no key.
+  // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
@@ -7580,10 +7580,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // Read at each request from this process's settings, where the runner beside it reads them too.
         return send(res, 200, pricesInForce(process.env));
       case "listFalModels": {
-        // fal's public catalog, searched (fal-catalog.ts): no key is read or sent, and nothing is stored.
+        // The priced models alone (fal-catalog.ts), read at each request from this process's settings: the operator's
+        // price list on the gateway, or fal's public catalog (no key read or sent) on the server's own fal key. Stores nothing.
         const controller = new AbortController();
         req.once("close", () => controller.abort());
-        return send(res, 200, await falCatalogModels(url.searchParams, { signal: controller.signal }), { "cache-control": "no-store" });
+        return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
       }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.

@@ -328,6 +328,15 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
   return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE] };
 }
 
+/** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
+ *  by its settings (TIERED_FAMILIES) that is neither priced by its settings here (RATE_TIERS) nor of one rate (ONE_RATE),
+ *  whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
+ *  out the size or length its model would default (unitsBefore). */
+export function falRateDecided(endpoint: string): boolean {
+  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint)) return true;
+  return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
+}
+
 /** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
  *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
  *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), and `named`, the tables that name it. */

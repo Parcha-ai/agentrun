@@ -6572,20 +6572,24 @@ class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=Fal
 
 
 class _ListFalModelsResponseRequired(TypedDict):
+    route: Literal["gateway", "direct", "none"]
     models: list[ListFalModelsResponseModelsItem]
 
 
 class ListFalModelsResponse(_ListFalModelsResponseRequired, total=False):
+    pricing: str
     next_cursor: str
+    note: str
 
 
 class _ListFalModelsResponseModelsItemRequired(TypedDict):
     id: str
-    name: str
-    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
 
 
 class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
+    price_usd: float
+    name: str
+    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
     featured: Literal[True]
     retires_at: str
     replacement: str
@@ -14523,7 +14527,7 @@ class LocalResource(Group):
         return self._call("listComputers", (), None, None, timeout=timeout)
 
     def list_fal_models(self, *, q: str | None = None, category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] | None = None, cursor: str | None = None, timeout: float | None = None) -> ListFalModelsResponse:
-        """The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models)."""
+        """The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models)."""
         return self._call("listFalModels", (), None, {"q": q, "category": category, "cursor": cursor}, timeout=timeout)
 
     def list_git_hub_repositories(self, *, timeout: float | None = None) -> ListGitHubRepositoriesResponse:

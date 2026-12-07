@@ -4508,22 +4508,26 @@ export type ListComputersResponse = {
   }>;
 };
 
-/** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+/** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
 export interface ListFalModelsParams {
   q?: string;
   category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
   cursor?: string;
 }
 export type ListFalModelsResponse = {
+  route: "gateway" | "direct" | "none";
   models: Array<{
     id: string;
-    name: string;
-    category: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    price_usd?: number;
+    name?: string;
+    category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
     featured?: true;
     retires_at?: string;
     replacement?: string;
   }>;
+  pricing?: string;
   next_cursor?: string;
+  note?: string;
 };
 
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
@@ -9194,7 +9198,7 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
-      /** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+      /** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
       listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
