@@ -35,10 +35,10 @@ const BASE = 10_000_000;
 const fake = (path) => { const m = /^\\/proc\\/(\\d+)(\\/.*)?$/.exec(String(path)); return m && Number(m[1]) >= BASE ? { pid: Number(m[1]), rest: m[2] ?? '' } : undefined; };
 const spin = (us) => { const end = process.hrtime.bigint() + BigInt(us * 1000); while (process.hrtime.bigint() < end); };
 const STRANGER = process.env.PEER_STRANGER === '1' ? BASE + 1 : undefined, HIDDEN = process.env.PEER_HIDDEN === '1' ? BASE + 2 : undefined;
-// THREADS: each fake process has that many threads besides its first, each with its own table of FDS files; the pin (this
-// process) as many more threads, each a COST_US read of its children. SELF_HIDDEN: the pin hides its files, so no holder
-// can be read and the check reads every thread's table too.
-const THREADS = Number(process.env.PEER_THREADS || 0), SELF_HIDDEN = process.env.PEER_SELF_HIDDEN === '1';
+// THREADS: each fake process has that many threads besides its first, each with its own table of FDS files. PIN_THREADS:
+// the pin (this process) has that many more threads, each a COST_US read of its children (the pin's tree, read first).
+// SELF_HIDDEN: the pin hides its files, so no holder can be read and the check reads every thread's table too.
+const THREADS = Number(process.env.PEER_THREADS || 0), PIN_THREADS = Number(process.env.PEER_PIN_THREADS || 0), SELF_HIDDEN = process.env.PEER_SELF_HIDDEN === '1';
 const TID = 20_000_000;
 const own = (path) => { const m = /^\\/proc\\/(\\d+)(\\/.*)?$/.exec(String(path)); return m && Number(m[1]) === process.pid ? m[2] ?? '' : undefined; };
 const fdsOf = (pid) => Array.from({ length: pid === BASE ? BIG : FDS }, (_, i) => String(i));
@@ -54,7 +54,7 @@ fs.readdirSync = (path, ...rest) => {
   { const m = /^\\/proc\\/(\\d+)(\\/task\\/\\d+)?\\/fd$/.exec(String(path)); if (m) { const pid = Number(m[1]); order.push((pid >= BASE ? 'F' + (pid - BASE) : pid === process.pid ? 'self' : 'real') + (m[2] ? ':task' : '')); } }
   const mine = own(path);
   if (mine !== undefined && SELF_HIDDEN && /\\/fd$/.test(mine)) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; }
-  if (mine === '/task' && THREADS > 0) return [...readdirSync(path, ...rest), ...Array.from({ length: THREADS }, (_, i) => String(TID + i))];
+  if (mine === '/task' && PIN_THREADS > 0) return [...readdirSync(path, ...rest), ...Array.from({ length: PIN_THREADS }, (_, i) => String(TID + i))];
   if (!f) return readdirSync(path, ...rest);
   if (f.pid === HIDDEN && /\\/fd$/.test(f.rest)) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; }
   if (f.rest === '/fd') { listed.add(f.pid); return fdsOf(f.pid); }
@@ -129,11 +129,11 @@ process.exit(0);
 `;
 
 /** The check run in a process of its own over `fake` more processes of `fds` files each, one with `big`. */
-function walked({ fake, fds, big, costUs, stranger = false, hidden = false, threads = 0, selfHidden = false }) {
+function walked({ fake, fds, big, costUs, stranger = false, hidden = false, threads = 0, pinThreads = 0, selfHidden = false }) {
   const out = spawnSync(process.execPath, ['--input-type=module', '-e', CHILD], {
     encoding: 'utf8',
     timeout: 120_000,
-    env: { ...process.env, PEER_FAKE: String(fake), PEER_FDS: String(fds), PEER_BIG: String(big), PEER_COST_US: String(costUs), PEER_STRANGER: stranger ? '1' : '', PEER_HIDDEN: hidden ? '1' : '', PEER_THREADS: String(threads), PEER_SELF_HIDDEN: selfHidden ? '1' : '' },
+    env: { ...process.env, PEER_FAKE: String(fake), PEER_FDS: String(fds), PEER_BIG: String(big), PEER_COST_US: String(costUs), PEER_STRANGER: stranger ? '1' : '', PEER_HIDDEN: hidden ? '1' : '', PEER_THREADS: String(threads), PEER_PIN_THREADS: String(pinThreads), PEER_SELF_HIDDEN: selfHidden ? '1' : '' },
   });
   assert.equal(out.status, 0, out.stderr);
   return JSON.parse(out.stdout);
@@ -155,7 +155,7 @@ test("a walk of 1,200 processes of 60 files each (1.8 s of reads), one of them h
 });
 
 test("a pin that hides its files, on a host whose processes have 100 threads each and the pin 2,000: the walk reads every thread's table, short ones too, and lets the event loop run between them", { skip }, (t) => {
-  const result = walked({ fake: 60, fds: 8, big: 8, costUs: 25, threads: 100, selfHidden: true });
+  const result = walked({ fake: 60, fds: 8, big: 8, costUs: 25, threads: 100, pinThreads: 2_000, selfHidden: true });
   t.diagnostic(`walk ${result.walkMs.toFixed(0)} ms, ${result.order.length} tables; the loop held at most ${result.mostCpuMs.toFixed(1)} ms of CPU between turns; its delay in wall time p99 ${result.p99BlockMs.toFixed(1)} ms, longest ${result.maxBlockMs.toFixed(1)} ms`);
   assert.equal(result.order.filter((o) => /^F\d+:task$/.test(o)).length, 60 * 100, "every fake thread's table read in the thread pass");
   assert.ok(result.mostCpuMs < MOST_HOLD_MS, `the event loop was held for ${result.mostCpuMs.toFixed(1)} ms of CPU between two turns (under ${MOST_HOLD_MS})`);
