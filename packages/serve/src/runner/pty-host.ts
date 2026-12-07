@@ -274,22 +274,28 @@ export async function startPtyHost(opts: PtyHostOptions): Promise<PtyHost> {
       counts.exited += 1;
       terms.delete(id);
       log?.(`pty-host: terminal ${id}'s CLI ended (${signal ? `signal ${signal}` : `exit ${exitCode}`})`);
-      const closeViewers = () => {
-        for (const viewer of t.viewers) {
-          // A CLI the stop ended (the pane parking, the runner restarting) is not its conversation's end: its viewers
-          // are let go as the session stops, with no `exit`, and a client attaches again to the pane that goes on.
-          if (stopping) {
-            viewer.ws.close(1001, "the session is stopping");
-            continue;
-          }
-          control(viewer, { t: "exit", code: exitCode, ...(signal ? { signal } : {}) }, t);
-          viewer.ws.close(1000, "the CLI ended");
+      const closeViewer = (viewer: Viewer) => {
+        // A CLI the stop ended (the pane parking, the runner restarting) is not its conversation's end: its viewers
+        // are let go as the session stops, with no `exit`, and a client attaches again to the pane that goes on.
+        if (stopping) {
+          viewer.ws.close(1001, "the session is stopping");
+          return;
         }
+        control(viewer, { t: "exit", code: exitCode, ...(signal ? { signal } : {}) }, t);
+        viewer.ws.close(1000, "the CLI ended");
+      };
+      const replaying: Viewer[] = [];
+      for (const viewer of t.viewers) {
+        if (!stopping && viewer.replay) replaying.push(viewer);
+        else closeViewer(viewer);
+      }
+      const finish = () => {
+        for (const viewer of replaying) closeViewer(viewer);
         screen.dispose();
       };
       // Let a snapshot already in the write queue reach its viewer before the exit frame.
-      if (!stopping && [...t.viewers].some((viewer) => viewer.replay)) screen.afterWrites(closeViewers);
-      else closeViewers();
+      if (replaying.length) screen.afterWrites(finish);
+      else finish();
     });
     log?.(`pty-host: terminal ${id} runs ${program.file} (pid ${proc.pid}) at ${size.cols}x${size.rows}`);
     return t;

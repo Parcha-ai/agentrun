@@ -162,10 +162,8 @@ test("a terminal ending during attach sends the snapshot and buffered output bef
   const renderer = await pauseRenderer(t);
   let viewers = 0;
   const attached = Promise.withResolvers();
-  const exited = Promise.withResolvers();
   const { h } = await host(t, "stty -echo; printf 'START\\n'; IFS= read -r line; printf '%s\\n' \"$line\"; exit 3", {
     touch: { start: () => { if (++viewers === 2) attached.resolve(); }, end: () => {} },
-    log: (line) => { if (line.includes("'s CLI ended")) exited.resolve(); },
   });
   const a = await viewer(h);
   await a.sees("START");
@@ -173,7 +171,7 @@ test("a terminal ending during attach sends the snapshot and buffered output bef
   const b = await viewer(h);
   await attached.promise;
   a.type("final line\r");
-  await exited.promise;
+  assert.deepEqual(await a.control("exit"), { t: "exit", code: 3 });
   renderer.release();
 
   await b.control("ready");
@@ -183,6 +181,35 @@ test("a terminal ending during attach sends the snapshot and buffered output bef
   assert.doesNotMatch(b.firstFrame, /final line/);
   assert.equal(b.screen.match(/final line/g)?.length, 1);
   assert.deepEqual(b.controls.map(({ t }) => t), ["ready", "exit"]);
+});
+
+test("output over the replay limit drops the attaching viewer and keeps the terminal live", { timeout: 30_000 }, async (t) => {
+  const renderer = await pauseRenderer(t);
+  let viewers = 0;
+  const attached = Promise.withResolvers();
+  const { h } = await host(t, "stty -echo; printf 'START\\n'; exec cat", {
+    viewerBufferMax: 128,
+    touch: { start: () => { if (++viewers === 2) attached.resolve(); }, end: () => {} },
+  });
+  const a = await viewer(h);
+  const terminal = (await a.control("ready")).pty;
+  await a.sees("START");
+  renderer.pause();
+  const b = await viewer(h);
+  await attached.promise;
+  const output = "overflow-".repeat(48);
+  a.type(`${output}\r`);
+  await a.sees(output);
+  await b.until((s) => s.closed, "the viewer over the replay limit to close");
+  renderer.release();
+
+  a.type("still-live\r");
+  await a.sees("still-live");
+  const c = await viewer(h);
+  assert.equal((await c.control("ready")).pty, terminal);
+  assert.equal(h.stats().dropped, 1);
+  assert.equal(b.frames, 0);
+  assert.deepEqual(b.controls, []);
 });
 
 test("the terminal takes the size of its latest active viewer, and the CLI is told", async (t) => {
