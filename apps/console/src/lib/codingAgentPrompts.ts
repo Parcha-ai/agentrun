@@ -127,7 +127,10 @@ export function queryObservedSessionPrompt(origin: string, sessionId: string, fr
 Help me investigate connected session ${JSON.stringify(sessionId)}. Ask what I want to know if unclear, then make read-only requests to ${root}/v2/observations?session_id=${encodeURIComponent(sessionId)} for its source and activity, and ${root}/v2/stats?${usage} for usage in the selected range. This session ID is not a managed agent ID; do not request an agent-runs endpoint with it. Identify the source and data freshness; idle sessions are not proof of completed tasks. Distinguish unknown or incomplete metrics from zero. Link to ${root}/#/observations/${encodeURIComponent(sessionId)} and do not create, edit, rerun or cancel anything.`;
 }
 
-export function runAgentPrompt(origin: string, agentId: string, sdk?: BackendSdkBinding, cli?: CliLearningRuntime): string {
+type PreparedRun = { kind: "prepared"; body: { revision: string; input?: unknown; effort?: string; max_cost_usd?: number } };
+
+export function runAgentPrompt(origin: string, agentId: string, sdk?: BackendSdkBinding | PreparedRun, cli?: CliLearningRuntime): string {
+  if (sdk && "kind" in sdk) return playgroundPrompt(origin, agentId, sdk.body);
   const root = server(origin).origin;
   if (cli) return `${setup(origin)}
 

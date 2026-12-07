@@ -2204,8 +2204,8 @@ export interface LiveViewers {
    *  stale (its epoch moved on, or its lease ran out), and nothing written. */
   put(claim: Claim, viewer: { kind: ViewerKind; tag: string; host?: string; port: number; id: string; sealed: Uint8Array }): Promise<boolean>;
   /** The runner's drop, fenced by its claim's epoch: with no kind every row of the run; a kind with no tag that kind's
-   *  rows; a kind and a tag that one row. */
-  drop(claim: Claim, kind?: ViewerKind, tag?: string): Promise<void>;
+   *  rows; a kind and a tag that one row. With an expected viewer ID, the kind and tag must match that exact viewer. */
+  drop(claim: Claim, kind?: ViewerKind, tag?: string, expectedId?: string): Promise<void>;
   /** The server's read: the run's rows, newest first, only those of its epoch, under a live claim, by its runner (a runner
    *  that died, or a claim lost, names no viewer), each carrying its kind. */
   of(runId: string): Promise<LiveViewerRow[]>;
@@ -2363,9 +2363,9 @@ export interface Store {
    *  leaves nothing. StoreConstraint on a duplicate run id or import (source, session). */
   importRun(run: ImportRunInput): Promise<RunRow>;
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
-   *  not run twice, at a run's end and when a claim is released. With `claim`, a run's loop's own flush: it also proves
-   *  that the store holds every commit that claim's journal was told it stored (a journal's lazy commit, RunStorage.landed),
-   *  and is Fenced when a crash of the database lost one. */
+   *  not run twice, at a run's end and when a claim is released. With `claim`, a run's loop's own flush: it also proves,
+   *  inside its own transaction, that the store holds every commit that claim's journal was told it stored (a journal's
+   *  lazy commit, RunStorage.landed), and is Fenced, committing nothing, when a crash of the database lost one. */
   flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void>;
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
