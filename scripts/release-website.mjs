@@ -3,9 +3,9 @@
 // release already. Otherwise the change is committed as the website App's bot on release/<tag>-content, pushed, and opened as
 // "content: import AgentRun <tag>" against main. A branch or an open pull request for it already there is a notice, so a re-run
 // changes nothing. An import replaces the website's whole snapshot, so only the newest one is worth merging: a release older
-// than main's, or than an import the bot has open, opens nothing, and once this release's pull request is open the bot's older
-// imports are closed as superseded. An older import holding a commit from anyone else (a fix a person pushed) is left open
-// and named. The App's installation token (GH_TOKEN, scoped to the website) does every write.
+// than main's, or than an import the bot has open, opens nothing, and once this release's pull request is open (or a re-run
+// finds it open) every import of the bot older than the newest one open is closed as superseded. An older import holding a
+// commit from anyone else (a fix a person pushed) is left open and named. The App's installation token (GH_TOKEN, scoped to the website) does every write.
 //   node scripts/release-website.mjs --tag v0.1.0-beta.44 --website <checkout>   (GH_TOKEN, APP_SLUG)
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -39,7 +39,6 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
   // The import overwrote content/release.json; HEAD still holds main's. A release that finished after a newer one would take main back.
   const current = await git('show', 'HEAD:content/release.json').then(text => JSON.parse(text).tag, () => undefined);
   if (typeof current === 'string' && parseVersion(current) && compareVersions(current, tag) > 0) return `::notice::website import skipped: the website's main has the newer ${current}`;
-  if ((await git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`)).trim()) return `::notice::website import skipped: the branch ${branch} exists already; with no pull request open for it, delete the branch and re-run this job to import again`;
   if (!/^[a-z0-9][a-z0-9-]*$/.test(String(appSlug))) throw new Error(`not an App slug: ${JSON.stringify(appSlug)}`);
   const bot = `${appSlug}[bot]`;
   const api = path => `https://api.github.com/${path}`;
@@ -55,23 +54,32 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
     if (!response.ok) throw new Error(`GitHub answered ${response.status} to ${what}: ${answer.message ?? 'no message'}`);
     return answer;
   };
-  const pulls = [];
-  for (let page = 1; ; page += 1) {
-    const batch = await read(`repos/${WEBSITE}/pulls?state=open&base=main&per_page=${PAGE}&page=${page}`);
-    if (!Array.isArray(batch)) throw new Error('the website\'s open pull requests could not be read');
-    pulls.push(...batch);
-    if (batch.length < PAGE) break;
-  }
-  const imports = pulls.map(pull => ({ pull, tag: importTag(pull) })).filter(item => item.tag);
-  const mine = imports.filter(item => item.pull.user?.login === bot);
-  const newer = mine.filter(item => compareVersions(item.tag, tag) > 0).sort((a, b) => compareVersions(b.tag, a.tag))[0];
-  if (newer) return `::notice::website import skipped: ${newer.pull.html_url} imports the newer ${newer.tag}`;
-  const older = mine.filter(item => compareVersions(item.tag, tag) < 0).sort((a, b) => compareVersions(a.tag, b.tag));
+  /** Every open pull request against the website's main, a page at a time. */
+  const listOpen = async () => {
+    const pulls = [];
+    for (let page = 1; ; page += 1) {
+      const batch = await read(`repos/${WEBSITE}/pulls?state=open&base=main&per_page=${PAGE}&page=${page}`);
+      if (!Array.isArray(batch)) throw new Error('the website\'s open pull requests could not be read');
+      pulls.push(...batch);
+      if (batch.length < PAGE) return pulls;
+    }
+  };
+  const botImports = pulls => pulls.filter(pull => pull.user?.login === bot).map(pull => ({ pull, tag: importTag(pull) })).filter(item => item.tag);
+  const byTag = (a, b) => compareVersions(a.tag, b.tag);
 
-  /** Closes the bot's older imports for `pull`, the one open for this release; returns a line for each. A failure is a warning, never a throw: the import is open. */
+  /**
+   * Once `pull`, this release's import, is open: reads the open pull requests again and closes every import of the bot older
+   * than the newest one open. Reading them again, not reusing the list read before opening, is what covers two release runs
+   * that overlap: whichever opens second sees the other's import, and closes it or its own. An import holding a commit from
+   * anyone else is left open and named. Returns a line for each; a failure is a warning, never a throw: the import is open.
+   */
   const supersede = async pull => {
+    let open;
+    try { open = botImports(await listOpen()); } catch (error) { return [`::warning::the superseded imports were not closed: ${error instanceof Error ? error.message : String(error)}`]; }
+    if (!open.some(item => item.pull.number === pull.number)) open.push({ pull, tag });
+    const newest = open.reduce((a, b) => (byTag(b, a) > 0 ? b : a));
     const lines = [];
-    for (const item of older) {
+    for (const item of open.filter(item => byTag(item, newest) < 0).sort(byTag)) {
       const { number, html_url: url } = item.pull;
       try {
         const commits = await read(`repos/${WEBSITE}/pulls/${number}/commits?per_page=${PAGE}`);
@@ -79,10 +87,10 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
         const others = commits.length >= PAGE || commits.some(commit => commit.author?.login !== bot || commit.committer?.login !== bot);
         if (others) { lines.push(`::notice::${url} imports the older ${item.tag} but holds commits from someone else, so it is left open: carry its fix forward, then close it`); continue; }
         await send('POST', `repos/${WEBSITE}/issues/${number}/comments`, {
-          body: `Superseded by #${pull.number}, which imports AgentRun ${tag}. An import replaces the website's whole docs snapshot, so this older one is closed by the AgentRun release workflow. Its branch is kept.\n`,
+          body: `Superseded by #${newest.pull.number}, which imports AgentRun ${newest.tag}. An import replaces the website's whole docs snapshot, so this older one is closed by the AgentRun release workflow. Its branch is kept.\n`,
         }, `the comment on #${number}`);
         await send('PATCH', `repos/${WEBSITE}/pulls/${number}`, { state: 'closed' }, `closing #${number}`);
-        lines.push(`Closed ${url} (${item.tag}): superseded`);
+        lines.push(`Closed ${url} (${item.tag}): superseded by #${newest.pull.number}`);
       } catch (error) {
         lines.push(`::warning::${url} (${item.tag}) was not closed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -90,8 +98,13 @@ export async function openImport({ tag, dir, token, appSlug, fetchImpl = fetch, 
     return lines;
   };
 
+  const pulls = await listOpen();
+  const newer = botImports(pulls).filter(item => byTag(item, { tag }) > 0).sort(byTag).at(-1);
+  if (newer) return `::notice::website import skipped: ${newer.pull.html_url} imports the newer ${newer.tag}`;
+  // A re-run finds the pull request its first run opened, and closes what that run left open.
   const existing = pulls.find(pull => pull.head?.ref === branch && pull.head.repo?.full_name === WEBSITE);
   if (existing) return [`::notice::website import skipped: ${existing.html_url} is open for it already`, ...await supersede(existing)].join('\n');
+  if ((await git('ls-remote', '--heads', 'origin', `refs/heads/${branch}`)).trim()) return `::notice::website import skipped: the branch ${branch} exists already; with no pull request open for it, delete the branch and re-run this job to import again`;
   // The App's bot commits as GitHub shows it: <slug>[bot], with the bot user's id in its noreply address.
   const { id } = await read(`users/${encodeURIComponent(bot)}`);
   if (!Number.isInteger(id)) throw new Error(`the user id of ${bot} could not be read`);
