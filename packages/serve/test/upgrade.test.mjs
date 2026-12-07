@@ -161,7 +161,7 @@ test("started by npx @parcha/agentrun on an earlier version's data, the refusal 
   const fresh = lineWith(err, `${LAUNCHER} --data ${data}-new-2${FLAGS}`);
   assert.ok(aside.at > 0 && fresh.at > aside.at, `the old folder moved aside first, then a new folder:\n${err}`);
   assert.ok(aside.line.includes(`--data ${data}-earlier-2`), "the earlier version opens the folder moved aside");
-  assert.doesNotMatch(err, /\bdelete\b|\brm\b/i, "it never says to delete the old folder");
+  assert.doesNotMatch(err.replaceAll(data, "<data>"), /\bdelete\b|\brm\b/i, "it never says to delete the old folder");
   assert.equal(err.match(/add your agents/gi).length, 1, err);
   assert.ok(!existsSync(`${data}-new-2`) && !existsSync(`${data}-earlier-2`), "the refusal only names the folders");
   assert.equal(err.match(/agentrun-serve:/g).length, 1, err);
