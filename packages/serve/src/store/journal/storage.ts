@@ -41,7 +41,7 @@ import { wakeCommands } from "../command-wake.js";
 import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import type { StoreConnection } from "../sqlite/connection.js";
+import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { applyRunPatch, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
@@ -530,23 +530,32 @@ export class RunStorage implements Journal {
   }
 
   /**
-   * `flush` (the store's durable commit), then the proof that the store holds every lazy commit this journal was told it
-   * stored before it: they are on the disk then, since the flush's commit came after them. A database that crashed in
-   * between lost some, and then this claim writes no more (Fenced, here and at every commit after), so no call that must
-   * not run twice runs on an intent the store does not hold. One read more, only when a lazy commit returned since the
-   * last proof.
+   * `flush` (the store's durable commit) with the proof that the store holds every lazy commit this journal was told it
+   * stored before it: `prove`, given when a lazy commit returned since the last proof, which the flush runs in its own
+   * transaction before its write. The proof reads the stored seq: it was taken after those commits returned (a write
+   * transaction's statement sees every commit that returned before it ran, lazy or not), on the server the flush commits
+   * on (the same transaction). If the flush's durable COMMIT then returns, the WAL is on the disk up to its commit record,
+   * which comes after every one of theirs: they are on the disk too. A database that crashed and lost some before the
+   * flush shows a seq behind: Fenced, the flush rolled back (it commits nothing), and this claim writes no more (here and
+   * at every commit after), so no call that must not run twice runs on an intent the store does not hold. One that
+   * crashes after the read never answers the COMMIT: the flush fails, and the next one proves them again.
    */
-  async landed(flush: () => Promise<void>): Promise<void> {
+  async landed(flush: (prove: ((tx: Tx) => Promise<void>) | undefined) => Promise<void>): Promise<void> {
     const landing = this.#landing;
     if (landing.lost) throw new Fenced(this.#runId, this.#epoch);
     const expected = landing.unproven ? landing.seq : undefined;
-    await flush();
-    if (expected === undefined) return;
-    const metadata = await this.#read.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
-    if (metadata === undefined || Number(metadata.next_seq) < expected) {
-      landing.lost = true;
-      throw new Fenced(this.#runId, this.#epoch);
-    }
+    if (expected === undefined) return flush(undefined);
+    let proved = false;
+    await flush(async (tx) => {
+      const metadata = await tx.get<{ next_seq: number | string }>(`SELECT next_seq FROM ${T.metadata} WHERE run_id = ?`, this.#runId);
+      if (metadata === undefined || Number(metadata.next_seq) < expected) {
+        landing.lost = true;
+        throw new Fenced(this.#runId, this.#epoch);
+      }
+      proved = true;
+    });
+    // A flush that never ran the proof proved nothing: the call after it must not go on as if it had.
+    if (!proved) throw new TypeError("the flush did not run its proof that the journal's lazy commits held");
     // Proven up to `expected`; a lazy commit that returned meanwhile is proven by the next flush.
     if (landing.seq === expected) landing.unproven = false;
   }
