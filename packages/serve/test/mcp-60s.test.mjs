@@ -112,8 +112,8 @@ test("a tool past the endpoint's answer time is a tool error naming it, saying i
   for (const id of [up.id, other.id]) await tool("computers_release", { id });
 });
 
-/** computers_call over a scripted call route: each request kept, each answered `answer(request)`. */
-function scripted(answer) {
+/** A computer tool (computers_call by default) over scripted routes: each request kept, each answered `answer(request)`. */
+function scripted(answer, name = "computers_call") {
   const sent = [];
   const context = {
     call: async (request) => {
@@ -122,7 +122,7 @@ function scripted(answer) {
     },
     tool: async () => ({}), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test",
   };
-  const tool = computerTools().find((one) => one.name === "computers_call");
+  const tool = computerTools().find((one) => one.name === name);
   // An argument refused is answered by the endpoint (mcp.ts) as a 422 by field: the same here.
   const run = (args) => tool.run(args, context).catch((error) => {
     if (typeof error?.field !== "string") throw error;
@@ -131,7 +131,7 @@ function scripted(answer) {
   return { sent, run };
 }
 
-test("computers_call asks the computer to wait 50 s at most: exec.run's default is 50 s and a longer timeoutMs is refused, pointing to computers_exec; a command stopped there says it was killed; process.wait and ui.act's expect are capped, saying so; input.actions longer than 50 s is refused", async () => {
+test("computers_call asks the computer to wait 50 s at most: exec.run's default is 50 s and a longer timeoutMs is refused, pointing to computers_exec; a command stopped there says it was killed; process.wait is capped, saying so; input.actions longer than 50 s is refused", async () => {
   assert.equal(WAIT_MS, 50_000);
   assert.equal(EXEC_MS, WAIT_MS, "exec.run's default is the cap");
 
@@ -155,14 +155,71 @@ test("computers_call asks the computer to wait 50 s at most: exec.run's default 
   assert.equal(waited.sent[1].body.params.timeoutMs, 20_000);
   assert.equal(short.structuredContent.note, undefined, "a wait under the cap is sent as asked");
 
-  const acted = scripted(() => ({ ok: true, value: {} }));
-  const act = await acted.run({ id: "run-1", method: "ui.act", params: { steps: [], expect: { text: "Done", timeoutMs: 60_000 } } });
-  assert.equal(acted.sent[0].body.params.expect.timeoutMs, 50_000);
-  assert.ok(act.structuredContent.note?.includes("50000"), JSON.stringify(act.structuredContent));
-
   const input = scripted(() => assert.fail("nothing is sent"));
   const batch = await input.run({ id: "run-1", method: "input.actions", params: { actions: [{ type: "wait", ms: 40_000 }, { type: "click", x: 1, y: 1 }, { type: "wait", ms: 20_000 }] } });
   assert.equal(batch.isError, true);
   assert.deepEqual(batch.structuredContent.error.fields.map((one) => one.field), ["params.actions"], JSON.stringify(batch.structuredContent));
   assert.equal(input.sent.length, 0);
+});
+
+test("ui.act's steps, its settle and its expect run one after the other: counted together (the expect's 5 s default and the 3 s settle included) against 50 s, one that does not fit is refused in words with nothing sent, never cut short", async () => {
+  const refusedAs = async (params, field) => {
+    const act = scripted(() => assert.fail("nothing is sent"));
+    const answer = await act.run({ id: "run-1", method: "ui.act", params });
+    assert.equal(answer.isError, true, JSON.stringify(answer));
+    const [one] = answer.structuredContent.error.fields;
+    assert.equal(one.field, field, JSON.stringify(answer.structuredContent));
+    for (const words of ["one after the other", "50000", "Nothing was sent"]) assert.ok(one.message.includes(words), `it says ${words}: ${one.message}`);
+    assert.equal(act.sent.length, 0);
+    return one.message;
+  };
+  const drag = { drag: [[0, 0], [10, 10]], ms: 20_000 };
+  // A 20 s drag, then an expect of 50 s: 73 s with the settle.
+  const words = await refusedAs({ state: "s1", steps: [drag], expect: { text: "Done", timeoutMs: 50_000 } }, "params.expect.timeoutMs");
+  assert.ok(words.includes("expect.timeoutMs 27000 or less"), words);
+  // An expect of 50 s alone: 53 s with the settle; one of 60 s too.
+  await refusedAs({ steps: [], expect: { text: "Done", timeoutMs: 50_000 } }, "params.expect.timeoutMs");
+  await refusedAs({ steps: [], expect: { text: "Done", timeoutMs: 60_000 } }, "params.expect.timeoutMs");
+  // Drags of 45 s and an expect left out (5 s): the default counts.
+  const defaulted = await refusedAs({ state: "s1", steps: [{ ...drag, ms: 45_000 }], expect: { text: "Done" } }, "params.expect.timeoutMs");
+  assert.ok(defaulted.includes("its default") && defaulted.includes("expect.timeoutMs 2000 or less"), defaulted);
+  // Drags that leave no room for the settle: the steps are split.
+  await refusedAs({ state: "s1", steps: [{ ...drag, ms: 48_000 }] }, "params.steps");
+
+  // What fits is sent as given, nothing capped, no note.
+  for (const params of [{ state: "s1", steps: [drag], expect: { text: "Done", timeoutMs: 27_000 } }, { steps: [], expect: { text: "Done", timeoutMs: 47_000 } }, { state: "s1", steps: [{ ...drag, ms: 42_000 }], expect: { text: "Done" } }]) {
+    const act = scripted(() => ({ ok: true, value: {} }));
+    const answer = await act.run({ id: "run-1", method: "ui.act", params });
+    assert.equal(answer.isError, undefined, JSON.stringify(answer));
+    assert.deepEqual(act.sent[0].body.params, params);
+    assert.equal(answer.structuredContent.note, undefined);
+  }
+});
+
+test("computers_list only reads: a start on its way is listed starting from its stored runs, on the provider it is on, with no step made (no GET /computers/held/{id}, nothing created); one whose attempt is up is listed as held; its read-only hint holds", async () => {
+  const plan = "daytona docker";
+  const walk = (first, k, status, created) => ({ run_id: k === 0 ? first : `${first}.${k}`, status, created_at: created, labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": plan } });
+  const runs = [
+    walk("w-coming", 0, "queued", "2026-12-07T00:00:00.000Z"),
+    walk("w-between", 0, "failed", "2026-12-07T00:00:01.000Z"),
+    walk("w-up", 0, "failed", "2026-12-07T00:00:02.000Z"), walk("w-up", 1, "running", "2026-12-07T00:00:03.000Z"),
+    walk("w-over", 0, "failed", "2026-12-07T00:00:04.000Z"), walk("w-over", 1, "failed", "2026-12-07T00:00:05.000Z"),
+    walk("w-gone", 0, "cancelled", "2026-12-07T00:00:06.000Z"),
+  ];
+  const list = scripted((request) => {
+    if (request.method === "GET" && request.path === "/computers/held") return { computers: [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }] };
+    if (request.method === "GET" && request.path === "/runs") return { runs, next_cursor: null };
+    return assert.fail(`no step: ${request.method} ${request.path}`);
+  }, "computers_list");
+  const answer = await list.run({});
+  assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}`), ["GET /computers/held", "GET /runs"]);
+  assert.deepEqual(answer.structuredContent.computers, [
+    { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
+    { id: "w-coming", provider: "daytona", state: "starting" },
+    { id: "w-between", provider: "docker", state: "starting" },
+  ]);
+  const tool = computerTools().find((one) => one.name === "computers_list");
+  assert.equal(tool.annotations.readOnlyHint, true);
+  assert.doesNotMatch(tool.description, /moved on by the read/);
+  assert.match(tool.description, /only reads/);
 });
