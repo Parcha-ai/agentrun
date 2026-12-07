@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { EXEC_TAIL, ExecError, execParams, killExec, processOf, readExec, STATUS_TAIL, startExec } = await import("../dist/computer-exec.js");
+const { EXEC_TAIL, ExecError, execParams, killExec, processOf, readExec, STATUS_TAIL, startExec, textOf } = await import("../dist/computer-exec.js");
 
 /** A computer with one process `p2` on the second page of process.list, its streams `state`'s. */
 function computer(state) {
@@ -36,7 +36,7 @@ test("an exec's params: argv a non-empty array of strings, cwd a non-empty strin
   assert.equal(execParams({ argv: ["true"], env: { A: 1 } }).issue.field, "env");
 });
 
-test("an exec read: running, its streams' ends; ended, its exit and its streams' last EXEC_TAIL bytes from a whole character; a process the computer does not have is not_found; a kill is process.signal KILL", async () => {
+test("an exec read: running, its streams' ends; ended, its exit and its streams' last EXEC_TAIL bytes, each one, as text from a whole character when UTF-8; a process the computer does not have is not_found; a kill is process.signal KILL", async () => {
   const big = Buffer.concat([Buffer.alloc(5, "a"), Buffer.from("é"), Buffer.alloc(EXEC_TAIL - 11, "b"), Buffer.from("loss=0.01\n")]);
   const state = { listed: true, running: true, stdout: big, stderr: Buffer.from("warn\n") };
   const box = computer(state);
@@ -54,8 +54,13 @@ test("an exec read: running, its streams' ends; ended, its exit and its streams'
   assert.deepEqual([ended.running, ended.exitCode, ended.signal, ended.endedAt], [false, 0, null, 9_000]);
   const cutAt = big.length - EXEC_TAIL;
   assert.deepEqual([big[cutAt - 1], big[cutAt]], [0xc3, 0xa9], "the tail starts inside é");
-  assert.deepEqual([ended.stdout.cut, ended.stdout.tail.equals(big.subarray(cutAt + 1))], [true, true], "cut, from the first whole character");
-  assert.deepEqual([ended.stderr.cut, ended.stderr.tail.toString()], [false, "warn\n"]);
+  // The read keeps every byte from where it read; its text starts at the first whole character.
+  assert.deepEqual([ended.stdout.from, ended.stdout.tail.equals(big.subarray(cutAt))], [cutAt, true], "the last EXEC_TAIL bytes, each one");
+  assert.equal(textOf(ended.stdout), big.subarray(cutAt + 1).toString("utf8"), "as text, from the first whole character");
+  assert.deepEqual([ended.stderr.from, textOf(ended.stderr)], [0, "warn\n"]);
+  // Bytes that are not UTF-8 are no text, and their tail keeps the bytes that look like a character's middle.
+  const binary = { size: 10, from: 4, tail: Buffer.from([0x80, 0x81, 0xff, 0x00]) };
+  assert.equal(textOf(binary), undefined);
 
   await killExec(box.call, "p2");
   assert.deepEqual(box.calls.at(-1), ["process.signal", { id: "p2", signal: "KILL" }]);
