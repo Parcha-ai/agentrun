@@ -248,6 +248,22 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
   for (const piece of again) assert.equal(piece.includes(value.slice(10)) || piece.includes(value.slice(0, 10)), false, `no piece of the value: ${piece}`);
 });
 
+test("a command whose grant the pane's keys don't answer in time is refused at the relay's deadline, so the frames after it go on; the late answer is not used", { timeout: 10_000 }, async () => {
+  const { codexRelay } = await import("../dist/onepassword/codex-secrets.js");
+  let granting = 0;
+  const stuck = { shown: () => [], names: async () => ["GH_TOKEN"], grant: () => (granting++, new Promise(() => {})) };
+  const relay = codexRelay(stuck, 50);
+  const started = Date.now();
+  const sent = JSON.parse(await relay.inbound(JSON.stringify(startFrame(1, "p1", "agentrun-secret exec --keys GH_TOKEN -- touch ran", "/tmp"))));
+  assert.ok(Date.now() - started < 5_000, "answered at the deadline");
+  assert.equal(granting, 1);
+  assert.deepEqual(sent.params.argv.slice(0, 2), ["/bin/sh", "-c"]);
+  assert.match(sent.params.argv[2], /agentrun-secret: this pane.*keys did not answer in 50 ms; run the command again/);
+  assert.equal(JSON.stringify(sent.params.env ?? {}).includes("GH_TOKEN"), false, "no key in its environment");
+  const next = JSON.stringify(startFrame(2, "p2", "echo next", "/tmp"));
+  assert.equal(await relay.inbound(next), next, "the next frame goes on as it is");
+});
+
 test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the same: keys asked for in its environment, a refusal by name with nothing run, and every value cut from what it prints", async (t) => {
   const { fx, secrets } = await paneKeys(t);
   await secrets.prime();
@@ -267,9 +283,15 @@ test("a person's own command in a Codex pane (the front's run: a !command, a vie
   const refused = await shell("agentrun-secret exec --keys OPS_KEY -- touch ran");
   assert.deepEqual(refused, { exitCode: 2, stdout: "agentrun-secret: OPS_KEY is not granted to this agent: its owner grants keys in Settings → API Keys → 1Password\n", stderr: "", timedOut: false });
   assert.equal(runs.length, before, "nothing was run");
+  // A view's command/exec that unsets variables comes as the front builds it, `env -u NAME … bash -lc …`: granted the same.
+  const unset = await run({ argv: ["env", "-u", "PAGER", "-u", "LESS", "bash", "-lc", `agentrun-secret exec --keys GH_TOKEN -- sh -c 'printf %s "$GH_TOKEN" | wc -c'`], cwd: folder, timeoutMs: 10_000 });
+  assert.deepEqual([unset.exitCode, unset.stdout.trim()], [0, String(fx.values.github.length)]);
+  // Any other wrapper is refused, nothing run.
+  const wrapped = await run({ argv: ["env", "X=1", "bash", "-lc", "agentrun-secret ls"], cwd: folder, timeoutMs: 10_000 });
+  assert.deepEqual([wrapped.exitCode, wrapped.stdout], [2, "agentrun-secret: it runs in a bash command (bash -c), not as env's argument\n"]);
   const viewed = await run({ argv: ["cat", "held.txt"], cwd: folder, timeoutMs: 10_000 });
   assert.equal(viewed.stdout, stars(fx.values.github), "a view's command's output, cut");
   // The value went in the environment of the one command that asked, and in no command's text.
-  assert.deepEqual(runs.map((one) => one.env?.GH_TOKEN === fx.values.github), [true, false]);
+  assert.deepEqual(runs.map((one) => one.env?.GH_TOKEN === fx.values.github), [true, true, false]);
   assert.equal(JSON.stringify(runs.map((one) => one.argv)).includes(fx.values.github), false, "no value in a command's text");
 });

@@ -31,9 +31,15 @@ const parse = (frame: string): Json | undefined => {
   }
 };
 
-/** Where a bash command's script is in `argv` (`bash -lc <script>`, as Codex runs every command), else undefined. */
+/** How long the relay waits for the pane's keys to answer a command's grant: every frame after it waits as long. */
+export const GRANT_MS = 30_000;
+
+/** Where a bash command's script is in `argv` (`bash -lc <script>`, as Codex runs every command; after `env -u NAME …`,
+ *  as the front runs a view's command that unsets variables), else undefined. */
 function bashScript(argv: readonly string[]): number | undefined {
-  return argv.length === 3 && /(^|\/)bash$/.test(argv[0]!) && /^-[a-z]*c[a-z]*$/.test(argv[1]!) ? 2 : undefined;
+  let at = 0;
+  if (argv[0] === "env") for (at = 1; argv[at] === "-u" && at + 1 < argv.length; at += 2);
+  return argv.length === at + 3 && /(^|\/)bash$/.test(argv[at]!) && /^-[a-z]*c[a-z]*$/.test(argv[at + 1]!) ? at + 2 : undefined;
 }
 
 /** `argv` as it runs when it uses `agentrun-secret`: the shell function before its script, and the keys it asks for; or
@@ -58,7 +64,7 @@ export type CodexRelay = {
   outbound(frame: string): string;
 };
 
-export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
+export function codexRelay(secrets: PaneSecrets | undefined, grantMs = GRANT_MS): CodexRelay {
   const values = () => secrets?.shown() ?? [];
   // A read's request id, to its process: its answer names none.
   const reads = new Map<string, string>();
@@ -97,8 +103,14 @@ export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
       if (message.method === "process/read" && message.id !== undefined && typeof params.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
       const argv = params.argv;
       if (message.method !== "process/start" || !Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string")) return frame;
-      // Never throws: the relay sends each frame on after the one before, so a failure here is this command's refusal.
-      const got = await secretArgv(argv, secrets).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      // Never throws, and answers by the deadline: the relay sends each frame on after the one before, so a failure or a
+      // grant still unanswered is this command's refusal (an answer after that is not used).
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<{ refused: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ refused: `${SECRET_PROGRAM}: this pane's keys did not answer in ${grantMs < 1000 ? `${grantMs} ms` : `${grantMs / 1000} s`}; run the command again` }), grantMs);
+      });
+      const asked = secretArgv(argv, secrets).catch((error: unknown) => ({ refused: `${SECRET_PROGRAM}: this pane's keys could not be read (${String((error as Error)?.message ?? error).replace(/\s+/g, " ")})` }));
+      const got = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
       if (!got) return frame;
       const started = "refused" in got
         ? { ...params, argv: ["/bin/sh", "-c", `printf '%s\\n' ${shellQuote(got.refused)}; exit 2`] }
