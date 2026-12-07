@@ -220,6 +220,9 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     async endFor(cause) {
       await inner?.endFor?.(cause);
     },
+    killNow() {
+      inner?.killNow?.();
+    },
     // The chosen loop's process, read by the claim reserve as the run starts (memory-pressure.ts claimReserve): none before
     // it is chosen, or from a loop in the runner's own process, and the run reserves its whole weight.
     processRoot() {

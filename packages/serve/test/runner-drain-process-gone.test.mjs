@@ -1,12 +1,14 @@
 // A run's process that dies while its runner closes (the machine stopping: a runtime that signals every process in the
 // container, not only the runner) is handed back for the next claim to resume, as a run its close stopped is: its
-// attempt cut "drain", the run left running with no runner. It never ends the run failed. A process that dies while its
-// runner goes on still ends the run failed, as before.
+// attempt cut "drain", the run left running with no runner, and no death counted on it (run_attempts.died). It never
+// ends the run failed. A process that dies while its runner goes on is the run's own death: handed back under the turn's
+// death budget (cut retry, its death counted), and past that budget it ends the run failed.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -30,7 +32,7 @@ const until = async (done, what, ms = 30_000) => {
 const WAITS = `const fs = require("node:fs"); const net = require("node:net"); new net.Socket({ fd: 3, readable: true, writable: false }).resume(); new net.Socket({ fd: 4, readable: true, writable: true }).resume(); fs.writeFileSync(process.argv.at(-1), String(process.pid));`;
 
 /** A runner on a store of its own with one run queued, its runs each in a process running WAITS. */
-async function runnerWithRun(t, extra = {}) {
+async function runnerWithRun(t, extra = {}, childExtra = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "drain-gone-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -48,16 +50,26 @@ async function runnerWithRun(t, extra = {}) {
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi" } });
   await server.flush?.();
   const deps = { env: { PATH: process.env.PATH, TMPDIR: dir }, data: dir, journal: (claim) => store.journal(claim), store, log: () => {} };
-  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, subreaper: false, argv: [process.execPath, "-e", WAITS, pidFile] });
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, subreaper: false, ...childExtra, argv: [process.execPath, "-e", WAITS, pidFile] });
   runner = startRunner({ store, name: "runner-a", live: false, ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop, onEvent: (event) => events.push(event), ...extra });
   const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8")), "the run's process started");
-  return { server, runner, pid, events };
+  return { server, runner, pid, events, dir };
+}
+
+/** Each attempt's death (run_attempts.died), by epoch, as the store keeps it. */
+async function deathsIn(dir) {
+  const db = await raw(join(dir, "store.sqlite"), { readOnly: true, timeout: 10_000 });
+  try {
+    return (await db.all("SELECT died FROM run_attempts WHERE run_id = ? ORDER BY epoch", RUN)).map((row) => row.died);
+  } finally {
+    await db.close();
+  }
 }
 
 const handedBack = (events) => events.filter((event) => event.type === "handed-back").map((event) => event.cause);
 
 test("a run's process killed (SIGTERM) during its runner's drain is handed back, cut drain, and the drain ends with it: never failed", { timeout: 60_000 }, async (t) => {
-  const { server, runner, pid, events } = await runnerWithRun(t, { drainMs: 20_000 });
+  const { server, runner, pid, events, dir } = await runnerWithRun(t, { drainMs: 20_000 });
   const from = Date.now();
   const closing = runner.close();
   // The machine stopping: the runtime signals the run's process beside its runner.
@@ -69,6 +81,7 @@ test("a run's process killed (SIGTERM) during its runner's drain is handed back,
   assert.deepEqual(handedBack(events), ["drain"]);
   const attempts = await server.runAttempts.forRun(RUN);
   assert.deepEqual(attempts.map((one) => [one.runner, one.attempt, one.cut]), [["runner-a", 1, "drain"]]);
+  assert.deepEqual(await deathsIn(dir), [null], "the close's, counted as no death of the run's");
 });
 
 test("a run's process killed just before its runner's close begins (the runner's own signal handled a moment later) is handed back too", { timeout: 60_000 }, async (t) => {
@@ -81,16 +94,51 @@ test("a run's process killed just before its runner's close begins (the runner's
   assert.deepEqual(handedBack(events), ["drain"]);
 });
 
-test("a run's process that dies while its runner goes on still ends the run failed, in the process's words", { timeout: 60_000 }, async (t) => {
-  const { server, pid, events } = await runnerWithRun(t);
+test("a run's process that dies while its runner goes on is the run's own death: handed back cut retry with the death counted, and resumed", { timeout: 60_000 }, async (t) => {
+  const { server, runner, pid, events, dir } = await runnerWithRun(t, { drainMs: 20_000 });
+  process.kill(pid, "SIGTERM");
+  const attempts = await until(async () => {
+    const now = await server.runAttempts.forRun(RUN);
+    return now.length >= 2 && now;
+  }, "the run claimed again");
+  assert.deepEqual(attempts.slice(0, 2).map((one) => [one.attempt, one.cut]), [[1, "retry"], [2, null]]);
+  assert.deepEqual((await deathsIn(dir)).slice(0, 2), ["signal", null], "its death counted on the attempt it ended");
+  assert.deepEqual(handedBack(events), ["interrupted"]);
+  assert.equal((await server.runs.get(RUN)).state, "running");
+  // Its resumed process, stopped with its runner as a machine's stop would: the close's, so the drain ends with it.
+  const again = await until(() => {
+    const now = existsSync(join(dir, "pid")) && Number(readFileSync(join(dir, "pid"), "utf8"));
+    return now && now !== pid && now;
+  }, "the resumed process started");
+  const closing = runner.close();
+  process.kill(again, "SIGTERM");
+  await closing;
+  assert.deepEqual(handedBack(events), ["interrupted", "drain"]);
+});
+
+test("a run's process that dies while its runner goes on, past the turn's death budget, ends the run failed in words that name its death", { timeout: 60_000 }, async (t) => {
+  const { server, pid, events } = await runnerWithRun(t, {}, { deathResumes: 0 });
   process.kill(pid, "SIGTERM");
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
     return now.state !== "running" && now;
   }, "the run ended");
   assert.equal(row.state, "failed");
-  assert.match(JSON.stringify(row), /the run's process ended with its run/);
+  assert.match(JSON.stringify(row), /the run's process died once in this turn, the last by a signal: the run's process was killed by SIGTERM/);
   assert.deepEqual(handedBack(events), []);
+});
+
+test("a run's process that dies past the turn's death budget while its runner closes is the close's too: handed back cut drain, never failed", { timeout: 60_000 }, async (t) => {
+  const { server, runner, pid, events, dir } = await runnerWithRun(t, { drainMs: 20_000 }, { deathResumes: 0 });
+  const closing = runner.close();
+  process.kill(pid, "SIGTERM");
+  await closing;
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.runner], ["running", null], `handed back still running: ${JSON.stringify({ state: row.state, error: row.error ?? row.summary })}`);
+  assert.deepEqual(handedBack(events), ["drain"]);
+  const attempts = await server.runAttempts.forRun(RUN);
+  assert.deepEqual(attempts.map((one) => one.cut), ["drain"]);
+  assert.deepEqual(await deathsIn(dir), [null], "counted as no death of the run's");
 });
 
 test("a run's process gone whose loop throws only after the drain's bound has stopped it for the shutdown (its cleanup outlasting the drain) is handed back too", { timeout: 60_000 }, async (t) => {
