@@ -26,12 +26,19 @@
 //    from the package that holds it (by name, as an import of it from here would find it), never a path of the machine
 //    that bundled it. A worker is a thread of its own with its own modules, so it loads its own files as before.
 //  - native addons and packages loaded only when asked for (EXTERNAL).
+//  - each workspace package that carries code copied from another project (CARRIER_RECORD): the copied code stays in the
+//    package that ships it with its attribution, imported from there by name. Its own imports of a workspace package go
+//    to the bundle's entries through the hook, as any module's do.
+//
+// Nothing else in the bundle needs the boundary rules' allowances (scripts/upstream-attribution.mjs): what it holds is
+// third-party code, as its packages ship it, and the workspace's own modules, each checked in its own package. The
+// package's files leave it out (`!dist/runner-bundle`), as npm's archive does.
 //
 //   node scripts/bundle-runner.mjs [--package DIR] [--no-minify] [--out DIR] [--meta FILE]
 //       --package: the serve package to bundle, built or laid from its archive (default: the one this script is in)
 import { build } from "esbuild";
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { builtinModules, createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../../../scripts/is-main.mjs";
@@ -58,6 +65,11 @@ const EXTERNAL = ["@lydell/node-pty", "quickjs-wasi", "*.node", "bufferutil", "u
 /** The workspace's packages whose exports get an entry: serve's own scope. Serve itself is not among them (its exports are
  *  the server's API and types for a harness module's author, harness-module.ts). */
 const WORKSPACE_SCOPE = "@parcha/";
+/** What a workspace package that carries code copied from another project holds (scripts/upstream-attribution.mjs: the
+ *  copied files' record, beside the NOTICE and LICENSE the package ships). Such a package is never bundled: the copied code
+ *  stays in the one package that carries it with its attribution, and the bundle imports it from there by name (external),
+ *  its one instance for every importer. bundleRunner refuses a bundle that holds a file of one. */
+export const CARRIER_RECORD = "vendor/durable-harness/UPSTREAM.json";
 
 /** The nearest package.json above `file`: its folder and name. */
 const packageOf = (() => {
@@ -94,8 +106,8 @@ function exportTarget(value) {
   return undefined;
 }
 
-/** Every workspace package serve depends on (directly or through another one), each with its folder and its exports that
- *  name a JavaScript file (wildcards left out: none names one today). */
+/** Every workspace package serve depends on (directly or through another one), each with its folder, its exports that
+ *  name a JavaScript file (wildcards left out: none names one today), and whether it carries copied code (CARRIER_RECORD). */
 export function workspaceExports(root = PACKAGE) {
   const found = new Map();
   const visit = (from) => {
@@ -112,7 +124,7 @@ export function workspaceExports(root = PACKAGE) {
         if (subpath.includes("*") || !target || !existsSync(join(folder, target))) continue;
         entries[subpath] = target.replace(/^\.\//, "");
       }
-      found.set(name, { folder, entries });
+      found.set(name, { folder, entries, carrier: existsSync(join(folder, CARRIER_RECORD)) });
       visit(folder);
     }
   };
@@ -121,6 +133,53 @@ export function workspaceExports(root = PACKAGE) {
 }
 
 /** The entry file name (no extension) of `name`'s export `subpath`. */
+/** The file name of the entry of a third-party module the carriers import (carrierShared). */
+export const SHARED_PREFIX = "shared-";
+
+/** The third-party modules the carriers (external) import by name, each with the names it exports: the ones a carrier,
+ *  from where it sits, resolves to the same file the bundle holds, so the bundle's copy serves the carrier too and the
+ *  process holds one instance of each, not the bundle's and node_modules' (typebox alone is ~700 modules). Read from each
+ *  carrier's dist/; a module's names by loading it (require: Node 24 loads an ES module that way too). */
+function carrierShared(carriers, root) {
+  const fromRoot = createRequire(join(root, "noop.js"));
+  const external = (specifier) => EXTERNAL.some((pattern) => (pattern.endsWith("/*") ? specifier.startsWith(pattern.slice(0, -1)) : specifier === pattern));
+  const shared = new Map();
+  for (const [, { folder }] of carriers) {
+    const from = createRequire(join(folder, "noop.js"));
+    const scripts = existsSync(join(folder, "dist")) ? readdirSync(join(folder, "dist"), { recursive: true }).filter((file) => /\.m?js$/.test(file)) : [];
+    for (const file of scripts) {
+      for (const [, specifier] of readFileSync(join(folder, "dist", file), "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']([^"'\n]+)["']/g)) {
+        if (shared.has(specifier) || /^(?:\.|\/|node:)/.test(specifier) || builtinModules.includes(specifier) || specifier.startsWith(WORKSPACE_SCOPE) || external(specifier)) continue;
+        let names;
+        try {
+          if (realpathSync(from.resolve(specifier)) !== realpathSync(fromRoot.resolve(specifier))) continue;
+          const loaded = from(specifier);
+          names = Object.keys(loaded).filter((name) => name !== "__esModule" && /^[A-Za-z_$][\w$]*$/.test(name));
+        } catch {
+          continue;
+        }
+        shared.set(specifier, names);
+      }
+    }
+  }
+  return shared;
+}
+
+/** Each shared module's entry: its names, re-exported from the bundle's copy. */
+const sharedEntries = (root, shared) => ({
+  name: "shared-entries",
+  setup(b) {
+    b.onResolve({ filter: /^shared-entry:/ }, (args) => ({ path: args.path.slice("shared-entry:".length), namespace: "shared-entry" }));
+    b.onLoad({ filter: /.*/, namespace: "shared-entry" }, (args) => {
+      const names = shared.get(args.path);
+      const plain = names.filter((name) => name !== "default");
+      return { contents: `import * as m from ${JSON.stringify(args.path)};${plain.length ? ` export const { ${plain.join(", ")} } = m;` : ""}${names.includes("default") ? " export default m.default;" : ""}`, loader: "js", resolveDir: root };
+    });
+  },
+});
+
+const sharedName = (specifier) => `${SHARED_PREFIX}${specifier.replace(/[^\w.-]+/g, "_")}`;
+
 const entryName = (name, subpath) => `${WORKSPACE_PREFIX}${name.slice(WORKSPACE_SCOPE.length)}${subpath === "." ? "" : `.${subpath.slice(2).replaceAll("/", ".")}`}`;
 
 // The run-time half of the rewrite, at the top of every output file: a package's root, found from this file the way an
@@ -156,7 +215,8 @@ function __bundleRoot(name) {
 // or by its file's path, to the bundle's entry for it. A package not installed beside the bundle has no path to match; its
 // name still does. An import of one of this package's own entries by its file under dist/ (a module loaded in a run's
 // process that imports dist/secrets.js by its path, as the image's custody check does) gets the bundle's entry too: the
-// map's `own` names each by its path from the bundle's folder.
+// map's `own` names each by its path from the bundle's folder. A carrier's import of a third-party module the bundle holds
+// (`shared`, by the name the carrier imports it by) gets the bundle's entry for it (carrierShared).
 const HOOK_SOURCE = `// Written by scripts/bundle-runner.mjs: the runner bundle's resolve hook (see that script).
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
@@ -164,9 +224,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 const here = new URL("./", import.meta.url);
 globalThis[Symbol.for("agentrun.runner-bundle")] = here.href;
-const { packages: map, own } = JSON.parse(readFileSync(new URL(${JSON.stringify(WORKSPACE_MAP)}, here), "utf8"));
+const { packages: map, own, carriers = [], shared = {} } = JSON.parse(readFileSync(new URL(${JSON.stringify(WORKSPACE_MAP)}, here), "utf8"));
 const lookup = createRequire(import.meta.url).resolve.paths;
 const entry = (file) => new URL(file, here).href;
+let carrierUrls;
+const inCarrier = (url) => {
+  carrierUrls ??= carriers.map((name) => (lookup(name) ?? []).map((under) => join(under, name)).find((at) => existsSync(join(at, "package.json")))).filter(Boolean).map((at) => pathToFileURL(realpathSync(at)).href + "/");
+  return carrierUrls.some((folder) => url.startsWith(folder));
+};
 let byFile;
 const files = () => {
   if (byFile) return byFile;
@@ -190,6 +255,7 @@ registerHooks({
       const exported = map[parts.slice(0, 2).join("/")]?.subpaths[parts.length > 2 ? "./" + parts.slice(2).join("/") : "."];
       if (exported) return { url: entry(exported), format: "module", shortCircuit: true };
     }
+    if (Object.hasOwn(shared, specifier) && context.parentURL && inCarrier(context.parentURL)) return { url: entry(shared[specifier]), format: "module", shortCircuit: true };
     const found = next(specifier, context);
     if (!found.url.startsWith("file:") || found.url.startsWith(here.href)) return found;
     const exported = files().get(found.url);
@@ -208,7 +274,7 @@ const afterPrologue = (source) => /^(?:#![^\n]*\n)?(?:\s+|\/\/[^\n]*\n|\/\*[\s\S
 const ownUrl = {
   name: "own-import-meta-url",
   setup(b) {
-    b.onLoad({ filter: /\.(m?js|cjs)$/ }, (args) => {
+    b.onLoad({ filter: /\.(m?js|cjs)$/, namespace: "file" }, (args) => {
       const source = readFileSync(args.path, "utf8");
       const names = ["__filename", "__dirname"].filter((name) => new RegExp(`\\b${name}\\b`).test(source) && !new RegExp(`\\b(?:const|let|var|function|class)\\s+${name}\\b`).test(source));
       if (!source.includes("import.meta.url") && !names.length) return undefined;
@@ -256,9 +322,11 @@ export async function bundleRunner(root = PACKAGE, { minify = true, meta, outDir
   const out = isAbsolute(outDir) ? outDir : join(root, outDir);
   rmSync(out, { recursive: true, force: true });
   const packages = workspaceExports(root);
+  const carriers = [...packages].filter(([, { carrier }]) => carrier);
   const map = {};
   const workspace = [];
-  for (const [name, { entries }] of packages) {
+  for (const [name, { entries, carrier }] of packages) {
+    if (carrier) continue;
     map[name] = { subpaths: {}, entries: {} };
     for (const [subpath, target] of Object.entries(entries)) {
       const file = entryName(name, subpath);
@@ -267,6 +335,8 @@ export async function bundleRunner(root = PACKAGE, { minify = true, meta, outDir
       workspace.push({ in: `workspace-entry:${name}|${subpath}`, out: file });
     }
   }
+  const shared = carrierShared(carriers, root);
+  for (const specifier of shared.keys()) workspace.push({ in: `shared-entry:${specifier}`, out: sharedName(specifier) });
   const result = await build({
     absWorkingDir: root,
     entryPoints: [...ENTRIES.map((entry) => ({ in: join(root, "dist", `${entry}.js`), out: entry.split("/").at(-1) })), ...workspace],
@@ -283,21 +353,24 @@ export async function bundleRunner(root = PACKAGE, { minify = true, meta, outDir
     keepNames: true,
     // As pack-stage.mjs: an import made for its effect must stay.
     ignoreAnnotations: true,
-    external: [...EXTERNAL, `./${HOOK}`],
+    external: [...EXTERNAL, `./${HOOK}`, ...carriers.flatMap(([name]) => [name, `${name}/*`])],
     banner: { js: BANNER },
-    plugins: [ownUrl, workspaceEntries(root, packages, await withDefaults(root, [...packages.values()].flatMap(({ folder, entries }) => Object.values(entries).map((target) => join(folder, target)))))],
+    plugins: [ownUrl, sharedEntries(root, shared), workspaceEntries(root, packages, await withDefaults(root, [...packages.values()].flatMap(({ folder, entries }) => Object.values(entries).map((target) => join(folder, target)))))],
     metafile: true,
     logLevel: "warning",
   });
   writeFileSync(join(out, HOOK), HOOK_SOURCE);
   const own = Object.fromEntries(ENTRIES.map((entry) => [relative(out, join(root, "dist", `${entry}.js`)).split(sep).join("/"), `${entry.split("/").at(-1)}.js`]));
-  writeFileSync(join(out, WORKSPACE_MAP), `${JSON.stringify({ packages: map, own })}\n`);
+  writeFileSync(join(out, WORKSPACE_MAP), `${JSON.stringify({ packages: map, own, carriers: carriers.map(([name]) => name), shared: Object.fromEntries([...shared.keys()].map((specifier) => [specifier, `${sharedName(specifier)}.js`])) })}\n`);
   if (meta) writeFileSync(meta, JSON.stringify(result.metafile));
+  // A carrier's file reached by a path its name does not cover (a relative import into it) would bundle copied code.
+  const held = Object.keys(result.metafile.inputs).map((input) => resolve(root, input)).filter((input) => carriers.some(([, { folder }]) => existsSync(input) && realpathSync(input).startsWith(`${folder}${sep}`)));
+  if (held.length) throw new Error(`bundle-runner: the bundle holds files of a package that carries copied code (${CARRIER_RECORD}), which stays in that package: ${held.slice(0, 5).join(", ")}`);
   const outputs = Object.entries(result.metafile.outputs);
   const written = [...outputs.map(([file]) => resolve(root, file)), join(out, HOOK), join(out, WORKSPACE_MAP)];
   // Each bundle file and the files of the bundle it imports, statically or by import(), as absolute paths.
   const imports = outputs.map(([file, output]) => [resolve(root, file), output.imports.filter((one) => !one.external).map((one) => resolve(root, one.path))]);
-  return { modules: Object.keys(result.metafile.inputs).length, files: written.length, written, imports, bytes: outputs.reduce((sum, [, o]) => sum + o.bytes, 0) };
+  return { modules: Object.keys(result.metafile.inputs).length, files: written.length, written, imports, bytes: outputs.reduce((sum, [, o]) => sum + o.bytes, 0), carriers: carriers.map(([name]) => name) };
 }
 
 if (isMain(import.meta)) {

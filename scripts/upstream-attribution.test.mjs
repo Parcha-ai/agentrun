@@ -138,6 +138,20 @@ test('every package in this tree keeps the boundary rules as it ships, and only 
   assert.deepEqual(carriers, ['run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex']);
 });
 
+test("a path the manifest's files leave out with `!` does not ship, as npm leaves it out: serve's runner bundle", async () => {
+  const shipped = shippedBy({ files: ['dist', '!dist/runner-bundle', 'README.md'] });
+  assert.equal(shipped('dist/cli.js'), true);
+  assert.equal(shipped('dist/runner-bundle/bin.js'), false);
+  assert.equal(shipped('dist/runner-bundle'), false);
+  assert.equal(shipped('dist/runner-bundle-other.js'), true, 'a path beside it is not under it');
+  assert.equal(shipped('README.md'), true);
+  // The runner's bundle holds its dependencies' code and is never packed (packages/serve/scripts/pack-stage.mjs); it holds
+  // no carrier's code either (bundle-runner.mjs keeps each carrier external, and runner-bin.test.mjs checks it).
+  const serve = shippedBy(JSON.parse(await readFile(join(root, 'packages', 'serve', 'package.json'), 'utf8')));
+  assert.equal(serve('dist/runner-bundle/run-child.js'), false);
+  assert.equal(serve('dist/runner/run-child.js'), true);
+});
+
 test("the run-end allowance admits the Vercel Sandbox provider's label once in the run's end line, nowhere else", async () => {
   const allow = ALLOWED_MARKS.serve.filter(([file]) => file === 'dist/workspace/run-end-computers.js');
   const line = 'const VENDOR_ENDS_ITS_OWN = "E2B, Daytona, Vercel Sandbox or the phone harness";\n';

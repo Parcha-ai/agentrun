@@ -5,9 +5,10 @@
 // however a module names it; a runner started from the bundle starts its runs from the same bundle, unless told 0.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -62,14 +63,22 @@ test("each run's process starts where its runner started from, unless the runner
   }
 });
 
-test("the runner's bundle holds neither the usage counts nor the CLI", { timeout: 120_000 }, async (t) => {
+test("the runner's bundle holds neither the usage counts, the CLI, nor any code of a package that carries copied code", { timeout: 120_000 }, async (t) => {
   const out = mkdtempSync(join(tmpdir(), "runner-bundle-meta-"));
   t.after(() => rmSync(out, { recursive: true, force: true }));
   const meta = join(out, "meta.json");
-  await bundleRunner(PACKAGE, { outDir: join(out, "bundle"), meta });
+  const { carriers } = await bundleRunner(PACKAGE, { outDir: join(out, "bundle"), meta });
   const { inputs } = (await import(pathToFileURL(meta).href, { with: { type: "json" } })).default;
   for (const module of ["dist/telemetry.js", "dist/cli.js"]) assert.ok(!(module in inputs), `${module} is not in the bundle`);
   assert.ok("dist/runner/main.js" in inputs && "dist/runner/run-child.js" in inputs);
+  // The copied code stays in its carrier, with its NOTICE (scripts/upstream-attribution.mjs): imported from there by name.
+  assert.deepEqual([...carriers].sort(), ["@parcha/agentrun-harness-claude", "@parcha/agentrun-harness-codex", "@parcha/agentrun-kernel"]);
+  const folders = carriers.map((name) => realpathSync(dirname(createRequire(join(PACKAGE, "noop.js")).resolve(`${name}/package.json`))));
+  const files = Object.keys(inputs).map((input) => resolve(PACKAGE, input)).filter((input) => existsSync(input)).map((input) => realpathSync(input));
+  assert.ok(files.length > 200, "the bundle's files, read from its metafile");
+  const held = files.filter((input) => folders.some((folder) => input.startsWith(`${folder}/`)));
+  assert.deepEqual(held, [], "no file of a carrier is in the bundle");
+  for (const name of carriers) assert.ok(!existsSync(join(BUNDLE, `ws-${name.slice("@parcha/".length)}.js`)), `${name} has no entry in the bundle`);
 });
 
 test("in a process started from the bundle, a workspace package imported by name, by its file's path or by require, and this package's secrets.js by its path under dist/, is the bundle's one instance", () => {
@@ -90,6 +99,26 @@ process.stdout.write("one instance");
   const ran = spawnSync(process.execPath, ["--import", join(BUNDLE, "secrets.js"), "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, "one instance");
+});
+
+test("in a process started from the bundle, a package that carries copied code loads from its own package, and the third-party modules it imports are the bundle's copies, one instance of each", () => {
+  const { carriers, shared } = JSON.parse(readFileSync(join(BUNDLE, "workspace.json"), "utf8"));
+  assert.ok(carriers.includes("@parcha/agentrun-kernel") && Object.hasOwn(shared, "typebox/compile"), JSON.stringify({ carriers, shared }));
+  const script = `
+import { registerHooks } from "node:module";
+const loaded = [];
+registerHooks({ load(url, context, next) { loaded.push(url); return next(url, context); } });
+const kernel = await import("@parcha/agentrun-kernel");
+const bundle = ${JSON.stringify(pathToFileURL(`${BUNDLE}/`).href)};
+const own = loaded.filter((url) => !url.startsWith(bundle) && url.startsWith("file:"));
+process.stdout.write(JSON.stringify({ exports: Object.keys(kernel).length, kernel: own.filter((url) => /\\/(?:run-adapters|agentrun-kernel)\\//.test(url)).length, inBundle: loaded.filter((url) => url.startsWith(bundle) && /run-adapters|agentrun-kernel/.test(url)).length, third: own.filter((url) => /\\/node_modules\\/(?:typebox|yaml|zod)\\//.test(url)) }));
+`;
+  const ran = spawnSync(process.execPath, ["--import", join(BUNDLE, "secrets.js"), "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  assert.equal(ran.status, 0, ran.stderr);
+  const said = JSON.parse(ran.stdout);
+  assert.ok(said.exports > 0 && said.kernel > 0, `the kernel loads, from its own package's files: ${ran.stdout}`);
+  assert.equal(said.inBundle, 0, ran.stdout);
+  assert.deepEqual(said.third, [], "typebox, yaml and zod are the bundle's, not second copies from node_modules");
 });
 
 test("a runner started through the launcher from the bundle's bin.js claims a run beside its server and runs it to the end in a process started from the same bundle", { skip: process.platform !== "linux" && "reads the run's process's arguments with GNU ps", timeout: 180_000 }, async (t) => {

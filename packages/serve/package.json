@@ -45,6 +45,7 @@
   },
   "files": [
     "dist",
+    "!dist/runner-bundle",
     "launcher",
     "harnesses",
     "skills",
