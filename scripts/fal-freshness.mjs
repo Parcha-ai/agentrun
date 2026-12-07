@@ -223,7 +223,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
     }
   }
   lines.push('', '## Price shape (fal\'s pricing API)');
-  if (shape.skipped) lines.push(`Not checked (${shape.skipped}).`);
+  if (shape.skipped) lines.push(`Skipped (${shape.skipped}).`);
   else if (shape.failed) { failed = true; lines.push(`The check failed (${shape.failed}).`); }
   else if (!shape.length) lines.push(`Each of the table's ${table.endpoints.length} endpoints is priced in the unit, and at the base rate, the table decided.`);
   else {
@@ -262,6 +262,9 @@ if (isMain(import.meta)) {
     console.log(`fal's catalog: ${models.length} models, written to ${out}`);
     process.exit(0);
   }
+  // Read before serve is imported: serve's secrets module takes every secret-named variable out of the environment as it
+  // loads (secrets.ts), FAL_KEY among them, so a read after the import finds none.
+  const falKey = process.env.FAL_KEY;
   const root = fileURLToPath(new URL('..', import.meta.url));
   const { falTable, priceIn } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-price.js')).href);
   const table = falTable();
@@ -274,10 +277,10 @@ if (isMain(import.meta)) {
   }
   const diff = catalog && diffTable(table, catalog.models, Date.now());
   let shape, priced;
-  if (process.env.FAL_KEY) {
+  if (falKey) {
     try {
       const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id)])];
-      const prices = await readPrices(ids, process.env.FAL_KEY, priceIn);
+      const prices = await readPrices(ids, falKey, priceIn);
       shape = priceShape(table, prices);
       if (diff) priced = pricedOffers(diff.offer, prices, table.countedBefore);
     } catch (error) { shape = { failed: error.message }; }
