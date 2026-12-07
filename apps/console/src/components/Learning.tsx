@@ -15,7 +15,7 @@ import { agreementOf, glanceOf, revisionsOf } from "@/lib/learningGlance";
 import { WorkflowReplay } from "@/components/WorkflowReplay";
 import { LoopFeed } from "@/components/LoopFeed";
 import { LoopStory } from "@/components/LoopStory";
-import { compileAfterOf, storyOf } from "@/lib/learningLoop";
+import { compileAfterOf, serveAfterOf, storyOf } from "@/lib/learningLoop";
 import { LearningSwitch } from "@/components/LearningSwitch";
 import { GraphLegend, WorkflowGraph } from "@/workflow-ui/components/WorkflowGraph";
 import { Banner } from "@/components/ui/banner";
@@ -157,7 +157,7 @@ function LearningView({ agent, v2, server, onAgent, onChanged }: LearningProps) 
   // next. Its compile count is the server's (the loop read's completed_runs, what compileDue counts: the agent's own
   // completed runs, never the one page of runs this tab reads).
   const execution = cli ? "cli" : agent.definition.native ? "native" : backendSdkOf(agent.definition) ? "sdk" : "hosted";
-  const story = storyOf({ corrections: lines.length, runs: loop?.completed_runs ?? 0, workflows, cost, promotions, serving, loop, execution, compileAfter: compileAfterOf(agent.definition.learning) });
+  const story = storyOf({ corrections: lines.length, runs: loop?.completed_runs ?? 0, workflows, cost, promotions, serving, loop, execution, compileAfter: compileAfterOf(agent.definition.learning), checkAfter: serveAfterOf(agent.definition.learning) });
 
   const frame = (content: ReactNode) => <div className="space-y-3">
     <div className="flex justify-end"><Button size="icon" variant="ghost" aria-label="Refresh learning" title="Refresh learning" disabled={held || isRefreshing}
