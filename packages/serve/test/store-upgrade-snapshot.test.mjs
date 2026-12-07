@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -129,6 +129,25 @@ test("startup reports the source size only while taking a new copy", sqlite, asy
   await open(dir);
   assert.equal(lines.length, 1);
   assert.deepEqual(identity(backup), saved);
+});
+
+test("an in-place restore takes a new copy even when the completed marker names this release", sqlite, async (t) => {
+  const { dir, file, backup } = oldStore(t, new URL("./store-fixtures/store-v0.1.0-beta.363.sql", import.meta.url));
+  const open = async () => (await openSqliteStore({ dataDir: dir })).close();
+  await open();
+  assert.equal(marker(file).complete, version);
+  const previousFile = identity(file);
+  const previousCopy = identity(backup);
+  const restored = oldStore(t);
+  const before = catalog(restored.file);
+  renameSync(restored.file, file);
+  assert.notEqual(identity(file).ino, previousFile.ino);
+  await open();
+  assert.notEqual(identity(backup).ino, previousCopy.ino, "the restored store gets its own pre-upgrade copy");
+  assert.deepEqual(catalog(backup), before);
+  const saved = identity(backup);
+  await open();
+  assert.deepEqual(identity(backup), saved, "a restart with the same store file reuses its copy");
 });
 
 test("a runner writes neither a marker nor a copy", sqlite, async (t) => {
