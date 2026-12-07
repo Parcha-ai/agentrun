@@ -183,8 +183,8 @@ test("a run's GET answer, its spend and its cost are the same from a light read 
 });
 
 /** A run whose journal holds `inputs`, each a call's input (KINDS.callStart, then its end), on the server's store. */
-async function runWithInputs(server, runId, inputs) {
-  await queue(server, runId);
+async function runWithInputs(server, runId, inputs, { queued = false } = {}) {
+  if (!queued) await queue(server, runId);
   const claim = await server.claim(runId, "runner-a", { leaseMs: 60_000 });
   const journal = server.journal(claim);
   const writes = [{ type: "conversation", value: { id: ROOT } }];
@@ -226,4 +226,84 @@ test("what a light read keeps of each end of a string holds the longest key take
   // most (a control character's escape). The redactor reads the shown text, the key's six-fold form and 16 more.
   assert.ok(LIGHT_STRING_KEEP >= 7 * (MAX_KEY + CAPS.text + 16), `keep ${LIGHT_STRING_KEEP} bytes for a key of ${MAX_KEY} past ${CAPS.text} shown`);
   assert.ok(LIGHT_STRING_MAX > 2 * LIGHT_STRING_KEEP, `cut past ${LIGHT_STRING_MAX} bytes, two ends of ${LIGHT_STRING_KEEP}`);
+});
+
+/** `store` counting the bytes (as JSON) of what every journal read hands back, its snapshots' reads too. */
+function counted(store, seen) {
+  const reads = (reader) =>
+    new Proxy(reader, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        return async (...args) => {
+          const answer = await value.apply(target, args);
+          if (answer && typeof answer === "object") seen.bytes += Buffer.byteLength(JSON.stringify(answer));
+          return answer;
+        };
+      },
+    });
+  return new Proxy(store, {
+    get(target, key) {
+      if (key === "readJournal") return (...args) => reads(target.readJournal(...args));
+      if (key === "snapshot") return (read) => target.snapshot((inner) => read(counted(inner, seen)));
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/** `text` written as \\uXXXX text, each character as the six characters of its JSON escape: seven bytes each as stored. */
+const escapedText = (text) => [...text].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+
+/** A held value written as \\uXXXX text at the start of a call's long `command`: the previews of a light read's rows and a
+ *  whole read's, and whether the light rows hold any of its text. */
+async function previewsOfHeld(server, runId, value, deps, queued = false) {
+  const { timelineOverStore } = await import("../dist/store-view.js");
+  const escaped = escapedText(value);
+  await runWithInputs(server, runId, [["bash", { command: escaped + "p".repeat(4 * escaped.length + 4 * LIGHT_STRING_MAX) }]], { queued });
+  const light = await timelineOverStore(server, runId, deps);
+  const whole = await timelineOverStore(wholeReads(server), runId, deps);
+  const previews = (rows) => rows.filter((row) => row.tool_name).map((row) => [row.tool_name, row.tool_input_preview]);
+  return { light: previews(light), whole: previews(whole), shows: JSON.stringify(light).includes(escaped.slice(0, 60).replaceAll("\\", "\\\\")) };
+}
+
+test("a person's held words longer than the longest key (a long password typed in the run's input), written as \\uXXXX text in a call's long input, are cut from a light read's rows as from a whole read's", async () => {
+  const { randomBytes } = await import("node:crypto");
+  const { MAX_KEY } = await import("../dist/run-keys.js");
+  const { server } = await stores({ runners: 0 });
+  // The scrubber holds the password as one value of 12,000 characters, past MAX_KEY, with no shape a row's own read cuts.
+  const password = randomBytes(12_000).toString("base64url").slice(0, 12_000);
+  assert.ok(password.length > MAX_KEY);
+  await server.runs.create({ id: "run-said", agentId: "agent-1", revisionId: "rev-1" }, { body: { place: { mode: "runner" }, input: { content: `Log in, my password: ${password} thanks` } } });
+  const seen = await previewsOfHeld(server, "run-said", password, { origin: "https://run.test", serverSecrets: () => ["a-server-secret-1234"] }, true);
+  assert.deepEqual(seen.whole, [["bash", "[redacted]"], ["bash", null]], "a whole read: withheld");
+  assert.deepEqual(seen.light, seen.whole, "a light read: the same");
+  assert.equal(seen.shows, false, "no part of it in a light read's rows");
+});
+
+test("a server secret longer than the longest key, written as \\uXXXX text in a call's long input, is cut from a light read's rows as from a whole read's", async () => {
+  const { server } = await stores({ runners: 0 });
+  const secret = `srv-${"Kd9q".repeat(3000)}`;
+  const seen = await previewsOfHeld(server, "run-long-secret", secret, { origin: "https://run.test", serverSecrets: () => [secret] });
+  assert.deepEqual(seen.whole, [["bash", "[redacted]"], ["bash", null]], "a whole read: withheld");
+  assert.deepEqual(seen.light, seen.whole, "a light read: the same");
+  assert.equal(seen.shows, false, "no part of it in a light read's rows");
+});
+
+test("what a view's light read keeps of each end follows the run's own longest held value: a run that holds short values reads short ends", async () => {
+  const { viewOverStore } = await import("../dist/store-view.js");
+  const { server } = await stores({ runners: 0 });
+  const secret = "a-short-server-secret-0123";
+  const CALLS = 4;
+  // Four calls whose inputs are 1 MiB each: each call's entry holds its input once.
+  await runWithInputs(server, "run-short", Array.from({ length: CALLS }, (_, i) => ["write", { path: `${i}.txt`, content: "w".repeat(1024 * KIB) }]));
+  const seen = { bytes: 0 };
+  await viewOverStore(counted(server, seen), "run-short", { origin: "https://run.test", serverSecrets: () => [secret] });
+  // Each end sized for a value of the secret's length (lightKeepOf): 7 bytes for each of its characters, each a row shows
+  // and 16 more, about 14 KiB. Twice the four calls' ends leaves room for the rest of the run's records; ends sized for
+  // the longest key taken are five times longer.
+  const end = 7 * (secret.length + 2000 + 16);
+  const most = 2 * (CALLS * 2 * end);
+  assert.ok(most < CALLS * 2 * LIGHT_STRING_KEEP, "the bound tells the two apart");
+  assert.ok(seen.bytes < most, `the view read ${seen.bytes} bytes; ends of ${end} bytes read about ${CALLS * 2 * end}`);
 });
