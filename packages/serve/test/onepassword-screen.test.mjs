@@ -1,0 +1,208 @@
+// What a pane is shown, cut of the values its commands were granted (src/onepassword/screen-mask.ts): a command's
+// output as the tool bridge streams it to the CLI, the bytes a terminal pane draws for its viewers and its kept screen,
+// and pi's RPC lines. Each value is put as `*`s of its own length, a value split across chunks too.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { byteMask, dialogAnswer, lineMask, streamMask } from "../dist/onepassword/screen-mask.js";
+
+const made = () => `tok_${randomBytes(12).toString("hex")}`;
+const stars = (text) => "*".repeat(text.length);
+
+test("a value is put as *s of its length wherever it comes: whole, split across chunks at any point, more than once", () => {
+  const value = made();
+  for (let cut = 0; cut <= value.length; cut++) {
+    const mask = streamMask(() => [value]);
+    const shown = mask(`before ${value.slice(0, cut)}`) + mask(`${value.slice(cut)} after`);
+    // A head shorter than MIN_SECRET (8) that ends a chunk is shown; every other character of it is masked.
+    const head = cut < 8 ? value.slice(0, cut) : stars(value.slice(0, cut));
+    assert.equal(shown, `before ${head}${stars(value.slice(cut))} after`, `cut at ${cut}`);
+  }
+  // Split in three, the middle all value.
+  const three = streamMask(() => [value]);
+  assert.equal(three(`a ${value.slice(0, 9)}`) + three(value.slice(9, 20)) + three(`${value.slice(20)} b`), `a ${stars(value)} b`);
+  assert.equal(streamMask(() => [value])(`${value}\n${value}`), `${stars(value)}\n${stars(value)}`);
+});
+
+test("a head shorter than MIN_SECRET at a chunk's end is shown, as the journal's cut leaves one, and the rest is masked; a head that goes on with other text is shown whole", () => {
+  const value = made();
+  const mask = streamMask(() => [value]);
+  assert.equal(mask(`x ${value.slice(0, 4)}`), `x ${value.slice(0, 4)}`);
+  assert.equal(mask(`${value.slice(4)} y`), `${stars(value.slice(4))} y`);
+  const other = streamMask(() => [value]);
+  assert.equal(other(`x ${value.slice(0, 10)}`), `x ${stars(value.slice(0, 10))}`, "ten characters of it are masked already");
+  assert.equal(other(" and other text"), " and other text", "what follows is not the rest of it");
+});
+
+test("a value a terminal UI colours, wraps or indents is still found: escapes, line breaks and a line's leading spaces pass through unmasked", () => {
+  const value = made();
+  const coloured = `\x1b[1m${value.slice(0, 9)}\x1b[22m\x1b[38;5;2m${value.slice(9)}\x1b[0m`;
+  assert.equal(streamMask(() => [value])(coloured), `\x1b[1m${stars(value.slice(0, 9))}\x1b[22m\x1b[38;5;2m${stars(value.slice(9))}\x1b[0m`);
+  const wrapped = `  ⎿  ${value.slice(0, 15)}\r\n     ${value.slice(15)}\r\n`;
+  assert.equal(streamMask(() => [value])(wrapped), `  ⎿  ${stars(value.slice(0, 15))}\r\n     ${stars(value.slice(15))}\r\n`);
+  // An escape split across chunks, inside the value.
+  const mask = streamMask(() => [value]);
+  assert.equal(mask(`${value.slice(0, 12)}\x1b[3`) + mask(`8;5;2m${value.slice(12)}`), `${stars(value.slice(0, 12))}\x1b[38;5;2m${stars(value.slice(12))}`);
+  // A title (OSC) holding it is passed over, never read as text.
+  assert.equal(streamMask(() => [value])(`\x1b]0;title\x07ok`), `\x1b]0;title\x07ok`);
+});
+
+test("nothing granted, nothing changed; a value granted later is masked from then on; values shorter than MIN_SECRET are never granted and never masked", () => {
+  const value = made();
+  const granted = [];
+  const mask = streamMask(() => granted);
+  assert.equal(mask(`plain ${value}`), `plain ${value}`);
+  granted.push(value);
+  assert.equal(mask(`now ${value}`), `now ${stars(value)}`);
+  assert.equal(streamMask(() => ["short"])("a short word"), "a short word");
+});
+
+test("a command's output as bytes: a value's UTF-8 bytes put as *s, other bytes (binary, multibyte text) untouched, split across chunks too", () => {
+  const value = `clé-${made()}`;
+  const mask = byteMask(() => [value]);
+  const bytes = Buffer.from(`été ${value} \u{1F600}`, "utf8");
+  const at = bytes.indexOf(Buffer.from(value, "utf8"));
+  const shown = Buffer.concat([mask(bytes.subarray(0, at + 12)), mask(bytes.subarray(at + 12))]);
+  assert.equal(shown.length, bytes.length, "the same bytes' length");
+  assert.equal(shown.toString("utf8"), `été ${"*".repeat(Buffer.byteLength(value))} \u{1F600}`);
+  const binary = Buffer.from([0, 255, 128, 10, 27, 91]);
+  assert.equal(byteMask(() => [value])(binary), binary, "the same buffer, when nothing is cut");
+});
+
+test("pi's RPC lines: a value as is and inside a JSON string, each masked", () => {
+  const value = `${made()}"\\q`;
+  const line = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "text", text: `out ${value}\n` }] } });
+  const shown = lineMask(() => [value])(line);
+  assert.equal(shown.includes(JSON.stringify(value).slice(1, -1)), false);
+  assert.doesNotThrow(() => JSON.parse(shown), "still a JSON line");
+  assert.equal(lineMask(() => [])(line), line);
+});
+
+test("a value of many lines (a private key) is found as it is printed or read back, across chunks, its line breaks kept", () => {
+  const lines = [made(), made(), made()];
+  const key = `-----BEGIN KEY-----\n${lines.join("\n")}\n-----END KEY-----`;
+  const masked = (text) => text.replace(/[^\n]/g, "*");
+  assert.equal(streamMask(() => [key])(`out:\n${key}\n`), `out:\n${masked(key)}\n`);
+  // As a terminal draws it, its lines ending \r\n, split in two chunks mid-line.
+  const drawn = `${key.replaceAll("\n", "\r\n")}\r\n`;
+  const mask = streamMask(() => [key]);
+  const cut = drawn.indexOf(lines[1]) + 10;
+  assert.equal(mask(drawn.slice(0, cut)) + mask(drawn.slice(cut)), drawn.replace(/[^\r\n]/g, "*"));
+  const bytes = Buffer.from(`${key}\n`, "utf8");
+  assert.equal(byteMask(() => [key])(bytes).toString("utf8"), `${masked(key)}\n`);
+});
+
+test("a split the longest head would miss: a value whose start repeats, ended part way twice, is still caught in the next chunk", () => {
+  // The chunk ends in two heads of the value: "abcabc" (6) and "abc" (3). The next chunk completes the shorter one.
+  const value = "abcabcXYZzz";
+  const mask = streamMask(() => [value]);
+  const shown = mask("abcabc") + mask("abcXYZzz");
+  assert.equal(shown.includes(value), false, JSON.stringify(shown));
+  assert.equal(shown, "abcabc********", "the value's head under MIN_SECRET is shown, the rest masked");
+  const bytes = byteMask(() => [value]);
+  assert.equal(Buffer.concat([bytes(Buffer.from("abcabc")), bytes(Buffer.from("abcXYZzz"))]).toString(), "abcabc********");
+});
+
+test("a value inside an escape sequence's payload (a terminal link's URL) is masked in the bytes too, the link kept", () => {
+  const value = made();
+  const link = `\x1b]8;;https://example.com/?t=${value}\x1b\\open\x1b]8;;\x1b\\\n`;
+  const expected = link.replace(value, stars(value));
+  assert.equal(streamMask(() => [value])(link), expected);
+  assert.equal(byteMask(() => [value])(Buffer.from(link)).toString(), expected);
+  // Split across chunks inside the URL.
+  const mask = byteMask(() => [value]);
+  const cut = link.indexOf(value) + 11;
+  assert.equal(Buffer.concat([mask(Buffer.from(link.slice(0, cut))), mask(Buffer.from(link.slice(cut)))]).toString(), expected);
+});
+
+test("pi's lines stay JSON whatever the value: one that starts with a quote, matched where a string begins, is masked inside the string", () => {
+  const value = `"${made()}`;
+  const line = JSON.stringify({ type: "message_update", text: value.slice(1), other: `x ${value} y` });
+  const shown = lineMask(() => [value])(line);
+  const parsed = JSON.parse(shown);
+  assert.equal(parsed.other, `x ${stars(value)} y`);
+  assert.equal(parsed.text, value.slice(1), "the string that only holds the value's rest is left as it is");
+  assert.equal(lineMask(() => [value])("not json " + value), `not json ${stars(value)}`);
+});
+
+test("a person's answer to a dialog that went out masked goes back with what the mask hid: a select's option as offered, an editor's runs of *s as the values its prefill held", () => {
+  const value = made();
+  const other = made(); // the same length as `value`
+  const longer = `${made()}xyz`;
+  const select = JSON.stringify({ type: "extension_ui_request", id: "d1", method: "select", title: "Resume", options: [`paste ${value} here`, "plain", `* ${longer}`] });
+  const shown = JSON.parse(lineMask(() => [value, longer])(select));
+  assert.deepEqual(shown.options, [`paste ${stars(value)} here`, "plain", `* ${stars(longer)}`]);
+  for (const [i, option] of shown.options.entries()) {
+    assert.deepEqual(dialogAnswer(select, { type: "extension_ui_response", id: "d1", value: option }, [value, longer]), { type: "extension_ui_response", id: "d1", value: JSON.parse(select).options[i] });
+  }
+  // An option picked as offered (shown before the value was granted), a cancel, a confirm: as sent.
+  const asOffered = { type: "extension_ui_response", id: "d1", value: `paste ${value} here` };
+  assert.equal(dialogAnswer(select, asOffered, [value]), asOffered);
+  const cancel = { type: "extension_ui_response", id: "d1", cancelled: true };
+  assert.equal(dialogAnswer(select, cancel, [value]), cancel);
+  // An editor: the person's text, each run of *s as long as one value the prefill held put back; a run as long as two
+  // values the prefill held stays, as does a run the person typed of another length.
+  const editor = JSON.stringify({ type: "extension_ui_request", id: "d2", method: "editor", title: "Edit", prefill: `a=${value}\nb=${longer}` });
+  assert.deepEqual(dialogAnswer(editor, { type: "extension_ui_response", id: "d2", value: `a=${stars(value)}\nb=${stars(longer)}\nc=***` }, [value, longer]).value, `a=${value}\nb=${longer}\nc=***`);
+  const both = JSON.stringify({ type: "extension_ui_request", id: "d3", method: "editor", title: "Edit", prefill: `${value} ${other}` });
+  const kept = { type: "extension_ui_response", id: "d3", value: `${stars(value)} ${stars(other)}` };
+  assert.equal(dialogAnswer(both, kept, [value, other]), kept);
+  // An input's text, and a request that is not JSON: as sent.
+  const input = JSON.stringify({ type: "extension_ui_request", id: "d4", method: "input", title: "Name", placeholder: value });
+  const typed = { type: "extension_ui_response", id: "d4", value: stars(value) };
+  assert.equal(dialogAnswer(input, typed, [value]), typed);
+  assert.equal(dialogAnswer("not json", typed, [value]), typed);
+});
+
+test("a select's options that the mask makes alike stay apart: a later twin gets its count, past a text already offered, and a pick goes back as the option it was", () => {
+  const value = made();
+  const other = made(); // the same length as `value`, so both lines mask alike
+  const offered = [`deploy ${value}`, `deploy ${other}`, `deploy ${stars(value)} (2)`, "plain"];
+  const select = JSON.stringify({ type: "extension_ui_request", id: "d6", method: "select", title: "Tree", options: offered });
+  const shown = JSON.parse(lineMask(() => [value, other])(select));
+  assert.deepEqual(shown.options, [`deploy ${stars(value)}`, `deploy ${stars(value)} (3)`, `deploy ${stars(value)} (2)`, "plain"]);
+  for (const [i, option] of shown.options.entries()) {
+    const back = dialogAnswer(select, { type: "extension_ui_response", id: "d6", value: option }, [value, other]);
+    assert.equal(back.value, offered[i], `pick ${i}`);
+  }
+  // A line pi offered as it reads masked, beside one the mask makes so: each pick is the one the person saw there.
+  const alike = JSON.stringify({ type: "extension_ui_request", id: "d7", method: "select", title: "Tree", options: [`deploy ${value}`, `deploy ${stars(value)}`] });
+  const two = JSON.parse(lineMask(() => [value])(alike)).options;
+  assert.deepEqual(two, [`deploy ${stars(value)}`, `deploy ${stars(value)} (2)`]);
+  assert.equal(dialogAnswer(alike, { type: "extension_ui_response", id: "d7", value: two[0] }, [value]).value, `deploy ${value}`);
+  assert.equal(dialogAnswer(alike, { type: "extension_ui_response", id: "d7", value: two[1] }, [value]).value, `deploy ${stars(value)}`);
+});
+
+test("pi's streamed deltas: a value split across a block's text_delta events, at any point, never comes whole to a client that appends them; blocks are kept apart, and a tool call's JSON arguments too", () => {
+  const value = made();
+  const update = (type, contentIndex, delta) => JSON.stringify({ type: "message_update", assistantMessageEvent: { type, contentIndex, ...(delta === undefined ? {} : { delta }) } });
+  const deltasOf = (lines) => lines.map((line) => JSON.parse(line).assistantMessageEvent?.delta ?? "").join("");
+  const text = `the key is ${value}, kept`;
+  for (let cut = 1; cut < text.length; cut++) {
+    const mask = lineMask(() => [value]);
+    const sent = [update("text_start", 0), update("text_delta", 0, text.slice(0, cut)), update("text_delta", 0, text.slice(cut))].map(mask);
+    for (const line of sent) JSON.parse(line);
+    const drawn = deltasOf(sent);
+    assert.equal(drawn.includes(value), false, `cut at ${cut}: ${drawn}`);
+    assert.equal(drawn.length, text.length, "the same length: *s of the value's");
+  }
+  // Two blocks streaming at once (thinking and text): each block's deltas are matched on their own.
+  const mask = lineMask(() => [value]);
+  const half = value.length / 2;
+  const both = [
+    update("thinking_delta", 0, `x ${value.slice(0, half)}`),
+    update("text_delta", 1, "plain "),
+    update("thinking_delta", 0, `${value.slice(half)} y`),
+  ].map(mask);
+  const thinking = both.filter((line) => JSON.parse(line).assistantMessageEvent.contentIndex === 0).map((line) => JSON.parse(line).assistantMessageEvent.delta).join("");
+  assert.equal(thinking.includes(value), false, thinking);
+  assert.equal(JSON.parse(both[1]).assistantMessageEvent.delta, "plain ");
+  // A tool call's arguments, streamed as serialized JSON: the value as JSON writes it, split.
+  const args = JSON.stringify({ command: `echo "${value}"` });
+  const at = args.indexOf(value) + 5;
+  const call = [update("toolcall_delta", 2, args.slice(0, at)), update("toolcall_delta", 2, args.slice(at))].map(lineMask(() => [value]));
+  assert.equal(deltasOf(call).includes(value), false, deltasOf(call));
+  // A block's end carries its whole content: masked as any string.
+  const end = lineMask(() => [value])(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text } }));
+  assert.equal(end.includes(value), false);
+});

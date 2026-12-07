@@ -3426,6 +3426,21 @@ run's journal and timeline before the command starts, and each grant or refusal 
 `agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
 and are not covered yet.
 
+What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
+every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
+workspace (which outlives the claim) is cut too. No command gets a value it did not ask for, and the timeline names only
+what commands were given. The bridge puts each value as `*`s of its own length in what it shows the CLI: a command's
+output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
+or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
+agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
+gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
+and the next command that asks for the key gets it again.
+
+A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
+LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
+value. An agent granted nothing, and a codex pane, get no such section.
+
 ## MCP servers
 
 Add a remote MCP server once, with its credential, and see its tools before you keep it. An agent that grants one of
