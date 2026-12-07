@@ -14,10 +14,13 @@ import { after, test } from "node:test";
 import { ownerLabels, readBackOf } from "@parcha/agentrun-computer";
 import { computerIssues } from "../dist/computer-setting.js";
 import { putSealedKey } from "../dist/server-keys.js";
+import { holdAgentComputer } from "../dist/workspace/agent-computer.js";
 import { agentComputerOf, agentComputerView, computerForClaim, localWorkspace, ownerGoneOf, reconcileAgentComputer, serverIdOf, sweepServerComputers } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
+import { storeOn } from "./store-helpers.mjs";
+import { raw } from "./store-target.mjs";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -123,9 +126,8 @@ function keeperProvider(root, computers, calls) {
 
 const SPEC = () => ({ image: "linux", lifetimeMs: 60_000, network: "none" });
 
-async function setup(setting = PERSISTENT, keys = KEYS) {
+async function setup(setting = PERSISTENT, keys = KEYS, store = memoryStore(setting)) {
   const root = scratch();
-  const store = memoryStore(setting);
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const computers = new Map();
@@ -378,6 +380,99 @@ test("a resume that lands while an older claim attaches fences that claim before
   provider.release = release;
   await (await claim("run-1", 3)).release();
   assert.deepEqual(calls.filter(([verb]) => verb === "attach").map(([, , claimed]) => claimed.epoch), [1, 2, 3]);
+});
+
+const RECORD_KEY = "agent_computer:agent-1";
+const HOLD_KEY = "agent_computer_hold:agent-1";
+
+async function publishFixture(t) {
+  const { store, file, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { computer: PERSISTENT } });
+  const { store: other } = await storeOn(t, { file, clock, role: "runner" });
+  const reader = await raw(file);
+  t.after(() => reader.close());
+  const read = (key = RECORD_KEY) => reader.get("SELECT value, updated_at FROM settings WHERE key = ?", key);
+  return { ...await setup(PERSISTENT, KEYS, store), other, clock, read };
+}
+
+function gate() {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  return {
+    entered: entered.promise,
+    resume: resume.resolve,
+    pause: async () => {
+      entered.resolve();
+      await resume.promise;
+    },
+  };
+}
+
+const nextRecord = (id) => ({
+  v: 1, provider: "orgo", image: "linux", id, name: "successor's computer", state: "held", run: "run-1", at: "2026-11-08T05:00:02Z",
+});
+
+for (const [name, attach, epoch, publish] of [
+  ["an older create cannot replace the successor's record", false, 2, true],
+  ["a same-epoch attach cannot replace the successor's record", true, 1, true],
+  ["an older claim cannot publish into an empty record after takeover", false, 2, false],
+]) test(name, { timeout: 15_000 }, async (t) => {
+  const { store, other, claim, read, provider } = await publishFixture(t);
+  if (attach) await (await claim("seed")).release();
+  const connects = t.mock.method(provider, "connect");
+  const pending = gate();
+  const put = store.settings.put;
+  t.mock.method(store.settings, "put", async (key, value) => {
+    if (key === RECORD_KEY && value.state === "held") await pending.pause();
+    return put(key, value);
+  });
+  const attempt = claim("run-1").then((answer) => ({ answer }), (error) => ({ error }));
+  try {
+    await Promise.race([pending.entered, attempt.then(({ error }) => { throw error ?? new Error("publication did not wait"); })]);
+    await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch });
+    if (publish) await other.settings.put(RECORD_KEY, nextRecord(attach ? "c-1" : "c-next"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    pending.resume();
+    const settled = await attempt;
+    assert.deepEqual(await read(), record, "the stale held publication leaves the record byte-identical");
+    assert.deepEqual(await read(HOLD_KEY), hold, "the stale cleanup leaves the successor's hold");
+    assert.match(settled.error?.message ?? "", /fenced: .*taken over by a later claim/);
+    assert.equal(connects.mock.callCount(), 0, "the stale claim never connects");
+  } finally {
+    pending.resume();
+    await attempt;
+  }
+});
+
+test("a late detach cannot replace the successor's held record", { timeout: 15_000 }, async (t) => {
+  const { other, claim, provider, clock, read } = await publishFixture(t);
+  t.mock.method(Date, "now", () => clock.now);
+  const first = await claim("run-1");
+  const pending = gate();
+  const release = provider.release;
+  t.mock.method(provider, "release", async (...args) => {
+    const result = await release(...args);
+    if (args[1] === "detach") await pending.pause();
+    return result;
+  });
+  const ending = first.release();
+  ending.catch(() => {});
+  try {
+    await Promise.race([pending.entered, ending.then(() => { throw new Error("detach did not wait"); })]);
+    clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
+    await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
+    await other.settings.put(RECORD_KEY, nextRecord("c-next"));
+    const record = await read();
+    const hold = await read(HOLD_KEY);
+    pending.resume();
+    await ending;
+    assert.deepEqual(await read(), record, "the stale detach leaves the successor's record byte-identical");
+    assert.deepEqual(await read(HOLD_KEY), hold, "the stale release leaves the successor's hold");
+  } finally {
+    pending.resume();
+    await ending;
+  }
 });
 
 test("a claim that loses its hold to a resume while it makes the computer deletes the one it made, under its claim; one the resume found and took is left to the resume", async () => {
