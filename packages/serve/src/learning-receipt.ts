@@ -10,7 +10,7 @@ import type { Store } from "./store/store.js";
 import type { LearningMode, LearningReason } from "./learning.js";
 import type { RunLaunch } from "./run-launch.js";
 import { readLaunchBody } from "./run-launch.js";
-import { runLearningOf, type Threshold, thresholdOf } from "./learning-setting.js";
+import { draftsEarly, runLearningOf, type Threshold, thresholdOf } from "./learning-setting.js";
 import { lastOwnRuns, draftFailedOf } from "./learn/compile.js";
 import { championOf, type PromotionRecord, promotionsOf } from "./learn/promote.js";
 import { workflowCallsIn, type WorkflowCall } from "./learning-cost.js";
@@ -20,6 +20,7 @@ import { type Revise, WORKFLOW_FIRST, workflowCostsOf } from "./runner/workflow-
 import { CORRECTED_HOLD } from "./runner/promotion.js";
 import { isTerminalStatus } from "./run-status.js";
 import { runEntries } from "./store-reads/journal.js";
+import { sdkBindingOf } from "./sdk/runtimes.js";
 
 /** Why a run of an agent that would learn learned nothing by design: `agent`, its definition turned learning off
  *  (`learning: false`); `server`, this server's learning is off; `use`, its start asked to use what its agent learned
@@ -40,7 +41,7 @@ export type ReceiptItem =
   | { readonly kind: "off"; readonly why: ReceiptOff }
   | { readonly kind: "dropped"; readonly reason: ReceiptDropped }
   | { readonly kind: "corrections_added"; readonly count: number }
-  | { readonly kind: "workflow_compiled"; readonly workflow: string | null; readonly kept: boolean }
+  | { readonly kind: "workflow_compiled"; readonly workflow: string | null; readonly kept: boolean; readonly draft?: true }
   | { readonly kind: "workflow_served"; readonly workflow: string; readonly served_usd: number | null; readonly by_hand_usd: number | null }
   | { readonly kind: "workflow_handed_back"; readonly workflow: string }
   | { readonly kind: "workflow_called"; readonly workflow: string; readonly checked: boolean }
@@ -82,7 +83,10 @@ function sentenceOf(item: ReceiptItem): string | undefined {
     case "dropped": return `Learning kept nothing from this run: ${DROPPED_WORDS[item.reason]}.`;
     case "corrections_added": return `Learned ${plural(item.count, "correction")}.`;
     case "workflow_compiled":
-      if (item.kept) return `Wrote my workflow ${named(item.workflow ?? "")}; it serves once its check passes.`;
+      // A draft written before its check (`draft`: draft_after under serve_after) is said to be one. The same words for
+      // a managed agent, whose learned_workflow tool offers it from its next run, and a connected SDK agent, whose starts
+      // are given promoted workflows alone: what it waits for is its check.
+      if (item.kept) return `Wrote my ${item.draft ? "draft " : ""}workflow ${named(item.workflow ?? "")}; it serves once its check passes.`;
       return item.workflow ? `My draft of workflow ${named(item.workflow)} failed its checks.` : "My workflow draft failed its checks.";
     case "workflow_served": {
       const cost = item.served_usd === null ? "" : item.by_hand_usd === null ? `: ${receiptUsd(item.served_usd)}` : `: ${receiptUsd(item.served_usd)} instead of ${receiptUsd(item.by_hand_usd)} by hand`;
@@ -104,7 +108,7 @@ function sentenceOf(item: ReceiptItem): string | undefined {
       }[item.reason];
       return `My workflow ${named(item.workflow)} is held: ${why}.`;
     }
-    case "runs_until": return `${plural(item.n, "more run", "more runs")} until I ${{ compile: "write my workflow" }[item.what]}.`;
+    case "runs_until": return `${plural(item.n, "more run", "more runs")} until I ${{ compile: "write my workflow", draft: "write my draft workflow", check: "check my workflow to run it first" }[item.what]}.`;
     case "learning_cost_usd": return item.usd === null ? "Learning's cost is not known yet." : `Learning cost ${receiptUsd(item.usd)}.`;
   }
 }
@@ -179,6 +183,9 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   if (started.use) return receiptOf([{ kind: "off", why: "use" }]);
   if (started.seedFailed === "other_disk") return receiptOf([{ kind: "off", why: "other_disk" }]);
   const agentId = view.agent_id;
+  // Whether its agent drafts before the check (draft_after under serve_after): only then is a draft said to be one, and
+  // counted toward in two steps.
+  const early = draftsEarly(setting);
   const shown = await shownOf();
   const name = (workflow: string) => shown.name(workflow);
   const items: ReceiptItem[] = [];
@@ -199,7 +206,7 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     if (record && typeof record === "object" && typeof record.workflow === "string") {
       drafted = true;
       if (typeof record.digest !== "string") failed = { kind: "workflow_compiled", workflow: name(record.workflow), kept: false };
-      else if (kept.state === "merged") saved = { kind: "workflow_compiled", workflow: name(record.workflow), kept: true };
+      else if (kept.state === "merged") saved = { kind: "workflow_compiled", workflow: name(record.workflow), kept: true, ...(early ? { draft: true as const } : {}) };
     } else if (Array.isArray(kept.draft_errors) && kept.draft_errors.length) {
       drafted = true;
       failed = { kind: "workflow_compiled", workflow: null, kept: false };
@@ -247,7 +254,9 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
       .filter(({ record }) => record === undefined || record.decided === "hold" || (view.first_choice === "not_promoted" && record.decided === "replaying"))
       .sort((a, b) => (a.record === undefined ? 1 : b.record === undefined ? -1 : a.record.at < b.record.at ? 1 : -1))[0];
     if (why?.record?.decided === "hold") items.push(heldOf(name(why.workflow), why.record));
-    else if (why && view.first_choice === "not_promoted") items.push({ kind: "workflow_checking", workflow: name(why.workflow) });
+    // An early draft no record names yet is not being checked: its check waits for serve_after runs, said below
+    // (runs_until). Without early drafts, a draft's check starts on the claim after it, so it is.
+    else if (why && (why.record || !early) && view.first_choice === "not_promoted") items.push({ kind: "workflow_checking", workflow: name(why.workflow) });
   }
   // The money rule's stop, as the run's claim made it: a cost stop's two numbers are kept on the run's journal (its
   // WORKFLOW_FIRST entry, needs_revision), never read again from today's costs, which runs since may have moved. A stop
@@ -266,12 +275,23 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
     }
   }
 
-  // Counting toward the next threshold: an agent with no learned workflow yet and nothing drafted on this run, its own
-  // caller's completed runs up to this one (a run no caller started counts toward nothing: run-caller.ts).
-  if (!laid.length && !drafted && !started.noWorkflows && launch?.caller !== undefined) {
-    const threshold = thresholdOf(setting);
-    const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
-    if (counted !== undefined && counted < threshold.after) items.push({ kind: "runs_until", what: threshold.what, n: threshold.after - counted });
+  // Counting toward the next threshold, over its own caller's completed runs up to this one (a run no caller started
+  // counts toward nothing: run-caller.ts). With no learned workflow yet and nothing drafted on this run: its workflow
+  // (`compile`, serve_after), or with early drafts its first draft (`draft`, draft_after). With early drafts only, a
+  // draft this run wrote, or one it was offered that served none for want of a promotion (first choice `not_promoted`)
+  // and no promotion record names yet (its check has not started), counts toward that check, which lets it run first
+  // (`check`, serve_after). Never for a connected SDK agent's draft: its check is its native turns' shadow checks, never
+  // this count, and it never runs first.
+  if (!started.noWorkflows && launch?.caller !== undefined) {
+    const sdk = sdkBindingOf((revision?.body as { sdk?: unknown } | undefined)?.sdk) !== undefined;
+    const first = !laid.length && !drafted;
+    const all = early && !sdk && laid.length && view.first_choice === "not_promoted" ? await promotions() : [];
+    const unchecked = early && !sdk && (saved !== undefined || (view.first_choice === "not_promoted" && laid.some((workflow) => !all.some((one) => one.workflow === workflow))));
+    const threshold = first || unchecked ? thresholdOf(setting, !first) : undefined;
+    if (threshold) {
+      const counted = (await lastOwnRuns(store, agentId, threshold.after, undefined, launch.caller, row).catch(() => undefined))?.length;
+      if (counted !== undefined && counted < threshold.after) items.push({ kind: "runs_until", what: threshold.what, n: threshold.after - counted });
+    }
   }
   return receiptOf(items);
 }

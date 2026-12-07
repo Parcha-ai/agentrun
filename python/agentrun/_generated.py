@@ -1955,6 +1955,8 @@ class DefinitionToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -2477,6 +2479,8 @@ class DefinitionInputToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionInputLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -4100,12 +4104,16 @@ class RunSummaryWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunSummaryWorkflowCallsItem(TypedDict):
+class _RunSummaryWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class SetSourceSyncBody(TypedDict):
@@ -7038,10 +7046,14 @@ class RunLearningReceiptItemsItem3(TypedDict):
     count: int
 
 
-class RunLearningReceiptItemsItem4(TypedDict):
+class _RunLearningReceiptItemsItem4Required(TypedDict):
     kind: Literal["workflow_compiled"]
     workflow: str | None
     kept: bool
+
+
+class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
+    draft: Literal[True]
 
 
 class RunLearningReceiptItemsItem5(TypedDict):
@@ -7084,7 +7096,7 @@ class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=
 
 class RunLearningReceiptItemsItem10(TypedDict):
     kind: Literal["runs_until"]
-    what: Literal["compile"]
+    what: Literal["compile", "draft", "check"]
     n: int
 
 
@@ -7099,12 +7111,16 @@ class RunWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunWorkflowCallsItem(TypedDict):
+class _RunWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunWorkflowCallsItem(_RunWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class ListSuggestionsResponse(TypedDict):
@@ -9403,6 +9419,8 @@ class RunCreateLearning(TypedDict, total=False):
 
 
 class RunCreateLearningSettings(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float

@@ -115,10 +115,30 @@ its own `model_key` or is refused `400 learning_needs_cap` inside the write (ser
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.
 
-The compile turn is one more turn of a run's session at its end. It asks for the first workflow once the agent has its
-definition's (or the run's own settings') `learning.compile_after` completed runs of its own (20 by default; a run its learned workflow answered
-alone and a check's replay run are not counted), and for a revision of one only when its promotion record holds it,
-once per hold. A hand-back, a stop by the money rule and a wrong grade of a served run ask for none: each is one
+The compile turn is one more turn of a run's session at its end. It asks for the first workflow, a first draft, once the
+agent has its definition's (or the run's own settings') `learning.draft_after` completed runs of its own (a run its
+learned workflow answered alone and a check's replay run are not counted, except a run an unchecked draft answered alone
+when the agent called it: `learn/compile.ts` agentRun), and for a revision of one only when its promotion record holds
+it, once per hold. `learning.serve_after` (20 by default) is when the draft's check starts (below); `compile_after` is
+its old name, read as it when `serve_after` is left out. `draft_after` is opt-in: left out, it is `serve_after`, and
+the loop is as it was before it: the draft compiles at serve_after, its check starts on the next claim, and no agent is
+offered it. A definition with `draft_after` past its `serve_after`, or with both `serve_after` and `compile_after`, is
+refused (`learning-setting.ts` learningSettingIssue).
+
+With `draft_after` under `serve_after` (`learning-setting.ts` draftsEarly), the compile turn is told its draft is
+offered to the agent as a tool until its check passes (`learn/compile.ts` DRAFT_LINE), never that it runs first, and
+until its check promotes it, the draft is an unchecked draft the agent may call: from the agent's next run its
+`learned_workflow` tool offers it (`runner/promotion.ts` toolFlowsFor, draftOffered), its line in the tool's description
+marked `(unchecked draft)` and one more line telling the model to check its output against the job before it uses it,
+and to do the job itself where it is wrong (`learned-workflow.ts` DRAFT_WORDS). Nothing runs it first. It is offered
+while no revision of its workflow is promoted and serving (a champion's text stands in for it then, as before), its
+digest has no record yet or its check is replaying, and no correction merged after the save that wrote it (a draft never
+follows a correction it was not compiled with; `holdCorrected` does the same for a promoted revision). A held draft
+(a check's hold, a stop) is not offered; the money rule leaves one out as it leaves out any revision the agent calls
+(`workflow-first.ts` toolStopsOf over the agent's `workflow_calls`, each charged to the revision it ran). On a server
+with a launch hook, the draft is put to the host twice before the model sees it, as any learned workflow is: at its
+commit (`learning_workflow`) and at each claim that would offer it (`learning_served`, the item carrying `draft: true`).
+A connected (SDK) agent's start is not offered drafts. A hand-back, a stop by the money rule and a wrong grade of a served run ask for none: each is one
 sample, and the hold reads it among the workflow's others. The turn reads the agent's last runs (each run's input, tool
 calls, answer and what the person said after it), the workflow language as the DSL renders it (`authorContract`, with
 this host's addendum) and one worked example the checks pass. An SDK task carries no owner feedback, so its runs learn
@@ -138,8 +158,14 @@ them). A first compile's earns the one recompile, as a check's hold does; a reco
 ## Promote once
 
 A new revision is checked once before it serves (`runner/promotion.ts` startCheck, settleCheck). The first run that
-lays it replays it on the inputs of the agent's last `compile_after` completed runs it fits (one replay run each, at
-workflow cost, one check at a time), and the agent takes the runs meanwhile. The check judges the draft field by field
+lays it (with `draft_after` under `serve_after`, the first once the agent has `serve_after` completed runs of its own,
+its caller's, counted as the draft's are; before then the claim records and reserves nothing, and the agent may call the
+draft; a run the draft answered alone when the agent called it is one of them) replays it on the inputs of the agent's
+last `serve_after` completed runs it fits (one replay run each, at workflow cost, one check at a time), and the agent
+takes the runs meanwhile. A run whose agent answered through that very revision (its `workflow_calls` name an agent call
+of its digest that answered) holds the draft's own answer, which the draft would agree with: it is no input, unless a
+grade judged it (the grade is the owner's known answer), and the check's words count how many were left out. A check
+record's bar keeps the window as `check.compile_after`, the name it has always had. The check judges the draft field by field
 (`learn/field-check.ts` check): each field of each input it answered alone against that field's best known answer, the
 expected answer of the agent run's newest grade (`Grade.expected`), else the agent's own recorded answer to it; no teacher is read. Fields are split only where the definition names them (agree_on, the
 owner's own names): there each path is judged against the grade's value at that path. With no agree_on there is one
@@ -219,7 +245,7 @@ it is held, and the agent's next run it fits asks one revision with the inputs i
 input, the agent's answer, and the draft's answer or why it handed it back); that revision is checked the same way.
 Held again, it stops (`check.stopped`): the agent keeps the runs and nothing compiles again until new evidence after the
 stop restarts it (`runner/learning-end.ts` compileAskOf): a correction merged into `corrections.md` after it (a run's or a
-person's save), or `compile_after` of the agent's own completed runs started after it, the ending one counted. A
+person's save), or `serve_after` of the agent's own completed runs started after it, the ending one counted. A
 restart is a first compile again: the stopped revision's revise (or, after a first compile's failed drafts, a new
 compile) is attempt 1, and its one recompile attempt 2, which stops again (`reviseAttemptOf`, `newCompileAttempt`).
 Evidence from before the newest stop restarts nothing, so each restart costs at most two compiles. A stop with nothing
@@ -246,7 +272,7 @@ the promoted one serving, or is held, at its first check or after a promotion, w
 correction and holds nothing). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
-inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.
+inputs are the agent's last `serve_after` runs of its own picked first, however many runs its workflow served since.
 Every reserved input counts in `n`: one whose replay run was never created, or never ended, by the check's deadline is a
 failed input, never left out, in `n` and in `outcomes` alike (the record's `unstarted` counts the never created; every
 one: its replay's read is `failed`). A draft with nothing to check it on (none of those runs has an input it takes, or every
@@ -529,7 +555,7 @@ its own, and every learning read of its runs reads only runs on no named disk (`
 
 A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
 named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with
-`runs.list({ caller })`. The compile turn's traces and the runs compile_after counts (`compileAskOf`, `lastOwnRuns`),
+`runs.list({ caller })`. The compile turn's traces and the runs draft_after and serve_after count (`compileAskOf`, `lastOwnRuns`),
 the inputs a claim's check replays (`promotion.ts` checkInputs) and the check and audit disagreements a revise is told
 are that caller's alone; the agent's corrections and promoted workflows stay the agent's. A run with no caller is no
 run's history, and its own end compiles nothing and its claim starts no check. An owner's replay is no run's: it reads
@@ -538,7 +564,7 @@ every caller's runs.
 Before anything goes, the reset sets the agent's watermark (`learning.reset-at.<agent>`, beside the ledger; the agent's
 delete removes both): when it began. Learning reads only the
 runs after it (`compile.ts` sinceReset): a run that started at or before it, or whose seed was read at or before it
-(its launch's `seededAt`, read in the same queue as the reset), counts toward no compile_after and is no compile's
+(its launch's `seededAt`, read in the same queue as the reset), counts toward no draft_after or serve_after and is no compile's
 trace, no check's or owner's replay input, no audit's draw and no past run of the money rule, and the loop view lists
 none of its compiles. A run seeded before the reset whose row was made after it learns nothing: its learning end drops it at its entry
 (reason `reset`), before any look-back, merge, compile or record. The store is a second wall: a run's save names its
@@ -568,9 +594,13 @@ harness, and nothing is stored for it:
   claim made it (`cost_stop`: the two sides its journal's `workflow_first` entry kept, never today's costs;
   `no_by_hand_cost`); the promotion records are read as they stood when the run ended, so a later promotion or hold
   never changes an older run's receipt;
-- with no learned workflow yet, how far the agent is from the next threshold (`runs_until`): `learning-setting.ts`
-  thresholdOf is the one read of it (today compile_after), over its caller's completed runs started up to the run read
-  (lastOwnRuns `upTo`), so an older run reads the same later;
+- how far the agent is from the next threshold (`runs_until`): with no learned workflow yet and no draft on the run,
+  its workflow (`compile`, serve_after). With `draft_after` under `serve_after`, two steps instead: with no learned
+  workflow yet and no draft on the run, its first draft (`draft`, draft_after); with a draft the run wrote, or one it
+  was offered that no promotion record names yet, the check that lets it run first (`check`, serve_after; the run says
+  no `workflow_checking` for that draft, which is not being checked), and a draft it wrote is said a draft
+  (`workflow_compiled` `draft`). `learning-setting.ts` thresholdOf is the one read of each, over its caller's
+  completed runs started up to the run read (lastOwnRuns `upTo`), so an older run reads the same later;
 - its learning cost (`cost.learning_usd`), said when it is not $0, unknown while its audit's shadow is at work;
 - `off` alone, for an agent whose definition says `learning: false`, one that learns on a server whose learning is off,
   a `use` run, and one on a disk of its own.
