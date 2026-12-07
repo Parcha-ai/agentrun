@@ -69,7 +69,7 @@ import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
-import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, forgetAgentComputer, holdAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
+import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
@@ -1362,12 +1362,12 @@ async function ownedStart(
   // over since (a later claim of this run, resumed, or another run once this one's row ended) has the computer now: it
   // is left as it is.
   const detach = async () => {
-    const recordDetached = await hold.releasing();
-    if (!recordDetached) return;
+    const releasing = await hold.releasing();
+    if (!releasing) return;
     const released = await provider.release(ref, "detach");
     if (!released.ok) throw failed(released.error);
-    if (!(await recordDetached(computer))) return;
-    await reconcileAgentComputer(store, agentId, async () => provider, hold);
+    if (!(await releasing.recordDetached(computer))) return;
+    await reconcileAgentComputer(store, agentId, async () => provider, releasing.write);
   };
   // A launch that fails: a computer this claim made is deleted under its claim, so one a later claim has taken since (a
   // resume whose owner's listing found it) is left to that claim, and the record goes where it names it; one it attached
@@ -1386,8 +1386,9 @@ async function ownedStart(
       const undone = await detach().then(() => undefined, whyOf("claim-detach"));
       throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
     }
+    const forget = await prepareAgentComputerForget(store, agentId, ref.id, hold.recordWriter()).catch(() => undefined);
     const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch } });
-    if (deleted.ok) await forgetAgentComputer(store, agentId, ref.id).catch(() => undefined);
+    if (deleted.ok) await forget?.().catch(() => undefined);
     throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
   };
   let connected: ComputerConnection;

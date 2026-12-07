@@ -56,9 +56,13 @@ function memoryStore(setting = PERSISTENT) {
     settings: {
       get: async (key) => rows.get(key),
       put: async (key, value) => void rows.set(key, structuredClone(value)),
-      async moveAgentComputerRecord(agent, expected, value) {
+      agentComputerRecordText: async (agent) => JSON.stringify(rows.get(`agent_computer:${agent}`)),
+      async moveAgentComputerRecord(agent, expected, change) {
         if (JSON.stringify(rows.get(`agent_computer_hold:${agent}`)) !== expected) return false;
-        await this.put(`agent_computer:${agent}`, value);
+        const key = `agent_computer:${agent}`;
+        if (change.kind !== "publish" && JSON.stringify(rows.get(key)) !== change.expected) return false;
+        if (change.kind === "remove") return rows.delete(key);
+        await this.put(key, change.value);
         return true;
       },
       putIfAbsent: async (key, value) => (rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
@@ -429,7 +433,7 @@ for (const [name, attach, epoch, publish] of [
   const pending = gate();
   const move = store.settings.moveAgentComputerRecord;
   t.mock.method(store.settings, "moveAgentComputerRecord", async (...args) => {
-    if (args[0] === "agent-1" && args[2].state === "held") await pending.pause();
+    if (args[0] === "agent-1" && args[2].kind === "publish" && args[2].value.state === "held") await pending.pause();
     return move(...args);
   });
   const attempt = claim("run-1").then((answer) => ({ answer }), (error) => ({ error }));
@@ -701,18 +705,18 @@ for (const [name, janitor, moved, succeeded] of [
 for (const [name, detach, moved] of [
   ["reconcile cannot mark deleting after its janitor hold moves", false, true],
   ["reconcile cannot mark deleting after its releasing hold moves", true, true],
-  ["reconcile cannot mark a replacement deleting under its still-current hold", false, false],
+  ["reconcile cannot mark a byte-changed record deleting under its still-current hold", false, false],
 ]) test(name, { timeout: 15_000 }, async (t) => {
-  const { store, other, claim, provider, clock, read } = await publishFixture(t);
+  const { store, other, claim, provider, clock, read, replaceRecordText } = await publishFixture(t);
   t.mock.method(Date, "now", () => clock.now);
   const run = await claim("run-1");
   if (!detach) await run.release();
   await store.agents.archive("agent-1", true);
   const paused = gate();
-  const swap = store.settings.replaceIf;
-  t.mock.method(store.settings, "replaceIf", async (key, expected, value, ...args) => {
-    if (key === RECORD_KEY && value.state === "deleting") await paused.pause();
-    return swap(key, expected, value, ...args);
+  const move = store.settings.moveAgentComputerRecord;
+  t.mock.method(store.settings, "moveAgentComputerRecord", async (agent, expected, change) => {
+    if (agent === "agent-1" && change.kind === "replace" && change.value.state === "deleting") await paused.pause();
+    return move(agent, expected, change);
   });
   const releases = t.mock.method(provider, "release");
   const deletion = detach ? run.release() : reconcileAgentComputer(store, "agent-1", async () => provider);
@@ -721,7 +725,9 @@ for (const [name, detach, moved] of [
     if (moved) {
       clock.now = Date.parse(JSON.parse((await read(HOLD_KEY)).value).until) + 1;
       await holdAgentComputer(other, "agent-1", "run-1", async () => false, { epoch: 2 });
-    } else await other.settings.put(RECORD_KEY, nextRecord("c-1"));
+    } else {
+      await replaceRecordText((await read()).value.replace('{"v":1,', '{ "v":1.0, '));
+    }
     const record = await read();
     paused.resume();
     await deletion;
