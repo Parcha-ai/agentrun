@@ -71,7 +71,6 @@ export const ALLOWED_MARKS = {
     // Only the content hash varies; this does not exempt the asset, its other strings or its SVGs.
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, '"Vercel eve"', 1, 'the connected-agent runtime display label'],
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, 'using Vercel eve. Read', 2, 'run and edit handoffs to the existing eve application'],
-    ['dist/workspace/run-end-computers.js', 'Vercel Sandbox', 1, "the Vercel Sandbox provider's label in a run's end line (nominative use)"],
   ],
 };
 

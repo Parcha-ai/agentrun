@@ -152,20 +152,14 @@ test("a path the manifest's files leave out with `!` does not ship, as npm leave
   assert.equal(serve('dist/runner/run-child.js'), true);
 });
 
-test("the run-end allowance admits the Vercel Sandbox provider's label once in the run's end line, nowhere else", async () => {
-  const allow = ALLOWED_MARKS.serve.filter(([file]) => file === 'dist/workspace/run-end-computers.js');
-  const line = 'const VENDOR_ENDS_ITS_OWN = "E2B, Daytona, Vercel Sandbox or the phone harness";\n';
-  const problems = async (text, file = 'dist/workspace/run-end-computers.js') => {
-    const dir = join(scratch, `end${made += 1}`);
-    await mkdir(dirname(join(dir, file)), { recursive: true });
-    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
-    await writeFile(join(dir, file), text);
-    return boundaryProblems(dir, { allow });
-  };
-  assert.deepEqual(await problems(line), []);
-  assert.ok((await problems(line + line)).some(p => /2 found, 1 allowed/.test(p)), 'a second mention needs review');
-  assert.ok((await problems(line.replace('Vercel Sandbox', 'Vercel'))).some(p => /names Vercel/.test(p)), 'the bare name is not the label');
-  assert.ok((await problems(line, 'dist/index.js')).some(p => /names Vercel/.test(p)), 'no allowance for another file');
+test("the run-end diagnostic cannot name the Vercel Sandbox provider", async () => {
+  const file = 'dist/workspace/run-end-computers.js';
+  const allow = ALLOWED_MARKS.serve.filter(([path]) => path === file || (path instanceof RegExp && path.test(file)));
+  const dir = join(scratch, `end${made += 1}`);
+  await mkdir(dirname(join(dir, file)), { recursive: true });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  await writeFile(join(dir, file), 'export const diagnostic = "Vercel Sandbox";\n');
+  assert.deepEqual(await boundaryProblems(dir, { allow }), [`${file}:1 names Vercel or one of its marks`]);
 });
 
 test('the eve integration allowance admits only the exact console label and two handoffs, never fork branding', async () => {

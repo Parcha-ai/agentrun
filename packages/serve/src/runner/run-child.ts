@@ -183,6 +183,10 @@ channel.expose("loop", async (method, args) => {
       // The close's cut of the release, for a loop already stopping (run-child-host.ts closing).
       if (typeof args[0] === "number") releaseBy = args[0];
       return (await loopMade).closing?.();
+    case "ping":
+      // The runner's ask that this process answer (run-child-host.ts watch): answered at once, from its event loop, so a
+      // process stopped, stuck in the kernel or spinning answers nothing, and its runner kills it and hands its run back.
+      return true;
     default:
       throw new Error(`a run's loop has no ${method}`);
   }

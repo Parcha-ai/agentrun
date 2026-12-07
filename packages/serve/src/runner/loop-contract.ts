@@ -5,7 +5,7 @@
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
-import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
+import type { AlsoRow, AttemptDeath, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
@@ -102,8 +102,11 @@ export type EndOfRunTurn = (input: {
 /** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. */
 export type LoopEnd =
   | { readonly state: "ended" | "stopped" }
-  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. */
-  | { readonly state: "interrupted" }
+  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
+   *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
+   *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
+   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean }
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
@@ -131,6 +134,18 @@ export class ClaimRefused extends Error {
  *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
 export class PlatformEnded extends Error {
   override name = "PlatformEnded";
+}
+
+/** A run whose process died once more than its runner resumes it (run-death.ts RUN_DEATH_RESUMES: killed, crashed or
+ *  hung): its loop throws this, and the run ends failed for good in its words, which name the cause, never a parked run's
+ *  resume to try again. An OOM kill past that budget ends as PlatformEnded instead, in the machine's words
+ *  (run-child-host.ts OOM_KILLED). `byStop`: its last death is one a machine's stop makes (run-death.ts stopDeath), which
+ *  the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
+export class RunProcessDied extends Error {
+  override name = "RunProcessDied";
+  constructor(message: string, readonly byStop: boolean = false) {
+    super(message);
+  }
 }
 
 /** A run whose process is gone before its loop ended (it exited, or broke its channel), with no end of its own written:
@@ -199,6 +214,10 @@ export interface Loop {
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */
   closing?(): void;
+  /** The runner's close reached the end of its window with this loop not ended (its process stopped, hung, or its stop's
+   *  kill still under way): every process of the run is sent SIGKILL now, synchronously where the runner can, so nothing
+   *  of it outlives the runner. Absent from a loop with no processes of its own. */
+  killNow?(): void;
 }
 
 /** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go, and what a cut's booking gets,
