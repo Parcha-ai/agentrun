@@ -22,6 +22,7 @@ async function observeReady({ ended, readNames, exists, stdout }) {
 		return { seen: true, notYet: false, atCut: names };
 	} finally {
 		lines.close();
+		stdout.resume();
 	}
 }
 
