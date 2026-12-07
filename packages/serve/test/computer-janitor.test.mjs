@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { allowed, container, fakeDocker, idOf, proxyReport } from "../../computer/test/fake-docker.mjs";
 import { ofStore, startRunnerProcess } from "../dist/runner/main.js";
-import { releaseOlder, runHash } from "@parcha/agentrun-computer";
+import { ownerLabels, releaseOlder, runHash } from "@parcha/agentrun-computer";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -28,14 +28,14 @@ const PAST = new Date(NOW - 60_000);
 /** A provider whose computers are `computers` ({ name, labels, deadline }), ended by release; `failing` makes its list
  *  fail in words, `hanging` makes it never answer, whatever its signal. Its lifetime is the janitor's unless `lifetime`
  *  says otherwise. `listing` declares how the provider can list its machines across runs. */
-function provider(id, computers, { failing, hanging, lifetime = "janitor", listing } = {}) {
+function provider(id, computers, { failing, hanging, lifetime = "janitor", listing, persistence } = {}) {
   const released = [];
   return {
     released,
     computers,
     made: {
       id, version: "1",
-      capabilities: () => ({ lifetime, listing, maxLifetimeMs: 24 * 60 * 60_000 }),
+      capabilities: () => ({ lifetime, listing, persistence, maxLifetimeMs: 24 * 60 * 60_000 }),
       check: () => [],
       async list() {
         if (hanging) return new Promise(() => {});
@@ -270,16 +270,18 @@ test("closing the janitor never waits on a stuck vendor call past its bound (rev
   assert.ok(Date.now() - started < 5_000, `close returned in ${Date.now() - started} ms`);
 });
 
-test("vendor recovery uses listing capabilities and keeps providers without keys or bulk listing out", async () => {
+test("vendor recovery uses listing capabilities and leaves persistent vendors out", async () => {
   const keyless = provider("orgo", theThree());
   const scoped = provider("daytona", theThree(), { lifetime: "vendor", listing: "scoped" });
-  const bulk = provider("bulk-vendor", [{ name: "mine-late", labels: stamped("run-mine", 1, HERE), deadline: PAST }], { lifetime: "vendor", listing: "bulk" });
+  const mine = { name: "mine-late", labels: stamped("run-mine", 1, HERE), deadline: PAST };
+  const bulk = provider("bulk-vendor", [mine], { lifetime: "vendor", listing: "bulk" });
+  const persistent = provider("persistent-vendor", [mine], { lifetime: "vendor", listing: "bulk", persistence: { keepsState: true, resume: false } });
   const unknown = provider("browserbase", theThree(), { lifetime: "vendor" });
-  const configured = computers([keyless, scoped, bulk, unknown], { DAYTONA_KEY: "k", "BULK-VENDOR_KEY": "k", BROWSERBASE_KEY: "k" });
+  const configured = computers([keyless, scoped, bulk, persistent, unknown], { DAYTONA_KEY: "k", "BULK-VENDOR_KEY": "k", "PERSISTENT-VENDOR_KEY": "k", BROWSERBASE_KEY: "k" });
   const swept = await sweepServerComputers({ store: { ...store(), settings: settingsFor(HERE) }, computers: configured, now: () => NOW });
   assert.deepEqual(swept.map(({ provider }) => provider), ["bulk-vendor"]);
   assert.deepEqual(bulk.released, [["mine-late", "delete"]]);
-  assert.deepEqual([keyless.released, scoped.released, unknown.released], [[], [], []]);
+  assert.deepEqual([keyless.released, scoped.released, persistent.released, unknown.released], [[], [], [], []]);
 });
 
 test("vendor recovery leaves the other store's live computer and the unmarked computer on a shared account", async () => {
@@ -310,6 +312,7 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
     ...RUNS,
     "run-mine": { ...RUNS["run-mine"], revisionId: "rev" },
     "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW },
+    "run-imported": { ...RUNS["run-mine"], id: "run-imported", importedFrom: { source: "codex", session: "session" } },
     "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
   });
   const deps = {
@@ -335,7 +338,10 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
     { name: "newer", labels: stamp("run-mine", 2) },
     { name: "unknown-epoch", labels: { "agentrun.run": "run-mine", "agentrun.run.server": HERE }, deadline: PAST },
     { name: "hash-only", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.run.server": HERE, "agentrun.epoch": "1" }, deadline: PAST },
+    { name: "hash-mismatch", labels: { ...stamp("run-mine", 1), "agentrun.run.hash": runHash("run-elsewhere") }, deadline: PAST },
     { name: "purged", labels: stamp("run-purged", 1), deadline: PAST },
+    { name: "imported", labels: stamp("run-imported", 1), deadline: PAST },
+    { name: "agent-owned", labels: { ...stamp("run-mine", 1), ...ownerLabels({ agent: "agent-1", server: HERE, idleTtlMs: 1_000 }) }, deadline: PAST },
     { name: "held", labels: stamp("run-held", 1), deadline: PAST },
   ];
   daytona.computers.push(...controls);
