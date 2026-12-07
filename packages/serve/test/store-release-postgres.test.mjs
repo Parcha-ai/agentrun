@@ -25,9 +25,9 @@ for (const [version, beforeVersion] of [["0.1.0-beta.230", 38], ["0.1.0-beta.363
     let settings;
     try {
       await before.exec(dump.replaceAll("agentrun_release_fixture", schema));
-      assert.equal((await before.get("SELECT max(version) AS version FROM schema_migrations")).version, beforeVersion);
-      rows = await before.all("SELECT id, state, outcome, purged_at FROM runs ORDER BY id");
-      settings = await before.all("SELECT key, value FROM settings ORDER BY key");
+      assert.equal((await before.get(`SELECT max(version) AS version FROM ${schema}.schema_migrations`)).version, beforeVersion);
+      rows = await before.all(`SELECT id, state, outcome, purged_at FROM ${schema}.runs ORDER BY id`);
+      settings = await before.all(`SELECT key, value FROM ${schema}.settings ORDER BY key`);
     } finally {
       await before.close();
     }
