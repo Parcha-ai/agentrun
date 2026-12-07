@@ -122,13 +122,14 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   // limit left room for one run here and for none on a CI host, where the kernel took all four):
   // - each run grows to 70% of the runner's RSS, so at its full size it is still smaller than the runner, and on sizes
   //   alone the runner is the one taken;
-  // - the limit is what is held plus one run and a half's growth: one run fits with half a run to spare and two are half
-  //   a run past it, so the kill takes three runs and one goes on, by a margin of half a run either way;
-  // - the runs grow one at a time (the fixture tells the next once the one before has its whole size or is gone), and a
-  //   growing run waits for room before each 16 MiB, so each kill takes the run that holds its whole size, the largest,
-  //   while it holds still, and nothing goes past the limit again before its memory is freed. Four growing at once left
-  //   the kill's victims still allocating: on a busy host (CI's, or a CPU quota here) a victim not yet freed let the next
-  //   allocation kill one more, and all four went;
+  // - the limit is what is held plus three runs and a half's growth: three runs fit with half a run to spare and four are
+  //   half a run past it, so the kill takes one run and three go on, by a margin of half a run either way;
+  // - the runs grow one at a time (the fixture tells the next once the one before has its whole size or is gone), so the
+  //   kill takes a run that holds its whole size and holds still, never the last one, still growing;
+  // - one kill, three runs left: the kernel's OOM kill can take one more process than the memory asked for (while a
+  //   victim exits on a busy host, its memory not yet freed, the next allocation finds none and kills again; CI's hosts
+  //   and a CPU quota here did, about 1 in 20), and three runs leave room for two such kills. A limit that left room for
+  //   one run needed three kills and no extra one: one extra took the last run too;
   // - a run's score is the runner's raised by 500, which the kernel counts as half the limit (oom_score_adj is in
   //   thousandths of it): over the runner's whole RSS, so a run's process outscores the runner at any size.
   // The scope starts with room for all of it, and stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd
@@ -151,7 +152,7 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
     lines.push(said);
     if (!said.up) return;
     const growMib = 16 * Math.floor((said.runner.rssMib * 0.7) / 16);
-    const limitMib = said.heldMib + Math.round(growMib * 1.5);
+    const limitMib = said.heldMib + Math.round(growMib * 3.5);
     const set = spawnSync("systemctl", ["--user", "set-property", "--runtime", `${unit}.scope`, `MemoryMax=${limitMib}M`], { encoding: "utf8", timeout: 20_000 });
     sized = { runnerMib: said.runner.rssMib, heldMib: said.heldMib, growMib, limitMib, set: set.status === 0 || `${set.status} ${set.stderr}` };
     runner.stdin.end(`${set.status === 0 ? growMib : 0}\n`);
