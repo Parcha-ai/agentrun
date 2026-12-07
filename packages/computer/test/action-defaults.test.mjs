@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, KEY_SETTLE_MS, TAP_GAP_MS } from "../dist/index.js";
+import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS } from "../dist/index.js";
 
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const phoned = "daemon-android/src/core/java/ai/agentrun/phoned/";
@@ -23,6 +23,27 @@ test("the defaults are the drivers' own: phoned's long press, swipe, pinch, doub
 	const settle = /const keySettle = ([0-9]+) \* time\.Millisecond/.exec(source("daemon/internal/desktop/input.go"));
 	assert.ok(settle, "keySettle is declared");
 	assert.equal(KEY_SETTLE_MS, Number(settle[1]));
+});
+
+test("a ui.act's foreground steps hold the phone as UiDriver.java runs them: a right click's touch, the gap between a click's taps, the pause after a scroll's swipe", () => {
+	const ui = source(`${phoned}UiDriver.java`);
+	const right = /if \(s\.right\) \{\s*device\.input\(\)\.touch\(new int\[\]\[\] \{at, at\}, ([0-9]+)\);/.exec(ui);
+	assert.ok(right, "a right click is one held touch");
+	assert.equal(UI_RIGHT_CLICK_MS, Number(right[1]));
+	const gap = /for \(int i = 0; i < s\.count; i\+\+\) \{\s*if \(i > 0\) clock\.sleep\(([0-9]+)\);/.exec(ui);
+	assert.ok(gap, "a click's taps are paced");
+	assert.equal(UI_CLICK_GAP_MS, Number(gap[1]));
+	const swipe = /touch\(new int\[\]\[\] \{\{fromX, fromY\}, \{toX, toY\}, \{toX, toY\}\}, Math\.max\(DRAG_MS, Math\.max\(Math\.abs\(mx\), Math\.abs\(my\)\)\)\);[\s\S]{0,120}?clock\.sleep\(([0-9]+)\);/.exec(ui);
+	assert.ok(swipe, "a scroll's swipe lasts its larger move in ms, DRAG_MS at least, then pauses");
+	assert.equal(UI_SCROLL_GAP_MS, Number(swipe[1]));
+});
+
+test("actStepsMs counts every drag's ms (DEFAULT_DRAG_MS left out), and with foreground a right click, a click's tap gaps and a scroll's swipe", () => {
+	assert.equal(actStepsMs(undefined, true), 0);
+	assert.equal(actStepsMs([{ drag: [[0, 0], [1, 1]] }, { drag: [[0, 0], [1, 1]], ms: 50 }], false), DEFAULT_DRAG_MS + 50);
+	const steps = [{ click: [1, 1], button: "right" }, { click: "e1", count: 3 }, { click: "e2" }, { scroll: [1, 1], dy: -2000 }, { scroll: "e3", dx: 10 }, { scroll: "e4" }, { press: "e5" }, "junk", null];
+	assert.equal(actStepsMs(steps, false), 0);
+	assert.equal(actStepsMs(steps, true), UI_RIGHT_CLICK_MS + 2 * UI_CLICK_GAP_MS + (2000 + UI_SCROLL_GAP_MS) + (DEFAULT_DRAG_MS + UI_SCROLL_GAP_MS));
 });
 
 test("batchMs counts each timed action's ms, or its default when left out, a double tap's gap, and the settle before an action that follows a key", () => {

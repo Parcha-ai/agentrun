@@ -245,8 +245,46 @@ test("ui.act counts a drag step's default ms (300 on a phone) when it names none
   assert.equal(answer.isError, true, JSON.stringify(answer));
   const [one] = answer.structuredContent.error.fields;
   assert.equal(one.field, "params.expect.timeoutMs");
-  assert.ok(one.message.includes("drags 3000 ms") && one.message.includes("expect.timeoutMs 44000 or less"), one.message);
+  assert.ok(one.message.includes("steps 3000 ms") && one.message.includes("expect.timeoutMs 44000 or less"), one.message);
   assert.equal(act.sent.length, 0);
+});
+
+test("ui.act with foreground counts what its steps hold the phone for: a right click's 800 ms touch, 60 ms between a click's taps, a scroll's swipes (its larger of dx, dy and 300 ms, plus 30): over 50 s that way is refused, nothing sent; without foreground they are the app's own actions and are sent", async () => {
+  const refusedAs = async (params, field) => {
+    const act = scripted(() => assert.fail("nothing is sent"));
+    const answer = await act.run({ id: "run-1", method: "ui.act", params });
+    assert.equal(answer.isError, true, `${JSON.stringify(params).slice(0, 120)}: ${JSON.stringify(answer)}`);
+    const [one] = answer.structuredContent.error.fields;
+    assert.equal(one.field, field, JSON.stringify(answer.structuredContent));
+    assert.equal(act.sent.length, 0);
+    return one.message;
+  };
+  const sent = async (params) => {
+    const act = scripted(() => ({ ok: true, value: {} }));
+    const answer = await act.run({ id: "run-1", method: "ui.act", params });
+    assert.equal(answer.isError, undefined, `${JSON.stringify(params).slice(0, 120)}: ${JSON.stringify(answer)}`);
+    assert.deepEqual(act.sent[0].body.params, params);
+  };
+  const right = { click: [5, 5], button: "right" };
+  // Greptile's act: 70 right clicks in the foreground, 56 s of touches, then the 3 s settle.
+  const words = await refusedAs({ state: "s1", foreground: true, steps: Array.from({ length: 70 }, () => right) }, "params.steps");
+  for (const said of ["steps 56000 ms", "800", "50000", "Nothing was sent"]) assert.ok(words.includes(said), `it says ${said}: ${words}`);
+  // 58 of them fit: 46.4 s and the settle.
+  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 58 }, () => right) });
+  // Without foreground a right click is the app's long-click action, never a held touch: 70 are sent.
+  await sent({ state: "s1", steps: Array.from({ length: 70 }, () => ({ click: "e3", button: "right" })) });
+  // A triple click's two 60 ms gaps: 100 of them (12 s), the settle and a 36 s expect make 51 s.
+  const triple = Array.from({ length: 100 }, () => ({ click: [5, 5], count: 3 }));
+  await refusedAs({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 36_000 } }, "params.expect.timeoutMs");
+  await sent({ state: "s1", foreground: true, steps: triple, expect: { text: "Done", timeoutMs: 35_000 } });
+  // A scroll of 2000 swipes for 2030 ms at least: 24 of them and the settle pass 50 s, 23 fit.
+  const scroll = { scroll: [5, 5], dy: 2000 };
+  await refusedAs({ state: "s1", foreground: true, steps: Array.from({ length: 24 }, () => scroll) }, "params.steps");
+  await sent({ state: "s1", foreground: true, steps: Array.from({ length: 23 }, () => scroll) });
+  // A short scroll's swipe is 300 ms at least, plus 30: 100 of them (33 s), the settle and a 14.1 s expect pass 50 s.
+  const short = Array.from({ length: 100 }, () => ({ scroll: [5, 5], dx: -40 }));
+  await refusedAs({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 14_100 } }, "params.expect.timeoutMs");
+  await sent({ state: "s1", foreground: true, steps: short, expect: { text: "Done", timeoutMs: 14_000 } });
 });
 
 /** An attempt of walk `first` on the plan daytona then docker, its k-th (0 the first), as GET /runs lists it. */
