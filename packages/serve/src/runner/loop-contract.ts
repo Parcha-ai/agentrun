@@ -9,6 +9,7 @@ import type { AlsoRow, AttemptDeath, Claim, Command, Journal } from "../store/st
 import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
+import type { FailureCause } from "./failure-cause.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
@@ -107,7 +108,9 @@ export type LoopEnd =
    *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
    *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
   | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean }
-  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
+  /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. `said`: the words its run_ended line says
+   *  when they are not `message` (a provider's error the run's error row holds), cut of every secret the loop holds. */
+  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause; readonly said?: string } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
@@ -127,6 +130,13 @@ export type StopReason =
  *  that can't be made): the loop ends the run failed in these words, with nothing sent. Its message names no secret. */
 export class ClaimRefused extends Error {
   override name = "ClaimRefused";
+  /** The failure's class (failure-cause.ts): `harness_signin` for a sign-in the run's harness needs that is not there or
+   *  will not read back, else `refused`. */
+  readonly failure: "refused" | "harness_signin";
+  constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.failure = options.failure ?? "refused";
+  }
 }
 
 /** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
@@ -154,6 +164,10 @@ export class RunProcessDied extends Error {
  *  for the next claim to resume, as a run its close stopped is (runner.ts). */
 export class RunProcessGone extends Error {
   override name = "RunProcessGone";
+  /** `died`: the process exited (its class is child_exit); else it broke its channel or closed it alive (protocol). */
+  constructor(message: string, readonly died: boolean = false) {
+    super(message);
+  }
 }
 
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */

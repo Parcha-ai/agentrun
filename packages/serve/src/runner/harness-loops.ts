@@ -60,7 +60,7 @@ export { RECIPE_SIGN_IN_PERSON_ONLY };
 export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.ProcessEnv; readonly store: { readonly sealedKeys: Pick<SealedKeys, "all">; readonly settings: Pick<Settings, "get"> } }, harness: string, launch: Pick<RunLaunch, "trigger" | "audit" | "replay">): Promise<void> {
   if (personStarted(launch)) return;
   const recipe = planRecipeOf(deps.env ?? {}, harness);
-  if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY);
+  if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY, { failure: "harness_signin" });
 }
 
 /** Refuses at its claim a run of a harness this runner does not offer (harness-allow.ts): by its own environment's

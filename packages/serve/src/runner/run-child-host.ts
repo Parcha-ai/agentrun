@@ -167,6 +167,9 @@ export type RunIsolation =
 /** The isolation this host gives a run, as the capabilities document says it: `uid` with the helper, else `process`. */
 export const runIsolationName = (isolation: RunIsolation): "uid" | "process" => isolation.kind;
 
+/** A run's process's exit, in the words its run's end says it. */
+const exitWords = (how: { code: number | null; signal: NodeJS.Signals | null }): string => `the run's process exited (${how.signal ?? `code ${how.code}`}) before its loop ended`;
+
 /** A runner that cannot keep its runs apart as the image promises: said in words that name the setting. */
 export class RunIsolationRefused extends Error {
   override name = "RunIsolationRefused";
@@ -1137,9 +1140,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const at = reads.login;
       if (!at) return undefined;
       const now = await loginForRun(store.settings, deps.data, deps.env ?? {}, harnessOfBody(launch), launch.place);
-      if (now?.dir !== at.dir) throw new ClaimRefused(LOGIN_CHANGED_SINCE_CLAIM);
+      if (now?.dir !== at.dir) throw new ClaimRefused(LOGIN_CHANGED_SINCE_CLAIM, { failure: "harness_signin" });
       const carry = cut.carry;
-      if (!carry) throw new ClaimRefused("This runner has no redactor that can cut the login's token from what its run writes, so it hands none.");
+      if (!carry) throw new ClaimRefused("This runner has no redactor that can cut the login's token from what its run writes, so it hands none.", { failure: "harness_signin" });
       // Each renewal's outcome on the runner's log, in the server's line (print.ts logLine) under event claude_login:
       // fixed words, a status and an OAuth error code, never a token.
       const tokens = loginTokensFor(at, (fields) => log(logLine("claude_login", fields)));
@@ -1677,9 +1680,9 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   if (login === undefined) return OFF_LOGIN;
   if ((await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined) return OFF_LOGIN;
   if (isolation.kind !== "uid") return STAYS;
-  if (!agentRunLogin(login, deps.data)) throw new ClaimRefused(LOGIN_MACHINE_NEEDS_SERVER_USER);
+  if (!agentRunLogin(login, deps.data)) throw new ClaimRefused(LOGIN_MACHINE_NEEDS_SERVER_USER, { failure: "harness_signin" });
   const other = await loginRunnerInProcess(deps.data, deps.store.runners);
-  if (other !== undefined) throw new ClaimRefused(loginRunnerInProcessWords(other));
+  if (other !== undefined) throw new ClaimRefused(loginRunnerInProcessWords(other), { failure: "harness_signin" });
   return { stays: false, login };
 }
 /** How many walk-and-kill rounds killBelow makes at most while a run's process is alive. */
@@ -2291,7 +2294,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // From here a command or a stop goes to the run's process, after its start on the channel.
           ready();
           const died = exited.then((how) => {
-            throw Object.assign(new ChannelClosed(`the run's process exited (${how.signal ?? `code ${how.code}`}) before its loop ended`), { died: true });
+            throw Object.assign(new ChannelClosed(exitWords(how)), { died: true });
           });
           // Its process asked to answer every so often: one that leaves an ask unanswered past its bound is hung.
           const unwatch = watch(claim.runId);
@@ -2335,8 +2338,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (stopping === undefined && gone && (await oomKilled())) throw new PlatformEnded(OOM_KILLED);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw; or, while the runner closes,
-            // hands the run back (RunProcessGone).
-            if (gone) throw new RunProcessGone(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
+            // hands the run back (RunProcessGone). Its class (failure-cause.ts): protocol when it broke its channel (a frame
+            // no channel sends), else child_exit once its exit comes, in the exit's code or signal: a process that exits
+            // closes its socket a moment before its exit is told.
+            if (gone) {
+              const died = (error as { died?: boolean }).died === true;
+              const brokeIt = !died && broke instanceof ChannelBroken;
+              const exit = died || brokeIt || unstarted ? undefined : (how ?? (await exitWithin(DEATH_EXIT_WAIT_MS)));
+              const words = exit ? exitWords(exit) : broke && !died ? `it broke its channel: ${broke.message}` : (error as Error).message;
+              throw new RunProcessGone(headCut(cut, `the run's process ended with its run: ${words}`, SHOWN_HEAD_CHARS), died || exit !== undefined);
+            }
             throw error;
           } finally {
             unwatch();

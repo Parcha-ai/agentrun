@@ -57,6 +57,7 @@ const outputRetried = (entries: readonly { readonly kind?: string; readonly data
   const at = entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
+import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
@@ -616,6 +617,14 @@ const cutWhole = (text: string, max: number): string => {
 
 /** pi's answer entry: the timeline reads an error answer (stopReason "error") as the run's error row. */
 const PI_ASSISTANT = "pi.assistant";
+
+/** The error the model's provider answered a run's last request with, as its last answer keeps it (pi's error answer:
+ *  stopReason "error", errorMessage); undefined when that answer is no error. */
+function modelErrorOf(entries: readonly { readonly kind: string; readonly model?: unknown }[]): string | undefined {
+  const last = entries.findLast((entry) => entry.kind === PI_ASSISTANT);
+  const message = (Array.isArray(last?.model) ? last.model[0] : undefined) as { stopReason?: unknown; errorMessage?: unknown } | undefined;
+  return message?.stopReason === "error" && typeof message.errorMessage === "string" && message.errorMessage.trim() ? message.errorMessage : undefined;
+}
 
 /** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
  *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
@@ -1196,6 +1205,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const unsettledCalls = new Set<() => Promise<boolean>>();
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** The words a failed end's run_ended line says when they are not its summary's (runner.ts announceEnd): a pi run's
+   *  model's provider's error, which the run's error row holds and its summary does not. Cut of every secret the runner
+   *  holds. */
+  let failedSaid: string | undefined;
   /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
    *  its session's first model request, first token and first answer, each said once (`marked`). */
   let loopMarks: StepMarks = () => {};
@@ -2392,8 +2405,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A paid step that waited on the spec (paidOf) fails with it: nothing was booked.
           specFailed(error);
           if (error instanceof Fenced) return await interrupted("its claim was lost while its MCP credentials were made fresh");
-          if (error instanceof McpClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []);
-          if (error instanceof ClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []);
+          if (error instanceof McpClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message, cause: failureOf(error) }, []);
+          if (error instanceof ClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message, cause: failureOf(error) }, []);
           // A person's stop while the spec was built (it waited on a harness's install): the run ends stopped, in the stop's
           // words, its row taken; the work it waited on goes on for the next run. A stop wins over the build's own failure.
           if (stopReason?.kind === "command") return await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]);
@@ -2407,7 +2420,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // now, its creating commit taking the row naming the claim's runner, and the end goes on it with why.
           if (claimedByWaits && !rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) await harness.root(context).catch(() => undefined);
           if (rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
-            const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error) }, []).catch(() => undefined);
+            // Its class: what the run needed before its harness started (`setup`), unless the error names its own.
+            const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error), cause: failureOf(error, "setup") }, []).catch(() => undefined);
             if (ended) return ended;
           }
           throw error;
@@ -3475,7 +3489,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
           }, context), now, spec.computer ? runningOn(spec.computer.client) : undefined);
           const up = await heldNow.up(await entriesOf(gate.journal, root.id, context));
-          if (up === "lost") return await writeEnd(harness, root, gate, { state: "failed", summary: heldWords.lost }, []);
+          if (up === "lost") return await writeEnd(harness, root, gate, { state: "failed", summary: heldWords.lost, cause: "setup" }, []);
           heldBeforeStart = up === "held";
         }
         // The cap a raise left the run at, before any request of this claim, through the one reader the run view and its
@@ -3552,7 +3566,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // past it. A CLI has no count of its own, and its resume runs a replay-safe call a fault cut again
         // (resumeUnstartedCalls): this is its bound, at the limit.
         if (restarts > restartLimit + (spec.record === "loop" ? 0 : 1)) {
-          return await writeEnd(harness, root, gate, { state: "failed", summary: `the kernel faulted on every restart (${restarts} restarts)` }, [], await cutRows(claim, spec, "faulted"));
+          return await writeEnd(harness, root, gate, { state: "failed", summary: `the kernel faulted on every restart (${restarts} restarts)`, cause: "internal" }, [], await cutRows(claim, spec, "faulted"));
         }
         // A held computer waits for its owner's start before the agent's first input; the owner's calls set the task up
         // meanwhile. A release, or no call for the hold's minutes, ends the run before its agent ever ran. A stop ends it
@@ -3920,7 +3934,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A cancel ends the same way, in its own words (main's "cancelled") and its own outcome; the bound is the same.
             const stopped = stopEnd(stopReason.cancel);
             const cut = await cutRows(claim, spec, "stopped");
-            if (!settled) return await writeEnd(harness, root, gate, { state: "failed", summary: `${stopped.summary}, but the turn did not settle within ${settleMs / 1000} s: a tool call ignored its abort` }, [stopReason.commandId], cut);
+            if (!settled) return await writeEnd(harness, root, gate, { state: "failed", summary: `${stopped.summary}, but the turn did not settle within ${settleMs / 1000} s: a tool call ignored its abort`, cause: "internal" }, [stopReason.commandId], cut);
             return await writeEnd(harness, root, gate, stopped, [stopReason.commandId], cut);
           }
           // The wait in the claim lapsed before the person answered (the cap had no room for more of their time, or the browser
@@ -3957,9 +3971,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
             if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
           }
-          if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}` };
-          else if (over) data = { state: "failed", summary: over };
-          else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse };
+          if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
+          else if (over) data = { state: "failed", summary: over, cause: "limit" };
+          else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: "refused" };
           else if (outcome.status !== "completed" && refused) {
             // A turn the host's check refused: what that does to the run is the cap's rule (parkOf), as on main. A refusal a
             // raise could fix parks the run on a raise; one no raise could fix (or a check with no cap) fails it, in the
@@ -3968,7 +3982,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // Its pause and the run parked landed before pi heard of the refusal.
             if (park?.outcome === "parked" && pausedAtRefusal) return await parkClaim(harness, gate, "refusal");
             if (park?.outcome === "parked") return await parkAtCap(harness, root, gate, { pending: park.pending, words: park.words }, "refusal");
-            data = { state: "failed", summary: park?.outcome === "failed" ? park.error : refused.refuse };
+            data = { state: "failed", summary: park?.outcome === "failed" ? park.error : refused.refuse, cause: park?.outcome === "failed" ? "limit" : "refused" };
           } else if (outcome.status === "failed" && spec.record === "loop" && afterTurn.length > 0 && !stopReason && !deps.signal.aborted) {
             // A CLI turn that failed with a message queued behind it: the run's status is its last turn's end, so the
             // queued message's turn runs, and the failure stays in the timeline as the error row a chat keeps before a good
@@ -3990,7 +4004,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the loop's own words.
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
-            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : `the run gave no answer (${outcome.status})` };
+            // Its class: a CLI's turn ended on its harness's own error; pi's, on its model's provider's, whose words are its
+            // last answer's error (the run's error row), said on its run_ended line.
+            data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : `the run gave no answer (${outcome.status})`, cause: spec.record === "loop" ? "harness_error" : "model_error" };
+            const provider = spec.record === "loop" || said ? undefined : modelErrorOf(settledEntries);
+            if (provider) failedSaid = deps.redact(provider);
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -4063,7 +4081,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = sendOutputRetry(miss);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut, stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : { state: "ended" };
           }
           break;
         }
@@ -4128,7 +4146,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // no end would leave it running, released and claimed again at once.
       if (claim.from !== "parked" && harness && root && gate && !gate.sealed) {
         // Why, cut of every secret the runner holds (said): it is stored in the end and the row.
-        const ended = await writeEnd(harness, root, gate, { state: "failed", summary: said(error) }, [], specNow ? await cutRows(claim, specNow, "faulted") : []).catch(() => undefined);
+        const ended = await writeEnd(harness, root, gate, { state: "failed", summary: said(error), cause: failureOf(error) }, [], specNow ? await cutRows(claim, specNow, "faulted") : []).catch(() => undefined);
         if (ended) return ended;
       }
       throw error;
@@ -5002,7 +5020,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // question) landed with it parked, and this end, in the same claim, withdraws what waits (writeEnd), books what it
     // spent, and lets nothing go parked.
     const never = specNow?.neverWaits;
-    if (never !== undefined && root) return writeEnd(on, root, theGate, { state: "failed", summary: `${never}: it would wait on ${WAITS_ON[cause]}` }, []);
+    if (never !== undefined && root) return writeEnd(on, root, theGate, { state: "failed", summary: `${never}: it would wait on ${WAITS_ON[cause]}`, cause: "refused" }, []);
     await releaseHost(on);
     await bookingsSettled();
     await keepAtPark(on, cause);
@@ -5196,7 +5214,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await ended;
     for (const callId of recordEnds) ends.noteEnd(callId, "refused", notRun);
     for (const callId of cutOpen) ends.noteEnd(callId, "interrupted");
-    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed" } } : { state: data.state };
+    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed", ...(data.cause ? { cause: data.cause } : {}), ...(failedSaid ? { said: failedSaid } : {}) } } : { state: data.state };
   }
 
   return {

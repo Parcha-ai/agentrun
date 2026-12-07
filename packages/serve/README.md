@@ -248,8 +248,14 @@ stdout gets one line per event, `at=<time> event=<name> key=value ...` (a value 
 at=2026-10-25T21:04:05.120Z event=request method=POST path=/v2/agents/calc/runs status=202 ms=41
 at=2026-10-25T21:04:05.121Z event=run_started run=01a1... agent=calc kind=agentic
 at=2026-10-25T21:04:06.802Z event=run_ended run=01a1... agent=calc status=completed cost_usd=0.0012
+at=2026-10-25T21:04:07.315Z event=run_ended run=01a2... agent=calc status=failed cost_usd=0 cause=model_error said="401: User not found"
 at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 ```
+
+A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
+`harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
+`workflow_failed` or `internal`), and `said`, the first line of the failure's own words (at most 200 characters, cut
+of every secret the runner holds). A `run_failed` error with no more specific `details.reason` carries the same class there.
 
 A request's path has no query. `auth_failed` names the route and why (`no_credential`, `wrong_token`,
 `wrong_launch_code`, `wrong_password`, `sign_in_table_full`), never the token given nor any part of it. `AGENTRUN_LOG=quiet` leaves out the request lines; the

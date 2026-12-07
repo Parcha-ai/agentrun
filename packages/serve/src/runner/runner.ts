@@ -38,6 +38,8 @@ import { RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, t
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
+import { causeOfEnd, type FailureCause, isFailureCause, saidOf } from "./failure-cause.js";
+import { failureOf } from "./failure-of.js";
 import { cutCarriedWrites, headCut, heldRedactor, mustSeed, processSecretRedactor, type Redact, SHOWN_HEAD_CHARS } from "./redact.js";
 import { carriedCutAlready, carriedUse, cutOffLoop } from "./run-cut-pool.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
@@ -381,7 +383,9 @@ export type RunnerEvent =
   | { type: "started"; runId: string; agent: string; kind: string }
   /** A run's end, once it is final (ended, stopped, failed): its state and the cost its row holds, exact (null when
    *  unknown or only a bound), and `costAtMostUsd` when what it holds is the most the run can have cost. */
-  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number }
+  /** `cause` and `said` on a failed run's: the failure's class (failure-cause.ts), and the first line of its words (the
+   *  run's summary) cut of every secret the runner holds and clipped (saidOf), when it has any. */
+  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause; said?: string }
   /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). */
   | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number }
   /** A claim whose loss deadline fired `lateMs` late (this process was held), kept by the one renew that followed. */
@@ -633,14 +637,18 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** A run's end, said once its row is final: read after the run's release, so a stop that only released it (a shutdown,
    *  a lost claim: the run still running) says nothing. What its earlier claims left goes first (runEnded). */
-  const announceEnd = async (claim: Claim): Promise<void> => {
+  const announceEnd = async (claim: Claim, cause?: FailureCause, words?: string): Promise<void> => {
     if (!store.runs.get) return;
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
       if (!run || !isFinalRunState(run.state)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
-      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}) });
+      // A failed run's class, as its loop or this runner knew it (internal when neither did, or one a run's process told
+      // that is no class), and the first line of its words, cut of every secret the runner holds.
+      const said = run.state === "failed" ? saidOf(headCut(redact, (typeof words === "string" && words.trim() ? words : run.summary) ?? "", SHOWN_HEAD_CHARS)) : undefined;
+      const failed = run.state === "failed" ? { cause: isFailureCause(cause) ? cause : ("internal" as const), ...(said ? { said } : {}) } : {};
+      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}), ...failed });
     } catch {
       // A line that could not be read is not said; the run's end stands.
     }
@@ -1187,7 +1195,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled" }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS) };
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
@@ -1414,7 +1422,7 @@ export function startRunner(options: RunnerOptions): Runner {
       await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...cost, ...(await censusFor(claim.runId)) });
       only.landed = true;
       await store.flush();
-      await announceEnd(claim);
+      await announceEnd(claim, "platform");
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "lost runners (fenced)" : "lost runners", message: message(error) });
     } finally {
@@ -1503,7 +1511,7 @@ export function startRunner(options: RunnerOptions): Runner {
           end = { state: "stopped" };
           if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
-          await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
+          await endRun(claim, { state: "failed", summary: end.error.message, cause: causeOfEnd(end) }, [], "withdrawn", landed);
           if (platform) held.platformEnded = "failed";
         }
       }
@@ -1553,7 +1561,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: closed && !closedItself ? "drain" : "interrupted" });
-      if (isFinalRunState(end.state)) await announceEnd(claim);
+      if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined, end.state === "failed" ? end.error.said : undefined);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
@@ -1745,12 +1753,12 @@ export function startRunner(options: RunnerOptions): Runner {
         end = busy > 0 && busy < readsBusyTries
           ? { state: "interrupted" }
           : busy > 0
-          ? { state: "failed", error: { code: READS_BUSY, message: `${message(error)}; ${busy} claims in a row found no room for a read's answer, so the run ends` } }
+          ? { state: "failed", error: { code: READS_BUSY, message: `${message(error)}; ${busy} claims in a row found no room for a read's answer, so the run ends`, cause: "platform" } }
           : error instanceof TurnTooLarge
-          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message } }
+          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message, cause: "protocol" } }
           : error instanceof FrameTooLarge
-          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
-          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : error instanceof RunProcessDied ? PROCESS_DIED : "loop-threw", message: message(error) } };
+          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on`, cause: "protocol" } }
+          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : error instanceof RunProcessDied ? PROCESS_DIED : "loop-threw", message: message(error), cause: failureOf(error) } };
         // A run whose process is gone while this runner closes, or whose close begins within RUN_GONE_CLOSE_WAIT_MS: the
         // machine stopping, which may signal every process in it, the run's beside the runner's. Handed back as a run the
         // close stopped for the shutdown is (cut drain), for the next claim to resume, never failed for the machine's stop.

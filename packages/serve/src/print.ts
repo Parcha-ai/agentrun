@@ -80,11 +80,13 @@ export function warnHoldShort(run: string, harness: string, event: { type: strin
 
 /** The log line of a runner's start or end event (runner.ts RunnerEvent): `run_started` (run, agent, kind) once a run's
  *  first claim, `run_ended` (run, agent, status, cost_usd) once it is final: `cost_usd` the exact cost or "unknown", and
- *  beside an unknown one `cost_usd_at_most` when the run's stored cost is the most it can have cost. Any other event has
- *  none. Ids and numbers only: no token or secret reaches a line. */
-export function runLine(event: { type: string; runId?: string; agent?: string; kind?: string; status?: string; costUsd?: number | null; costAtMostUsd?: number }): string | undefined {
+ *  beside an unknown one `cost_usd_at_most` when the run's stored cost is the most it can have cost. A failed run's says
+ *  why: `cause`, the failure's class (runner/failure-cause.ts), and `said`, the first line of its words, which the runner
+ *  cut of every secret it holds. Any other event has none. Ids, numbers and those words only: no token or secret reaches
+ *  a line. */
+export function runLine(event: { type: string; runId?: string; agent?: string; kind?: string; status?: string; costUsd?: number | null; costAtMostUsd?: number; cause?: string; said?: string }): string | undefined {
   if (event.type === "started") return logLine("run_started", { run: event.runId!, agent: event.agent!, kind: event.kind! });
-  if (event.type === "ended") return logLine("run_ended", { run: event.runId!, agent: event.agent!, status: event.status === "ended" ? "completed" : event.status!, cost_usd: event.costUsd ?? "unknown", ...(event.costAtMostUsd !== undefined ? { cost_usd_at_most: event.costAtMostUsd } : {}) });
+  if (event.type === "ended") return logLine("run_ended", { run: event.runId!, agent: event.agent!, status: event.status === "ended" ? "completed" : event.status!, cost_usd: event.costUsd ?? "unknown", ...(event.costAtMostUsd !== undefined ? { cost_usd_at_most: event.costAtMostUsd } : {}), ...(event.cause !== undefined ? { cause: event.cause } : {}), ...(event.said !== undefined ? { said: event.said } : {}) });
   return undefined;
 }
 

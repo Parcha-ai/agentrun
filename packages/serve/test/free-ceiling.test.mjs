@@ -89,12 +89,12 @@ test("a run error's limit names which limit ended a spend_cap_reached run (capli
   }
 });
 
-test("a run error's details.reason names an answer cut at the model's output limit or at the output its cap left (outputlimit/2), and a computer its provider refused for capacity: optional, the code stays the contract's", async (t) => {
+test("a run error's details.reason names an answer cut at the model's output limit or at the output its cap left, a computer its provider refused for capacity, and which part of a failed run failed (failurecause/1): optional, the code stays the contract's", async (t) => {
   const { baseUrl } = await serve(t);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const details = doc.components.schemas.RunError.properties.details;
-  assert.deepEqual(details.properties.reason.enum, ["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]);
-  assert.equal(details["x-agentrun-serve"], "outputlimit/2");
+  assert.deepEqual(details.properties.reason.enum, ["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]);
+  assert.equal(details["x-agentrun-serve"], "failurecause/1");
   assert.ok(!doc.components.schemas.RunError.required.includes("details"), "optional: a run error without it reads as before");
   assert.ok(doc.components.schemas.RunErrorCode.enum.includes("run_failed"), "an output-limit or a cap cut keeps the code run_failed");
 });
