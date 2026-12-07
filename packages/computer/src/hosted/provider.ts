@@ -50,6 +50,7 @@ import {
 import {
 	type AttachedComputer,
 	type AttachContext,
+	type BulkRecoveryFilter,
 	type CallContext,
 	type ComputerCapabilities,
 	type ComputerConnection,
@@ -564,6 +565,8 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	readonly #bridged = new Map<string, () => void>();
 
+	readonly listForBulkRecovery?: NonNullable<ComputerProvider["listForBulkRecovery"]>;
+
 	constructor(host: MachineHost, options: HostedOptions) {
 		const {
 			kind = "linux",
@@ -630,6 +633,7 @@ export class HostedProvider implements ComputerProvider {
 		this.#dial = host.facts.connect === "dial" ? options.dial : undefined;
 		// The descriptor's keyed mounts are the host's already (Daytona's): no key is read here.
 		this.#mounts = mountsOf(host.descriptor, () => false, host.facts.connect === "dial");
+		if (host.facts.labels?.runServerInName) this.listForBulkRecovery = (filter, { signal } = {}) => this.#list({}, signal, filter);
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
 		const { bake = {} } = options;
@@ -655,7 +659,7 @@ export class HostedProvider implements ComputerProvider {
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
-			...(facts.lifetime === "vendor" && !facts.labels?.named ? { listing: "bulk" as const } : {}),
+			...(facts.lifetime === "vendor" && (!facts.labels?.named || facts.labels.runServerInName) ? { listing: "bulk" as const } : {}),
 			network: [...descriptor.network],
 			// A list is the egress proxy's, init's own (./network.ts): Docker's bounds and ports.
 			...(descriptor.network.includes("allow") ? { allow: structuredClone(HOSTED_ALLOW) } : {}),
@@ -881,7 +885,7 @@ export class HostedProvider implements ComputerProvider {
 		const dialed = this.#dialing ? this.#dialed() : undefined;
 		if (dialed !== undefined && "problem" in dialed) return this.#fail("refused", dialed.problem);
 		const server = spec.labels?.[RUN_SERVER_LABEL];
-		if (server !== undefined && this.host.facts.labels?.named) {
+		if (server !== undefined && this.host.facts.labels?.named && !this.host.facts.labels.runServerInName) {
 			// The vendor name cannot attest a server label in the guest file.
 			const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
 			spec = { ...spec, labels };
@@ -2706,14 +2710,18 @@ export class HostedProvider implements ComputerProvider {
 	 * records, as create made it (none without one); attach and network() read it from inside.
 	 */
 	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
+		return this.#list(labels, signal);
+	}
+
+	async #list(labels: Record<string, string>, signal?: AbortSignal, recovery?: BulkRecoveryFilter): Promise<Result<ComputerInfo[]>> {
 		const problem = filterProblem(labels);
 		if (problem) return this.#fail("invalid", problem);
 		const { listMs, requestMs } = this.#timeouts;
-		const wanted = { ...labels, [COMPUTER_LABEL]: "1" };
-		const listed = await foundBy(this.host, "the listing", wanted, this.#timeouts, signal);
+		const wanted = { ...labels, [COMPUTER_LABEL]: "1", ...(recovery ? { [RUN_SERVER_LABEL]: recovery.serverId } : {}) };
+		const listed = await foundBy(this.host, "the listing", wanted, this.#timeouts, signal, undefined, recovery);
 		if (!listed.ok) return listed.error.code === "timeout" ? this.#fail("timeout", `list did not finish within ${seconds(listMs)}: ${listed.error.message}`) : listed;
 		const shown = new Set(listed.value.map(({ id }) => id));
-		const kept = [...this.#keptUnlisted].filter(([, entry]) => !shown.has(entry.id) && carries(entry, wanted));
+		const kept = recovery ? [] : [...this.#keptUnlisted].filter(([, entry]) => !shown.has(entry.id) && carries(entry, wanted));
 		const reads = await Promise.all(kept.map(async ([name, { id }]) => ({ ref: { id, name }, read: await readMachine(this.host, id, requestMs, signal) })));
 		const machines = [...listed.value];
 		for (const { ref, read } of reads) {
@@ -2964,7 +2972,10 @@ const listingWords = (name: string): string => `the listing by the labels ${Obje
 function nameAsk(host: MachineHost, spec: ComputerSpec): Record<string, string> | undefined {
 	const run = spec.labels?.[RUN_LABEL];
 	const epoch = spec.labels?.[EPOCH_LABEL];
-	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string" ? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch } : undefined;
+	const server = spec.labels?.[RUN_SERVER_LABEL];
+	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string"
+		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) }
+		: undefined;
 }
 
 /** The room of a host that keeps its labels packed (facts.labels.packed), or undefined. */
@@ -2992,14 +3003,16 @@ function unpacked(host: MachineHost, machine: Machine): Machine {
  * labels a host that doesn't pack them is asked beside these, which only narrow its search (nameAsk): never required of
  * a machine.
  */
-export async function listedBy(host: MachineHost, what: string, labels: Record<string, string>, ms: number, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine[]>> {
+export async function listedBy(host: MachineHost, what: string, labels: Record<string, string>, ms: number, signal?: AbortSignal, also?: Record<string, string>, recovery?: BulkRecoveryFilter): Promise<Result<Machine[]>> {
 	const name = labels[NAME_LABEL];
 	const room = packedRoom(host);
 	const asks = room === undefined ? [{ ...also, ...labels }] : name === undefined ? [{}] : room.packed?.unpacked ? [{ [PACKED_NAME]: name }, labels] : [{ [PACKED_NAME]: name }];
 	const until = Date.now() + ms;
 	const found = new Map<string, Machine>();
 	for (const asked of asks) {
-		const listed = await hostCall(host, what, (ctx) => host.list(asked, ctx), Math.max(1, until - Date.now()), signal);
+		const listed = await hostCall(host, what, (ctx) => host.list(asked, {
+			...ctx, ...(also ? { exactName: true } : {}), ...(recovery ? { recovery } : {}),
+		}), Math.max(1, until - Date.now()), signal);
 		if (!listed.ok) return listed;
 		for (const machine of listed.value) if (!found.has(machine.id)) found.set(machine.id, unpacked(host, machine));
 	}
@@ -3014,8 +3027,8 @@ const carries = (machine: Pick<Machine, "labels">, labels: Record<string, string
  * readMachine, within requestMs. One the vendor no longer has (not found) is dropped, and so is one whose get carries
  * not every label. A get that fails fails the whole listing. `also`: as listedBy's.
  */
-export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine[]>> {
-	const listed = await listedBy(host, what, labels, listMs, signal, also);
+export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>, recovery?: BulkRecoveryFilter): Promise<Result<Machine[]>> {
+	const listed = await listedBy(host, what, labels, listMs, signal, also, recovery);
 	if (!listed.ok) return listed;
 	const reads = await Promise.all(listed.value.map(({ id }) => readMachine(host, id, requestMs, signal)));
 	const found: Machine[] = [];
