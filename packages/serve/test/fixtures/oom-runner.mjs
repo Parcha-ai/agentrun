@@ -8,7 +8,9 @@
 // It prints one JSON line per event: {up} with each run's pid, this process's RSS (rssMib) and the cgroup's
 // memory.current (heldMib) once every run's process is up, {ended, run, error} as each run's start settles, and {alive}
 // once every run settled (the runs left are ended `holdMs` after they were told to grow): a runner the OOM kill took
-// prints no {alive}, and exits on SIGKILL.
+// prints no {alive}, and exits on SIGKILL. Its child loops resume no run whose process died (deathResumes 0): no runner
+// here claims a run again, so the OOM kill's death is past the turn's budget at once and its run ends in the machine's
+// words (run-child-death.test.mjs proves the budget's hand-back first).
 //
 //   node oom-runner.mjs <data dir> <runs> <ballast MiB> <hold ms>    stdin: <MiB each run grows>
 import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -38,7 +40,7 @@ for (let i = 0; i < runs; i++) {
   await store.runs.create({ id, agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim(id, "oom-runner", { leaseMs: 120_000 });
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env: {}, computerForClaim: async () => { throw new Error("no computer here"); } };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, "-e", grow] })({
+  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, deathResumes: 0, argv: [process.execPath, "-e", grow] })({
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const started = loop.start(claim).then(
