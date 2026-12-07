@@ -70,7 +70,7 @@
 # run's: name it here to keep it from the server's too.
 # Start with this script's own variables unset: a variable the caller's environment holds stays exported under its name,
 # so whatever this script puts in one of the same name would go into the environment of every process it starts.
-unset SECRETS dumpable_setting this_sh dumpable ifs entry above name given value total probe locale locale_set dir
+unset SECRETS dumpable_setting this_sh dumpable ifs entry above name given value total probe locale locale_set dir v8
 SECRETS='AGENTRUN_TOKEN OP_SERVICE_ACCOUNT_TOKEN AGENTRUN_TOKENS AGENTRUN_API_KEY AGENTRUN_STORE_URL AGENT_MODEL_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID KERNEL_API_KEY FAL_KEY OPENROUTER_API_KEY PARTICLE_API_KEY TYPESAFE_API_KEY PARALLEL_API_KEY FIRECRAWL_API_KEY MONID_API_KEY CURSOR_API_KEY AGENTRUN_SEAL_KEY AGENTRUN_LAUNCH_HOOK_SECRET AGENTRUN_RELAY_SIGNING_KEY COMPOSIO_API_KEY AGENTRUN_COMPOSIO_API_KEY ARCHIL_API_KEY E2B_API_KEY ORGO_API_KEY PHONE_HARNESS_API_KEY AGENT37_API_KEY AGENT37_SSH_KEY DAYTONA_API_KEY BOXD_API_KEY MORPH_API_KEY SMOLCLOUD_API_KEY GROUNDBOX_API_KEY VERCEL_TOKEN SPRITES_TOKEN INSTABOX_API_KEY NORTHFLANK_API_TOKEN MARITIME_API_KEY FREESTYLE_API_KEY CLOUDFLARE_RELAY_TOKEN FLY_API_TOKEN RENDER_API_KEY MODAL_TOKEN_ID MODAL_TOKEN_SECRET ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN AI_GATEWAY_API_KEY ANT_LING_API_KEY AWS_ACCESS_KEY_ID AWS_BEARER_TOKEN_BEDROCK AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_OPENAI_API_KEY BASETEN_API_KEY CEREBRAS_API_KEY CLOUDFLARE_API_KEY COPILOT_GITHUB_TOKEN DEEPSEEK_API_KEY FIREWORKS_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_API_KEY GROQ_API_KEY HF_TOKEN KIMI_API_KEY META_API_KEY MINIMAX_API_KEY MINIMAX_CN_API_KEY MISTRAL_API_KEY MOONSHOT_API_KEY NVIDIA_API_KEY OPENCODE_API_KEY QWEN_TOKEN_PLAN_API_KEY QWEN_TOKEN_PLAN_CN_API_KEY RADIUS_API_KEY TOGETHER_API_KEY XAI_API_KEY XIAOMI_API_KEY XIAOMI_TOKEN_PLAN_AMS_API_KEY XIAOMI_TOKEN_PLAN_CN_API_KEY XIAOMI_TOKEN_PLAN_SGP_API_KEY ZAI_API_KEY ZAI_CODING_CN_API_KEY'
 set -eu
 for name in $SECRETS; do unset "agentrun_secret_$name"; done
@@ -194,8 +194,12 @@ if [ "${1-}" = "--" ]; then
 else
   # The server beside this launcher, found by node from this file's real path: a package manager's bin is a link. The
   # code is CommonJS (no --input-type): a worker thread inherits its process's flags, and Node refuses a worker from a
-  # file that inherits --input-type, as a codemode script's sandbox is.
-  set -- node -e 'const { realpathSync } = require("node:fs"); const { pathToFileURL } = require("node:url"); const cli = new URL("../dist/cli.js", pathToFileURL(realpathSync(process.argv[1]))); process.argv[1] = cli.pathname; import(cli.href).catch((error) => { process.exitCode = 1; console.error(error); });' "$0" "$@"
+  # file that inherits --input-type, as a codemode script's sandbox is. A runner's node (`agentrun-serve runner ...`)
+  # starts with its young generation capped at 4 MiB a semi-space, as docker/start.sh starts the image's: a flag on node's
+  # command line, never NODE_OPTIONS, which the runner would hand on to every run's environment.
+  v8=
+  [ "${1-}" != runner ] || v8=--max-semi-space-size=4
+  set -- node ${v8:+"$v8"} -e 'const { realpathSync } = require("node:fs"); const { pathToFileURL } = require("node:url"); const cli = new URL("../dist/cli.js", pathToFileURL(realpathSync(process.argv[1]))); process.argv[1] = cli.pathname; import(cli.href).catch((error) => { process.exitCode = 1; console.error(error); });' "$0" "$@"
 fi
 # Every secret's name was unset above; these two are all the server is told.
 export AGENTRUN_SECRETS_FD=3 AGENTRUN_SECRETS_LEN="$total"

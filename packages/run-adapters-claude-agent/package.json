@@ -26,6 +26,10 @@
       "types": "./dist/facts.d.ts",
       "default": "./dist/facts.js"
     },
+    "./policy": {
+      "types": "./dist/host/policy.d.ts",
+      "default": "./dist/host/policy.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
