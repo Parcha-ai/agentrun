@@ -38,6 +38,7 @@ import {
   type TaskRecord,
 } from "@earendil-works/pi-durable";
 import { wakeCommands } from "../command-wake.js";
+import { isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { StoreConnection } from "../sqlite/connection.js";
@@ -470,7 +471,7 @@ export class RunStorage implements Journal {
     // Taken with their effects, now durable: no longer waiting.
     for (const command of taking) this.#takes.delete(command);
     // A command taken, or a run gone final (its leftover rows refused): the readers of those answers in this process wake.
-    if (this.#where !== undefined && (taking.length > 0 || (patching && ["ended", "stopped", "failed"].includes(staged?.run?.state ?? "")))) {
+    if (this.#where !== undefined && (taking.length > 0 || (patching && isFinalRunState(staged?.run?.state)))) {
       wakeCommands(this.#where, { runId: this.#runId, what: "answered" });
     }
     // COMMIT returned: the stored batches are durable (to the store's synchronous level; flush makes them so on disk).
