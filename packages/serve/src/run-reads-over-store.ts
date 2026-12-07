@@ -3,7 +3,7 @@
 // route answers today — the same status codes, words and shapes. A run's files are read through the run's Workspace
 // (workspace/, not a run directory the server owns); its browser state and its timeline read the run's launch, revision and
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
-// the store (live/stream.ts watchRun) and the viewer handover, which the runner publishes.
+// the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -348,7 +348,7 @@ export const TIMELINE_LOGS_BUDGET = 64 * 1024 * 1024;
  *  polls (as the old live run's log was across a process's life), synced from the run's journal on each read. `page` is the
  *  old route's page, byte-identical, with the long-poll wait: it returns at once when the page changed, the run is final, or
  *  `waitMs` passed; else it re-reads the journal every `pollMs` until one of those. The route frames the SSE stream around it,
- *  and the live wake can come from watchRun in place of the poll; the page itself is the same either way.
+ *  and uses timelineWake to know when to re-read the page.
  *
  *  Not folded in here: the learning row's freshness (the old rowsNow re-read of a learning row approved or retired since) —
  *  the switch/store-view applies it to the rows, as it owns the learning view. */

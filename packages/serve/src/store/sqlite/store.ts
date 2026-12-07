@@ -2029,6 +2029,16 @@ class SqliteStore implements Store {
         const row = await db.get<{ list_mark: number }>("SELECT list_mark FROM runs WHERE id = ?", runId);
         return row === undefined ? undefined : Number(row.list_mark);
       },
+      timelineActivity: async (runId) => {
+        const row = await db.get<{ next_seq: number; state: RunState; epoch: number; runner: string | null; held: string | null }>(
+          `SELECT COALESCE(journal.next_seq, 1) AS next_seq, runs.state, runs.epoch, runs.runner, run_live.state AS held
+             FROM runs
+             LEFT JOIN ${PI_TABLE.metadata} AS journal ON journal.run_id = runs.id
+             LEFT JOIN run_live ON run_live.run_id = runs.id
+             WHERE runs.id = ? AND runs.purged_at IS NULL`, runId,
+        );
+        return row && [Number(row.next_seq), row.state, Number(row.epoch), row.runner, row.held];
+      },
       // A heal of an ended run's unknown cost from its priced booking, as its end writes one (the bound beside the figure
       // with it, applyRunPatch): one conditional UPDATE, only over a null with no bound beside it (cost_upper_bound 0, the
       // column's no-bound value: it is never NULL), only at the end it was read at (a reopen or a later end moves ended_at

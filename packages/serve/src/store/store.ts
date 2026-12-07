@@ -224,6 +224,15 @@ export interface ListedRun {
   /** The listing is behind now (Runs.behind's three ways): a list builds it before it shows it. */
   readonly behind: boolean;
 }
+
+/** A run's journal head, row state and held state as seen together by the timeline wake. */
+export type TimelineActivity = readonly [
+  nextSeq: number,
+  state: RunState,
+  epoch: number,
+  runner: string | null,
+  held: string | null,
+];
 /** A run's listing as its row keeps it (Runs.putListing's item and cut, and what it kept for the Agent Factory). */
 export interface KeptListing {
   readonly item: Record<string, unknown>;
@@ -1380,6 +1389,8 @@ export interface Runs {
   putListing(runId: string, mark: number, listing: RunListing): Promise<boolean>;
   /** Run `runId`'s list_mark now (the mark a build of its listing starts from), or undefined when there is no such run. */
   listMark(runId: string): Promise<number | undefined>;
+  /** The timeline wake's read for this run. Undefined once the run is missing or purged. */
+  timelineActivity(runId: string): Promise<TimelineActivity | undefined>;
   /** Moves the mark of every run whose listing read something outside the run (`flags`, RUN_LISTING_COLUMNS' listing_flags),
    *  of agent `agentId` when given: the server's keys changed, or an agent's learning did. The number of runs moved. */
   relist(options: { flags: number; agentId?: string }): Promise<number>;
