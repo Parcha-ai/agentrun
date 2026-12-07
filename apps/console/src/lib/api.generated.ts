@@ -1122,6 +1122,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     learning?: {
@@ -1404,6 +1405,7 @@ export interface components {
         minutes: number;
         until?: string;
         why?: "timeout" | "lost";
+        agent?: false;
       };
     };
     sdk?: {
