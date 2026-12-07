@@ -451,6 +451,9 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/** A bulk recovery list can ignore foreign names and nonterminal run hashes before reading any guest. */
+export type BulkRecoveryFilter = { serverId: string; runHashes: ReadonlySet<string> };
+
 /** One value Settings offers for a picked key (keyChoices): the value saved, and the words a person picks it by. */
 export interface KeyChoice {
 	value: string;
@@ -559,6 +562,7 @@ export interface ComputerProvider {
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */
 	list(labels: Record<string, string>, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	listForBulkRecovery?(filter: BulkRecoveryFilter, context?: CallContext): Promise<Result<ComputerInfo[]>>;
 	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
 	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */
 	listForRecovery?(runId: string, context?: CallContext): Promise<Result<ComputerInfo[]>>;

@@ -442,7 +442,8 @@ test("a marked Render create round-trips a 64-character name and retries the sam
 	for (const [key, value] of Object.entries(labels)) assert.equal(read[key], value, key);
 	const listed = await cold.list({ "agentrun.computer.name": made.value.name, "agentrun.run": "run-1", "agentrun.epoch": labels["agentrun.epoch"] });
 	assert.deepEqual(listed.value?.map(({ ref }) => ref.id), [SBX]);
-	assert.equal((await cold.create(spec, ctx)).ok, true);
+	const retried = await cold.create(spec, ctx);
+	assert.ok(retried.ok, retried.error?.message);
 	assert.equal(render.calls.filter(({ method, url }) => method === "POST" && url.pathname === "/v1/sandboxes").length, 1);
 });
 

@@ -510,6 +510,7 @@ test("a Render sweep recovers only its marked terminal sandbox and bounds reads 
   const calls = [];
   let active = 0;
   let peak = 0;
+  let denyList = false;
   const made = new RenderProvider({
     apiKey: "fake", ownerId: "tea-test", timeouts: { pollMs: 1 },
     fetch: async (input, { method }) => {
@@ -520,6 +521,7 @@ test("a Render sweep recovers only its marked terminal sandbox and bounds reads 
         await Promise.resolve();
         if (url.pathname === "/v1/sandboxes") {
           assert.deepEqual([...url.searchParams], [["ownerId", "tea-test"], ["limit", "100"]]);
+          if (denyList) return Response.json({ message: "not allowed" }, { status: 401 });
           return Response.json(rows.filter(({ status }) => status === "running").map((sandbox) => ({ sandbox, cursor: sandbox.id })));
         }
         const id = url.pathname.split("/")[3] ?? url.hostname.split(".")[0];
@@ -544,13 +546,18 @@ test("a Render sweep recovers only its marked terminal sandbox and bounds reads 
   const deps = { store: ours, computers: registry, now: () => NOW };
   const [result] = await sweepServerComputers(deps);
   assert.deepEqual(result?.swept.value?.deleted, [names[0]]);
-  assert.deepEqual(calls, ["GET /v1/sandboxes", "POST /v1/sandboxes/sbx-1/runs/sync/token", "POST /runs/sync", "GET /v1/sandboxes/sbx-1",
+  assert.deepEqual(calls, ["GET /v1/sandboxes", "GET /v1/sandboxes/sbx-1", "POST /v1/sandboxes/sbx-1/runs/sync/token", "POST /runs/sync",
     "GET /v1/sandboxes/sbx-1", "POST /v1/sandboxes/sbx-1/terminate", "GET /v1/sandboxes/sbx-1", "GET /v1/sandboxes/sbx-1"]);
   assert.equal(peak, 1);
   calls.length = 0;
   await sweepServerComputers(deps);
   await sweepServerComputers({ ...deps, store: foreign });
   await sweepServerComputers({ ...deps, store: { ...ours, settings: { putIfAbsent: async () => { throw Error("unreadable"); } } } });
+  assert.deepEqual(calls, ["GET /v1/sandboxes"]);
+  calls.length = 0;
+  denyList = true;
+  const [denied] = await sweepServerComputers(deps);
+  assert.equal(denied.swept.error?.code, "denied");
   assert.deepEqual(calls, ["GET /v1/sandboxes"]);
   assert.deepEqual(rows.slice(1).map(({ status }) => status), Array(4).fill("running"));
 });
