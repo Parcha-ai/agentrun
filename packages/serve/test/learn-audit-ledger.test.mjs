@@ -356,19 +356,20 @@ test("(run learning) the hold takes the numbers of the agent's newest run that a
   assert.deepEqual([held.decided, held.audit.window, held.audit.disagree, held.audit.rows], ["hold", 5, 2, 2], JSON.stringify(held));
 });
 
-test("(r2) three shadows that end between two claims are written oldest first: hold_window 2 holds on the 2 newest", { timeout: 240_000 }, async (t) => {
+test("(r2) three shadows that end between two claims are each written as it ends, oldest first, with no claim: hold_window 2 holds on the 2 newest", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true, submit: answers({ wrong: ["Batch 2", "Batch 3"] }) });
   // Made before the runner starts: a claim takes the oldest run first, so the three served runs are claimed before any of
-  // their shadows is, and none of their claims settles a row. The next claim settles all three at once.
+  // their shadows is, and none of their claims settles a row. Each row is written once its shadow ended (runner/audit.ts),
+  // one run at a time here, so oldest first, before any later claim.
   for (const i of [1, 2, 3]) await w.create(`batch-${i}`, `Batch ${i}`);
   w.resume();
   for (const i of [1, 2, 3]) {
     assert.equal((await w.ended(`batch-${i}`)).metrics?.path, "workflow", `batch-${i} served`);
     await w.ended((await until(() => w.shadowOf(`batch-${i}`), `batch-${i}'s shadow`)).row.id);
   }
-  assert.deepEqual(await w.audits(), [], "no claim settled a row yet");
+  await until(async () => (await w.audits()).length === 3, "each shadow's row written with no claim");
+  assert.deepEqual((await w.audits()).map((row) => row.run), ["batch-1", "batch-2", "batch-3"], "appended oldest first");
   const next = await w.start("batch-next", "Batch next");
-  assert.deepEqual((await w.audits()).map((row) => row.run), ["batch-1", "batch-2", "batch-3"], "the batch is appended oldest first");
   assert.equal(next.metrics?.path, "agent", "held: the 2 newest rows disagree");
   const held = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
   assert.deepEqual([held.decided, held.audit.rows], ["hold", 2], JSON.stringify(held));

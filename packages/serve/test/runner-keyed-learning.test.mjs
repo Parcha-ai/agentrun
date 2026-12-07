@@ -576,7 +576,10 @@ test("a keyed run its promoted workflow served gets its shadow audit on the run'
   const asked = w.gw.requests.slice(before);
   assert.ok(asked.some((request) => !offers(request.body, "submit")), "the shadow asked the agent");
   assert.deepEqual([...new Set(asked.map(keyOf))], [RUN_KEY], "the served run and its shadow both ran on the run's own key");
-  assert.deepEqual((await w.view("served-1")).learning_work, { state: "ended", runs: [], ended_at: new Date(ended.endedAt).toISOString(), deadline_at: null });
+  // Its shadow listed, ended, at its cost (its verdict once its audit row is written: not waited for here).
+  const { shadow: listed, ...work } = (await w.view("served-1")).learning_work;
+  assert.deepEqual(work, { state: "ended", runs: [], ended_at: new Date(ended.endedAt).toISOString(), deadline_at: null });
+  assert.deepEqual([listed?.run_id, listed?.state, listed?.cost_usd], [shadow.id, "completed", ended.costUsd], JSON.stringify(listed));
   await assertNowhere(w);
 });
 
