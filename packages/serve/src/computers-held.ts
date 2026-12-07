@@ -8,13 +8,17 @@
 //   GET    /computers/held             the ones still held
 //   GET    /computers/held/{id}        one; a walk's first run advances its walk one step
 //   POST   /computers/held/{id}/call   a protocol call (server.ts: the handler POST /runs/{id}/computer/call has)
+//   POST   /computers/held/{id}/exec   a command in the background, through that handler (computer-exec.ts execRoute)
 //   DELETE /computers/held/{id}        let go, and read until its run ended
 //
 // Each is routes this server has, called in process with the caller's token (in-process.ts), as the MCP tools' calls
 // are. A held computer is an inline run (POST /runs) of a one-line agent whose definition names the computer, started
-// with hold: true, so its computer comes up and waits for its owner, its agent never started (computer-held.ts). Its id
-// is that run's. The provider is the router's choice (the computer package's routeComputer): the providers Settings →
-// Computers says can run here (GET /v2/computers, each one's `why`), ranked by the measured table (ROUTE_TABLE). A
+// with hold: true and with no agent (its in-process call's AGENTLESS, run-launch.ts hold.agent false), so its computer
+// comes up and waits for its owner, its agent never started and refused every start (computer-held.ts NO_AGENT). It
+// holds no run's folder, in either mode, on any provider: nothing of this machine or the run's disk is in it, so a
+// vendor's sandbox serves one on a server whose run folders are on its own disk (Mode 1) and on one with Archil (Mode 2)
+// alike. Its id is that run's. The provider is the router's choice (the computer package's routeComputer): the
+// providers that can serve such a computer here (deps.ready), ranked by the measured table (ROUTE_TABLE). A
 // caller says what it needs, never a vendor: an image, GPUs, an isolation at least; the router picks only among
 // providers whose declared configurations give them (their descriptors', read with no vendor call). Providers are as
 // this server has them (the deps' providers: serve's registryHere, the view a run's start reads), so an image the
@@ -52,6 +56,7 @@ import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { isTerminalStatus } from "./run-status.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
@@ -62,14 +67,18 @@ import { isObject, type Json } from "./validate.js";
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
 registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
 registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
+registerNotSecretWrite("execHeldComputer", "A command started on the held computer writes no key.");
 registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
  *  --faux), each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's
  *  start reads it), the measured table they are ranked by, and the clock each pick's age_days is read on (shown only:
- *  the rank and the skips are the table's own, judged against its newest measurement). */
+ *  the rank and the skips are the table's own, judged against its newest measurement). `ready`: whether a computer of
+ *  `kind` on `provider` can be had here now as one held with no agent, which holds no run's folder (server.ts
+ *  computerReady with noFolder: its keys, its daemon, its program on this machine, the network), or why not. */
 export interface ComputersDeps {
   readonly providers: () => Promise<readonly ProviderEntry[]>;
+  readonly ready: (setting: { readonly kind: string; readonly provider: string }) => Promise<{ readonly ok: true } | { readonly refused: string }>;
   readonly table: readonly RouteRow[];
   readonly now: () => Date;
   /** The store's settings, where a walk's record is (walkKey): read, set and removed by compare-and-set alone, and swept
@@ -111,7 +120,6 @@ export const HELD_INSTRUCTIONS = "A computer held for its caller, who calls it t
 const DEFINITION_VERSION = "1";
 export const PREFERS = ["fast", "cheap"] as const;
 type Prefer = (typeof PREFERS)[number];
-const OVER = new Set(["completed", "failed", "cancelled"]);
 /** A hold's states while its computer is up for its owner. */
 const UP = new Set(["waiting", "started", "ended"]);
 
@@ -126,7 +134,7 @@ type RunRead = {
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
   labels?: Record<string, string>;
   cost?: { cap_usd?: number | null };
-  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; held?: { state?: string; until?: string; minutes?: number } };
+  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
 };
 
 /** A route's answer passed on as these routes' own (its refusal's envelope as it is), thrown out of the steps below and
@@ -246,29 +254,34 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
 
 type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
 
-/** The router's answer for each of `kinds`, read off Settings → Computers (GET /v2/computers) in process: a provider is
- *  ready when its view says so and no run here is refused it (runs_refused), else its why is the reason it is skipped.
- *  Only the providers of the server's registry are ranked: a person's own paired computer is no provider to route to;
- *  and of them, only those whose configuration gives `needs`. The view's refusal, when it refuses, is passed on. */
+/** The router's answer for each of `kinds`: a provider is ready when Settings → Computers (GET /v2/computers, in process)
+ *  lists it, no run here is refused it (its runs_refused), and a computer of it held with no agent can be had here now
+ *  (deps.ready, which holds no run's folder: a vendor's sandbox serves on a server whose run folders are on its own disk,
+ *  unlike an agent's run, whose `ready` the view says), else its reason is why it is skipped. Only the providers of the
+ *  server's registry are ranked: a person's own paired computer is no provider to route to; and of them, only those
+ *  whose configuration gives `needs`. The view's refusal, when it refuses, is passed on. */
 async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly string[], prefer: Prefer, region: string | undefined, needs: Needs): Promise<Routed[]> {
   const answer = await call({ method: "GET", path: "/computers" });
   if (answer.status >= 400) throw passed(answer);
-  const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; ready?: boolean; why?: string; runs_refused?: string | null }[] }[] };
+  const view = bodyOf(answer) as { kinds?: { kind: string; providers?: { id: string; runs_refused?: string | null }[] }[] };
   const here = await deps.providers();
   const now = deps.now();
-  return kinds.map((kind) => {
+  return Promise.all(kinds.map(async (kind) => {
     const listed = new Map((view.kinds?.find((one) => one.kind === kind)?.providers ?? []).map((one) => [one.id, one]));
-    const ready = (provider: string): string | undefined => {
-      const one = listed.get(provider);
-      if (!one) return `this server does not offer it for a ${kind} computer`;
-      if (one.runs_refused) return one.runs_refused;
-      return one.ready === true ? undefined : (one.why ?? "it is not ready on this server");
-    };
     const providers = here.filter((one) => one.kinds.includes(kind as ComputerSettingKind));
+    // Each provider's readiness read once, before the router (which asks it as it ranks).
+    const reasons = new Map(await Promise.all(providers.map(async (one): Promise<[string, string | undefined]> => {
+      const shown = listed.get(one.id);
+      if (!shown) return [one.id, `this server does not offer it for a ${kind} computer`];
+      if (shown.runs_refused) return [one.id, shown.runs_refused];
+      const said = await deps.ready({ kind, provider: one.id });
+      return [one.id, "refused" in said ? said.refused : undefined];
+    })));
+    const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
-  });
+  }));
 }
 
 /** GET /computers/providers: with a kind, {kind, picks, skipped}; without, {kinds: [...]}, one for each held kind. */
@@ -323,12 +336,13 @@ export const MAX_KEY = 200;
 export const KEY_SPACE = "\ncomputers.held\n";
 const keyOf = (key: string): string => `${KEY_SPACE}${key}`;
 
-/** Whether `run` is a computer these routes hold: it carries COMPUTER_LABEL and was started with hold: true (its computer
- *  reads `held`, from "starting" on). No other run is answered, called or let go here. */
-const heldStart = (run: RunRead): boolean => run.labels?.[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && run.computer?.held !== undefined;
+/** Whether `run` is a computer these routes hold: it carries COMPUTER_LABEL and is held with no agent (its computer reads
+ *  `held` with `agent: false`, from "starting" on), which only these routes' start makes. No other run is answered,
+ *  called or let go here: an agent's held run (POST /runs with hold: true) is the /runs/{id}/computer routes'. */
+const heldStart = (run: RunRead): boolean => run.labels?.[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && run.computer?.held?.agent === false;
 /** Whether run `run` is the first attempt of a walk (its own id in WALK.first). */
 const walkFirst = (run: RunRead): boolean => heldStart(run) && run.labels?.[WALK.first] === run.run_id;
-const isUp = (run: RunRead): boolean => !OVER.has(run.status) && UP.has(run.computer?.held?.state ?? "");
+const isUp = (run: RunRead): boolean => !isTerminalStatus(run.status) && UP.has(run.computer?.held?.state ?? "");
 
 /** Run `runId`'s read; undefined when there is none (404); any other refusal passed on. */
 async function readRun(call: Dispatch, runId: string): Promise<RunRead | undefined> {
@@ -386,9 +400,9 @@ async function letGo(call: Dispatch, runId: string, pollMs: number, endMs = END_
   if (typeof run === "string") return run;
   const held = run.computer?.held?.state;
   if (held !== undefined && held !== "released" && held !== "starting") await call({ method: "POST", path: `/runs/${id(runId)}/computer/release`, body: {} });
-  if (!OVER.has(run.status)) await call({ method: "POST", path: `/runs/${id(runId)}/cancel` });
+  if (!isTerminalStatus(run.status)) await call({ method: "POST", path: `/runs/${id(runId)}/cancel` });
   const deadline = Date.now() + endMs;
-  while (!OVER.has(run.status)) {
+  while (!isTerminalStatus(run.status)) {
     if (Date.now() > deadline) return `the run still reads ${run.status}`;
     await sleep(pollMs);
     const again = await read();
@@ -524,7 +538,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   }
   if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
   if (ahead) return moveOn(call, deps, walk, record!.at, replay, record);
-  const over = OVER.has(run.status);
+  const over = isTerminalStatus(run.status);
   if (over && run.status !== "failed") {
     // Let go once up, or cancelled before it came up: the walk ends here, and no other provider is tried.
     await recordDrop(deps, first, record);
@@ -565,7 +579,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   const next = walk.plan[n]!;
   const had = walk.first.computer ?? {};
   const needs: Needs = { ...(had.gpu ? { gpu: had.gpu } : {}), ...(had.image ? { image: had.image } : {}) };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, needs, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), walk.first.labels ?? {}) });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, needs, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), walk.first.labels ?? {}), agentless: true });
   // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
   // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
   if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
@@ -590,7 +604,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   const all: Json[] = [];
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
-    const left = OVER.has(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
+    const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
     all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, why === "stopped" ? "let go" : `not up within the start's ${walkMs / 1000} s`, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
@@ -665,7 +679,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: ask.named === "auto" ? ask.prefer : "named",
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
   };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, ask.needs, ask.minutes, ask.maxCost, first, labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, ask.needs, ask.minutes, ask.maxCost, first, labels), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   if (created.status >= 400) {
     // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
     // start answers that walk, as a retry does, once its create has landed. A run under the key no start made is
@@ -702,6 +716,9 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
  *  /runs/{id} for each not ended): each one's id, provider, kind, state (waiting while it is up for calls) and until. */
 async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
   const held: Json[] = [];
+  // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
+  // read once by its id.
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
     const answer = await call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -709,10 +726,12 @@ async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
     const page = bodyOf(answer) as { runs?: RunRead[]; next_cursor?: string | null };
     // A run listed carries no computer field: each one not ended is read for its hold.
     for (const listed of page.runs ?? []) {
-      if (OVER.has(listed.status)) continue;
+      if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
+      seen.add(listed.run_id);
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
-      if (!run || OVER.has(run.status) || state === undefined || state === "released") continue;
+      // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
+      if (!run || isTerminalStatus(run.status) || !heldStart(run) || state === undefined || state === "released") continue;
       held.push({ id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, until: run.computer?.held?.until ?? null });
     }
     cursor = page.next_cursor ?? undefined;
@@ -730,7 +749,7 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
   const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
   const held = await heldRunOf(call, runId);
   const first = held.labels?.[WALK.first];
-  if (first !== undefined && (first === runId || (!isUp(held) && !OVER.has(held.status)))) {
+  if (first !== undefined && (first === runId || (!isUp(held) && !isTerminalStatus(held.status)))) {
     const stopped = await stopAnswer(call, deps, first, runId);
     if (stopped) return stopped;
   }
@@ -745,7 +764,7 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
     const late = Date.now() + pollMs > deadline;
     // Released, the run ends next (a hold whose agent never started ends cancelled, the runner's adapter loop): read
     // until it has, so the answer says how it ended rather than the "queued" an unstarted run reads until then.
-    if (state === "released" && (OVER.has(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status } };
+    if (state === "released" && (isTerminalStatus(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status } };
     if (state !== "released" && answer.status === 404) throw passed(answer);
     if (state !== "released" && late) throw new ApiError("computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${releaseMs / 1000} s after its release`);
     await sleep(pollMs);
@@ -764,7 +783,7 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
   for (let had = await recordOf(deps, first); !had?.stopped; ) had = await recordSet(deps, first, had, { at: had?.at ?? 0, stopped: true });
   const walk = await walkOf(call, first);
   for (const run of walk.attempts) {
-    if (OVER.has(run.status)) continue;
+    if (isTerminalStatus(run.status)) continue;
     const left = await letGo(call, run.run_id, pollMs, releaseMs);
     if (left !== "nothing") throw new ApiError("computer_not_released", `run ${run.run_id}, an attempt of the start ${first}, was let go and not seen to end within ${releaseMs / 1000} s: ${left}`, { details: { id: run.run_id } });
   }

@@ -187,7 +187,7 @@ function codeOf(error: unknown): ComputerErrorCode {
 	return "vendor";
 }
 
-/** Modal's sandboxes as a MachineHost (../host.ts). */
+/** Modal's sandboxes as a MachineHost (./host.ts). */
 class ModalHost implements MachineHost {
 	readonly descriptor = MODAL;
 	readonly facts: HostFacts;

@@ -70,6 +70,10 @@ const READ_RESENDS = 20;
 const READ_BUDGET_MS = 45_000;
 /** Why a save's read is not sent, or not waited on, past its time (READ_BUDGET_MS). */
 const OUT_OF_TIME = "no answer within the save's time";
+/** Why a save's read is not sent when the key's pace (monidPace) has no room for it before the save's time ends: the
+ *  key's reads under monid's rate, or monid's hold on the key, and when (`at`, epoch ms) a save sent again may read on
+ *  from the reads this one kept (PIN_READ_MS). */
+const rateSpent = (at: number) => `not sent: the key's reads under monid's rate are spent for this save's time; saved again in ${Math.max(1, Math.ceil((at - Date.now()) / 1000))} s or later, it reads on from what this save read`;
 /** How long one server's saves share a read of monid's listing that answered (monidReads). */
 const SHARED_READ_MS = 60_000;
 /** How long one server's saves share an inspect that answered, by the key it was read on (its digest) and the endpoint,
@@ -128,9 +132,10 @@ const money = (amount: unknown) => (isObject(amount) && typeof amount.value === 
 /** What a run cost: `cost` on a run read back, else a sync answer's settled `billing.reportedCost`. */
 const costOf = (record: Json) => money(record.cost) ?? money(isObject(record.billing) ? record.billing.reportedCost : undefined);
 
-/** Why a request got no answer to pass on, in words. */
-function failure(status: number, body: Json): MonidAnswer {
+/** Why a request got no answer to pass on, in words. A read never sent (`unsent`) is said as its reason alone. */
+function failure(status: number, body: Json, unsent?: true): MonidAnswer {
   const said = typeof body.message === "string" ? body.message : JSON.stringify(body).slice(0, 500);
+  if (unsent) return { error: said };
   if (status === 402) return { error: `the monid wallet's balance is too low for this call (402): ${said}`, status };
   if (status === 401) return { error: `monid refused the key (401): ${said}`, status };
   return status ? { error: `monid answered ${status}: ${said}`, status } : { error: `monid could not be reached: ${said}` };
@@ -187,7 +192,7 @@ export function monidClient(options: MonidOptions) {
       return { status: 0, body: { message: signal?.aborted ? "stopped by the caller" : timedOut ? `no answer in ${ms / 1000} s` : String((error as Error)?.message ?? error) }, ...(timedOut ? { timedOut: true as const } : {}) };
     }
   };
-  const answer = (res: { status: number; body: Json }): MonidAnswer => (res.status >= 200 && res.status < 300 ? res.body : failure(res.status, res.body));
+  const answer = (res: { status: number; body: Json; unsent?: true }): MonidAnswer => (res.status >= 200 && res.status < 300 ? res.body : failure(res.status, res.body, res.unsent));
   /** When this client's reads stop being sent (READ_BUDGET_MS after its first, unless given). */
   let readsEnd = options.readsEnd;
   /** A save's read, safe to repeat (READ_WAITS_MS, READ_BUDGET_MS); any other refusal (401, 403, 404), or monid out of
@@ -195,7 +200,9 @@ export function monidClient(options: MonidOptions) {
   const read = async (method: string, path: string, body: Json | undefined, signal?: AbortSignal) => {
     const end = (readsEnd ??= Date.now() + READ_BUDGET_MS);
     const { pace } = options;
-    if (Date.now() >= end || (pace && !(await pace.slot(end, sleep, signal)))) return { status: 0, body: { message: OUT_OF_TIME } };
+    const unsent = (message: string) => ({ status: 0, body: { message }, unsent: true as const });
+    if (Date.now() >= end) return unsent(OUT_OF_TIME);
+    if (pace && !(await pace.slot(end, sleep, signal))) return unsent(signal?.aborted ? OUT_OF_TIME : rateSpent(pace.due()));
     for (let waited = 0, resends = 0; ; resends++) {
       const res = await call(method, path, body, signal, Math.min(requestMs, Math.max(MIN_READ_MS, end - Date.now())));
       // monid holding the key holds every save's reads on it: a 429 for the whole of its Retry-After, which this read
@@ -353,6 +360,8 @@ export type MonidPace = {
   /** Waits for the key's next send, by `sleep`: false, with nothing reserved, when it would come at or past `end` or
    *  the caller stops. `after`: the read's own wait first (a 5xx's, or an unanswered read's). */
   slot(end: number, sleep: NonNullable<MonidOptions["sleep"]>, signal?: AbortSignal, after?: number): Promise<boolean>;
+  /** When (epoch ms) the key's next read may be sent, `after` ms from now at the soonest. */
+  due(after?: number): number;
   /** No read on the key is sent for `ms`: monid holds it. */
   hold(ms: number): void;
 };
@@ -369,13 +378,18 @@ export function monidPace({ windowMs, limit }: { windowMs: number; limit: number
   /** When each read inside the last window went or is to go, in order. */
   const sends: number[] = [];
   let heldUntil = 0;
+  const due = (after = 0) => {
+    const now = Date.now();
+    while (sends.length && sends[0]! <= now - windowMs) sends.shift();
+    // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
+    return Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
+  };
   return {
+    due,
     async slot(end, sleep, signal, after = 0) {
       for (;;) {
         const now = Date.now();
-        while (sends.length && sends[0]! <= now - windowMs) sends.shift();
-        // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
-        const at = Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
+        const at = due(after);
         if (at >= end || signal?.aborted) return false;
         let i = sends.length;
         while (i > 0 && sends[i - 1]! > at) i--;

@@ -21,6 +21,7 @@ import { correctionsProblems } from "./learn/index.js";
 import { linkCheck } from "./link-check.js";
 import { frontMatter } from "./manifest.js";
 import { inputMessage } from "./run-manifest.js";
+import { isTerminalStatus } from "./run-status.js";
 import { shownUrl } from "./mcp-probe.js";
 import { isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf, mcpToolName, monidNameOf, parseToolName } from "./tool-names.js";
 import type { EvalFakes } from "./runner/adapter-run-spec.js";
@@ -110,7 +111,6 @@ const GRADER_FIELDS: Record<string, string[]> = {
 };
 /** A target: a field of the answer's JSON, dotted for a nested one. */
 const TARGET = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
-const ENDED = ["completed", "failed", "cancelled"];
 /** Where each fake MCP server listens: loopback, for the server on this machine that the eval runs on. */
 const LOOPBACK = "127.0.0.1"; // key-gate: loopback-rule each fake MCP server listens on loopback only, for a server on this machine
 /** A host name on this machine: a case with fake MCP servers needs a server here, which reaches them on loopback. */
@@ -1597,7 +1597,7 @@ export async function waitRun(api: Api, runId: string, deadline: number, signal?
       rows = [...view.values()].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
       state = page.state;
       const status = String(page.status);
-      if (ENDED.includes(status) && page.final && !page.has_more) return { status, rows };
+      if (isTerminalStatus(status) && page.final && !page.has_more) return { status, rows };
       if (status === "input_required" && !page.has_more) {
         const waiting = rows.findLast((row) => row.kind === "waiting");
         return { status, rows, waiting: typeof waiting?.summary === "string" ? waiting.summary : "it waits on a person" };
@@ -2471,7 +2471,7 @@ async function startRun(ctx: Ctx, agentId: string, body: Json, what: string): Pr
 
 /** A run waited for, as it stands: one that ended is forgotten, any other (waiting on a person, timed out) cancelled. */
 async function settle(ctx: Ctx, runId: string, status: string): Promise<void> {
-  if (!ENDED.includes(status)) await cancelled(ctx.api, runId);
+  if (!isTerminalStatus(status)) await cancelled(ctx.api, runId);
   ctx.made.runs.delete(runId);
 }
 
@@ -2488,7 +2488,7 @@ async function cancelled(api: Api, runId: string): Promise<void> {
   while (Date.now() < until) {
     const read = await api("GET", `/runs/${runId}`).catch(() => undefined);
     if (!read || read.status !== 200 || !isObject(read.body)) return;
-    if (ENDED.includes(String(read.body.status))) return;
+    if (isTerminalStatus(String(read.body.status))) return;
     await sleep(500);
   }
 }

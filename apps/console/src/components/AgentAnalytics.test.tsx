@@ -321,7 +321,7 @@ describe("AnalyticsTab, read again", () => {
   it("follows the agent's runs that are going whatever their age: it asks for them by status, not among the newest 50", async () => {
     const run = (id: string, status: string, state: string) => ({ run_id: id, agent_id: "invoice-checker", agent_version: 1, revision: "rv1", kind: "agentic", status, state, title: id, created_at: "2026-10-01T11:00:00Z", ended_at: null, result: null, error: null, cost: null, archived_at: null }) as unknown as Run;
     const tab = await open(() => ANALYTICS, { byStatus: { input_required: [run("r-old-waiting", "input_required", "waiting")], any: [] } });
-    expect([...tab.runsAsked].sort()).toEqual(["input_required", "paused", "queued", "working"]);
+    expect(tab.runsAsked).toEqual(["queued", "working", "input_required", "paused"]);
     expect(tab.followed).toEqual(["r-old-waiting"]);
   });
 

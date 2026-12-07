@@ -1,8 +1,6 @@
-// The run's metrics and cost for its end commit, from its journal. This is the old per-run end path's metrics
-// computation (serve/src/runs.ts storedMetrics) moved onto the runner: the token, request and tool counts are the
-// timeline's own (runMetricsWithDecisions), and the cost is the run's usage row read the same way the old costOf read it,
-// so no money rule changes. The end commit stages the result on the run's row: `metrics` as the StoredMetrics JSON that
-// the stats and analytics readers read, and `costUsd` as the row's cost.
+// The runner computes metrics and cost from the journal for the run's end commit. The timeline supplies token, request,
+// and tool counts (runMetricsWithDecisions), and its usage row supplies cost. The end commit writes StoredMetrics JSON
+// for stats and analytics to the run's `metrics` field and the cost to `costUsd`.
 //
 // A pi run has no workflow decision receipts, so the decisions list is empty; a workflow run (when it joins the runner)
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
@@ -372,8 +370,8 @@ export function runMetrics(
   options: { readonly decisions?: readonly DecisionLike[]; readonly effort?: string; readonly model?: string; readonly catalog?: ReadonlyMap<string, string> } = {},
 ): { metrics: RunMetricsStored; costUsd: number | null } {
   const counted = catalogKeyed(runMetricsWithDecisions(entries, options.decisions ?? []), options.catalog);
-  // The run's cost from its usage row, as serve/src/runs.ts costOf reads it: the usage row's usd (null unknown, 0 before
-  // any request). The usage row is the one the settled timeline appends from the run's request-cost marks.
+  // The settled timeline builds its usage row from request-cost marks. Its USD total supplies the cost, with zero before
+  // any request and null when the total is unknown.
   const usage = timelineOf(entries, { settled: true }).findLast((row) => row.kind === "usage");
   // An exact reader: a cost that counts a hold (`upper_bound`) is the most the run can have cost, unknown here.
   const costUsd = usage ? (usage.usage?.upper_bound === true ? null : (usage.usage?.usd ?? null)) : 0;

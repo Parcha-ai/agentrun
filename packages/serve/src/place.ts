@@ -20,6 +20,7 @@
 // Docker's box can't mount, so a run given that box would only be refused. In Mode 2 on an Archil region with no
 // serverless exec there is no default at all: the runner has no shell and Docker's box can't mount Archil, so a new
 // agent with a shell tool names a sandbox computer (noExecIssue), Docker answering or not.
+import { SHELL_TOOLS } from "@parcha/agentrun-kernel/kernel";
 import { noExecWords } from "./archil-settings.js";
 import { BOX_IDS, BOXES_ENV, type BoxOffer, DEFAULT_BOX } from "./place-offers.js";
 import { type InputIssue, sentence } from "./errors.js";
@@ -135,11 +136,9 @@ export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: re
  *  what to set as its fix, so no example of a place is picked for it. */
 export const noPlaceIssue = (registry: readonly BoxOffer[]): InputIssue => ({ field: "definition.place", reason: "missing", message: nameABox(registry), fix: placeToName(registry) });
 
-/** The tools a new agent in the default box is given when its definition names none: a shell, and the background tools
- *  that start, read, feed, signal and list commands that outlive one call (background.ts SHELL_TOOLS, which a test holds
- *  this list to; written out here, since background.ts reads this module). A definition that names its tools, an empty
- *  list included, keeps exactly those. */
-export const NEW_AGENT_TOOLS: readonly string[] = Object.freeze(["bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]);
+/** The kernel's shell tools are the defaults for a new agent in the default box that names none.
+ *  A definition that names its tools, including an empty list, keeps exactly those. */
+export const NEW_AGENT_TOOLS: readonly string[] = Object.freeze([...SHELL_TOOLS]);
 
 const and = (items: readonly string[]): string => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
 

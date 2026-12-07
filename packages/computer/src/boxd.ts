@@ -1,5 +1,5 @@
-// The boxd host: boxd machines (KVM microVMs, Ubuntu 24.04) as a MachineHost, through @boxd-sh/sdk (an optional dependency), of
-// which this file names only the slice it calls (every fact from 0.3.1's dist/*.d.ts) and imports nothing at load.
+// The boxd host uses @boxd-sh/sdk 0.3.1 for its KVM microVMs (Ubuntu 24.04). These interfaces describe the SDK members
+// the host uses. The SDK is optional and loads on demand.
 // boxd's agent runs every command in a machine, so computerd is a child. The daemon, the bridge, the probe, idempotent
 // create, extend and delete-then-wait-gone are the shared adapter's (./hosted/provider.ts). A desktop starts from a
 // snapshot of boxd's own image with a stock app added, which prepareImage() builds once in the key's org.
@@ -17,7 +17,7 @@ import type { CallContext, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, failFor, ok, type Result } from "./result.js";
 import { vendorSdk } from "./vendor-sdk.js";
 
-/** A machine as the SDK reports it (Machine, models.d.ts), as far as this host reads it. */
+/** The fields this host reads from the SDK's `Machine`. */
 export interface BoxdMachine {
 	id: string;
 	name: string;
@@ -27,7 +27,7 @@ export interface BoxdMachine {
 	createdAt: Date | null;
 }
 
-/** A streamed exec (ExecStream, exec.d.ts): stdout is the stream itself. */
+/** The SDK's `ExecStream` yields stdout. */
 export interface BoxdExecStream extends AsyncIterable<Uint8Array> {
 	readonly stderr: AsyncIterable<Uint8Array>;
 	write(data: Uint8Array): void;
@@ -36,7 +36,7 @@ export interface BoxdExecStream extends AsyncIterable<Uint8Array> {
 	close(): void;
 }
 
-/** The SDK's machines namespace, as far as this host calls it (Machines, machines.d.ts). */
+/** The operations this host uses from the SDK's `Machines` namespace. */
 export interface BoxdMachines {
 	/** deleteAfter: seconds from now until boxd deletes the machine, whatever it is doing. */
 	create(params: { name: string; org?: string; labels?: Record<string, string>; isolated: true; config: { autoSuspendTimeout: 0; vcpu?: number; memory?: string }; fromSnapshot?: string; deleteAfter?: number }): Promise<BoxdMachine>;
@@ -45,7 +45,7 @@ export interface BoxdMachines {
 	delete(id: string): Promise<void>;
 	streamExec(id: string, params: { command: string }): BoxdExecStream;
 	readonly files: { upload(id: string, path: string, data: Uint8Array): Promise<number> };
-	/** A file's bytes as they arrive, read as the machine's user; stopping early cancels the transfer (MachineFs, fs.d.ts). */
+	/** `MachineFs` reads bytes as the machine's user. Stopping early cancels the transfer. */
 	readonly fs: { stat(id: string, path: string): Promise<{ size: number }>; readStream(id: string, path: string): AsyncIterable<Uint8Array> };
 	waitUntilReady(id: string, params: { timeout: number }): Promise<BoxdMachine>;
 	setEgressAllow(id: string, entries: string[]): Promise<string[]>;
@@ -55,7 +55,7 @@ export interface BoxdMachines {
 	updateLabels(id: string, params: { set: Record<string, string> }): Promise<Record<string, string>>;
 }
 
-/** A snapshot as the SDK reads one (Snapshot, models.d.ts), as far as this host reads it. */
+/** The fields this host reads from the SDK's `Snapshot`. */
 export interface BoxdSnapshot {
 	name: string;
 	/** "pending" until the capture lands, then "ready" or "failed" (ArtifactStatus). */
@@ -65,7 +65,7 @@ export interface BoxdSnapshot {
 	storage: string;
 }
 
-/** The SDK's snapshots namespace, as far as this host calls it (Snapshots, snapshots.d.ts). */
+/** The operations this host uses from the SDK's `Snapshots` namespace. */
 export interface BoxdSnapshots {
 	/** Captures a running machine (memory and disk) under the name; answers before the capture lands. */
 	create(machine: string, name: string): Promise<unknown>;
@@ -194,7 +194,7 @@ function machineOf(machine: BoxdMachine): Machine {
 	};
 }
 
-/** boxd's machines as a MachineHost (../host.ts). */
+/** boxd's machines as a MachineHost (./host.ts). */
 class BoxdHost implements MachineHost {
 	readonly descriptor = BOXD;
 	readonly facts: HostFacts = {
@@ -416,7 +416,7 @@ class BoxdHost implements MachineHost {
 			write: async (bytes) => stream.write(bytes),
 			end: async () => stream.end(),
 			wait: () => stream.wait().catch(() => -1),
-			// The server kills the process group (TERM, then KILL); close is safe twice (exec.d.ts).
+			// The server sends TERM and then KILL to the process group. `ExecStream.close()` is safe to call twice.
 			kill: async () => stream.close(),
 		};
 	}
@@ -614,7 +614,7 @@ class BoxdHost implements MachineHost {
 	}
 }
 
-/** The SDK names its errors (errors.d.ts); an APIStatusError carries its gRPC code (3 invalid argument, 4 deadline
+/** The SDK's `APIStatusError` carries its gRPC code (3 invalid argument, 4 deadline
  *  exceeded, 8 resource exhausted, 9 failed precondition, 14 unavailable). */
 function codeOf(error: unknown): ComputerErrorCode {
 	const { name, grpcCode } = (error ?? {}) as { name?: unknown; grpcCode?: unknown };

@@ -1,14 +1,9 @@
-// The interpreter's host for a workflow run on the runner: the workflow task's adapters (model nodes, call nodes,
-// decisions), moved from the per-run process's app.ts workflow branch, so the DSL engine runs exactly as it did. What was
-// the process's run infrastructure — the model proxy, the node-tool table and its call ctx, the spend cap and budget — is
-// injected here; the runner's dispatch wires the real ones (B2c's startModelProxy and run-booking, the kernel cap, the
-// node-tool table) at the claim, and a test wires a faux model. This module holds no money of its own: the cap wraps the
-// adapters through `cap`, absent for a run with none (a test, or before the cap is wired).
+// The workflow host supplies the interpreter's adapters for model nodes, call nodes and decisions. At claim time the
+// runner supplies the model proxy, node-tool bindings and context, and spend cap. The adapters run directly when no cap
+// is supplied.
 //
-// What it owns, verbatim from app.ts: a model node's agent (its tier's model, the tools it names, their extensions); the
-// node log's node.start/node.end lines (onEvent); and the `createWorkflowExtension` wiring — the effect-admission flush,
-// `withRecovery` over the driver with runNode/runEffect/runJudge/recordDecision, and the cap's wrappers around them. The
-// per-run process's pause gate is gone: a cap hold parks the run through the loop (workflow-loop.ts), not a file gate.
+// The host binds each model node's model and named tools, records node starts and ends, and wires the effect-admission
+// flush and recovery driver into `createWorkflowExtension`. The workflow loop parks runs held by the cap.
 import type { RunCode } from "./code-wasm.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Extension } from "@earendil-works/pi-durable";
@@ -28,9 +23,8 @@ export interface NodeToolBinding {
   readonly tools: readonly unknown[];
 }
 
-/** A call node's effect, its gate and the node log, as app.ts's runEffect ran them. The host wires this into the driver;
- *  the caller builds it over the node-tool table (toolOf(tool).effect) with the run's env, workspace, the llm completer
- *  and the cap ledger — the run infrastructure the runner holds, not this module. */
+/** The caller supplies the node-tool effect, its permission check and node logging using the run's environment,
+ *  workspace, model completer and cap ledger. The host wires the effect into the driver. */
 export type RunEffect = (params: { readonly node: { readonly label: string; readonly via: string; readonly tool?: string }; readonly input: Record<string, unknown>; readonly signal: AbortSignal; readonly executionPath?: string; readonly item?: { readonly index: number } }) => Promise<unknown>;
 
 /** What a decision's wrapper reads from the DSL driver to tell a replayed request (a route the driver decided, or one an
@@ -48,10 +42,8 @@ export interface PollDriver {
   holdPoll?(executionPath: unknown, ms: number, hold: string): void;
 }
 
-/** The run's spend cap over the workflow's adapters (app.ts's budget: stepped/failing/capStopped and the decision cap),
- *  injected so this module holds no money of its own. Each wrapper is applied to its adapter where app.ts applied it; a run
- *  with no cap (a test, or before the cap is wired) passes none and the adapters run unwrapped. `held` is a call node's
- *  wait on a raise, which its deadline leaves out. */
+/** The run's spend cap supplies the workflow adapter wrappers. A held call node's deadline excludes the time it
+ *  spends waiting for a raise. */
 export interface WorkflowCap {
   /** stepped(gate(capStopped(·)), true): a model node, counted in flight, failing as a cap stop where no raise fixes it. */
   node<F>(fn: F): F;
@@ -87,7 +79,7 @@ export interface PauseDriver {
 /** What one workflow run's host needs, the run infrastructure injected (the model proxy via `modelOf`, the node-tool
  *  table via `nodeTool`/`runEffect`, the decision providers, the cap). */
 export interface WorkflowHostDeps {
-  /** A node's tier's model (byTier): app.ts's nodeAgent model. */
+  /** Resolve the model for the node's tier. */
   readonly modelOf: (tier: NodeTier) => { readonly provider: string; readonly modelId: string };
   /** Told as each model node's execution starts, before it runs: its execution path and the tier it asked for (the graph
    *  keeps what each execution ran on). Absent: nothing told. */
@@ -156,7 +148,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
   const cap = deps.cap ?? identityCap;
   const admitted = <F>(fn: F): F => (cap.admitted ? cap.admitted(fn) : fn);
 
-  /** A model node's agent: its tier's model, the tools it names, and the extensions they come from (app.ts nodeAgent). */
+  /** Bind the model for the node's tier along with its named tools and their extensions. */
   const nodeAgent = (node: { tier?: string; tools?: string[] }) => {
     const bindings = (node.tools ?? []).flatMap((name) => deps.nodeTool(name) ?? []);
     return {
@@ -168,7 +160,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
   };
   const nodes = nodeRunner({ agent: (node) => nodeAgent(node) as never });
 
-  /** The node log's starts and ends, from the workflow's events (app.ts onEvent). */
+  /** Record node starts and ends from workflow events. */
   const onEvent = (event: { type: string; label?: string; detail?: unknown; executionPath?: string }) => {
     // A nested `workflow` step stays open while its own steps run and sends no request itself: the steps open are the ones
     // that can, so a pause inside it names its step, never nothing.
@@ -210,8 +202,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
       }, { durableNodes: true });
       const { recovery } = recovered;
       if (!recovery) throw new Error("the workflow's recovery gave the run no recovery hooks");
-      // The cap wraps each adapter where app.ts wrapped it. The per-run process's pause gate is gone: a cap hold parks the
-      // run through the loop, so there is no `gated(...)` here.
+      // Wrap the recovery driver's adapters with the cap. The workflow loop parks runs on a cap hold.
       return { deps: {
         ...recovered,
         runNode: cap.node(recovered.runNode),

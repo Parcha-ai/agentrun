@@ -723,8 +723,7 @@ export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, lo
       throw unavailable(openCodeFacts, Object.assign(new Error(message), { code: (error as { code?: unknown } | null)?.code }), npx, env);
     }
   }
-  // The shared date line (environment.ts) reaches OpenCode in the session's system prompt (app.ts), as it reaches every
-  // harness.
+  // The run's system prompt carries the shared date line into the OpenCode session.
   // The id as the provider's endpoint names it (providerFor, as codexOf takes it): OpenRouter's is the whole slug.
   const provider = providerOf(openCodeFacts.wire, env, needs, openCodeFacts.id);
   // Its instructions list each skill by the description its SKILL.md's front matter gives on one LF line, which is all the

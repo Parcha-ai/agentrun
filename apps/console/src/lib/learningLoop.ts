@@ -7,13 +7,18 @@ import { givenToRuns } from "./learning";
 import type { CostRun, LearningCost, LearningLoop, Promotion, Serving } from "./v2";
 
 /** When a job compiles into a workflow (serve learning-setting.ts COMPILE_AFTER_DEFAULT): at this many completed runs
- *  with no workflow yet, unless the agent's definition sets `learning.compile_after`. */
+ *  with no workflow yet, unless the agent's definition sets `learning.serve_after` (or `compile_after`, its old name). */
 export const COMPILE_AFTER_DEFAULT = 20;
-/** The completed runs an agent's job compiles at: its definition's `learning.compile_after`, else the default. */
-export const compileAfterOf = (learning: unknown): number => {
-  const set = typeof learning === "object" && learning !== null ? (learning as { compile_after?: unknown }).compile_after : undefined;
-  return typeof set === "number" && Number.isInteger(set) && set >= 1 ? set : COMPILE_AFTER_DEFAULT;
+const countIn = (learning: unknown, key: "draft_after" | "serve_after" | "compile_after"): number | undefined => {
+  const set = typeof learning === "object" && learning !== null ? (learning as Record<string, unknown>)[key] : undefined;
+  return typeof set === "number" && Number.isInteger(set) && set >= 1 ? set : undefined;
 };
+/** The completed runs after which a workflow's check is due (serve learning-setting.ts serveAfterOf): the definition's
+ *  `learning.serve_after`, else `compile_after`, else the default. */
+export const serveAfterOf = (learning: unknown): number => countIn(learning, "serve_after") ?? countIn(learning, "compile_after") ?? COMPILE_AFTER_DEFAULT;
+/** The completed runs an agent's job compiles at (serve learning-setting.ts draftAfterOf): the definition's opt-in
+ *  `learning.draft_after`, else serveAfterOf. */
+export const compileAfterOf = (learning: unknown): number => countIn(learning, "draft_after") ?? serveAfterOf(learning);
 /** A takeover's "N times cheaper" needs this many runs after it (serve learning-cost.ts CHEAPER_AFTER_RUNS). */
 export const CHEAPER_AFTER = 20;
 
@@ -145,8 +150,12 @@ export function storyOf(input: {
   execution?: "hosted" | "native" | "sdk" | "cli";
   /** The completed runs its job compiles at (compileAfterOf the definition's `learning`). */
   compileAfter?: number;
+  /** The completed runs of the agent's own its check waits for (serveAfterOf): above compileAfter, the first compile
+   *  is a draft offered to the agent as a tool until that check. */
+  checkAfter?: number;
 }): Stage[] {
-  const { corrections, runs, workflows, cost, promotions, serving, loop, execution = "hosted", compileAfter = COMPILE_AFTER_DEFAULT } = input;
+  const { corrections, runs, workflows, cost, promotions, serving, loop, execution = "hosted", compileAfter = COMPILE_AFTER_DEFAULT, checkAfter = compileAfter } = input;
+  const until = `${Math.min(runs, compileAfter)} of ${compileAfter} completed runs`;
   const active = workflows.filter((w) => givenToRuns(w.status));
   const failedCompile = loop?.compiles.find((c) => c.digest === null && (c.draft_errors.length > 0 || c.attempts.length > 0));
   // The newest compile that wrote a workflow the checks passed (a later refused draft says so in the feed).
@@ -178,7 +187,7 @@ export function storyOf(input: {
   } else if (failedCompile) {
     stages.push({ key: "compiled", title: "Compile", value: "Draft failed", detail: `${failedCompile.attempts.length} ${failedCompile.attempts.length === 1 ? "attempt" : "attempts"}, the checks refused it: it tries again on a later run`, state: "warn" });
   } else {
-    stages.push({ key: "compiled", title: "Compile", value: "Not yet", detail: execution === "sdk" ? `With workflow learning and backend tool bindings, compilation starts at ${compileAfter} completed runs` : `${Math.min(runs, compileAfter)} of ${compileAfter} completed runs: a workflow compiles at ${compileAfter}, then is checked once on those runs' inputs against the agent's own answers`, state: runs ? "now" : "later" });
+    stages.push({ key: "compiled", title: "Compile", value: "Not yet", detail: execution === "sdk" ? `With workflow learning and backend tool bindings, compilation starts at ${compileAfter} completed runs` : compileAfter < checkAfter ? `${until}: a draft compiles at ${compileAfter} and is offered to the agent as a tool; it is checked once the agent has ${checkAfter} runs of its own` : `${until}: a workflow compiles at ${compileAfter}, then is checked once on those runs' inputs against the agent's own answers`, state: runs ? "now" : "later" });
   }
   if (execution === "sdk") {
     stages.push({ key: "took_over", title: "Use workflow", value: "Backend decides", detail: "Your backend keeps launching each run. The SDK can call accepted workflows through MCP with explicitly bound tools.", state: active.length ? "now" : "later" });

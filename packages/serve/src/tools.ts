@@ -18,7 +18,6 @@ import { pathToFileURL } from "node:url";
 import { defineExtension, defineTool, type Extension, type Harness, ROOT_CONVERSATION_ID, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
-import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES } from "./background.js";
 import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
@@ -33,7 +32,7 @@ import { DOCUMENTS_ENV, PDF_PAGES_INPUT_SCHEMA, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAG
 import { FAUX_ENV, workflowNodes } from "./model.js";
 import { bookedIn, booking, type Ledger, type PaidBooking } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
-import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
+import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
 import { sessionEnds } from "./browser-sessions.js";
 import { sessionRecordings } from "./computer-record.js";
@@ -538,7 +537,7 @@ const browserTool: ToolEntry = {
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -581,7 +580,8 @@ const browserTool: ToolEntry = {
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
             if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
-            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { sweep: true }) };
+            const serverId = host.claim ? await browserServerOf(host.store) : undefined;
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { serverId }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.
@@ -889,7 +889,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   write: fileTool("Write a file in the run's work/."),
   edit: fileTool("Edit a file in the run's work/."),
   bash: fileTool("Run a bash command in the run's box, from its work/, never on this server itself: an agent whose place is a sandbox names it, or one on the runner in Mode 2 (Archil), where it runs on Archil's serverless exec. Its output's tail; 120 s unless the call names a timeout, at most 600 s, or 295 s on Archil's exec (longer work: bash_background, in a box).", true),
-  // The background tools (background.ts): each call a short command in the run's box, on bash's environment.
+  // The kernel's background tools run in the run's box, on bash's environment.
   bash_background: fileTool(`Start a command in the background in the run's box, from its work/, and get its id at once: its stdout and stderr go to work/background/<id>/output.log (the first ${BACKGROUND_LOG_BYTES / (1024 * 1024)} MiB), its stdin is a pipe (a terminal with tty: true), and the run's end ends it; at most ${BACKGROUND_MAX} run at once. Only an agent whose place is a sandbox names it.`, true),
   bash_output: fileTool(`Read a background process's output from a byte offset, at most ${BACKGROUND_PAGE_BYTES / 1024} KiB a call, with whether it still runs, its exit code and the next offset. Sandbox only.`, true),
   bash_input: fileTool("Write text to a running background process's stdin, and close it if asked. Sandbox only.", true),

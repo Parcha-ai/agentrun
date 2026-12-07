@@ -1,7 +1,8 @@
 import { type KeyboardEvent, type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Bone } from "@/components/Skeleton";
 import { Chip } from "@/components/ui/chip";
-import { problem, ProblemCard } from "@/components/learningProblem";
+import { ProblemCard } from "@/components/Problem";
+import { problem } from "@/lib/problem";
 import type { Client } from "@/lib/client";
 import { type Block, blockSizeOf, blocksOf, gutterFor, jobsOf, level, nearest, PATHS, pathOf, pct, plotted, type Point, rollingMean, runTicks, spread, timesOf, usd, windowOf, yTopOf } from "@/lib/costPerRun";
 import { when } from "@/lib/format";

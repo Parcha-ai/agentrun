@@ -123,7 +123,7 @@ function machineId(id: string): string {
 	return id;
 }
 
-/** Fly Machines as a dial MachineHost (../host.ts): no exec, no upload. */
+/** Fly Machines as a dial MachineHost (./host.ts): no exec, no upload. */
 class FlyHost implements MachineHost {
 	readonly descriptor = FLY;
 	readonly facts: HostFacts = {

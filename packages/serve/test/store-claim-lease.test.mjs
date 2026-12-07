@@ -78,7 +78,9 @@ test("a claim whose lease ran out writes nothing, though its epoch is unchanged 
   clock.now += 1_001;
   const before = await store.runs.get("run-1");
   assert.deepEqual([before.epoch, before.runner], [claim.epoch, "runner-a"], "no one retook it: the epoch is the claim's");
+  const journalBefore = await journal.commitsAfter(0, 10, BACKGROUND_CONTEXT);
   await assert.rejects(commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT), Fenced, "its journal's commit");
+  assert.deepEqual(await journal.commitsAfter(0, 10, BACKGROUND_CONTEXT), journalBefore, "the refused commit left the journal unchanged");
   await assert.rejects(store.runs.update(claim, { state: "ended" }), Fenced, "its run update");
   await assert.rejects(store.take(claim, command.id), Fenced, "its take");
   await assert.rejects(store.retry(claim, command.id), Fenced, "its retry");
@@ -113,10 +115,17 @@ test("a late deadline's renew (renewMany revive) takes back a claim whose lease 
   await queued(store);
   await queued(store, "run-2");
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 1_000 });
+  const journal = store.journal(claim);
+  const journalBefore = await journal.commitsAfter(0, 10, BACKGROUND_CONTEXT);
   clock.now += 5_000;
   const [back] = await store.renewMany([claim], { leaseMs: 1_000, revive: true });
   assert.ok(!(back instanceof Fenced), `the claim is renewed: ${back}`);
   assert.deepEqual([back.epoch, back.until], [claim.epoch, clock.now + 1_000], "at its own epoch, with a lease from now");
+  const live = await store.runs.get("run-1");
+  assert.deepEqual([live.epoch, live.claimedUntil], [claim.epoch, back.until], "the row has the renewed lease before the write");
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const journalRevived = await journal.commitsAfter(0, 10, BACKGROUND_CONTEXT);
+  assert.equal(journalRevived.commits.length, journalBefore.commits.length + 1, "the same journal stored one commit under the revived lease");
   const [named] = await store.renewMany([{ ...claim, runner: "runner-b" }], { leaseMs: 1_000, revive: true });
   assert.ok(named instanceof Fenced, "another runner's name takes nothing");
 
@@ -126,6 +135,8 @@ test("a late deadline's renew (renewMany revive) takes back a claim whose lease 
   assert.equal(taken?.epoch, claim.epoch + 1);
   const [late] = await store.renewMany([back], { leaseMs: 1_000, revive: true });
   assert.ok(late instanceof Fenced, "a claim the run moved past is never taken back");
+  await assert.rejects(commitWrites(journal, [{ type: "conversation", value: { id: 2 } }], BACKGROUND_CONTEXT), Fenced, "the old journal cannot write after takeover");
+  assert.deepEqual(await journal.commitsAfter(0, 10, BACKGROUND_CONTEXT), journalRevived, "only the revived write remains");
   const row = await store.runs.get("run-1");
   assert.deepEqual([row.runner, row.epoch], ["runner-b", taken.epoch]);
 

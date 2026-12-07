@@ -300,7 +300,8 @@ test("a kept connection already taken keeps its caller's answers when its bridge
 		await turn();
 		const call = await connection.client.call("ping", {});
 		assert.equal(call.ok, false, stream);
-		assert.equal(call.error.code, "not_found", stream);
+		assert.equal(call.error.code, "gone", stream);
+		assert.equal(call.error.goneReason, "provider_deleted", stream);
 		assert.match(call.error.message, /was deleted/, stream);
 		const after = await connectCounted(fake, provider, ref);
 		assert.equal(after.gets, 1, stream);

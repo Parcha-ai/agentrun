@@ -2142,10 +2142,25 @@ and its X11 shim drives it. With `kind: "linux"` it is kind `linux` on any templ
 provider, minus the X server, so it costs nothing to offer. A caller that names a template (`create({ image })`) gets
 that one: E2B Desktop's own, `desktop`, still works for kind `desktop`, since computerd needs only Xvfb and xfwm4 from
 it. Every call goes through the host's E2B JS SDK, the `e2b` package's `Sandbox` class, whose types `src/e2b.ts` imports
-as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import. The
-package is one of this package's `optionalDependencies`, pinned exactly, as Modal's, boxd's, ssh2 and Archil's `disk`
-are: a plain `npm install` brings it, and after `npm install --omit=optional` `create` refuses with `E2B needs the e2b
-package: npm install e2b@2.63.0`. `@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
+as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import.
+
+The `e2b` package is opt-in. Unlike Modal's, boxd's, ssh2 and Archil's `disk`, which are `optionalDependencies` that a
+plain `npm install` brings, it is an optional peer, pinned exactly: npm never installs it, so installing this package
+(or serve) brings no `e2b` and no tar 7, which `e2b` requires (`^7.5.22`, through its latest release) and on which npm's
+audit names high advisories. Without it, `create` refuses with `E2B needs the e2b package: npm install e2b@2.63.0`, and
+serve's Settings shows those words. To use the provider, install it beside this package, and, if your project uses
+npm's `overrides`, take tar 8 for it, as this repository does (`e2b` only packs a template's build context with
+`tar.create`):
+
+```json
+{
+  "dependencies": { "e2b": "2.63.0" },
+  "overrides": { "tar@>=7.5.22 <8.0.0": "^8.0.4" }
+}
+```
+
+The server image builds from this repository's workspace, so it carries `e2b` with tar 8 and needs neither step.
+`@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
 and with no bound or abort (`@e2b/desktop@2.5.0` `dist/index.mjs:387-415`), and the provider needs none of its other
 calls.
 

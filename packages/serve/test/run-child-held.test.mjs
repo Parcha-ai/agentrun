@@ -23,6 +23,8 @@ import { seal } from "../dist/sealing.js";
 import { storeOn } from "./store-helpers.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { landWorkflows, promoteChecked, startAt } from "./learned-workflow-seed-support.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 // Namespaces: a name the runner does not export reads as undefined, and its assertion says what is missing.
 const host = await import("../dist/runner/run-child-host.js");
@@ -1040,7 +1042,7 @@ test("a Mode 2 run's process writes a file bigger than its channel's frame throu
   // The run's process opens its folder as a Mode 2 claim's does: the Workspace its runner opened on the disk.
   setHeld(child.remote("held"));
   const claim = await archilWhereHeld({ signal: new AbortController().signal });
-  const ws = (await openRunWorkspace({ mode: 2, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
+  const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
   const bytes = randomBytes(3 * FRAME + 123);
   await ws.write("media/big.bin", bytes);
   // Read back on the runner's side of the disk (a read of it would not fit the channel's frame either).

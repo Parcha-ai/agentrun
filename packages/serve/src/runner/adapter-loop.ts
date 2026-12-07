@@ -98,6 +98,7 @@ import { McpClaimRefused } from "./mcp-claim.js";
 import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
+import { storeFault } from "../store/fault.js";
 import { answerAsServed } from "../answer-json.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
@@ -794,8 +795,10 @@ interface CliRecord {
  *  fault left with a start and no end ended interrupted (the CLI never runs it again: its own resume says so). Each entry
  *  it writes carries when it was written (`at`, ms, from the loop's clock `now`), as pi's own entries carry their
  *  message's timestamp: the Timeline dates its rows by them. `endsItsCalls`: a harness that says each call's end itself
- *  (pi, of the calls its tools nest: it reruns a replay-safe one a crash cut), so none is ended interrupted here. */
-async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false): Promise<CliRecord> {
+ *  (pi, of the calls its tools nest: it reruns a replay-safe one a crash cut), so none is ended interrupted here.
+ *  `rerunsSafe`: a CLI whose resume runs a replay-safe call a crash or a lapse cut again (its facts do not say
+ *  rerunsStarted false: resumeUnstartedCalls), so that call's end is its run's, never interrupted here. */
+async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false): Promise<CliRecord> {
   const root = await harness.root(context);
   const append = async (kind: string, data: CallStartData | CallEndData | MessageData): Promise<void> => {
     await harness.commit((tx) => tx.appendEntry(root.id, { kind, data: { ...data, at: now() } as unknown as JsonValue }), context);
@@ -820,6 +823,11 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   // A call of a tool that only nests calls (its start marked `nests`): never ended interrupted at a record's open, as it
   // runs again whole; only the run's end ends it (openCalls).
   const nesting = new Set<string>();
+  // A replay-safe call (its start marked replaySafe), on a CLI that reruns one (rerunsSafe): never ended interrupted at a
+  // record's open either. Its kernel effect, cut before its end, was released to run again (kernel.retry), and the CLI's
+  // resume runs it again through its tool bridge (resumeUnstartedCalls), so its end is that run's; one never run again
+  // is ended by the run's end (openCalls).
+  const safe = new Set<string>();
   // The calls still open: no end, and not parked unsent. None for a harness that says each call's end (endsItsCalls).
   const openNow = (): string[] => (endsItsCalls ? [] : [...started].filter(([callId, ended]) => !ended && !(parked.has(callId) && !sent.has(callId))).map(([callId]) => callId));
   // The call of the harness's own each call runs inside (nestedIn), named on the call's start.
@@ -842,7 +850,7 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   // The end-of-run turn asked last, while no turn of the job's (its input, a message, a follow-up) opened after it.
   let lastAsked: string | undefined;
   for (const entry of await entriesOf(journal, root.id, context)) {
-    const data = (entry.data ?? {}) as { callId?: unknown; role?: unknown; status?: CallStatus; output?: unknown; parked?: unknown; nests?: unknown; requestId?: unknown; commandId?: unknown; kept?: unknown };
+    const data = (entry.data ?? {}) as { callId?: unknown; role?: unknown; status?: CallStatus; output?: unknown; parked?: unknown; nests?: unknown; replaySafe?: unknown; requestId?: unknown; commandId?: unknown; kept?: unknown };
     if (entry.kind === KINDS.messageSending && typeof data.commandId === "number") sending.add(data.commandId);
     if (entry.kind === KINDS.endOfRunTurn && data.role === "person" && typeof data.requestId === "string") {
       askedAt.set(data.requestId, entry.id as EntryId);
@@ -853,6 +861,7 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     if (entry.kind === KINDS.callEnd && typeof data.callId === "string") ends.set(data.callId, { status: data.status ?? "done", ...(typeof data.output === "string" ? { output: data.output } : {}) });
     if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.parked === true) parked.add(data.callId);
     if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.nests === true) nesting.add(data.callId);
+    if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.replaySafe === true) safe.add(data.callId);
     if (entry.kind === KINDS.callSent && typeof data.callId === "string") sent.add(data.callId);
     if (entry.kind === KINDS.callStart && typeof data.callId === "string") started.set(data.callId, started.get(data.callId) ?? false);
     else if (entry.kind === KINDS.callEnd && typeof data.callId === "string") started.set(data.callId, true);
@@ -862,7 +871,7 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     if ((entry.kind === KINDS.message || entry.kind === KINDS.input) && typeof data.requestId === "string") followUps.add(data.requestId);
   }
   for (const callId of openNow()) {
-    if (nesting.has(callId)) continue;
+    if (nesting.has(callId) || (rerunsSafe && safe.has(callId))) continue;
     await append(KINDS.callEnd, { callId, status: "interrupted" });
     started.set(callId, true);
     ends.set(callId, { status: "interrupted" });
@@ -2988,7 +2997,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         const gateOf = preIntentGate(spec, hooks, wrapUpRefusal);
         // A CLI's run: the loop keeps its visible record (record: "loop"), every call a crash or a fault left open ended.
-        const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd) : undefined;
+        const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd, false, spec.facts !== undefined && spec.facts.rerunsStarted !== false) : undefined;
         cliRecord = record;
         // Each tool the session runs on the host, the host's own and any its adapter adds (SessionIO.hostTool: a CLI's
         // read_skill_file), the same way: a CLI's call on its record, so the run's Timeline shows it and its result.
@@ -3164,6 +3173,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
         const chats = new Map<number, ReturnType<RunTrace["request"]>>();
         const counted: typeof port = {
+          // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
+          measures: () => capNow() !== undefined,
           beforeRequest: async (request) => {
             // The CLI's next request of its main model after its question to the person: never admitted, it asks for the
             // turn's cut (TurnCut). Its side calls and the host's own requests go on.
@@ -3210,6 +3221,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (firstRequestAt === undefined) {
                 firstRequestAt = stepNow();
                 markOnce("loop.model.request", firstRequestAt);
+                // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
+                try {
+                  deps.modelAsked?.();
+                } catch {
+                  // A runner that could not be told reserves until its minute is out.
+                }
               }
               if (resultAt !== undefined) {
                 markOnce("loop.tool.result", resultAt);
@@ -3531,7 +3548,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
         await reportHeld(harness, root.id);
-        if (restarts > restartLimit + 1) {
+        // pi counts its own task's restarts (restart_limit) and ends the run at its limit first; this is its backstop, one
+        // past it. A CLI has no count of its own, and its resume runs a replay-safe call a fault cut again
+        // (resumeUnstartedCalls): this is its bound, at the limit.
+        if (restarts > restartLimit + (spec.record === "loop" ? 0 : 1)) {
           return await writeEnd(harness, root, gate, { state: "failed", summary: `the kernel faulted on every restart (${restarts} restarts)` }, [], await cutRows(claim, spec, "faulted"));
         }
         // A held computer waits for its owner's start before the agent's first input; the owner's calls set the task up
@@ -4097,6 +4117,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
+      // A store fault a retry can mend (store/fault.ts: a deadline, a lock, a lost connection, here or wrapped in pi's
+      // SessionFailed) writes no end: thrown as it is, its runner hands the run back to resume from its journal, under the
+      // turn's budget of such resumes (runner.ts storeFaulted), and ends it there in the store's words.
+      if (storeFault(error) === "transient") throw error;
       // A failure with no end written yet. While the journal still takes a commit, the run's end is written with why (the
       // run patch in that commit), so the journal and the live view read it failed too. A parked run brought back is never
       // failed by its resume: thrown, it stays parked and is tried again after a backoff, as is any failure whose end could

@@ -92,8 +92,12 @@ test("runs.purge keeps a final run's row as its tombstone and no other table nam
   const before = await mentions(file, "run-a");
   assert.ok(before.includes("run_launch.run_id") && before.includes("run_origins.run_id") && before.includes("pi_conversations.run_id") && before.includes("triggers.last_run_id"), `the run is named across the store before: ${before}`);
   const sibling = await mentions(file, "run-b");
+  // A reader of the run (the server's, no claim) open across the purge.
+  const reader = store.readJournal("run-a");
+  assert.deepEqual(await reader.conversation(1, BACKGROUND_CONTEXT), { id: 1 }, "the reader reads its conversation before");
 
   await store.runs.purge("run-a", KEPT);
+  assert.equal(await reader.conversation(1, BACKGROUND_CONTEXT), undefined, "and finds it gone after, as its entries are");
 
   assert.deepEqual(await mentions(file, "run-a"), ["learning_proposals.run_id", "runs.id"], "only its tombstone and its kept learning's row name it");
   const { run, learning } = await rowsOf(file, "run-a");

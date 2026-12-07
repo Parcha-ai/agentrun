@@ -25,8 +25,9 @@ overrides:
   # minimatch 7.4.0 through 11.0.7: GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75, GHSA-c859-jr93-m5j4 (glob 13, which
   # typescript-json-schema brings, takes 10.x, which has no patched release).
   minimatch@>=7.4.0 <11.0.8: ^11.0.10
-  # tar 7: every advisory npm's audit names on it (e2b requires ^7.5.22, through its latest release;
-  # scripts/audit-exceptions.mjs lists them).
+  # tar 7: every advisory npm's audit names on it (e2b requires ^7.5.22, through its latest release). No published
+  # package brings e2b: @parcha/agentrun-computer names it as an optional peer, so only a consumer that installs it for
+  # the E2B provider gets a tar 7, and the provider's README gives that consumer the same override.
   tar@>=7.5.22 <8.0.0: ^8.0.4
 
 # No dependency runs an install script (npm ci --ignore-scripts before). A new dependency with one fails the install
