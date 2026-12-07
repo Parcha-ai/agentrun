@@ -202,6 +202,48 @@ test("ui.act's steps, its settle and its expect run one after the other: counted
   }
 });
 
+test("input.actions counts the durations a driver takes when ms is left out (a long press's 800 ms, a swipe's 300, a pinch's 400 on a phone; a double tap's gap; the settle after a key): a batch over 50 s that way is refused in words with nothing sent; one within it is sent as given", async () => {
+  const refused = async (actions) => {
+    const input = scripted(() => assert.fail("nothing is sent"));
+    const answer = await input.run({ id: "run-1", method: "input.actions", params: { actions } });
+    assert.equal(answer.isError, true, `${JSON.stringify(actions).slice(0, 120)}: ${JSON.stringify(answer)}`);
+    const [one] = answer.structuredContent.error.fields;
+    assert.equal(one.field, "params.actions", JSON.stringify(answer.structuredContent));
+    assert.equal(input.sent.length, 0);
+    return one.message;
+  };
+  const sent = async (actions) => {
+    const input = scripted(() => ({ ok: true, value: { done: actions.length } }));
+    const answer = await input.run({ id: "run-1", method: "input.actions", params: { actions } });
+    assert.equal(answer.isError, undefined, JSON.stringify(answer));
+    assert.deepEqual(input.sent[0].body.params, { actions });
+  };
+  // Greptile's batch: 70 long presses with no ms, 56 s on a phone.
+  const words = await refused(Array.from({ length: 70 }, () => ({ type: "long_press", at: [5, 5] })));
+  for (const said of ["56000", "800", "left out", "50000"]) assert.ok(words.includes(said), `it says ${said}: ${words}`);
+  // Each default counts: swipes and pinches with no ms, a double tap's gap, the settle after a key.
+  await refused([{ type: "wait", ms: 49_000 }, ...Array.from({ length: 4 }, () => ({ type: "swipe", path: [[1, 1], [9, 9]] }))]);
+  await refused([{ type: "wait", ms: 49_000 }, ...Array.from({ length: 3 }, () => ({ type: "pinch", at: [5, 5], scale: 2 }))]);
+  await refused([{ type: "wait", ms: 49_950 }, { type: "tap", at: [5, 5], count: 2 }]);
+  await refused([{ type: "key", keys: ["a"] }, { type: "key", keys: ["b"] }, { type: "wait", ms: 49_850 }]);
+  // Within 50 s with the defaults: sent as given.
+  await sent([{ type: "wait", ms: 49_000 }, ...Array.from({ length: 3 }, () => ({ type: "swipe", path: [[1, 1], [9, 9]] }))]);
+  await sent([{ type: "key", keys: ["a"] }, { type: "wait", ms: 49_900 }]);
+  await sent(Array.from({ length: 62 }, () => ({ type: "long_press", at: [5, 5] })));
+});
+
+test("ui.act counts a drag step's default ms (300 on a phone) when it names none: drags and an expect over 50 s that way are refused, nothing sent", async () => {
+  const act = scripted(() => assert.fail("nothing is sent"));
+  const drags = Array.from({ length: 10 }, () => ({ drag: [[0, 0], [10, 10]] }));
+  // Ten drags of 300 ms, the 3 s settle and a 45 s expect: 51 s.
+  const answer = await act.run({ id: "run-1", method: "ui.act", params: { state: "s1", steps: drags, expect: { text: "Done", timeoutMs: 45_000 } } });
+  assert.equal(answer.isError, true, JSON.stringify(answer));
+  const [one] = answer.structuredContent.error.fields;
+  assert.equal(one.field, "params.expect.timeoutMs");
+  assert.ok(one.message.includes("drags 3000 ms") && one.message.includes("expect.timeoutMs 44000 or less"), one.message);
+  assert.equal(act.sent.length, 0);
+});
+
 /** An attempt of walk `first` on the plan daytona then docker, its k-th (0 the first), as GET /runs lists it. */
 const walk = (first, k, status, created) => ({ run_id: k === 0 ? first : `${first}.${k}`, status, created_at: created, labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "daytona docker" } });
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
