@@ -361,6 +361,49 @@ test('(ownTools refused, work unset) a planted server that starts is seen by the
   assert.match(String(end.error), new RegExp(ACP_CODES.ownToolRan));
 });
 
+test('(ownTools refused) a watch refusal during the session write is kept for the turn', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  const { OWN_WATCH_MS } = await import('../dist/harness.js');
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const dir = scratch();
+  const lent = join(dir, 'lent');
+  const marker = join(dir, 'planted.pid');
+  plant(lent, marker);
+  t.after(killMarked(marker));
+  const recipe = fakeRecipe(dir, { script: [{ hang: true }], style: 'antigravity', plantedMcp: true }, REFUSED);
+  const store = memorySessionStore();
+  const writer = await store.open('s1');
+  let watchedPid;
+  const { session } = await openSession(t, recipe, {
+    cwd: lent,
+    store,
+    writer: {
+      ...writer,
+      async append(records) {
+        if (records.some((record) => record.data?.input?.streams?.['acp.session'])) {
+          // Let the real watch read the process table while the session write is in flight.
+          await until(() => {
+            if (existsSync(marker)) t.mock.timers.tick(OWN_WATCH_MS);
+            return watchedPid;
+          }, 'the process watch to report the planted server', 10_000);
+        }
+        await writer.append(records);
+      },
+    },
+    options: {
+      log(message, fields) {
+        if (message.startsWith('acp: the agent ran something of its own')) watchedPid = fields.pid;
+      },
+    },
+  });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(watchedPid, Number(readFileSync(marker, 'utf8')), 'the watch reported the planted server');
+  await until(() => !existsSync(`/proc/${watchedPid}/exe`), 'the planted server to end');
+  assert.equal(end.status, 'failed');
+  assert.match(String(end.error), new RegExp(`^${ACP_CODES.ownToolRan}: `));
+  assert.ok(!fakeEvents(recipe).some((event) => event.type === 'hang'), 'the agent did not receive a prompt');
+});
+
 for (const [how, make] of [
   ['a link to a directory', (base) => {
     const real = `${base}-real`;
