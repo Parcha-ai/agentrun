@@ -270,6 +270,13 @@ test("in a run's own process, a write as one call and a write past the channel's
   assert.equal(run.disk.files.get(`${ROOT}/held.bin`), undefined);
 });
 
+test("in a run's own process, an append through the attached computer is read joined to the bytes its folder was sent before the attach: a value it completes is refused", { timeout: 60_000 }, async (t) => {
+  const run = await heldRun(t);
+  await run.ws.write("work/split.md", `head ${CANARY.slice(0, 14)}`);
+  const attached = await run.attach();
+  await assert.rejects(attached.append("work/split.md", CANARY.slice(14)), (error) => error.code === "REFUSED" && !error.message.includes(CANARY.slice(14)));
+});
+
 test("in a run's own process, what it writes through the computer that mounts its folder lands in the computer cut by its runner, big writes too", { timeout: 60_000 }, async (t) => {
   const run = await heldRun(t);
   const attached = await run.attach();
@@ -384,6 +391,28 @@ test("a refused file is named by position, never by its path: the words carry no
   const put = await ws.syncStore().put("synced/report-q3.bin", binary);
   assert.equal(put.ok, false);
   assert.ok(!put.error.message.includes("report-q3"), put.error.message);
+});
+
+test("an append to a file whose last bytes this Workspace no longer keeps (more than a thousand files written since) reads them from the file: a value it completes is refused", async () => {
+  const { ws, file } = await opened();
+  await ws.write("old/split.txt", `head ${CANARY.slice(0, 14)}`);
+  for (let at = 0; at < 1100; at++) await ws.write(`many/${at}.txt`, "plain");
+  await assert.rejects(ws.append("old/split.txt", `${CANARY.slice(14)} end`), (error) => error.code === "REFUSED" && !error.message.includes(CANARY.slice(14)));
+  assert.ok(!Buffer.from(file("old/split.txt")).toString("latin1").includes(CANARY));
+  // A file this Workspace never wrote (written before it was opened) is read the same way.
+  const again = await opened();
+  await again.ws.write("before/split.txt", `head ${CANARY.slice(0, 14)}`);
+  const reopened = (await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(again.disk), redact: runnerCut(), log: () => {} })).workspace;
+  await assert.rejects(reopened.append("before/split.txt", CANARY.slice(14)), (error) => error.code === "REFUSED");
+  await reopened.append("before/split.txt", " and plain words");
+  assert.match(Buffer.from(again.file("before/split.txt")).toString("utf8"), / and plain words$/);
+});
+
+test("a file that is not UTF-8 text is refused when its base64 decodes to a held value JSON-escaped (one that holds a quote)", async () => {
+  const { ws, file } = await opened(heldRedactor(secretRedactor([CANARY_2])));
+  const json = Buffer.from(JSON.stringify({ password: CANARY_2 }), "utf8").toString("base64");
+  await assert.rejects(ws.write("media/json.bin", Buffer.concat([Buffer.from([0]), Buffer.from(json)])), (error) => error.code === "REFUSED");
+  assert.equal(file("media/json.bin"), undefined);
 });
 
 test("a value split across appends to one file, or across a write and the append after it, is refused at the append that completes it, and the file never holds it", async () => {

@@ -357,7 +357,7 @@ export class HeldLeft extends Error {
  *  - as UTF-16, little- or big-endian (a Windows text file, a registry export);
  *  - in its percent-encoded or base64 runs decoded again and again (decodedReads: partly percent-encoded, encoded
  *    twice, base64 of a percent-encoded value; a decoded binary run read from the shortest held form's length), each
- *    read for the value as it stands; bytes whose decodings come to more than fileReadBudget characters count as
+ *    read for every form heldSpans finds (base64 of a JSON text that holds a value JSON-escaped); bytes whose decodings come to more than fileReadBudget characters count as
  *    holding one, as requestCut refuses such a text.
  *  Not the whole-text matcher requestCut runs on text: on bytes that are no text it costs about 50 ms a kilobyte. A
  *  redactor that does not know its values: whether it changes them. */
@@ -378,7 +378,8 @@ export function bytesHold(redact: Redact): (latin1: string) => boolean {
     // Decoded binary runs read from the shortest held form's length, as requestCut reads them: a short value
     // percent-encoded between unprintable bytes inside base64 is a run shorter than BINARY_PIECE_MIN.
     const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMinOf(shortestForm(heldNeedles(values))));
-    return reads === undefined || reads.some((read) => plain.some((value) => read.includes(value)));
+    // Each read for every form the held rule finds in place (a value JSON-escaped in a decoded JSON text among them).
+    return reads === undefined || reads.some((read) => heldSpans(read, plain).length > 0);
   };
 }
 

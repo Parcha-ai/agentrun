@@ -50,8 +50,10 @@ const tailOf = (redact: Redact): number => {
   const values = redact.heldValues?.();
   return values === undefined ? TAIL_MAX : Math.min(TAIL_MAX, Math.max(0, ...values.map((value) => Buffer.byteLength(value) * 9 + 16)));
 };
-/** How many files' last bytes are kept, the oldest let go first. */
+/** How many files' last bytes are kept, the oldest let go first (an append to one let go reads them from the file). */
 const TAILS_KEPT = 1024;
+/** What a run's folder's Workspace and those attached from it share: each file's kept last bytes, and its last call. */
+type HeldFolder = { readonly tails: Map<string, Buffer>; readonly turns: Map<string, Promise<unknown>> };
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** `data` as text when it is UTF-8 with no NUL, else undefined. */
@@ -105,7 +107,7 @@ function heldCuts(redact: Redact) {
 /** `ws` with what it sends cut of every value `redact` holds: its writes, creates and appends cut, a file that is not
  *  text and holds one refused, a path that holds one refused, and the same of the Workspace its attach hands back and of
  *  the store its syncStore hands. Reads, lists, exec and the rest go to `ws` as they are. */
-export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
+export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFolder = { tails: new Map(), turns: new Map() }): Workspace {
   const cuts = heldCuts(redact);
   const refuse = (words: string): never => {
     throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${words}`, { words });
@@ -119,8 +121,9 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
     if ("refused" in got) return refuse(got.refused);
     return got.data;
   };
-  /** The last bytes sent to each file through this Workspace (tailOf), so an append is read joined to them. */
-  const tails = new Map<string, Buffer>();
+  /** The last bytes sent to each file through this Workspace or one attached from it (tailOf), so an append is read
+   *  joined to them. */
+  const { tails, turns } = shared;
   const bytesOf = (data: Uint8Array | string): Buffer => (typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data.buffer, data.byteOffset, data.byteLength));
   const keepTail = (path: string, sent: Buffer): void => {
     tails.delete(path);
@@ -130,20 +133,30 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
       tails.delete(old);
     }
   };
-  /** `data` cut for an append to `path`, refused when, joined to the last bytes sent to it, it completes a held value. */
-  const appendFor = (path: string, data: Uint8Array | string): Buffer => {
+  /** The last bytes of file `path` (tailOf): the ones kept as sent, else read from the file itself (one this Workspace
+   *  never wrote, or whose kept bytes were let go past TAILS_KEPT); none where nothing is there. */
+  const tailFor = async (path: string): Promise<Buffer> => {
+    const kept = tails.get(path);
+    if (kept !== undefined) return kept;
+    const at = await ws.stat(path);
+    if (at?.kind !== "file" || at.size === 0) return Buffer.alloc(0);
+    const length = tailOf(redact);
+    return Buffer.from(await ws.read(path, { offset: Math.max(0, at.size - length), length }));
+  };
+  /** `data` cut for an append to `path`, refused when, joined to `tail` (the file's last bytes), it completes a held
+   *  value. */
+  const appendFor = (path: string, data: Uint8Array | string, tail: Buffer): Buffer => {
     const sent = bytesOf(cutFor(path, data));
-    const tail = tails.get(path);
-    if (tail?.length) {
+    if (tail.length) {
       const join = Buffer.concat([tail, sent.subarray(0, tailOf(redact))]);
       const got = cuts.data(join);
       if ("refused" in got || got.data !== join) refuse(HELD_JOIN_WORDS);
     }
     return sent;
   };
-  /** The last call to change each file, so the next waits for it: a file's check, its send and its tail's update run one
-   *  at a time, and two appends started together each read the other's bytes. A failed call lets the next run. */
-  const turns = new Map<string, Promise<unknown>>();
+  /** The last call to change each file (turns, shared with an attached Workspace), so the next waits for it: a file's
+   *  check, its send and its tail's update run one at a time, and two appends started together each read the other's
+   *  bytes. A failed call lets the next run. */
   const inTurn = <T>(path: string, call: () => Promise<T>): Promise<T> => {
     const before = turns.get(path);
     const mine = before === undefined ? call() : before.then(call, call);
@@ -172,9 +185,12 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
         }
       : {}),
     append: (path, data) => inTurn(path, async () => {
-      const sent = appendFor(path, data);
+      // The path first: a path that holds a value is refused before the file's last bytes are asked for.
+      pathChecked(path);
+      const tail = await tailFor(path);
+      const sent = appendFor(path, data, tail);
       await ws.append(path, sent);
-      keepTail(path, Buffer.concat([tails.get(path) ?? Buffer.alloc(0), sent]));
+      keepTail(path, Buffer.concat([tail, sent]));
     }),
     stat: (path) => ws.stat(path),
     list: (dir) => ws.list(dir),
@@ -193,7 +209,8 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
       return ws.process;
     },
     mountSpec: () => ws.mountSpec(),
-    attach: async (computer, check) => heldFilesWorkspace(await ws.attach(computer, check), redact),
+    // The computer mounts the same folder: its Workspace reads and keeps the same files' tails and turns.
+    attach: async (computer, check) => heldFilesWorkspace(await ws.attach(computer, check), redact, shared),
     ...(syncStore ? { syncStore: () => heldFolderStore(syncStore(), redact) } : {}),
   };
 }
