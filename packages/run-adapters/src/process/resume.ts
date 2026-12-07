@@ -10,7 +10,8 @@
 // the drive's open (`kernel.retry`): it runs again through the bridge, as pi's does, and its result is settled, so the
 // model reads the call's result and never an "interrupted" in its place. It runs again only as its intent recorded it:
 // the transcript is a file the run's own processes can write, so one whose tool or input differs from the record is
-// left to the CLI, answered interrupted, never run with what the file says. A call that is never replayed and was cut off
+// left to the CLI, answered interrupted, never run with what the file says; so is one the bridge has no tool for (a
+// harness's own built-in), never answered "unknown tool". A call that is never replayed and was cut off
 // (an end the records mark interrupted), and one a stop cut (its turn ended interrupted), are the CLI's own recovery as
 // before: never run again here. A gate that parks again rejects out of here with nothing written and nothing settled.
 import type { DriveContext } from '../kernel/index.js';
@@ -47,15 +48,23 @@ function canonical(value: unknown): string {
 /** The dangling calls the drive released to run again (replay-safe, cut off before their end: `kernel.retry`) in the turn
  *  a crash or a lapse left open, each as its intent recorded it: the transcript's tool and input must be the recorded
  *  ones (its step `tool.<name>` and its input), else it is not run again. The transcript is a file the run's processes
- *  can write; the intent is the drive's own record, of the call the gate let through. A call a stop cut ended its turn
- *  (interrupted) with it: never run again, it is the CLI's to answer interrupted. */
-export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall[]): DanglingCall[] {
+ *  can write; the intent is the drive's own record, of the call the gate let through. And `bridge` must have the tool:
+ *  a call it cannot run (a harness's own built-in, recorded under the same `tool.<name>` steps, or a tool gone since) is
+ *  the CLI's to answer interrupted, never "unknown tool". A call a stop cut ended its turn (interrupted) with it: never
+ *  run again, it is the CLI's to answer interrupted. */
+export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall[], bridge: Pick<ToolBridge, 'get'>): DanglingCall[] {
   const state = ctx.state();
   const open = new Set(openTurn(state)?.calls.map((effect) => effect.key) ?? []);
   return dangling.filter((call) => {
     const key = toolKey(call.callId);
     const recorded = state.effects.get(key);
-    return recorded?.status === 'pending' && open.has(key) && recorded.name === `tool.${call.tool}` && canonical(recorded.input) === canonical(call.args);
+    return (
+      recorded?.status === 'pending' &&
+      open.has(key) &&
+      recorded.name === `tool.${call.tool}` &&
+      canonical(recorded.input) === canonical(call.args) &&
+      bridge.get(call.tool) !== undefined
+    );
   });
 }
 
@@ -80,7 +89,7 @@ export async function resumeUnstartedCalls(
   dangling: readonly DanglingCall[],
   settle: (call: DanglingCall, outcome: CallOutcome) => Promise<void>,
 ): Promise<void> {
-  const taken = new Set([...unstartedCalls(ctx, dangling), ...releasedCalls(ctx, dangling), ...endedCalls(ctx, dangling)]);
+  const taken = new Set([...unstartedCalls(ctx, dangling), ...releasedCalls(ctx, dangling, bridge), ...endedCalls(ctx, dangling)]);
   for (const call of dangling) {
     if (!taken.has(call)) continue;
     const result = await bridge.call(call.tool, call.args, call.callId);

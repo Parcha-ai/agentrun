@@ -181,3 +181,19 @@ test('a built-in recorded after the fact (an end with no begin) takes its replay
   assert.equal(effect.error?.interrupted, true, 'the open ended it interrupted, as a cut `never` call');
   assert.equal(starts(await store.read('s8'), 'b1')[0].data.replay, 'never', "recorded with its harness's policy for Bash, never");
 });
+
+test("a released call the bridge has no tool for (a built-in its harness calls replay-safe, its transcript entry as recorded) is never handed to the bridge: left to the CLI (interrupted), never \"unknown tool\"", async () => {
+  const store = memorySessionStore();
+  const inner = await store.open('s9');
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => { if (records.some((r) => r.kind === KERNEL_RECORDS.end)) throw new SessionFenced('s9'); await inner.append(records); } };
+  const first = await openDrive({ writer, signal: new AbortController().signal });
+  // A harness whose Read built-in is replay-safe (Claude's safe built-ins), recorded after the fact; the lapse cuts its end.
+  const builtins = new BuiltinCalls(first, { live: false, replay: (name) => (name === 'Read' ? 'safe' : 'never') });
+  await builtins.end('r1', { name: 'Read', input: { file_path: 'notes.txt' }, text: 'notes' });
+  const second = await openDrive({ writer: await store.open('s9'), signal: new AbortController().signal });
+  assert.equal(second.state().effects.get('tool:r1')?.status, 'pending', 'the open released it, replay-safe');
+  const bridge = toolBridge(second, [lookupTool([])]);
+  const settled = [];
+  await resumeUnstartedCalls(second, bridge, [{ callId: 'r1', tool: 'Read', args: { file_path: 'notes.txt' } }], async (call, outcome) => { settled.push([call.callId, outcome]); });
+  assert.deepEqual(settled, [], 'never settled as "unknown tool: Read": the bridge has no Read, so the CLI answers it interrupted');
+});
