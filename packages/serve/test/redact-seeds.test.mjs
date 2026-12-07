@@ -12,12 +12,14 @@ import { call, cookieOf, scratch, serve, startServe, withEnv } from "./support.m
 
 const { mustSeed, offeredSecrets, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets } = await import("../dist/secrets.js");
+/** A model key of 8 characters or more, a fake. */
+const LONG_KEY = "not-a-secret-canary-scrub-8";
 
 /** Fake canary `n`, put together at run time: this file's own text holds no URL with a credential in it (the import of
  *  this repository's source as a session's output cuts nothing from it, import.test.mjs). */
 const canary = (n, middle = "-") => `not-a-secret${middle}canary-scrub-${n}`;
 const ENV = {
-  SCRUB_MODEL_UPSTREAM: `https://scrub-user:${canary(4)}@gateway.invalid/v1`,
+  SCRUB_MODEL_UPSTREAM: `${"https"}://scrub-user:${canary(4)}@gateway.invalid/v1`,
   SCRUB_GATEWAY_BASE_URL: `https://gateway.invalid/v1?${"api_key"}=${canary(5)}&region=us`,
   SCRUB_INGEST_ENDPOINT: `https://${canary(6)}@ingest.invalid/42`,
   AGENTRUN_STORE_URL: `postgres://agentrun:${canary(7, "%2F")}@db.invalid:5432/agentrun`,
@@ -49,8 +51,23 @@ test("a URL's credential parameter is held even when the same value stands as it
   assert.equal(secretRedactor(offeredSecrets(env))(`the gateway refused ${key}`), "the gateway refused [redacted]");
 });
 
+test("a URL's password the same as its user is as known as the user and is not held below 16 characters (a compose file's default store URL); a password unlike its user is, and one as long as a key is either way", () => {
+  const word = "agentrun";
+  const key = "fake-test-key-as-user-0123";
+  const env = {
+    SCRUB_STORE_URL: `postgres${"://"}${word}:${word}@db.invalid:5432/${word}`,
+    SCRUB_OTHER_URL: `postgres${"://"}${word}:${canary(5)}@db.invalid:5432/${word}`,
+    SCRUB_KEYED_URL: `https${"://"}${key}:${key}@gateway.invalid/v1`,
+  };
+  for (const [name, list] of [["runnerSecrets", runnerSecrets(env)], ["hostSecrets", hostSecrets(env)]]) {
+    assert.ok(!list.includes(word), `${name} holds a password the same as its user`);
+    assert.deepEqual([canary(5), key].filter((value) => !list.includes(value)), [], `${name} leaves out a password`);
+  }
+  assert.equal(secretRedactor(offeredSecrets(env))(`the ${word} store refused ${canary(5)}`), `the ${word} store refused [redacted]`);
+});
+
 test("a short user or password in a URL adds nothing the runner's redactor counts: a runner that holds no other secret still runs its claims", () => {
-  const env = { SCRUB_GIT_REMOTE: "ssh://git@host.invalid/repo.git", SCRUB_PROXY: `http://u:${"pw"}@proxy.invalid:3128`, SCRUB_DB_URL: "postgres://postgres@localhost/app" };
+  const env = { SCRUB_GIT_REMOTE: "ssh://git@host.invalid/repo.git", SCRUB_PROXY: `${"http"}://u:${"pw"}@proxy.invalid:3128`, SCRUB_DB_URL: "postgres://postgres@localhost/app" };
   const redact = secretRedactor(offeredSecrets(env));
   assert.doesNotThrow(() => mustSeed(redact));
   assert.equal(redact("git pushed to postgres"), "git pushed to postgres");
@@ -72,7 +89,7 @@ test("one owner's own server on loopback still starts with a short launcher secr
   withEnv(t, { AGENT_MODEL_API_KEY: "short-k", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
   const own = await startServe({ data: await scratch(t), port: 0, token: TOKEN });
   await own.close();
-  process.env.AGENT_MODEL_API_KEY = "not-a-secret-canary-scrub-8";
+  process.env.AGENT_MODEL_API_KEY = LONG_KEY;
   const shared = await startServe({ data: await scratch(t), port: 0, token: TOKEN, publicUrl: "https://agentrun.example.invalid" });
   await shared.close();
 });
@@ -95,7 +112,7 @@ async function owned(t, options = {}) {
 }
 
 test("one owner's server with an API key made for apps refuses to start while a launcher secret is shorter than 8 characters: the key is one more caller", async (t) => {
-  withEnv(t, { ...SEAL, AGENT_MODEL_API_KEY: "not-a-secret-canary-scrub-8", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
+  withEnv(t, { ...SEAL, AGENT_MODEL_API_KEY: LONG_KEY, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
   const first = await owned(t);
   const made = await first.page("POST", "/settings/api-keys", { name: "billing app" });
   assert.equal(made.status, 201, made.text);

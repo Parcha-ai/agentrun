@@ -1119,13 +1119,21 @@ test("a Mode 2 run's mount credential, minted on its runner for the computer tha
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   const disk = new FakeArchilDisk();
   const control = archilControlFetch();
-  const deps = { store, sealKey: KEY, env: {}, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  // The computer the runner makes for the claim asks the run's folder for its mount, as a mounting provider's start does:
+  // the mint, on the runner (a run's own process is never handed the credential).
+  let minted = 0;
+  const computerForClaim = async (_claim, _store, opts) => {
+    await opts.workspace.mountSpec();
+    minted += 1;
+    return undefined;
+  };
+  const deps = { store, sealKey: KEY, env: {}, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, computerForClaim };
   const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
   const cut = heldRedactor(keepText);
   const side = host.heldFor(deps, reads, cut, () => {});
   t.after(() => side.release());
-  // The computer's mount asks the run's folder for its spec, as a mounting provider's start does: the mint.
-  await (await side.held.archil()).workspace.mountSpec();
+  await side.held.computer({ hadComputer: async () => false });
+  assert.equal(minted, 1, "the computer asked for the mount");
   assert.ok(control.requests.some((request) => request.method === "POST"), "a credential was minted");
   const left = ["fake-minted-token-1", "fake-test-key-api-0001"].filter((value) => cut(`the mount said ${value} once`) !== "the mount said [redacted] once");
   assert.deepEqual(left, [], "values the runner's redactor does not cut");

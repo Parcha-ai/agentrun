@@ -132,9 +132,14 @@ function secretsRead(env: NodeJS.ProcessEnv, stored?: StoredKeys): string[] {
   const values = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.values(env).map((value) => value ?? "")];
   const inUrls = urlSeeds(values);
   // The credential-named pairs written into them (pairSeeds: a libpq conninfo's `password=`, a JDBC URL's `;password=`),
-  // and a proxy's password written with no scheme (`user:pw@proxy:3128`).
-  return [...held, ...named, ...inUrls, ...pairSeeds(values), ...values.flatMap(schemelessPassword)];
+  // and a proxy's password written with no scheme (`user:pw@proxy:3128`). The OTLP exporter's header lists are read in
+  // their own format, split at their commas first (otlpValues), never as one pair-written value.
+  const paired = [...SECRET_NAMES.map((name) => secret(name, stored) ?? ""), ...Object.entries(env).filter(([name]) => !OTLP_HEADER_LISTS.has(name)).map(([, value]) => value ?? "")];
+  return [...held, ...named, ...inUrls, ...pairSeeds(paired), ...values.flatMap(schemelessPassword)];
 }
+
+/** The variables that hold the OTLP exporter's `key=value,key=value` header lists (otlpHeaderValues reads them). */
+const OTLP_HEADER_LISTS = new Set(["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS"]);
 
 /** A proxy written with no scheme, the whole value (`user:pw@proxy.example:3128`, which curl and others take). */
 const SCHEMELESS = /^[^\s:@/]+:([^\s@/]+)@[A-Za-z0-9.-]+(?::\d+)?\/?$/;
@@ -458,23 +463,27 @@ const asParsed = (part: string): string => {
  *  (credentialNamed), the query split at `&` alone and again at `&` and `;`, as written and decoded; none when no URL
  *  starts at `start`. A query already in `queriesRead` (several URLs nested in one share it) is not read again, and
  *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. `users`: `keys` reads the
- *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out, and a user with
- *  no password beside it is read only in its forms KEY_AS_USER long or more. Its query is read the same either way. */
+ *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out, a password the
+ *  same as its user is left out with it below KEY_AS_USER, and a user with no password beside it is read only in its
+ *  forms KEY_AS_USER long or more. Its query is read the same either way. */
 const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "keys" = "all"): string[] => {
   const url = urlParts(text, start, end);
   if (!url) return [];
   const forms = (part: string) => [part, decoded(part) ?? part, asParsed(part)];
+  // `keys`: a password the same as its user is as known as the user (a compose file's `agentrun:agentrun`), so it is
+  // left out like the user, unless it is KEY_AS_USER long or more, as a user alone is read.
+  const password = (user: string, pass: string): string[] => (users === "keys" && pass === user && pass.length < KEY_AS_USER ? [] : forms(pass));
   const userinfo = url.readings.flatMap((reading, at) => {
     const colon = reading.indexOf(":");
     const parts = colon < 0
       ? forms(reading).filter((form) => users === "all" || form.length >= KEY_AS_USER)
-      : [...(users === "all" ? forms(reading.slice(0, colon)) : []), ...forms(reading.slice(colon + 1))];
+      : [...(users === "all" ? forms(reading.slice(0, colon)) : []), ...password(reading.slice(0, colon), reading.slice(colon + 1))];
     return at === 0 ? parts : parts.filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET);
   });
   // libpq's wider reading (urlParts `wide`): its password alone, at MIN_SECRET or more, since a `?` or `#` before an `@`
   // may as well be a query's or fragment's.
   const colon = url.wide?.indexOf(":") ?? -1;
-  if (url.wide !== undefined && colon >= 0) userinfo.push(...forms(url.wide.slice(colon + 1)).filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET));
+  if (url.wide !== undefined && colon >= 0) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET));
   return [...userinfo, ...[url.query, url.fragment].flatMap(([from, to]) => pairsRead(text, from, to, queriesRead))];
 };
 

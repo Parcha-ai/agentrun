@@ -496,7 +496,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, seen } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -558,7 +558,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
     // in its runner is a process of its own; else the pane loop alone, in this process.
     createLoop: ownProcesses
       ? childLoops({ deps: host, isolation: { kind: "process", why: "a test's runner" }, log: host.log })
-      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? createPaneLoop(given, host) : undefined) }),
+      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => (given.pane ? (seen ? (deps) => (seen(deps), createPaneLoop(given, host)(deps)) : createPaneLoop(given, host)) : undefined) }),
   });
   t.after(() => runner.close().catch(() => {}));
   const entries = async () => (await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
@@ -1477,6 +1477,21 @@ test("a pane whose launch names an archil_disk while its workspace keeps panes o
   assert.match(words, new RegExp(disk.id), `the workspace's disk named: ${words}`);
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "no session handed over");
   assert.ok(!opened.includes(disk.id), `the workspace's disk was never opened for it: ${JSON.stringify(opened)}`);
+});
+
+test("a pane on a Mode 2 server hands its claim's Archil account key to the runner's redactor as the claim opens it", { timeout: 120_000 }, async (t) => {
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  };
+  // The redactor the runner hands the pane's claim: the one every line the pane's run writes goes through.
+  let redact;
+  const { server, sandbox, logged } = await paneRun(t, { setup, seen: (deps) => (redact = deps.redact), hosted: { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
+  await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
+  assert.equal(redact("the key fake-test-key-api-0001 once"), "the key [redacted] once", "the runner's redactor cuts the account key");
 });
 
 /** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */

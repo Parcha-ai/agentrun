@@ -313,6 +313,19 @@ test("on Archil, a workflow run begun in the documents folder as a folder of its
   assert.deepEqual(got.minted(), [], "nothing minted");
 });
 
+test("on Archil, a workflow claim's Archil account key joins the runner's redactor as the claim opens it", async (t) => {
+  const got = await onArchil(t);
+  await got.disk.putObject(`${KEY}/inputs/doc.pdf`, await pdf(got.temp, "On the disk"));
+  await made(got.server, { doc: "inputs/doc.pdf" }, { files: ["file-doc"], filesPlaced: true });
+  const { keepText } = await import("../dist/runner/redact.js");
+  const redact = heldRedactor(keepText);
+  const spec = got.specOf(got.stores[0])({ runId: "run-1", runner: "runner-a", epoch: 1 }, { redact });
+  t.after(async () => (await spec.catch(() => undefined))?.release?.());
+  await spec;
+  assert.equal(got.keys.length, 1, "the claim took the Archil step");
+  assert.equal(redact(`the key ${STAND_IN} once`), "the key [redacted] once", "the runner's redactor cuts the account key");
+});
+
 test("on Archil, a workflow claim refused before it reaches the run's folder takes no Archil step and opens nothing", async (t) => {
   const got = await onArchil(t);
   // A model node naming a tool the runner does not bind for a node: refused at the claim, before anything starts.

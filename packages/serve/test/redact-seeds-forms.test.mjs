@@ -35,7 +35,7 @@ const FORMS = {
   "a raw # in a password": [{ SCRUB_DB: `postgres://app:${canary(16, "#")}@db.invalid/app` }, canary(16, "#")],
   "a raw ? in a password": [{ SCRUB_DB: `postgres://app:${canary(17, "?")}@db.invalid/app` }, canary(17, "?")],
   "a libpq conninfo's password": [{ SCRUB_PG_CONNINFO: `host=db.invalid port=5432 user=app ${"password"}=${canary(18)} dbname=app` }, canary(18)],
-  "a JDBC URL's ;password=": [{ SCRUB_JDBC: `jdbc:sqlserver://db.invalid:1433;databaseName=app;user=app;${"password"}=${canary(19)};encrypt=true` }, canary(19)],
+  "a JDBC URL's ;password pair": [{ SCRUB_JDBC: `jdbc:sqlserver://db.invalid:1433;databaseName=app;user=app;${"password"}=${canary(19)};encrypt=true` }, canary(19)],
   "a proxy with no scheme": [{ SCRUB_HTTPS_PROXY: `app:${canary(20)}@proxy.invalid:3128` }, canary(20)],
   "a URL in JSON with its slashes escaped": [{ SCRUB_UPSTREAM_JSON: `{"url":"https:\\/\\/app:${canary(25)}@gw.invalid\\/v1"}` }, canary(25)],
   "PGPASSWORD": [{ PGPASSWORD: canary(21) }, canary(21)],
@@ -64,7 +64,7 @@ test("a server that reaches more than one caller refuses to start while a key-na
     ["SCRUB_SERVICE_API_KEY", "abc123", "abc123"],
     ["SCRUB_SIGNING_SECRET", "s3cr3t", "s3cr3t"],
     ["PGPASSWORD", "pg-pw1", "pg-pw1"],
-    ["SCRUB_PROXY_URL", `http://u:${"pw12"}@proxy.invalid:3128`, "pw12"],
+    ["SCRUB_PROXY_URL", `${"http"}://u:${"pw12"}@proxy.invalid:3128`, "pw12"],
     ["SCRUB_SHARE_LINK", `https://files.invalid/share#${"password"}=${"frag12"}`, "frag12"],
   ];
   for (const [name, value, secret] of cases) {
