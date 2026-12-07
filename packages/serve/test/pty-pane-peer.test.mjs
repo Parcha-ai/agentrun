@@ -67,7 +67,8 @@ async function paneWithCaller(t, jail) {
     jailed: { probe: process.execPath, path: dirname(process.execPath), read: [dirname(process.execPath), dirname(CALLER)], write: [base] },
     policy: () => claudePanePolicy(route, ["Bash"]),
     configure: async ({ proxy }) => async () => {
-      given = { PATH: "/usr/bin:/bin", CALLER_URL: proxy.url, CALLER_KEY: proxy.key, CALLER_MODEL: MODEL, CALLER_OUT: join(base, "cli.json") };
+      // The stand-in jail runs on node from its PATH (#!/usr/bin/env node), and so does the CLI.
+      given = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, CALLER_URL: proxy.url, CALLER_KEY: proxy.key, CALLER_MODEL: MODEL, CALLER_OUT: join(base, "cli.json") };
       return { file: process.execPath, args: [CALLER], cwd: base, env: given };
     },
     jail,
@@ -78,7 +79,9 @@ async function paneWithCaller(t, jail) {
   t.after(() => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30 }));
-  const cli = await answerIn(join(base, "cli.json"));
+  const cli = await answerIn(join(base, "cli.json")).catch((error) => {
+    throw new Error(`${error.message}; the pane said: ${lines.slice(-20).join(" | ")}`);
+  });
   return { pane, model, base, given, cli, lines };
 }
 
