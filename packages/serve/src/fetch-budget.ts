@@ -205,9 +205,8 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
     async wait(scope, host, { mostMs, signal }) {
       const began = now();
       const deadline = began + mostMs;
-      for (;;) {
+      for (let at = began; ; at = now()) {
         signal?.throwIfAborted();
-        const at = now();
         const weighed = weigh(scope, host, at, "holding", (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
         // Admitted. It may be refused after all before it leaves (mcp-gateway.ts), and then gives its count back.
         if (!("over" in weighed)) return { waitedMs: at - began, release: giveBack(weighed.counted) };
