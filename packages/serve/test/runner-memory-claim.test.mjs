@@ -61,13 +61,16 @@ function heldTurns() {
   return { loops, createLoop, most: () => most };
 }
 
-async function memoryRunner(t, budgetMib, ids, reserve = {}) {
+async function memoryRunner(t, budgetMib, ids, reserve = {}, extra = {}) {
   const { server, runners: [store] } = await stores();
   for (const id of ids) await queue(server, id);
   const turns = heldTurns();
   const events = [];
   let beats = 0;
-  const runner = startRunner({ store: observed(store, recorder()), createLoop: turns.createLoop, name: "runner-a", loops: 10, memory: { budgetMib, weigh, ...reserve }, onEvent: (event) => events.push(event), onBeat: () => void beats++, ...TIMING });
+  const watched = observed(store, recorder());
+  // A test's run end work (runEnded) runs once the run's row reads final, so the runner reads its rows.
+  if (extra.runEnded) watched.runs.get = (runId) => store.runs.get(runId);
+  const runner = startRunner({ store: watched, createLoop: turns.createLoop, name: "runner-a", loops: 10, memory: { budgetMib, weigh, ...reserve }, onEvent: (event) => events.push(event), onBeat: () => void beats++, ...TIMING, ...extra });
   t.after(() => {
     for (const loop of turns.loops.values()) loop.finishTurn();
     return runner.close();
@@ -80,7 +83,7 @@ async function memoryRunner(t, budgetMib, ids, reserve = {}) {
   const held = () => runner.held().map((claim) => claim.runId).sort();
   const state = async (id) => (await server.runs.get(id)).state;
   const released = (id) => until(() => events.some((event) => event.type === "released" && event.runId === id), `${id} released`);
-  return { turns, polls, held, state, released };
+  return { server, turns, polls, held, state, released };
 }
 
 test("a 400 MiB budget holds one claude-agent run: the next heavy run waits queued, and the light run behind it waits too, though it would fit", async (t) => {
@@ -251,6 +254,38 @@ test("under steady arrival a run that has sent its first model request reserves 
   await polls();
   assert.deepEqual(held(), ids.slice(0, 5));
   assert.equal(await state("run-6-heavy"), "queued", "the fifth's own weight is reserved while it starts");
+});
+
+test("a run reopened while its last claim's hold still settles reserves its weight from its new claim: the settling hold, which asked long ago, never lets go of the new claim's reserve", async (t) => {
+  const { claimReserve } = await import("../dist/runner/memory-pressure.js");
+  const used = { mib: 400 };
+  const reserve = claimReserve({ read: container(2000, used) });
+  // The first claim's end waits on its run's end work (runEnded) until the test lets it go: its hold settles only then.
+  let letGo;
+  const ending = new Promise((resolve) => (letGo = resolve));
+  t.after(() => letGo());
+  let ends = 0;
+  const runEnded = async () => {
+    if (++ends === 1) await ending;
+  };
+  const { server, turns, polls, state } = await memoryRunner(t, 100_000, ["run-1-heavy"], { room: reserve.room, claimed: reserve.claimed }, { runEnded });
+  await until(() => turns.loops.has("run-1-heavy"), "run-1 claimed");
+  turns.loops.get("run-1-heavy").ask();
+  turns.loops.get("run-1-heavy").finishTurn();
+  await until(async () => (await state("run-1-heavy")) === "ended", "run-1 ended");
+  await until(() => ends === 1, "run-1's end work under way");
+  // A follow-up reopens it while the first hold still settles: the new claim waits for it, its weight reserved.
+  await server.runs.reopen("run-1-heavy", { kind: "steer", body: { text: "and one more thing" } });
+  const first = turns.loops.get("run-1-heavy");
+  await until(async () => (await state("run-1-heavy")) === "running", "run-1 claimed again");
+  await polls();
+  assert.equal(ends, 1, "the first claim's end work is under way");
+  assert.equal(turns.loops.get("run-1-heavy"), first, "the new claim's loop waits for the first hold to settle");
+  for (const id of ["run-2-heavy", "run-3-heavy", "run-4-heavy", "run-5-heavy"]) await queue(server, id);
+  await until(() => turns.loops.has("run-4-heavy"), "three more heavy runs claimed");
+  await polls();
+  // 400 + 288 (run-1's new claim, still starting) + 3 x 288 = 1552 of the 1700 under 85%: a fifth would be 1840.
+  assert.equal(await state("run-5-heavy"), "queued", "run-1's new claim still reserves its weight");
 });
 
 test("claimReserve: a run still starting reserves its weight less what its tree holds now; nothing once it asked, a minute after its claim, or once no longer held; and nothing where the memory can't be read", async () => {

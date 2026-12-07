@@ -1862,8 +1862,10 @@ export function startRunner(options: RunnerOptions): Runner {
     let heldMib = [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0);
     let holding = runs.size + replaced.size;
     // What its container may still take, the runs it claimed lately counted at what they have still to grow to their
-    // weight: a burst of claims made before any of them grew never takes it past the claim pause's line once they do.
-    let room = budget.room?.(new Map([...runs.values(), ...replaced].map((held) => [held.claim.runId, { root: held.loop.processRoot?.(), asked: held.asked() }])));
+    // weight: a burst of claims made before any of them grew never takes it past the claim pause's line once they do. A run
+    // claimed again while its earlier hold still settles is read by its new hold (put last, so it wins): the earlier one
+    // asked long ago, and the new claim's process starts only once that hold settles.
+    let room = budget.room?.(new Map([...replaced, ...runs.values()].map((held) => [held.claim.runId, { root: held.loop.processRoot?.(), asked: held.asked() }])));
     const claims: Claim[] = [];
     for (const runId of waiting) {
       const mib = weighed.get(runId) ?? 0;
