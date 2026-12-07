@@ -12,10 +12,45 @@ export const MAX_TEXT = 64 << 10;
 export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string>; agentless?: true };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
+/** How long the endpoint lets a call go on, so none stays silent for the 60 s a stock Claude Code cuts a tool call at
+ *  (unless its MCP_TOOL_TIMEOUT raises that). `answerMs`: every tools/call and tasks/* answers by then, a tool past it in
+ *  words (lateResult). `startMs`: computers_start answers `starting` once its start outlives this. `stepMs`: the longest
+ *  one step of a start takes (a provider let go is read for its end up to 15 s), so no step begins that would end past
+ *  startMs. A test's server shortens them (serve's mcpTiming). */
+export type McpTiming = { readonly answerMs: number; readonly startMs: number; readonly stepMs: number };
+export const MCP_TIMING: McpTiming = { answerMs: 55_000, startMs: 50_000, stepMs: 16_000 };
+
 /** What a tool or an extension's method works with: a route's answer, as the caller; another tool's result, as the
- *  caller would get it; and the caller's client capabilities (2026-07-28; none for an older client). */
-export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string };
-export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json> };
+ *  caller would get it; and the caller's client capabilities (2026-07-28; none for an older client). `timing`: the
+ *  endpoint's (MCP_TIMING when absent); `signal`: aborted once the endpoint answered the call past its answer time, so a
+ *  tool begins no more work for an answer no one reads. */
+export type Context = { call: (call: Call, limit?: number) => Promise<Answered>; tool: (name: string, args: Json) => Promise<Json>; client: Json; origin: string; version: string; requestId: string; timing?: McpTiming; signal?: AbortSignal };
+/** A tool. `prepare`: its arguments as it runs with them, made before it runs, so its words past the answer time
+ *  (`late`) name what it was given (computers_start's idempotency_key, one it made). `late`: how to read what it did,
+ *  said when it did not answer in time. */
+export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json>; prepare?: (args: Json) => Json; late?: (args: Json) => string };
+
+/** A tool that did not answer within `answerMs`: an error result naming it, that its work may still be going, and how
+ *  to read what it did. */
+export function lateResult(tool: Tool, args: Json, answerMs: number, requestId: string): Json {
+  const how = tool.late?.(args) ?? `Call ${tool.name} again, or read what it changed with the tool that reads it.`;
+  const message = `${tool.name} did not answer within ${answerMs / 1000} s, under the 60 s a client such as Claude Code cuts a silent tool call at; its work may still be going. ${how}`;
+  return ownResult({ error: { code: "still_working", message, retryable: true, request_id: requestId } }, true);
+}
+
+/** `work`'s value, or `late()`'s once `ms` pass first; `work` goes on, and a failure of its after that is dropped. */
+export async function within<T>(work: Promise<T>, ms: number, late: () => T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(late()), ms);
+  });
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** An argument the tool cannot take: answered as the routes answer a body they refuse (422, by field). */
 export class ArgumentError extends Error {

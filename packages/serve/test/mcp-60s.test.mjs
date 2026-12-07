@@ -51,10 +51,11 @@ async function slowServer(t, mcpTiming) {
 
 const opened = (seam) => Object.values(seam.opened).reduce((sum, n) => sum + n, 0);
 
-/** computers_start with `args` again until its computer is up. */
+/** computers_start with `args` again until its computer is up; a retry past the answer time (still_working) is retried. */
 async function untilUp(tool, args) {
   for (const end = Date.now() + 60_000; Date.now() < end; await sleep(100)) {
     const again = await tool("computers_start", args);
+    if (again.isError && again.structuredContent.error?.code === "still_working") continue;
     assert.equal(again.isError, undefined, JSON.stringify(again.structuredContent));
     if (again.structuredContent.state !== "starting") return again.structuredContent;
   }
@@ -121,7 +122,12 @@ function scripted(answer) {
     },
     tool: async () => ({}), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test",
   };
-  const run = (args) => computerTools().find((one) => one.name === "computers_call").run(args, context);
+  const tool = computerTools().find((one) => one.name === "computers_call");
+  // An argument refused is answered by the endpoint (mcp.ts) as a 422 by field: the same here.
+  const run = (args) => tool.run(args, context).catch((error) => {
+    if (typeof error?.field !== "string") throw error;
+    return { isError: true, structuredContent: { error: { code: "input_invalid", fields: [{ field: error.field, reason: error.reason, message: error.message }] } } };
+  });
   return { sent, run };
 }
 

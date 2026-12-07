@@ -17,7 +17,7 @@ import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
 import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
 import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
-import { ArgumentError, type Context, id, json, MAX_TEXT, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, without, WRITE } from "./mcp-tool.js";
+import { ArgumentError, type Context, id, json, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, within, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -87,6 +87,8 @@ export const TOOLS: Tool[] = [
   {
     name: "whoami", title: "Check the connection", annotations: READ,
     description: "Checks the connection and the token, and says what this server runs: its version, its address and console, the harnesses, tools, efforts, thinking levels and default model it has (GET /v2/capabilities). Call it first.",
+    // Capabilities waits for a change to Claude Code's login on this machine, and the model offers read after it.
+    late: () => "The server is reading its model offers, or a change to Claude Code's login on this machine: call whoami again in a few seconds.",
     inputSchema: { type: "object", properties: {} },
     outputSchema: output({
       type: "object",
@@ -310,8 +312,9 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
 /** The endpoint: `route` serves each tool, `authorized` checks an Authorization header against the server's tokens (and keeps which one opened `req`).
  *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
  *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
-export function mcpEndpoint({ route, authorized, authFailed, version }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string }) {
+export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
   const tools = [...TOOLS, ...computerTools()];
+  const timing: McpTiming = { ...MCP_TIMING, ...shortened };
   const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
@@ -321,12 +324,13 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
 
   const serverInfo = { name: "agentrun-serve", title: "AgentRun Server", version };
 
-  /** What a tool or an extension's method answering `req` works with. */
-  function contextOf(req: IncomingMessage, requestId: string, client: Json): Context {
+  /** What a tool or an extension's method answering `req` works with; `signal` is aborted once the call is answered
+   *  past the answer time. */
+  function contextOf(req: IncomingMessage, requestId: string, client: Json, signal?: AbortSignal): Context {
     const context: Context = {
       call: inProcess(route, req, requestId, "mcp"),
       tool: (name, args) => tools.find((tool) => tool.name === name)!.run(args, context),
-      client, origin: ownOrigin(req), version, requestId,
+      client, origin: ownOrigin(req), version, requestId, timing, ...(signal ? { signal } : {}),
     };
     return context;
   }
@@ -335,7 +339,15 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
    *  and has `server/discover` and the extensions' methods; `client`, its client capabilities. */
   async function handle(method: string, params: unknown, req: IncomingMessage, requestId: string, modern: boolean, client: Json): Promise<{ result: Json } | Failure> {
     const extension = modern ? extensionOf(method) : undefined;
-    if (extension) return extension.answer(method, isObject(params) ? params : {}, contextOf(req, requestId, client), client);
+    if (extension) {
+      // A task's read, update or cancel answers within the answer time too: past it, an error that says to ask again.
+      const late = new AbortController();
+      const named = isObject(params) && typeof params.taskId === "string" ? ` of task ${params.taskId}` : "";
+      return within(extension.answer(method, isObject(params) ? params : {}, contextOf(req, requestId, client, late.signal), client), timing.answerMs, () => {
+        late.abort();
+        return { error: { code: -32603, message: `${method}${named} did not answer within ${timing.answerMs / 1000} s; the task may still be working: call tasks/get again` } };
+      });
+    }
     switch (method) {
       case "initialize": {
         if (modern) break;
@@ -357,7 +369,11 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
         if (!tool) return { error: { code: -32602, message: `no tool ${params.name}: tools/list names them` } };
         try {
           if (params.arguments !== undefined && !isObject(params.arguments)) throw new ArgumentError("arguments", "wrong_type", "arguments is an object");
-          return { result: await tool.run((params.arguments as Json | undefined) ?? {}, contextOf(req, requestId, client)) };
+          const given = (params.arguments as Json | undefined) ?? {};
+          const args = tool.prepare ? tool.prepare(given) : given;
+          // Answered within the answer time, whatever the tool waits on: past it, in words saying how to read what it did.
+          const late = new AbortController();
+          return { result: await within(tool.run(args, contextOf(req, requestId, client, late.signal)), timing.answerMs, () => (late.abort(), lateResult(tool, args, timing.answerMs, requestId))) };
         } catch (error) {
           // An argument the tool cannot take is the tool's error, as the protocol asks, in the routes' own 422 shape.
           if (!(error instanceof ArgumentError)) throw error;

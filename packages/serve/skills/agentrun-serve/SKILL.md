@@ -380,9 +380,12 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
    saved here: each `skipped` row says which key; tell the person, never guess one.
 2. `computers_start` with `{"kind": "sandbox", "idempotency_key": "<your task's id>"}` (add `gpu`, `image` or
    `isolation` only when the work needs them). It waits until one is up and answers its `id`; `tried` says what came of
-   any provider that couldn't. If the call is cut off, call it again with the same key: you get the same computer.
+   any provider that couldn't. A start not up within 50 s answers `state: "starting"` with its `idempotency_key` (one
+   made for you when you gave none): call `computers_start` again with the same arguments and that key until it answers
+   the computer. If the call is cut off, call it again with the same key: you get the same computer, never a second.
 3. `computers_call` with `{"id": "...", "method": "exec.run", "params": {"argv": ["sh", "-c", "..."]}}`, and
-   `files.read` or `files.write`. For work longer than a couple of minutes (a build, a training job), `computers_exec`
+   `files.read` or `files.write`. `exec.run` waits 50 s at most, and a command still running then is killed: for work
+   longer than that (a build, a training job), `computers_exec`
    with `{"id": "...", "argv": ["sh", "-c", "..."]}`: the computer stays held while it runs, and its answer says how to
    wait for it (`process.wait` with `timeoutMs` 50000 at most, again until it has ended: Claude Code cuts a tool call that answers
    nothing for 60 s) and read its output.
