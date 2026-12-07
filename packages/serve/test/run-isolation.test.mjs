@@ -194,6 +194,21 @@ test("a host gives uid isolation when the helper can switch, process isolation w
   await assert.rejects(runIsolationOf({ AGENTRUN_RUN_SLOT_FIRST: "-1" }, 8, log, able), RunIsolationRefused);
 });
 
+test("a helper whose check fails is quoted whole, in its own words, and the refusal names each setting that commonly causes it: file capabilities stripped, no-new-privileges, or a seccomp profile or LSM that blocks user namespaces", async (t) => {
+  // A check that fails for something other than its capabilities, in more than one line: none of it reworded or dropped.
+  const said = "agentrun-runas: unshare(CLONE_NEWUSER): operation not permitted\nagentrun-runas: a run cannot be given a user of its own here (nothing ran)";
+  const refused = await runIsolationOf({}, 8, () => {}, helperOf(t, 1, said)).then(() => null, (error) => error);
+  assert.ok(refused instanceof RunIsolationRefused, String(refused));
+  assert.ok(refused.message.includes(`(${said})`), `the helper's words, whole: ${refused.message}`);
+  for (const named of [/file capabilities/, /no-new-privileges/, /seccomp profile/, /AppArmor/, /SELinux/, /user namespaces/, /AGENTRUN_RUN_USER=same/]) assert.match(refused.message, named);
+  // A check that says why on its output alone: those words, not its exit code.
+  const quiet = join(scratchDir(t, "runas-"), "agentrun-runas");
+  writeFileSync(quiet, `#!/bin/sh\necho 'agentrun-runas: no user namespaces here'\nexit 1\n`);
+  chmodSync(quiet, 0o755);
+  const refusedQuiet = await runIsolationOf({}, 8, () => {}, quiet).then(() => null, (error) => error);
+  assert.match(refusedQuiet.message, /\(agentrun-runas: no user namespaces here\)/);
+});
+
 test("a host that won't let the runner start its helper (spawn EPERM, thrown at once) is refused in words naming the error and AGENTRUN_RUN_USER=same, never a raw throw, and with same the helper is never started", async (t) => {
   const helper = helperOf(t, 0);
   const started = [];
