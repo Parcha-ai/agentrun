@@ -352,6 +352,9 @@ __all__ = [
     "EnrollRemoteConnectorBody",
     "EnrollRemoteConnectorBodyCapabilities",
     "EnrollRemoteConnectorResponse",
+    "EnsureWorkspaceDiskResponse",
+    "EnsureWorkspaceDiskResponseWorkspaceDisk",
+    "EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -387,6 +390,7 @@ __all__ = [
     "FireTriggerResponseError",
     "ForgetSignInResponse",
     "ForgetSignInResponseRemovedItem",
+    "FsResource",
     "GetAgentArchilResponse",
     "GetAgentArchilResponseArchilDisk",
     "GetAgentLearningResponse",
@@ -561,6 +565,8 @@ __all__ = [
     "GetRunUsageResponseLinesItemTokens",
     "GetRunUsageResponseTotal",
     "GetSdkRunResponse",
+    "GetSecretGrantsResponse",
+    "GetSecretGrantsResponseGrantsItem",
     "GetSlackResponse",
     "GetSlackResponseObject1",
     "GetSlackResponseObject1Events",
@@ -678,6 +684,9 @@ __all__ = [
     "GetWebhookResponseObject2Disabled",
     "GetWorkspaceArchilResponse",
     "GetWorkspaceArchilResponseSecret",
+    "GetWorkspaceDiskResponse",
+    "GetWorkspaceDiskResponseWorkspaceDisk",
+    "GetWorkspaceDiskResponseWorkspaceDiskAgentsItem",
     "GetWrappedResponse",
     "GetWrappedResponseCache",
     "GetWrappedResponseCacheBreaks",
@@ -949,6 +958,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemTarget2Input",
     "ListWebhookDeliveriesResponse",
     "ListWebhookDeliveriesResponseAttemptsItem",
+    "ListWorkspaceDiskFilesResponse",
+    "ListWorkspaceDiskFilesResponseFilesItem",
     "LocalResource",
     "McpOAuthClientResponse",
     "McpServersResource",
@@ -995,6 +1006,10 @@ __all__ = [
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
     "PutMcpPrivateHostsResponse",
+    "PutSecretGrantsBody",
+    "PutSecretGrantsBodyGrantsItem",
+    "PutSecretGrantsResponse",
+    "PutSecretGrantsResponseGrantsItem",
     "PutToolSettingsBody",
     "PutToolSettingsBodyAskPerson",
     "PutToolSettingsBodyBash",
@@ -1114,6 +1129,7 @@ __all__ = [
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
+    "RunComputerGpu",
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
@@ -1174,6 +1190,7 @@ __all__ = [
     "RunSummaryCliLearning",
     "RunSummaryCliLearningUsage",
     "RunSummaryComputer",
+    "RunSummaryComputerGpu",
     "RunSummaryComputerHeld",
     "RunSummaryFactory",
     "RunSummaryFactoryChildrenItem",
@@ -1475,6 +1492,8 @@ __all__ = [
     "WebhookResource",
     "WorkflowsResource",
     "WriteHomeFileResponse",
+    "WriteWorkspaceDiskFileBody",
+    "WriteWorkspaceDiskFileResponse",
 ]
 
 
@@ -3720,8 +3739,15 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    image: str
+    gpu: RunSummaryComputerGpu
     why: str
     held: RunSummaryComputerHeld
+
+
+class RunSummaryComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunSummaryComputerHeldRequired(TypedDict):
@@ -4804,6 +4830,78 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class GetWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[GetWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class GetWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class ListWorkspaceDiskFilesResponse(TypedDict):
+    files: list[ListWorkspaceDiskFilesResponseFilesItem]
+    complete: bool
+    truncated: bool
+
+
+class _ListWorkspaceDiskFilesResponseFilesItemRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class ListWorkspaceDiskFilesResponseFilesItem(_ListWorkspaceDiskFilesResponseFilesItemRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
+class EnsureWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
+    made: bool
+    created: list[str]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class WriteWorkspaceDiskFileBody(TypedDict):
+    content: str
+
+
+class _WriteWorkspaceDiskFileResponseRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class WriteWorkspaceDiskFileResponse(_WriteWorkspaceDiskFileResponseRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
 class ListHarnessKeysResponse(TypedDict):
     harnesses: list[ListHarnessKeysResponseHarnessesItem]
 
@@ -5702,6 +5800,16 @@ class GetPricesResponseBrowserItem(TypedDict):
     source: Literal["setting", "list", "unpriced"]
 
 
+class GetSecretGrantsResponse(TypedDict):
+    grants: list[GetSecretGrantsResponseGrantsItem]
+
+
+class GetSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
+
+
 class GetSuggestionResponse(TypedDict):
     id: str
     repo: str
@@ -6087,6 +6195,7 @@ class ListComputersResponseKindsItemProvidersItemGpu(_ListComputersResponseKinds
     region: str
     perGpu: ListComputersResponseKindsItemProvidersItemGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -6410,8 +6519,15 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    image: str
+    gpu: RunComputerGpu
     why: str
     held: RunComputerHeld
+
+
+class RunComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunComputerHeldRequired(TypedDict):
@@ -6757,6 +6873,26 @@ class PutMcpPrivateHostsBody(TypedDict):
 
 class PutMcpPrivateHostsResponse(TypedDict):
     hosts: list[str]
+
+
+class PutSecretGrantsBody(TypedDict):
+    grants: list[PutSecretGrantsBodyGrantsItem]
+
+
+class PutSecretGrantsBodyGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
+
+
+class PutSecretGrantsResponse(TypedDict):
+    grants: list[PutSecretGrantsResponseGrantsItem]
+
+
+class PutSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):
@@ -7114,6 +7250,7 @@ class SaveComputerKeysResponseGpu(_SaveComputerKeysResponseGpuRequired, total=Fa
     region: str
     perGpu: SaveComputerKeysResponseGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -8693,6 +8830,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    question_asked_at: str
     said: str
     learn: bool
     model_key: str
@@ -9577,6 +9715,7 @@ class _FeaturesMcpClientRequired(TypedDict):
 
 class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
+    composio_max_tools: int
 
 
 class FeaturesWebhooks(TypedDict):
@@ -13214,6 +13353,11 @@ OPERATIONS: dict[str, Operation] = {
     "getFile": Operation(method="GET", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "writeWorkspaceDiskFile": Operation(method="PUT", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=OperationBody(required=True, types=("application/json", "application/octet-stream", "*/*")), answer="json", secret=False, public_fields=(), tagged=False),
     "listHarnessKeys": Operation(method="GET", path="/settings/harness-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteHomeFile": Operation(method="DELETE", path="/agents/{agent_id}/home/files/{path}", path_params=("agent_id", "path"), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "listHomeFiles": Operation(method="GET", path="/agents/{agent_id}/home/files", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13252,6 +13396,7 @@ OPERATIONS: dict[str, Operation] = {
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13272,6 +13417,7 @@ OPERATIONS: dict[str, Operation] = {
     "listSuggestions": Operation(method="GET", path="/suggestions", path_params=(), multi_segment=(), query=("repo", "status"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pullLocalModel": Operation(method="POST", path="/settings/local-model/pull", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putMcpPrivateHosts": Operation(method="PUT", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "putSecretGrants": Operation(method="PUT", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13625,6 +13771,34 @@ class FilesResource(Group):
         return self._call("uploadFile", (file_id,), body, None, timeout=timeout, body_type=body_type)
 
 
+class FsResource(Group):
+    """client.fs: one method per operation."""
+
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
+        return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
+        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
+        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def ls(self, *, under: str | None = None, timeout: float | None = None) -> ListWorkspaceDiskFilesResponse:
+        """EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files)."""
+        return self._call("listWorkspaceDiskFiles", (), None, {"under": under}, timeout=timeout)
+
+    def setup(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
+        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
+        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def write(self, path: str, body: WriteWorkspaceDiskFileBody | RawBody, *, body_type: str | None = None, timeout: float | None = None) -> WriteWorkspaceDiskFileResponse:
+        """EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path})."""
+        return self._call("writeWorkspaceDiskFile", (path,), body, None, timeout=timeout, body_type=body_type)
+
+
 class HarnessKeysResource(Group):
     """client.harness_keys: one method per operation."""
 
@@ -13787,6 +13961,10 @@ class LocalResource(Group):
     def get_prices(self, *, timeout: float | None = None) -> GetPricesResponse:
         """The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices)."""
         return self._call("getPrices", (), None, None, timeout=timeout)
+
+    def get_secret_grants(self, *, timeout: float | None = None) -> GetSecretGrantsResponse:
+        """The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants)."""
+        return self._call("getSecretGrants", (), None, None, timeout=timeout)
 
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
@@ -14350,6 +14528,7 @@ class Resources:
     cli_learning: CliLearningResource
     connectors: ConnectorsResource
     files: FilesResource
+    fs: FsResource
     harness_keys: HarnessKeysResource
     home: HomeResource
     learning: LearningResource
@@ -14375,6 +14554,7 @@ class Resources:
         self.cli_learning = CliLearningResource(call)
         self.connectors = ConnectorsResource(call)
         self.files = FilesResource(call)
+        self.fs = FsResource(call)
         self.harness_keys = HarnessKeysResource(call)
         self.home = HomeResource(call)
         self.learning = LearningResource(call)

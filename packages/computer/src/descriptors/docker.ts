@@ -13,7 +13,10 @@ export const DOCKER = defineProvider({
 	network: ["none", "open", "allow"],
 	// Each configuration built by its own create() options: the desktop's start the X server (desktop: {}); without them
 	// the provider makes a linux computer, with no screen and no apps.
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { desktop: {} } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "container" },
+		{ ...LINUX_DESKTOP, isolation: "container", options: { desktop: {} } },
+	],
 	// No default image: the server makes one from the provider's recipe (prepareImage) before the first create.
 	prepareImage: true,
 	local: true,

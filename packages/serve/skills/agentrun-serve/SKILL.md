@@ -361,6 +361,11 @@ levels, default model and console address. The other tools:
 | `runs_files` | The files it wrote; with `path`, one file's text. |
 | `runs_respond` | Answers a run's question (`content`), or follows up after it completed or was stopped (a fresh turn with its history). |
 | `runs_cancel` | Ends a run for good: it takes no more messages (`409 not_continuable`); go on in a new run. |
+| `computers_providers` | Which providers can give a sandbox, desktop or phone here, best first, and why each other one can't (its key to save, say). |
+| `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`) and waits until it is up; answers its `id`. |
+| `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
+| `computers_list` | The computers you started that are still held. |
+| `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 
 A refusal comes back as a tool error holding the server's `error`: `code`, `message`, and for a `422` each field to fix.
 

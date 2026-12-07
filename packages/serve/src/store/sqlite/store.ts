@@ -1753,7 +1753,7 @@ class SqliteStore implements Store {
     };
 
     this.runs = {
-      create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace, pane, fetchGroup }, launch) => {
+      create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace, pane, fetchGroup }, launch, initialSetting) => {
         // sign_in_handed is not written here: the runner writes it at its claim (runs.update under the epoch fence).
         const insert = `INSERT INTO runs (id, agent_id, revision_id, state, epoch, labels, disk, started_at) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?) RETURNING ${RUN_COLUMNS}`;
         const labelled = labelsColumn(labels);
@@ -1764,14 +1764,15 @@ class SqliteStore implements Store {
           const at = now();
           await checkSettingsGuards(tx, settingsGuards);
           await refuseDeleting(tx, agentId, expectedCurrent);
-          // A run made from another (a replay of its input, an audit's shadow) never of a purged one: its source's row
-          // held as its purge holds it, so either this commits first and the purge finds it (RunsMadeFromLeft), or the
-          // purge does and this reads its purge time.
+          // Lock replay, audit and learning sources in order. A purge either reads the committed copies or leaves a
+          // tombstone for this check to read before it writes any copies.
           const of = launch ? madeOf(launch.body) : undefined;
-          if (of !== undefined) {
-            await d.lockRow(tx, "runs", "id", of);
-            const source = await tx.get<{ purged_at: number | null }>("SELECT purged_at FROM runs WHERE id = ?", of);
-            if (source && source.purged_at !== null) throw new RunPurged(of, id);
+          const sources = new Set(initialSetting?.unpurgedRuns);
+          if (of !== undefined) sources.add(of);
+          for (const sourceId of [...sources].sort()) {
+            await d.lockRow(tx, "runs", "id", sourceId);
+            const source = await tx.get<{ purged_at: number | null }>("SELECT purged_at FROM runs WHERE id = ?", sourceId);
+            if (source && source.purged_at !== null) throw new RunPurged(sourceId, id);
           }
           // An agent's one live pane (schema.ts AGENT_PANES): read and taken under the agent's pane lock (SQLite's one
           // writer already serializes it), so of two starts at once one makes the pane and the other finds it. A row whose
@@ -1790,6 +1791,11 @@ class SqliteStore implements Store {
           if (fetchGroup !== undefined) await tx.run("UPDATE runs SET fetch_group = ? WHERE id = ?", fetchGroup, id);
           if (origin) await tx.run("INSERT INTO run_origins (key, run_id, fingerprint, created_at) VALUES (?, ?, ?, ?)", origin.key, id, origin.fingerprint ?? null, at);
           if (launch) await writeLaunch(tx, id, launch, at);
+          if (initialSetting) {
+            const { key, value } = initialSetting;
+            const encoded = json(value);
+            await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?)", key, encoded, nativeCommandOwner(key, encoded), at);
+          }
           if (firing) await startFiring(tx, firing, id, at);
           return runOf(row!);
         }));
@@ -1845,6 +1851,7 @@ class SqliteStore implements Store {
         return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
       },
       launch: (runId) => readLaunch(db, runId),
+      livePane: async (agentId) => (await db.get<{ run_id: string }>(`SELECT p.run_id FROM agent_panes p JOIN runs r ON r.id = p.run_id WHERE p.agent_id = ? AND r.state NOT IN (${FINAL})`, agentId))?.run_id,
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds) => {
@@ -3521,12 +3528,27 @@ class SqliteStore implements Store {
   }
 
   watchCommands(listener: (event: { readonly runId: string; readonly what: "written" | "answered" | "queued" }) => void): () => void {
-    return watchCommandsAt(this.where, listener);
+    const own = watchCommandsAt(this.where, listener);
+    // A database other processes share (Postgres) tells this one of the runs they queued too, so a runner in a process
+    // of its own claims a run when it is queued, not at its next poll.
+    const shared = this.#db.listenQueued?.((runId) => {
+      try {
+        listener({ runId, what: "queued" });
+      } catch {
+        // A listener's failure is its own.
+      }
+    });
+    return () => {
+      own();
+      shared?.();
+    };
   }
 
-  /** `run`, just committed queued: this process's runners are told it is claimable now (watchCommands' "queued"). */
+  /** `run`, just committed queued: this process's runners are told it is claimable now (watchCommands' "queued"), and on a
+   *  database other processes share, theirs (notifyQueued). */
   #queued<R extends { readonly id: string }>(run: R): R {
     wakeCommands(this.where, { runId: run.id, what: "queued" });
+    this.#db.notifyQueued?.(run.id);
     return run;
   }
 

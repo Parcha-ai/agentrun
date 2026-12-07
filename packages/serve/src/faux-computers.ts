@@ -22,9 +22,10 @@ import type { KeyTable, ProviderFactories } from "./computer-keys.js";
 import type { WatchOf } from "./workspace/computer-for-claim.js";
 import type { ComputerSettingKind, KindRegistry, LaunchedComputer } from "./workspace/resolve-computer.js";
 
-const SANDBOX: KindCapabilities = { kind: "linux", groups: ["exec", "files", "processes"] };
+// Isolated by nothing: a faux computer is this process's own (host).
+const SANDBOX: KindCapabilities = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "host" };
 const DESKTOP_GROUPS = ["screen", "input.pointer", "input.keys"] as const;
-const DESKTOP: KindCapabilities = { kind: "desktop", groups: [...DESKTOP_GROUPS] };
+const DESKTOP: KindCapabilities = { kind: "desktop", groups: [...DESKTOP_GROUPS], isolation: "host" };
 
 const entry = (fields: Omit<ProviderEntry, "kinds">): ProviderEntry =>
   ({ ...fields, kinds: SETTING_KIND_NAMES.filter((kind) => fields.capabilities.some((one) => servingRefusals(one, kind).length === 0)) });

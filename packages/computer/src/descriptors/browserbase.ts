@@ -15,7 +15,7 @@ export const BROWSERBASE = defineProvider({
 	network: ["open"],
 	// A server behind a gateway that fronts Browserbase's API or its sessions' sockets names it here.
 	hostEnv: ["BROWSERBASE_BASE_URL", "BROWSERBASE_CONNECT_BASE_URL"],
-	capabilities: [{ kind: "browser", groups: ["cdp", "stream"] }],
+	capabilities: [{ kind: "browser", groups: ["cdp", "stream"], isolation: "vm" }],
 	defaultImage: { browser: BROWSER_IMAGE },
 	// A profile is a context, which Browserbase writes back a few seconds after a saving session ends and publishes no
 	// bound for: 10 s, twice the few seconds seen, since a session opened on it too soon starts from what was there

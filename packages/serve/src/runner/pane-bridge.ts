@@ -20,6 +20,9 @@ import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
 import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
+import { byteMask } from "../onepassword/screen-mask.js";
+import { secretAsk, secretPrelude } from "../onepassword/secret-command.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -56,6 +59,9 @@ export type PaneBridgeOptions = {
   readonly command?: (command: string) => string;
   /** `/keep`, for a CLI whose output files go in the sandbox; none, no such operation. */
   readonly keep?: BridgeKeep;
+  /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts), for a command that asks for them with
+   *  `agentrun-secret` (onepassword/secret-command.ts). None: every such command is refused unsent. */
+  readonly secrets?: PaneSecrets;
 };
 
 /** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
@@ -74,21 +80,50 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
     if (typeof body.path !== "string" || !body.path.startsWith("/")) throw new Error("a file operation takes an absolute path");
     return body.path;
   };
+  // What the CLI is shown of the sandbox (a command's output, a file it reads to show), cut of every value a command of
+  // the pane was given (screen-mask.ts): neither the CLI nor its model gets one, so no screen shows it. One mask per
+  // call, a value split across its chunks too. A read that is not shown (an edit's, which writes the file back) gets
+  // the bytes as they are: a cut there would write the *s over the key.
+  const secrets = opts.secrets;
+  const cut = (output: (data: Buffer) => void) => {
+    if (!secrets) return output;
+    const mask = byteMask(() => secrets.shown());
+    return (data: Buffer) => output(mask(data));
+  };
   const operations: Record<string, Operation> = {
     "/probe": (body, _output, signal) => inBox(async (client) => {
       const got = await boxProbe(client, pathOf(body), signal);
       return { readable: got.readable, writable: got.writable, head: got.head.toString("base64") };
     }),
-    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), output, signal)),
+    "/read": (body, output, signal) => inBox((client) => boxRead(client, pathOf(body), body.shown === true ? cut(output) : output, signal)),
     "/write": (body, _output, signal) => inBox(async (client) => {
       if (typeof body.content !== "string") throw new Error("a write takes the file's content, text");
       await boxWrite(client, pathOf(body), Buffer.from(body.content, "utf8"), signal);
     }),
-    "/exec": (body, output, signal) => inBox(async (client) => {
+    "/exec": async (body, output, signal) => {
       if (typeof body.command !== "string") throw new Error("exec takes a command");
       const cwd = typeof body.cwd === "string" && body.cwd.startsWith("/") ? body.cwd : BOX_CWD;
-      return { exitCode: await boxExec(client, opts.command ? opts.command(body.command) : body.command, cwd, output, signal) };
-    }),
+      // A command that asks for keys gets them in its own process's environment in the sandbox, and the shell function
+      // that runs it: resolved here, on the runner, before the sandbox is asked anything. A refusal runs nothing.
+      const ask = secretAsk(body.command);
+      let env: Record<string, string> | undefined;
+      let prelude = "";
+      if (ask) {
+        // One line, naming the fix: 1Password's own words may hold a line break.
+        const refuse = (words: string) => (output(Buffer.from(`agentrun-secret: ${words.replace(/\s+/g, " ")}\n`)), { exitCode: 2 });
+        if ("refused" in ask) return refuse(ask.refused);
+        if (!opts.secrets) return refuse("this pane has no keys: its runner holds no seal key to read 1Password with, so run the agent on one that does");
+        const secrets = opts.secrets;
+        if (ask.keys.length) {
+          const got = await secrets.grant(ask.keys);
+          if ("refused" in got) return refuse(got.refused);
+          env = got.env;
+        }
+        prelude = secretPrelude(await secrets.names());
+      }
+      const command = prelude + (opts.command ? opts.command(body.command) : body.command);
+      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+    },
   };
   // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).
   if (keep) operations["/keep"] = async (body, _output, signal) => ({ path: await keep(pathOf(body), signal) });

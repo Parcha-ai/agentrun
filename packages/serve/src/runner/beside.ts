@@ -5,6 +5,7 @@ import { maxRunsOf } from "../host.js";
 import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
+import { paneSectionSources } from "./pane-instructions.js";
 
 /** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). */
 const runnerLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
@@ -101,7 +102,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // given counts as serving others (harness-allow.ts, harness-loops.ts refuseHarnessOff). Where they say it serves
   // others, and where none were given, claude-agent's skills are handed no Skill arguments (claude-skill-args.ts).
   const { installForClaim } = await import("../harness-install.js");
-  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
+  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, instructionSections: paneSectionSources(store.settings), ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
     keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, runnerLog) };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can

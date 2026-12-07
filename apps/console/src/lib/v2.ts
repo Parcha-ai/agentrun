@@ -33,6 +33,8 @@ export type ToolSettings = Record<string, ToolSetting>;
 /** The private-network hosts an MCP server's authorization server may be on (none by default): GET and PUT
  *  /v2/settings/mcp-servers/oauth/private-hosts. Only the owner's password session writes it. */
 export type McpPrivateHosts = Answer<"getMcpPrivateHosts">;
+export type SecretGrants = Answer<"getSecretGrants">;
+export type SecretGrant = SecretGrants["grants"][number];
 /** A year of the work under the machine the server runs on (GET /v2/wrapped): numbers and names only. */
 export type Wrapped = Answer<"getWrapped">;
 /** GET /v2/agents/{id}'s `tools`: each tool the agent grants, with its permission and provider in force. */
@@ -328,6 +330,11 @@ export type ComputerKeyChoices = ComputerChoices["choices"][number];
 export type Archil = Answer<"getWorkspaceArchil">;
 /** PUT /v2/workspace/archil's body. */
 export type ArchilBody = Body<"putWorkspaceArchil">;
+/** EXPERIMENTAL: the workspace's own disk (GET /v2/workspace/disk), and the answer of making or laying it out (POST). */
+export type WorkspaceDisk = Answer<"getWorkspaceDisk">;
+export type WorkspaceDiskMade = Answer<"ensureWorkspaceDisk">;
+/** A file written on it, as its list shows it. */
+export type WorkspaceDiskFile = Answer<"writeWorkspaceDiskFile">;
 /** POST /v2/workspace/archil/test's answer. */
 export type ArchilTest = Answer<"testWorkspaceArchil">;
 /** One of an agent's saved browser sign-ins, as GET /v2/agents/{id} shows it: never its pointer. `held` while a run holds

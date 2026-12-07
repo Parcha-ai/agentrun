@@ -384,6 +384,11 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    image?: string;
+    gpu?: {
+      type: string;
+      count: number;
+    };
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -869,6 +874,11 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    image?: string;
+    gpu?: {
+      type: string;
+      count: number;
+    };
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -1075,6 +1085,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  question_asked_at?: string;
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1550,6 +1561,7 @@ export type Features = {
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
+    composio_max_tools?: number;
     composio_per_run: boolean;
   };
   tool_permissions?: boolean;
@@ -3081,6 +3093,73 @@ export type ListFilesResponse = {
 /** Send a reserved file's bytes (PUT /files/{file_id}). */
 export type UploadFileResponse = File;
 
+/** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
+export interface ReadWorkspaceDiskFileParams {
+  download?: 0 | 1;
+}
+
+/** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+export type GetWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+    agents: Array<{
+      agent_id: string;
+      folder: string;
+      instructions: string;
+    }>;
+  } | null;
+};
+
+/** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
+export interface ListWorkspaceDiskFilesParams {
+  under?: string;
+}
+export type ListWorkspaceDiskFilesResponse = {
+  files: Array<{
+    path: string;
+    size_bytes: number;
+    modified_at: Timestamp;
+    content_type?: string | null;
+    unreadable?: true;
+  }>;
+  complete: boolean;
+  truncated: boolean;
+};
+
+/** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+export type EnsureWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: {
+    disk_id: string;
+    pending: boolean;
+    folders: Array<string>;
+    desk: string;
+    agents: Array<{
+      agent_id: string;
+      folder: string;
+      instructions: string;
+    }>;
+  } | null;
+  made: boolean;
+  created: Array<string>;
+};
+
+/** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
+export type WriteWorkspaceDiskFileBody = {
+  content: string;
+};
+export type WriteWorkspaceDiskFileResponse = {
+  path: string;
+  size_bytes: number;
+  modified_at: Timestamp;
+  content_type?: string | null;
+  unreadable?: true;
+};
+
 /** The keys each plan-billed harness recipe runs on, and which are saved: names only, never a value (GET /settings/harness-keys). */
 export type ListHarnessKeysResponse = {
   harnesses: Array<{
@@ -3817,6 +3896,15 @@ export type GetPricesResponse = {
   }>;
 };
 
+/** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+export type GetSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+
 /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
 export interface GetSuggestionParams {
   name?: string;
@@ -4119,6 +4207,7 @@ export type ListComputersResponse = {
           diskMb: number;
         };
         mounts?: Array<string>;
+        images?: Array<string>;
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -4329,6 +4418,22 @@ export type PutMcpPrivateHostsBody = {
 };
 export type PutMcpPrivateHostsResponse = {
   hosts: Array<string>;
+};
+
+/** Replace the keys granted to agents' panes from 1Password (PUT /settings/secret-grants). */
+export type PutSecretGrantsBody = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
+};
+export type PutSecretGrantsResponse = {
+  grants: Array<{
+    agent: string;
+    name: string;
+    reference: string;
+  }>;
 };
 
 /** Turn Mode 2 on: run folders on Archil disks, one per agent (PUT /workspace/archil). */
@@ -4588,6 +4693,7 @@ export type SaveComputerKeysResponse = {
       diskMb: number;
     };
     mounts?: Array<string>;
+    images?: Array<string>;
     fence?: "netns" | "userns-netns";
     why?: string;
   };
@@ -8338,6 +8444,11 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getFile: {"method":"GET","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteHomeFile: {"method":"DELETE","path":"/agents/{agent_id}/home/files/{path}","pathParams":["agent_id","path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   listHomeFiles: {"method":"GET","path":"/agents/{agent_id}/home/files","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8376,6 +8487,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getLocalModel: {"method":"GET","path":"/settings/local-model","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getSecretGrants: {"method":"GET","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSuggestion: {"method":"GET","path":"/suggestions/{suggestion_id}","pathParams":["suggestion_id"],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTemplateSample: {"method":"GET","path":"/templates/{template}/samples/{file}","pathParams":["template","file"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getTriggerConversation: {"method":"GET","path":"/triggers/{trigger_id}/conversations/{key}","pathParams":["trigger_id","key"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8396,6 +8508,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listSuggestions: {"method":"GET","path":"/suggestions","pathParams":[],"multiSegment":[],"query":["repo","status"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pullLocalModel: {"method":"POST","path":"/settings/local-model/pull","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putMcpPrivateHosts: {"method":"PUT","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  putSecretGrants: {"method":"PUT","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   putWorkspaceArchil: {"method":"PUT","path":"/workspace/archil","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   receiveHook_composio: {"method":"POST","path":"/hooks/composio/{hook}","pathParams":["hook"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreSuggestion: {"method":"POST","path":"/suggestions/{suggestion_id}/restore","pathParams":["suggestion_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8640,6 +8753,18 @@ export function resources(call: Call) {
       /** Send a reserved file's bytes (PUT /files/{file_id}). */
       upload: (fileId: string, body: RawBody, options?: BodyOptions): Promise<UploadFileResponse> => call("uploadFile", [fileId], body, undefined, options),
     },
+    fs: {
+      /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
+      cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
+      disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
+      /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
+      ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
+      setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
+      /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
+      write: (path: string, body: WriteWorkspaceDiskFileBody | RawBody, options?: BodyOptions): Promise<WriteWorkspaceDiskFileResponse> => call("writeWorkspaceDiskFile", [path], body, undefined, options),
+    },
     harnessKeys: {
       /** The keys each plan-billed harness recipe runs on, and which are saved: names only, never a value (GET /settings/harness-keys). */
       list: (options?: RequestOptions): Promise<ListHarnessKeysResponse> => call("listHarnessKeys", [], undefined, undefined, options),
@@ -8719,6 +8844,8 @@ export function resources(call: Call) {
       getModelGateway: (options?: RequestOptions): Promise<GetModelGatewayResponse> => call("getModelGateway", [], undefined, undefined, options),
       /** The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices). */
       getPrices: (options?: RequestOptions): Promise<GetPricesResponse> => call("getPrices", [], undefined, undefined, options),
+      /** The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants). */
+      getSecretGrants: (options?: RequestOptions): Promise<GetSecretGrantsResponse> => call("getSecretGrants", [], undefined, undefined, options),
       /** One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id}). */
       getSuggestion: (suggestionId: string, params?: GetSuggestionParams, options?: RequestOptions): Promise<GetSuggestionResponse> => call("getSuggestion", [suggestionId], undefined, params, options),
       /** A file one of a template package's samples names (GET /templates/{template}/samples/{file}). */
