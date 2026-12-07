@@ -223,7 +223,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // host's keep-back. Not its whole ask: a step cut at 5,000 tokens rarely needs 65,000.
     const shareCut = share && request.outputShare && capLeft <= unspent && share.outputAsked !== undefined && share.outputAsked < Math.min(asked.outputAsked ?? request.outputShare.most, request.outputShare.most);
     const besideShare = room ? capUsd - capLeft : spentUsd !== null && isFigure(toolHeld) ? spentUsd + toolHeld : undefined;
-    const judge = (input: number | undefined) => {
+    const judgeAt = (input: number | undefined) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
         const keepUsd = options.keepBackUsd?.(request, sized);
@@ -232,14 +232,31 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
         const judged = key ? keyJudged(sized, capped, key, options.keyGrows?.() === true && spentUsd !== null && heldUsd !== null ? { capUsd, spentUsd, heldUsd } : undefined) : capped;
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
-        // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
-        // of the cap but what its allowance and the pool left it).
+        // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
+        // with allowances all of the cap but what its allowance and the pool left it, and this request's own hold: the most
+        // its cut answer bills before the request is asked again).
         const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
         const keepBack = isFigure(keepUsd) && keepUsd > 0 ? keepUsd + 2 * FIT_TOLERANCE : 0;
         const shareRaise = shareCut ? shareRaiseUsd(asked, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!) : undefined;
-        const capCut = shareCut
-          ? besideShare !== undefined && shareRaise !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack) } : undefined
-          : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
+        const raiseFrom = shareCut
+          ? besideShare !== undefined && shareRaise !== undefined ? besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack : undefined
+          : judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? taken + judged.heldUsd + judged.uncutUsd : undefined;
+        // The figure for the step asked again with more input than it had (CapCutAgain): the same, with the step's own part
+        // (shareRaiseUsd's twice its cut, and what it keeps back for a side request where it counted that; else its whole
+        // ask, the rule's uncutUsd) priced at that input, its price's tier read again.
+        const again = raiseFrom === undefined ? undefined : (tokens: number): number | undefined => {
+          if (!Number.isSafeInteger(tokens) || tokens < 0) return undefined;
+          if (shareCut) {
+            const larger = asked.inputTokens === undefined ? undefined : { ...asked, inputTokens: asked.inputTokens + tokens };
+            const grown = larger === undefined ? undefined : shareRaiseUsd(larger, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!);
+            const beside = larger !== undefined && besideUsd > 0 ? shareBesideUsd(larger, request.outputShare!) : besideUsd;
+            return grown === undefined || shareRaise === undefined ? undefined : raiseFrom - shareRaise - besideUsd + grown + beside;
+          }
+          const now = priced(sized);
+          const more = input === undefined ? undefined : priced({ ...sized, inputTokens: input + tokens });
+          return now?.asked !== undefined && more?.asked !== undefined ? raiseFrom - now.cost(now.asked) + more.cost(more.asked) : undefined;
+        };
+        const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead) => judged.stoppedUsd(streamed, read) / modelRate };
@@ -249,6 +266,16 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         if (error instanceof CapRefused) return refusalOf(error);
         throw error;
       }
+    };
+    // A request refused for room whose client asks again with more input (ModelRequest.inputTokensAgain: agy keeps the
+    // refusal's words as the model's turn, and its person sends the prompt again) is refused in the words and figures of
+    // that next request: the cap it names sends the prompt asked again, never a cent short of it.
+    const grows = request.inputTokensAgain;
+    const judge = (input: number | undefined) => {
+      const judged = judgeAt(input);
+      if (!("refuse" in judged) || !judged.figures || input === undefined || grows === undefined || !Number.isSafeInteger(grows) || grows <= 0) return judged;
+      const next = judgeAt(input + grows);
+      return "refuse" in next && next.figures ? next : judged;
     };
     // A request carrying the wrap-up's note is judged as its client sent it first (inputTokensMaxWithoutNote): refused so,
     // it is refused in those words; admitted so, it goes with the note when the note's bytes fit too, and otherwise

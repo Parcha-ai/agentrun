@@ -2928,7 +2928,9 @@ export type ListComputerProvidersResponse = {
     usd_per_hour: number | null;
     measured_from: string | null;
     measured_at: string | null;
+    age_days: number | null;
     conformance_passed_at: string | null;
+    demoted: string | null;
     isolation: string | null;
     gpu: {
       types: Array<string>;
@@ -2954,7 +2956,9 @@ export type ListComputerProvidersResponse = {
       usd_per_hour: number | null;
       measured_from: string | null;
       measured_at: string | null;
+      age_days: number | null;
       conformance_passed_at: string | null;
+      demoted: string | null;
       isolation: string | null;
       gpu: {
         types: Array<string>;
@@ -3018,7 +3022,9 @@ export type StartHeldComputerResponse = {
     usd_per_hour: number | null;
     measured_from: string | null;
     measured_at: string | null;
+    age_days: number | null;
     conformance_passed_at: string | null;
+    demoted: string | null;
     isolation: string | null;
     gpu: {
       types: Array<string>;

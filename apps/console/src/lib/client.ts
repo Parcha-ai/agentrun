@@ -8,7 +8,7 @@ import type { AgentLearning, Corrections, LearningChange, LearningDiff, Learning
 import type { ComposioConnection, ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { applyPage } from "./timeline";
-import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
+import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
 
 // The refusal type lives in its own module (clientError.ts), so a page that only reads a refusal (the share page, through
 // the Timeline) loads none of the client's routes.
@@ -130,6 +130,11 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     return { body: out, etag: res.headers.get("etag"), status: res.status };
   }
   const agent = (id: string) => `/agents/${encodeURIComponent(id)}`;
+  const diskFileRoute = (path: string): string => {
+    const segments = path.split("/");
+    if (segments.some((s) => s === "" || s === "." || s === "..")) throw new ClientError(400, "invalid_file_path", "the path has an empty, . or .. segment", false);
+    return `/workspace/disk/files/${segments.map(encodeURIComponent).join("/")}`;
+  };
   const run = (id: string) => `/runs/${encodeURIComponent(id)}`;
   // A run file's route, each segment of its path encoded; none for a path with a "." or ".." segment: encoded or not, a
   // URL drops or climbs it, and the request would reach another route (another run's files) under the reader's own
@@ -425,6 +430,14 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     archilOff: () => call<Archil>("DELETE", "/workspace/archil"),
     /** One listing of the disk's root with the saved key. */
     testArchil: () => call<ArchilTest>("POST", "/workspace/archil/test"),
+    /** EXPERIMENTAL: the workspace's own disk, its folders and each agent's; null until it is made. */
+    workspaceDisk: () => call<WorkspaceDisk>("GET", "/workspace/disk"),
+    /** Makes the workspace's disk, or lays it out again (a file people edited is kept). */
+    ensureWorkspaceDisk: () => call<WorkspaceDiskMade>("POST", "/workspace/disk"),
+    /** A file of the workspace's disk, as text; refused for a path with a "." or ".." segment (a URL would drop or climb it). */
+    readWorkspaceDiskFile: (path: string) => call<string>("GET", diskFileRoute(path), { text: true }),
+    /** Writes a file under desk/ or an agent's folder, whole, as JSON {content} (a session's writes are JSON). */
+    writeWorkspaceDiskFile: (path: string, content: string) => call<WorkspaceDiskFile>("PUT", diskFileRoute(path), { body: { content } }),
     /** The API keys made for this server's apps, never a key (a serve extension). */
     apiKeys: () => call<ApiKeys>("GET", "/settings/api-keys"),
     /** Makes a key named `name`: its value is in the answer (`api_key`), this once. No Idempotency-Key: its record would

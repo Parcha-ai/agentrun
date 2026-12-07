@@ -9,6 +9,7 @@
 // that SIGKILLs itself at the point, since a frozen loop can hide a write a real crash would cut.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { helperEnv } from "../../helper-env.js";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -534,7 +535,7 @@ export type ProcessReaders = { readonly stat?: (pid: number) => string; readonly
  *  starts with "T". */
 export function processStopped(
   pid: number,
-  { stat = (at) => readFileSync(`/proc/${at}/stat`, "utf8"), ps = (at) => execFileSync("ps", ["-o", "state=", "-p", String(at)], { encoding: "utf8" }) }: ProcessReaders = {},
+  { stat = (at) => readFileSync(`/proc/${at}/stat`, "utf8"), ps = (at) => execFileSync("ps", ["-o", "state=", "-p", String(at)], { encoding: "utf8", env: helperEnv() }) }: ProcessReaders = {},
 ): boolean {
   let text: string;
   try {

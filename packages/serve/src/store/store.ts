@@ -1255,8 +1255,11 @@ export interface Runs {
    *  refused (FiringMoved), and nothing is written. `workspace`: the run's own, written only when given. The server's
    *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it.
    *  With `pane` (EXPERIMENTAL, runner/pane-loop.ts), the run is its agent's pane: at most one of an agent's runs is a pane
-   *  that has not ended, so with one there this is refused (PaneLive, naming it), nothing written. Checked and written
-   *  under the agent's pane lock in the run's own transaction, so two starts at once make one pane.
+   *  that has not ended, so with one there this is refused (PaneLive, naming it), nothing written. A pane with a stop or a
+   *  cancel asked of it is ending, never one to join: where it still runs (claimed, its claim holding the agent's
+   *  workspace) this is refused (PaneStopping, naming it), nothing written; where it holds nothing (queued or parked: its
+   *  next claim ends it before it mounts anything) this pane takes its place. Checked and written under the agent's pane
+   *  lock in the run's own transaction, so two starts at once make one pane.
    *  `fetchGroup`: the name its start's AgentRun-Fetch-Group header gave (fetch-group.ts), written only when given, which
    *  its web_fetch reads are counted under with other runs' (Runs.fetchScope); it scopes nothing. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
@@ -1286,6 +1289,10 @@ export interface Runs {
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. */
   launch(runId: string): Promise<RunLaunchRow>;
+  /** EXPERIMENTAL: the id of agent `agentId`'s pane that has not ended and has no stop or cancel asked of it (create's
+   *  `pane`: the one a start joins), else undefined. Read under no lock: the pane may end, or be asked to, before its
+   *  reader acts on it, and create's own check (PaneLive, PaneStopping) decides a start that makes one. */
+  livePane(agentId: string): Promise<string | undefined>;
   /** Writes `learning` as run `runId`'s learning start, in place of the one its launch body named (the body's `learning`
    *  member; nothing else of the launch changes): a claim that read its seed again once its agent's open rounds ended
    *  (runner/learning-reseed.ts), before the run's spec reads its launch. Fenced by that claim (fence.ts claimFence):
@@ -2636,6 +2643,15 @@ export class ConversationMoved extends Error {
 
 /** A run made from a purged run (its launch's `replay.of` or `audit.of` names it): refused, nothing written. Its source's
  *  input is gone, and a copy of it is never made again (Runs.create). `runId`: the purged run. */
+/** Runs.create with `pane`: agent `agentId`'s pane, run `runId`, has a stop or a cancel asked of it and still runs (its
+ *  claim holds the agent's workspace): no second pane is made beside it until it ends. Nothing was written. */
+export class PaneStopping extends Error {
+  constructor(readonly agentId: string, readonly runId: string) {
+    super(`agent ${agentId}'s pane, run ${runId}, is still stopping: no second is started beside it`);
+    this.name = "PaneStopping";
+  }
+}
+
 /** Runs.create with `pane`: agent `agentId` already has a pane that has not ended, run `runId`. Nothing was written. */
 export class PaneLive extends Error {
   constructor(readonly agentId: string, readonly runId: string) {

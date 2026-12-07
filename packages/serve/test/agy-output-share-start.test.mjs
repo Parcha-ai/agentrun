@@ -194,3 +194,33 @@ test("on a run with rates, the start check prices its first request at its rate,
   // Through the gateway its first request names no charger yet, so it counts at the highest rate given: at 8, $0.10 is short.
   await assert.rejects(startRun(store, deps, entryOf(), rated({ google: 0.1, daytona: 8 })), (error) => error.extra?.details?.reason === "model_budget_short");
 });
+
+test("a pane start of an agent whose pane of the same CLI is live joins it before any check of a new run's: a cap too short for agy's first request is not refused, nothing is priced or made", async (t) => {
+  const env = await envOf(t);
+  // An agy agent on a sandbox, as a pane's agent is.
+  const paneBody = { ...revisionOf().body, computer: { kind: "sandbox", provider: "docker" } };
+  const { store } = await storeOn(t, { clock: { now: Date.now() } });
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
+  const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });
+  const paneDeps = (asked) => ({ ...startDeps(env, asked), pinnedOf: async () => ({ revision: { ...revisionOf(), body: paneBody }, version: 1 }) });
+  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
+  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: { pane: "agy" } });
+  const asked = [];
+  const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 });
+  assert.deepEqual([joined.id, joined.existing], [live.id, true], JSON.stringify(joined));
+  assert.deepEqual(asked, [], "a join prices no start: the live run's cap is its own");
+  assert.deepEqual((await store.runs.list({})).map((row) => row.id), ["pane-1"], "no run is made");
+
+  // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
+  const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
+  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
+  // A start naming anything a check guards (here a repo; a file, a disk, a revision alike) is not joined early: it goes
+  // through every check of a start, the cap's first, as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  // The pane ended: a start is a new run's again, its cap checked.
+  const claim = await store.claim("pane-1", "runner-t");
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+});

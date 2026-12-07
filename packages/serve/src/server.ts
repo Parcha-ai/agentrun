@@ -2988,6 +2988,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (archil-settings.ts launchDiskHolder), and reads the same way to every other caller, an unscoped request too: its
     // mount credential is minted disk-wide. An unscoped request has no workspace to bind, so it names a disk no workspace
     // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
+    // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
+    // agent's, as the run's row reads it after (Runs.workspace).
+    paneDiskOf: async (agentId) => {
+      if (!(await inArchilMode(store, process.env))) return undefined;
+      const { workspaceDiskOf } = await import("./workspace/workspace-disk.js");
+      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null);
+      return disk === undefined || disk.pending ? undefined : disk.diskId;
+    },
     launchDiskOf: async (agentId, named) => {
       if (named !== undefined) {
         const workspace = workspaceNow();
@@ -8314,12 +8322,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   // The held computers' routes (computers-held.ts) rank the providers Settings → Computers lists (--faux's under --faux)
-  // on the measured table, a conformance pass's age read on this server's clock; with no provider ready, they say why for
-  // each. Each provider as a run's start reads it (registryHere, by the runner's keys): an image its operator names here
-  // is one they offer and route by.
+  // on the measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows
+  // each pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
+  // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
   // A provider is ready for one as the create of a computer held with no agent checks it (computerReady with noFolder): it
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
-  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() };
+  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });

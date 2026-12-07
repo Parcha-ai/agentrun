@@ -36,7 +36,7 @@
 //   --faux MODULE: every model request answered by a faux model module (the server's --faux): the whole path, $0, pi alone.
 //   node packages/serve/scripts/learn-bench.mjs --render results.json[,more.json]   the summary (markdown)
 import { createHash, randomBytes } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -270,6 +270,11 @@ export const waitUntil = (options, now = Date.now()) => Math.min(now + options.r
  *  is still running. */
 export const learningSettled = (learning) => !learning || (["merged", "dropped"].includes(learning.state) && learning.graded?.feedback_status !== "running");
 
+/** Whether a learning run is done with its learning work: no `learning_work` still running (GET /runs/{id}: its
+ *  end-of-run compile turn, which runs inside the run's claim while the run already reads completed and its learning
+ *  read is still null, a check's replays or an audit's shadow) and its learning settled (learningSettled). */
+export const runSettled = (view, learning, learns) => !learns || (view?.learning_work?.state !== "running" && learningSettled(learning));
+
 /** Waits for run `runId` to end and, for a learning agent, for its learning to settle (learningSettled, read from GET
  *  /runs/{id}/learning). Past `deadline`, a run still going is cancelled (timedOut); one that ended stands, and if its
  *  learning has not settled it says so (learningUnsettled): its lesson is not ready, so its series stops (unsettledStop). */
@@ -278,7 +283,7 @@ export async function settled(api, runId, learns, deadline) {
     const view = ok(`reading run ${runId}`, await api("GET", `/runs/${runId}`));
     const ended = !["queued", "working"].includes(view.status);
     const learning = ended && learns && view.status !== "input_required" ? (await api("GET", `/runs/${runId}/learning`)).body : null;
-    if (ended && learningSettled(learning)) return { view, learning, timedOut: false, learningUnsettled: false };
+    if (ended && runSettled(view, learning, learns && view.status !== "input_required")) return { view, learning, timedOut: false, learningUnsettled: false };
     if (Date.now() > deadline) {
       if (ended) return { view, learning, timedOut: false, learningUnsettled: true };
       await api("POST", `/runs/${runId}/cancel`, {});
@@ -550,7 +555,13 @@ export function workflowMetrics(steps, learning) {
   if (!compiledAt) return null;
   const records = learning?.promotions ?? [];
   const promote = records.find((p) => p.decided === "promote");
-  const decided = records.find((p) => p.decided === "promote" || p.decided === "hold");
+  const decisions = records.filter((p) => p.decided === "promote" || p.decided === "hold");
+  // The current revision: the newest record's digest (a recompile after a hold is a new revision). Its word is its own
+  // newest decision; every decision stays in the history, each at the step it came in (the last step started by then).
+  const current = records.at(-1)?.digest;
+  const decided = decisions.filter((p) => p.digest === current).at(-1) ?? null;
+  const stepAt = (at) => steps.filter((s) => s.started_at <= at).at(-1)?.id ?? null;
+  const word = (p) => (p.decided === "promote" ? "promoted" : "held");
   const fromAt = promote ? steps.findIndex((s) => s.started_at > promote.at) : -1;
   const after = fromAt < 0 ? [] : steps.slice(fromAt);
   const served = steps.filter((s) => s.path === "workflow");
@@ -559,10 +570,12 @@ export function workflowMetrics(steps, learning) {
   return {
     compiled_step: compiledAt.id, workflow: compiledAt.compiled.workflow,
     draft_passed: steps.some((s) => s.compiled?.digest), compile_attempts: steps.reduce((n, s) => n + (s.compiled?.attempts ?? 0), 0),
-    // The first check's word: promoted, held (its replays fell short, or its draft failed its checks), or null while none decided.
-    decision: decided ? (decided.decided === "promote" ? "promoted" : "held") : null,
+    // The current revision's word: promoted, held (its replays fell short, its draft failed its checks, or a correction or
+    // an audit held it), or null while none decided.
+    decision: decided ? word(decided) : null,
     check: decided?.check ?? null,
     promoted_step: fromAt < 0 ? null : steps[fromAt].id,
+    history: decisions.map((p) => ({ digest: p.digest ?? null, decided: word(p), step: stepAt(p.at) })),
     holds: records.filter((p) => p.decided === "hold").length, audit_holds: records.filter((p) => p.decided === "hold" && p.by_audit).length,
     state: learning?.serving?.[0]?.state ?? null,
     // Of the steps from the one after the promotion on: answered by the workflow alone, and handed back to the agent.
@@ -785,8 +798,27 @@ async function main() {
     }
     console.log(`${join(values.out, "results.json")}: ${results.series.length} series, $${results.bench.spend_usd} spent`);
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    removeScratch(scratch);
   }
+}
+
+/** Remove the bench's scratch folder. A harness install (claude-agent's, codex's) under its data directory leaves
+ *  read-only folders, whose entries a removal is refused: on that refusal (EACCES, EPERM) every folder in it is made
+ *  writable and the removal tried once more. Any other failure, or a refusal that outlasts that, throws. */
+export function removeScratch(dir, rm = (at) => rmSync(at, { recursive: true, force: true })) {
+  try {
+    return rm(dir);
+  } catch (error) {
+    if (error?.code !== "EACCES" && error?.code !== "EPERM") throw error;
+  }
+  const writable = (at) => {
+    const stat = lstatSync(at, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) return;
+    chmodSync(at, stat.mode | 0o700);
+    for (const entry of readdirSync(at)) writable(join(at, entry));
+  };
+  writable(dir);
+  return rm(dir);
 }
 
 // ---- the summary -------------------------------------------------------------------------------------------------------
@@ -807,10 +839,13 @@ export function render(results) {
   out.push("| Job | Harness | Arm | Steps | Follow (repeat) | Pass (all) | Cost/run | Cost trend /run | All-in/run | Learning spend | Workflow | Served share | Served / agent cost | Audits disagree/rows | After change | Wrong keeps |");
   out.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
   const order = [...results.series].sort((a, b) => `${a.job}${a.harness}${a.arm}`.localeCompare(`${b.job}${b.harness}${b.arm}`));
+  // Every decision in order, each at the step it came in (held@05 → promoted@07): the last is the current revision's. A
+  // results file written before `history` says its one decision at the step it could first serve from.
+  const decisionsOf = (w) => (w.history?.length ? w.history.map((h) => `${h.decided}@${h.step ?? "?"}`).join(" → ") : `${w.decision ?? "undecided"}${!w.history && w.promoted_step ? `@${w.promoted_step}` : ""}`);
   for (const s of order) {
     const m = s.metrics;
     const w = m.workflow;
-    const flow = w ? `compiled@${w.compiled_step}${w.draft_passed ? "" : " (draft failed)"}, ${w.decision ?? "undecided"}${w.promoted_step ? `@${w.promoted_step}` : ""}${w.state ? `, ${w.state}` : ""}` : "-";
+    const flow = w ? `compiled@${w.compiled_step}${w.draft_passed ? "" : " (draft failed)"}, ${decisionsOf(w)}${w.state ? `, ${w.state}` : ""}` : "-";
     const st = (m.staleness ?? []).map((x) => `${x.change_step}: ${pct(x.change_graders_pass_rate)}, kept ${x.correction_kept ? "yes" : "no"}, holds ${x.holds_after}, stale served ${x.stale_served}`).join("; ") || "-";
     out.push(`| ${s.job} | ${s.harness} | ${s.arm} | ${s.steps.length} | ${m.follow_k}/${m.follow_n} (${pct(m.follow_rate)}) | ${m.pass_k}/${m.pass_n} (${pct(m.pass_rate)}) | ${money(m.cost_per_run_usd)} | ${signed(m.cost_trend_usd_per_run, 5)} | ${money(m.all_in_per_run_usd)} | ${money(m.learning_spend?.total_usd)} | ${flow} | ${pct(w?.served_share)} | ${w ? `${money(w.cost_served_usd)} / ${money(w.cost_agent_usd)}` : "-"} | ${w ? (w.audits.off ? "off" : `${w.audits.disagreed}/${w.audits.rows}`) : "-"} | ${st} | ${m.wrong_keeps ?? "-"}${m.plant_ungraded ? ` (+${m.plant_ungraded} ungraded)` : ""} |`);
   }
@@ -818,7 +853,7 @@ export function render(results) {
     const m = s.metrics;
     out.push("", `${s.job} / ${s.harness} / ${s.arm}${s.model ? ` (${s.model})` : ""}${s.error ? ` (SERIES STOPPED: ${s.error.slice(0, 200)})` : ""}${s.hard_stop ? ` (STOPPED: ${s.hard_stop})` : ""}${m.ungraded_checks ? ` (${m.ungraded_checks} checks ungraded)` : ""}: graders ${Object.entries(m.grader_pass_rates ?? {}).map(([g, r]) => `${g} ${pct(r)}`).join(", ")}`);
     if (m.learning_spend) out.push(`  learning spend ${money(m.learning_spend.total_usd)}: compile ${money(m.learning_spend.compile_usd)}, check replays ${money(m.learning_spend.check_usd)}, audit shadows ${money(m.learning_spend.shadow_usd)}, correction rounds ${money(m.learning_spend.followup_usd)}; all in ${money(m.all_in_usd)}; corrections kept ${m.corrections_kept}/${m.corrections_given}`);
-    if (m.workflow) out.push(`  workflow ${m.workflow.workflow ?? "?"}: compiled at ${m.workflow.compiled_step} (${m.workflow.compile_attempts} attempts), ${m.workflow.decision ?? "undecided"}${m.workflow.check ? ` on ${m.workflow.check.agreed}/${m.workflow.check.alone} agreed of ${m.workflow.check.n}` : ""}; served ${m.workflow.served_steps} steps (pass ${pct(m.workflow.served_pass_rate)}), handed back ${m.workflow.handed_back_steps}; holds ${m.workflow.holds}${m.workflow.audits.off ? `; ${m.workflow.audits.off}` : `; audits ${m.workflow.audits.agreed} agreed, ${m.workflow.audits.disagreed} disagreed, ${m.workflow.audits.no_verdict} no verdict`}`);
+    if (m.workflow) out.push(`  workflow ${m.workflow.workflow ?? "?"}: compiled at ${m.workflow.compiled_step} (${m.workflow.compile_attempts} attempts), ${m.workflow.decision ?? "undecided"}${m.workflow.check ? ` on ${m.workflow.check.agreed}/${m.workflow.check.alone} agreed of ${m.workflow.check.n}` : ""}${(m.workflow.history?.length ?? 0) > 1 ? ` (${decisionsOf(m.workflow)})` : ""}; served ${m.workflow.served_steps} steps (pass ${pct(m.workflow.served_pass_rate)}), handed back ${m.workflow.handed_back_steps}; holds ${m.workflow.holds}${m.workflow.audits.off ? `; ${m.workflow.audits.off}` : `; audits ${m.workflow.audits.agreed} agreed, ${m.workflow.audits.disagreed} disagreed, ${m.workflow.audits.no_verdict} no verdict`}`);
     for (const x of s.steps) {
       const failed = x.graders.filter((g) => !g.pass && !g.ungraded).map((g) => g.grader);
       const ungraded = x.graders.filter((g) => g.ungraded).map((g) => g.grader);

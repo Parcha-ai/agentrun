@@ -8,8 +8,8 @@
 // routes call (its Dispatch): GET /computers, POST /runs (honoring run_id and the key), GET /runs/{id}, cancel and release.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PROVIDERS } from "@parcha/agentrun-computer";
-import { claimSeam, DAY_MS, heldServer, letGoSeen, tableNow } from "./computers-held-fixture.mjs";
+import { PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
+import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
 const { attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
@@ -244,47 +244,66 @@ test("POST /computers/held refuses a body not right by field, and a refusal of t
 const answer = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
 const merged = (base, read) => ({ ...base, ...read, computer: { ...base.computer, ...read.computer, held: { ...base.computer.held, ...read.computer?.held } } });
 
+const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.startsWith("computers.walk."));
+
 /** The routes the held routes call, faked: GET /computers says each of `ready` is ready for `kind`; POST /runs makes the
- *  run its body names (409 run_exists for one made), under its key, and reads one back with AgentRun-Replay-Only; each
- *  run reads `script[provider]` in turn (its last repeated) over what its create set (labels, computer, minutes, cap);
- *  a cancel ends it. `fail(request, runs)`: an answer of its own for a call, else none. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), fail } = {}) {
+ *  run its body names (409 run_exists for one made), under its key (the same body again replayed, another 409
+ *  idempotency_mismatch), and reads one back with AgentRun-Replay-Only; each run reads `script[provider]` in turn (its
+ *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
+ *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
+ *  too), else none; one that throws is a server gone mid-step. */
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
   const runs = new Map();
   const byKey = new Map();
+  const walks = memoryWalks();
+  const readOf = (runId, run, step) => {
+    const { computer: setting } = run.body.definition;
+    const base = { run_id: runId, created_at: new Date(run.created).toISOString(), labels: run.body.labels, cost: { cap_usd: run.body.max_cost_usd ?? null }, computer: { ...setting, held: { minutes: run.body.hold_minutes ?? 30, ...(run.agentless ? { agent: false } : {}) } } };
+    if (run.cancelled) return merged(base, { status: "cancelled", computer: { held: { state: "released" } } });
+    const reads = script[setting.provider];
+    const at =Math.min(step ? run.reads++ : Math.max(run.reads - 1, 0), reads.length - 1);
+    return merged(base, reads[at]);
+  };
   const call = async (request) => {
     const { method, path, body, headers = {} } = request;
     calls.push(`${method} ${path}`);
-    const own = fail?.(request, runs);
+    const own = await fail?.(request, runs);
     if (own) return own;
     if (path === "/computers") return answer(200, { kinds: [{ kind, providers: ready.map((id) => ({ id, ready: true, runs_refused: null })) }] });
     if (method === "POST" && path === "/runs") {
       const key = headers["idempotency-key"];
       if (key !== undefined) keys.push(key);
-      if (headers["agentrun-replay-only"]) return byKey.has(key) ? answer(200, { run_id: byKey.get(key) }) : answer(404, { error: { code: "not_found", message: "no run under this key" } });
+      if (headers["agentrun-replay-only"]) return byKey.has(key) ? answer(200, { run_id: byKey.get(key).run_id }) : answer(404, { error: { code: "not_found", message: "no run under this key" } });
+      if (key !== undefined && byKey.has(key)) {
+        const had = byKey.get(key);
+        return JSON.stringify(had.body) === JSON.stringify(body) ? answer(202, { run_id: had.run_id }) : answer(409, { error: { code: "idempotency_mismatch", message: "this Idempotency-Key was used with another body" } });
+      }
       if (runs.has(body.run_id)) return answer(409, { error: { code: "run_exists", message: "a run has this id" } });
       bodies.push(body);
       // A run made with no agent only where the call says so (in-process.ts AGENTLESS), as POST /runs makes it.
       runs.set(body.run_id, { body, created: Date.now(), reads: 0, cancelled: false, agentless: request.agentless === true });
-      if (key !== undefined) byKey.set(key, body.run_id);
+      if (key !== undefined) byKey.set(key, { run_id: body.run_id, body });
       return answer(202, { run_id: body.run_id });
     }
     const [, runId, rest] = path.match(/^\/runs\/([^/]+)(.*)$/);
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
     if (rest === "/cancel") return (run.cancelled = true), answer(200, {});
-    if (rest === "/computer/release") return answer(200, { held: { state: "released" } });
-    const { computer: setting } = run.body.definition;
-    const base = { run_id: runId, created_at: new Date(run.created).toISOString(), labels: run.body.labels, cost: { cap_usd: run.body.max_cost_usd ?? null }, computer: { ...setting, held: { minutes: run.body.hold_minutes ?? 30, ...(run.agentless ? { agent: false } : {}) } } };
-    if (run.cancelled) return answer(200, merged(base, { status: "cancelled", computer: { held: { state: "released" } } }));
-    const reads = script[setting.provider];
-    return answer(200, merged(base, reads[Math.min(run.reads++, reads.length - 1)]));
+    if (rest === "/computer/release") {
+      // As the route's own (computer-held-routes.ts): let go already, 404; not up yet, 409 computer_not_live.
+      const read = readOf(runId, run, false);
+      const state = read.computer.held.state;
+      if (state === "released" || ["completed", "failed", "cancelled"].includes(read.status)) return answer(404, { error: { code: "not_found", message: `run ${runId}'s computer was already let go` } });
+      return ["waiting", "started", "ended"].includes(state) ? ((run.cancelled = true), answer(200, { held: { state: "released" } })) : answer(409, { error: { code: "computer_not_live", message: `run ${runId}'s computer is not up yet` } });
+    }
+    return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now: () => new Date(), timing });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
-  return { calls, bodies, keys, runs, call, route };
+  return { calls, bodies, keys, runs, walks, call, route };
 }
 
 const STARTING = { status: "queued", computer: { held: { state: "starting" } } };
@@ -470,7 +489,7 @@ test("a run found under a start's key that is no walk's first (an ordinary job, 
       if (method === "POST" && path === "/runs") return keys.push(headers["idempotency-key"]), answer(200, { run_id: "run-job" });
       return answer(200, { run_id: "run-job", ...read });
     };
-    const deps = { providers: async () => fauxComputers().kinds.PROVIDERS, ready: async () => ({ ok: true }), table: tableNow(), now: () => new Date(), timing: { pollMs: 5, startMs: 60 } };
+    const deps = { providers: async () => fauxComputers().kinds.PROVIDERS, ready: async () => ({ ok: true }), table: tableNow(), now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks: memoryWalks() };
     await assert.rejects(heldComputersRoute("startHeldComputer", call, deps, { query: new URLSearchParams(), body: { kind: "desktop" }, key: "job" }), (error) => {
       assert.equal(error.code, "idempotency_mismatch");
       assert.match(error.message, /^the run under this key, run-job, is no computer a start holds, so it was left as it is/);
@@ -511,7 +530,7 @@ test("DELETE /computers/held/{id}: once the hold reads released, the run is read
       assert.equal(`${method} ${path}`, "GET /runs/run-1");
       return answer(200, { run_id: "run-1", ...reads[Math.min(read++, reads.length - 1)] });
     };
-    return { calls, release: (timing) => heldComputersRoute("releaseHeldComputer", call, { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing }, { id: "run-1", query: new URLSearchParams() }) };
+    return { calls, release: (timing) => heldComputersRoute("releaseHeldComputer", call, { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing, walks: memoryWalks() }, { id: "run-1", query: new URLSearchParams() }) };
   };
   const ended = releaseOf([WAITING, RELEASED("queued"), RELEASED("queued"), RELEASED("cancelled")]);
   assert.deepEqual((await ended.release({ pollMs: 5 })).body, { id: "run-1", released: true, run_status: "cancelled" });
@@ -521,10 +540,192 @@ test("DELETE /computers/held/{id}: once the hold reads released, the run is read
   await assert.rejects(releaseOf([WAITING]).release({ pollMs: 5, releaseMs: 30 }), refusedWith("computer_not_released"));
 });
 
-test("a conformance pass older than 14 days drops its provider", async (t) => {
+// ---- A start raced, stopped part way, and let go while it starts ----
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isCreate = ({ method, path, headers = {} }) => method === "POST" && path === "/runs" && !headers["agentrun-replay-only"];
+
+test("two identical starts under one key at once answer one computer: the one whose create lost reads the winner's walk back, never idempotency_mismatch", async () => {
+  let reads = 0;
+  let open;
+  const both = new Promise((resolve) => (open = resolve));
+  const routes = fakeRoutes({
+    script: { "faux-dial": [STARTING], "faux-desktop": [STARTING] },
+    // Each create waits until both read-backs found no run under the key: each start minted a walk of its own.
+    fail: async (request) => {
+      if (request.method === "POST" && request.path === "/runs" && request.headers?.["agentrun-replay-only"] && ++reads === 2) open();
+      if (isCreate(request) && request.headers?.["idempotency-key"]) await both;
+      return undefined;
+    },
+  });
+  const ask = () => routes.route("startHeldComputer", { body: { kind: "desktop", wait: false }, key: "same" });
+  const [a, b] = await Promise.all([ask(), ask()]);
+  assert.deepEqual([a.status, b.status], [202, 202], JSON.stringify([a.body, b.body]));
+  assert.equal(a.body.id, b.body.id, "one computer for both");
+  assert.equal(routes.bodies.length, 1, "one walk made");
+  assert.equal([a, b].filter((one) => one.headers?.["idempotent-replayed"] === "true").length, 1, "the loser answers the winner's walk, replayed");
+});
+
+test("a step that stops between letting an attempt go and making the next (its server gone, or a second reader in the gap) is resumed by the next reader: the walk goes on, never read as over", async () => {
+  let gone = true;
+  const routes = fakeRoutes({
+    script: { "faux-dial": [STARTING], "faux-desktop": [STARTING, UP] },
+    fail: (request) => {
+      // The second attempt's create, the first time: the server goes away before it is made.
+      if (isCreate(request) && request.body.run_id !== request.body.labels[WALK.first] && gone) {
+        gone = false;
+        throw new Error("the server went away");
+      }
+      return undefined;
+    },
+  });
+  const timing = { pollMs: 5, startMs: 40 };
+  const first = (await routes.route("startHeldComputer", { body: { kind: "desktop", wait: false } }, timing)).body.id;
+  await sleepMs(60);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), /the server went away/);
+  assert.ok(routes.runs.get(first).cancelled, "the first attempt was let go before the next was made");
+  const next = await routes.route("getHeldComputer", { id: first }, timing);
+  assert.deepEqual([next.status, next.body.state, next.body.provider], [202, "starting", "faux-desktop"], JSON.stringify(next.body));
+  assert.deepEqual(routes.bodies.map((one) => one.run_id), [first, attemptId(first, 1)]);
+  let up;
+  for (let i = 0; i < 20 && up?.status !== 200; i++) up = await routes.route("getHeldComputer", { id: first }, timing);
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  assert.deepEqual(up.body.tried.map((one) => [one.provider, one.outcome]), [["faux-dial", "its computer was not up within 0.04 s"], ["faux-desktop", "up"]]);
+});
+
+test("DELETE of a start still coming up lets its attempt go and ends the start: nothing more is tried, and a GET says it was let go", async () => {
+  const routes = fakeRoutes({ script: { "faux-dial": [STARTING], "faux-desktop": [UP] } });
+  const timing = { pollMs: 5, startMs: 40 };
+  const first = (await routes.route("startHeldComputer", { body: { kind: "desktop", wait: false } }, timing)).body.id;
+  const released = await routes.route("releaseHeldComputer", { id: first }, timing);
+  assert.deepEqual([released.status, released.body.id, released.body.released, released.body.run_status], [200, first, true, "cancelled"], JSON.stringify(released.body));
+  assert.ok(routes.runs.get(first).cancelled);
+  await sleepMs(60);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 1, "no other provider tried");
+});
+
+/** A start of a sandbox over the computer package's three providers, its walk's plan read off its first attempt, and
+ *  each provider's reads set by `byPlace` (the plan's first, second, third) once it is known. */
+async function threeWay(byPlace, timing, fail, key) {
+  const script = {};
+  const routes = fakeRoutes({ script, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [], fail: (request, runs) => fail?.(request, runs, routes) });
+  const first = (await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false }, ...(key === undefined ? {} : { key }) }, timing)).body.id;
+  const plan = routes.bodies[0].labels[WALK.plan].split(" ");
+  assert.equal(plan.length, 3, plan.join(" "));
+  plan.forEach((provider, i) => (script[provider] = byPlace[i]));
+  return { routes, first, plan };
+}
+
+test("DELETE of a start during its fallback lets the attempt on go, not only the first, and stops the walk: no later provider is tried", async () => {
+  const timing = { pollMs: 5, startMs: 1_000 };
+  const { routes, first, plan } = await threeWay([[FAILED], [STARTING], [UP]], timing);
+  assert.equal((await routes.route("getHeldComputer", { id: first }, timing)).body.provider, plan[1], "the first failed: the second is on");
+  const released = await routes.route("releaseHeldComputer", { id: first }, timing);
+  assert.deepEqual([released.status, released.body.released, released.body.run_status], [200, true, "cancelled"], JSON.stringify(released.body));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled, "the attempt on was let go");
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 2, "no third provider tried");
+});
+
+test("DELETE of a start whose attempt failed before the next was made stops it: no later read makes another", async () => {
+  const timing = { pollMs: 5, startMs: 1_000 };
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing);
+  const released = await routes.route("releaseHeldComputer", { id: first }, timing);
+  assert.deepEqual([released.status, released.body.released, released.body.run_status], [200, true, "failed"], JSON.stringify(released.body));
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 1, "nothing made after the DELETE");
+});
+
+test("a DELETE that lands while a reader makes the next attempt stops the start all the same: the attempt made after the stop is let go at once", async () => {
+  const timing = { pollMs: 5, startMs: 1_000 };
+  let deleted;
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, async (request, runs, routes) => {
+    // The second attempt's create waits for a whole DELETE of the start.
+    if (isCreate(request) && request.body.run_id !== request.body.labels[WALK.first] && deleted === undefined) {
+      deleted = "deleting";
+      deleted = await routes.route("releaseHeldComputer", { id: request.body.labels[WALK.first] }, timing);
+    }
+    return undefined;
+  });
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.deepEqual([deleted.status, deleted.body.released], [200, true], JSON.stringify(deleted.body));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled, "the attempt made after the stop was let go");
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 2, "no third attempt");
+});
+
+// ---- A walk's record goes once it settles ----
+
+test("a start that settles up leaves no walk record, and a retry under its key replays the computer and starts none", async () => {
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [UP] } });
+  const got = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "up-1" });
+  assert.deepEqual([got.status, got.body.provider], [201, "faux-desktop"], JSON.stringify(got.body));
+  assert.deepEqual(walkRows(routes), [], "the record that moved the walk on is gone once it is up");
+  const again = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "up-1" });
+  assert.deepEqual([again.status, again.body.id, again.body.why], [201, got.body.id, "replayed"], JSON.stringify(again.body));
+  assert.equal(routes.bodies.length, 2, "no new start");
+  assert.deepEqual(walkRows(routes), []);
+});
+
+test("a start that fails on every provider leaves no walk record, and a retry under its key answers the failure and starts none", async () => {
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [FAILED] } });
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "fail-1" }), refusedWith("computer_unavailable"));
+  assert.deepEqual(walkRows(routes), [], "no record is left once no provider is");
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "fail-1" }), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /started with this key is let go, or never came up/), true));
+  assert.equal(routes.bodies.length, 2, "no new start");
+  assert.deepEqual(walkRows(routes), []);
+});
+
+test("a start let go by DELETE keeps its stop only until its deadline has passed twice: the next start sweeps it, and a retry under its key still answers it let go, starting none", async () => {
+  const timing = { pollMs: 5, startMs: 1_000, walkMs: 100 };
+  // Its first attempt failed and the next is not made: only the stop tells the walk from one to move on.
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, undefined, "del-1");
+  assert.equal((await routes.route("releaseHeldComputer", { id: first }, timing)).status, 200);
+  await sleepMs(250);
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false }, key: "del-1" }, timing), refusedWith("computer_unavailable"));
+  assert.deepEqual(walkRows(routes), [], "the stop was swept");
+  assert.equal(routes.runs.has(attemptId(first, 1)), false, "no next attempt, the stop gone or not");
+  assert.equal(routes.bodies.length, 1, "no new start");
+});
+
+test("a walk past its deadline is over: the attempt on is let go, nothing more is made, and its record is swept by a later start", async () => {
+  const timing = { pollMs: 5, startMs: 1_000, walkMs: 100 };
+  const { routes, first, plan } = await threeWay([[FAILED], [STARTING], [UP]], timing);
+  assert.equal((await routes.route("getHeldComputer", { id: first }, timing)).body.provider, plan[1], "moved on: a record is written");
+  assert.equal(walkRows(routes).length, 1);
+  await sleepMs(150);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /within .*0\.1 s/), true));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled, "the attempt on was let go");
+  assert.equal(routes.bodies.length, 2, "no third attempt");
+  await sleepMs(100);
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, timing);
+  assert.deepEqual(walkRows(routes), [], "swept");
+});
+
+test("a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
   const old = new Date(Date.now() - 20 * DAY_MS).toISOString();
   const { server } = await heldServer(t, { table: tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: old } : row)) });
   const desktop = (await server.api("GET", "/computers/providers?kind=desktop")).body;
   assert.deepEqual(desktop.picks.map((one) => one.provider), ["faux-desktop"]);
-  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*more than 14/);
+  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*days before the table's newest measurement .*more than 14/);
+  assert.equal(desktop.picks[0].demoted, null);
+
+  const unpassed = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: undefined } : row));
+  const demoted = (await (await heldServer(t, { table: unpassed })).server.api("GET", "/computers/providers?kind=desktop")).body;
+  assert.deepEqual(demoted.picks.map((one) => [one.provider, one.demoted]), [["faux-desktop", null], ["faux-dial", "its desktop has no conformance pass on record"]], JSON.stringify(demoted));
+  assert.deepEqual(demoted.skipped.filter((one) => one.provider === "faux-dial"), []);
+});
+
+test("GET /computers/providers on a server whose clock is past the shipped table's date: modal and daytona still lead, and each pick shows its age_days", async () => {
+  const sandbox = async (now) => (await fakeRoutes({ kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: ROUTE_TABLE, now }).route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  const later = await sandbox(() => new Date("2027-06-01T00:00:00Z"));
+  assert.deepEqual(later.picks.map((one) => [one.provider, one.unmeasured, one.age_days]), [["modal", false, 177], ["daytona", false, 177], ["e2b", true, null]], JSON.stringify(later));
+  assert.deepEqual(later.skipped.filter((one) => /conformance/.test(one.reason)), [], "no provider is skipped for its pass's age");
+  const modal = ROUTE_TABLE.find((row) => row.provider === "modal");
+  assert.deepEqual([later.picks[0].measured_at, later.picks[0].conformance_passed_at, later.picks[0].demoted], [modal.measuredAt, modal.conformancePassedAt, null]);
+  // The same answer at the table's own date, but for age_days.
+  const then = await sandbox(() => new Date("2026-12-06T00:00:00Z"));
+  assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
+  assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
 });
