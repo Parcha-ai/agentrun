@@ -23,7 +23,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_VERSION, CodexPinError, cacheOf, codexToRun } from "./codex-pin.mjs";
-import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, startPane, WATCH_MS } from "./pane.mjs";
+import { attachPath, call, dial, ENDED, githubRepo, ID, noAgentHint, originOf, paneUp, REFUSED, repoAgent, sayCapKept, startPane, WATCH_MS } from "./pane.mjs";
 
 /** The agent `agentrun codex` starts a run of when it is given neither --agent nor --run. */
 const DEFAULT_AGENT = "codex";
@@ -363,6 +363,8 @@ export const CODEX = {
       // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
       io.stderr.write(started.existing ? `agentrun codex: joining run ${runId}, the agent's live session, at its latest conversation (--new opens a new one, \`agentrun codex resume\` an earlier one)\n` : `agentrun codex: run ${runId}\n`);
     }
+    // A run this command did not start keeps the cap it has: a --max-cost-usd given is said not applied.
+    const capLine = joined ? await sayCapKept({ cli, target, io, say: "agentrun codex", runId, cap }) : undefined;
     const base = new URL(target.base);
     const path = attachPath(target, runId, "codex");
 
@@ -410,6 +412,7 @@ export const CODEX = {
     server.close();
     rmSync(dir, { recursive: true, force: true });
     if (ended) {
+      if (capLine) io.stderr.write(`${capLine}\n`);
       io.stderr.write(`agentrun codex: run ${runId} ended (${ended}): its Codex session with it\n`);
       return 0;
     }
@@ -418,6 +421,8 @@ export const CODEX = {
     if (code === 0) room?.wipe();
     // The conversation left, by its thread, when the relay read one; else attaching again opens a new one.
     const thread = tap.thread();
+    // Said before Codex drew its screen, which hid it: said again, now the TUI is gone.
+    if (capLine) io.stderr.write(`${capLine}\n`);
     const again = thread ? `To reopen this conversation: agentrun codex --run ${runId} resume ${thread}\n  A new one: agentrun codex --run ${runId} --new` : `To attach again: agentrun codex --run ${runId}`;
     io.stderr.write(`agentrun codex: run ${runId}'s session goes on. ${again}\n  To end it: agentrun runs stop ${runId}\n`);
     return code === 0 ? 0 : 1;

@@ -86,13 +86,14 @@ const MAX_TTL_S = 8760 * 3600;
 export const ttlOf = (ms: number): string => `${Math.min(MAX_TTL_S, Math.max(1, Math.ceil(ms / 1000)))}s`;
 
 /** The nickname of run `run`'s token user under claim epoch `epoch`: the run and the epoch, so a later claim finds an
- *  earlier one's (its runner died before removing it). */
-export const nicknameOf = (run: string, epoch: number): string => `agentrun:${run}:${epoch}`;
+ *  earlier one's (its runner died before removing it). The workspace view's read-only user (`view`) carries the same
+ *  run and epoch, with :view after them, so every remove of the run's users by name removes it too. */
+export const nicknameOf = (run: string, epoch: number, view = false): string => `agentrun:${run}:${epoch}${view ? ":view" : ""}`;
 
-/** The run and epoch a nickname names, when it is one of nicknameOf's. */
+/** The run and epoch a nickname names, when it is one of nicknameOf's (a view's user's or not). */
 function claimOfNickname(nickname: unknown): { run: string; epoch: number } | undefined {
   if (typeof nickname !== "string") return undefined;
-  const match = /^agentrun:(.+):(0|[1-9][0-9]*)$/.exec(nickname);
+  const match = /^agentrun:(.+):(0|[1-9][0-9]*)(?::view)?$/.exec(nickname);
   return match ? { run: match[1]!, epoch: Number(match[2]) } : undefined;
 }
 
@@ -122,8 +123,10 @@ export async function errorOf(response: Response, secrets: readonly string[]): P
   return { words: scrub(said.trim().slice(0, 300), secrets), ...(code !== undefined ? { code } : {}) };
 }
 
-/** Mints the run's mount credential on the disk: a token user named `nickname`, which Archil ends after `ttlMs`. */
-export async function mintMountToken(options: ArchilMountCredentialOptions, run: { readonly nickname: string; readonly ttlMs: number; readonly signal?: AbortSignal }): Promise<MountCredential> {
+/** Mints the run's mount credential on the disk: a token user named `nickname`, which Archil ends after `ttlMs`. With
+ *  `readOnly`, a read-only one (Archil's readOnly token user: a mount with it writes nothing and is granted no write
+ *  delegation), and one Archil answers without its readOnly set is refused here, its user removed. */
+export async function mintMountToken(options: ArchilMountCredentialOptions, run: { readonly nickname: string; readonly ttlMs: number; readonly readOnly?: boolean; readonly signal?: AbortSignal }): Promise<MountCredential> {
   const key = await options.key();
   const url = `${controlOf(options)}/api/disks/${encodeURIComponent(options.disk)}/users`;
   let response: Response;
@@ -131,7 +134,7 @@ export async function mintMountToken(options: ArchilMountCredentialOptions, run:
     response = await (options.fetch ?? fetch)(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ type: "token", nickname: run.nickname, ttl: ttlOf(run.ttlMs) }),
+      body: JSON.stringify({ type: "token", nickname: run.nickname, ttl: ttlOf(run.ttlMs), ...(run.readOnly ? { readOnly: true } : {}) }),
       redirect: "error",
       ...(run.signal ? { signal: run.signal } : {}),
     });
@@ -139,10 +142,14 @@ export async function mintMountToken(options: ArchilMountCredentialOptions, run:
     throw new ArchilMountCredentialError(`Archil's control plane could not be reached to mint the run's mount credential: ${scrub(error instanceof Error ? error.message : String(error), [key])}`);
   }
   if (!response.ok) throw new ArchilMountCredentialError(`Archil refused to mint the run's mount credential (${response.status}): ${await wordsOf(response, [key])}`, response.status);
-  const body = (await response.json().catch(() => undefined)) as { data?: { token?: unknown; identifier?: unknown }; token?: unknown; identifier?: unknown } | undefined;
+  const body = (await response.json().catch(() => undefined)) as { data?: { token?: unknown; identifier?: unknown; readOnly?: unknown }; token?: unknown; identifier?: unknown; readOnly?: unknown } | undefined;
   const user = body?.data ?? body;
   if (typeof user?.token !== "string" || user.token === "" || typeof user.identifier !== "string" || user.identifier === "") {
     throw new ArchilMountCredentialError("Archil answered the mint of the run's mount credential with no token or no identifier");
+  }
+  if (run.readOnly && user.readOnly !== true) {
+    await removeMountToken(options, user.identifier, { token: user.token }).catch(() => undefined);
+    throw new ArchilMountCredentialError("Archil answered the mint of the workspace view's read-only disk user without readOnly set, so the view is not mounted with it");
   }
   return { token: user.token, identifier: user.identifier };
 }

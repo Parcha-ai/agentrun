@@ -4207,7 +4207,7 @@ export const FLY = defineProvider({
 	metered: true,
 	mounts: [],
 	network: ["none", "open"], // the network forms its computers make: none, open, allow
-	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"] }], // one per configuration
+	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" }], // one per configuration
 	load: () => import("../fly.js"),
 });
 ```
@@ -4217,7 +4217,8 @@ registry, the kind registry or the package root loads no provider and no vendor 
 it is declared (`descriptorProblems`), in words. Its fields: `id`, `label`, `keys` (each key's name, the option it
 fills, and whether it is required), `settings` (a setting that is no key but fills an option, with its default),
 `metered`, `mounts`, `network` (the network forms its computers make, at least one of none, open and allow),
-`capabilities` (the kind and groups of each configuration), `defaultImage` (by setting kind),
+`capabilities` (the kind, groups and isolation of each configuration, the isolation its provider's `capabilities()`
+declares when built with the configuration's options: the router's isolation need reads it), `defaultImage` (by setting kind),
 `prepareImage` (a provider whose `prepareImage()` answers its image before a run: it builds, pulls or names it), `imageEnv` (the server's environment variable
 that, when set, names the image of every computer of the provider, as Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`), `connect`
 (whether its machines dial the server: `dial` always, as Fly Machines' and Cloudflare's; `either`, as its `connect`

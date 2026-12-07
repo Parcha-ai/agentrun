@@ -1370,6 +1370,7 @@ const COMPUTER_PROVIDER_GPU = closedWith({
   region: { type: "string", description: "The one region its GPU computers run in." },
   perGpu: closed({ cpus: { type: "integer" }, memoryMb: { type: "integer" }, diskMb: { type: "integer" } }, "What a GPU computer is given per GPU, by default."),
   mounts: { type: "array", items: { type: "string" }, description: "The mount kinds its GPU computers take, where fewer than its own: one that is not listed is refused as not proven." },
+  images: { type: "array", items: { type: "string" }, description: "The images its GPU computers start from, where it makes them from these alone (Daytona's GPU snapshot, or its default): a computer that would start from another, such as a snapshot this server's operator names, gets no GPUs there." },
   fence: { enum: ["netns", "userns-netns"], description: "How the computer's daemon holds a GPU computer's programs off its network, where it is not the plain network namespace: `userns-netns`, one made inside a user namespace (Modal's gVisor, where root may not make one itself). Either way the programs reach their own loopback alone." },
   why: { type: "string", description: "Why a run on this server cannot have its GPUs: its GPU computers take no mount of this server's folder mode." },
 });
@@ -1518,6 +1519,8 @@ const RUN_COMPUTER = {
     provider: { type: "string" },
     state: { enum: ["starting", "ready", "taken_over", "released", "ended", "failed"], description: "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)." },
   }, {
+    image: { type: "string", description: "The image the computer starts from, where its agent's `computer.image` names one: absent, the kind's default." },
+    gpu: { ...closed({ type: { type: "string" }, count: { type: "integer", minimum: 1 } }), description: "A sandbox's GPUs, where its agent's `computer.gpu` asks for them: a computer that came up has that type and count, as its provider's checks hold it to them." },
     why: { type: "string", description: "With `failed`: the server's words, naming the setting to fill." },
     held: {
       ...closedWith({
@@ -1572,6 +1575,7 @@ const WORKSPACE_DISK_VIEW = closed({
       pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
       folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
       desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
+      agents: { type: "array", description: "Each of the workspace's unarchived agents, by id: its folder on the disk and its instructions file there.", items: closed({ agent_id: { type: "string" }, folder: { type: "string" }, instructions: { type: "string" } }) },
     }), { type: "null" }],
     description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
   },
@@ -2607,6 +2611,12 @@ const HOME_PATH = {
   description: "A path relative to the agent's home. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
+/** A path on a workspace's own disk, from its root (workspace-disk-files.ts). */
+const WORKSPACE_DISK_PATH = {
+  name: "path", in: "path", required: true,
+  description: "A path from the workspace disk's root, such as `desk/AGENTS.md`. It may hold `/` between segments, sent as is; each segment is percent-encoded. The server matches the rest of the URL after `/files/`.",
+  schema: { type: "string", minLength: 1, maxLength: 1024 },
+};
 const RAW = { "application/octet-stream": { schema: { type: "string", contentMediaType: "application/octet-stream" } }, "*/*": { schema: { type: "string" } } };
 const HOME_PATHS = "A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`.";
 const HOME_WRITES = "A path more than 16 directories deep, past where the list goes, is `400 invalid_file_path`. A path at or under one of `capabilities.home.host_owned` (`learning/`, `sign-ins/`) is `403 system_file_forbidden` with `details.reason` `host_owned`: matched on the path as normalized, by its first segment folded (compatibility form, any case, no combining marks), so `./Learning/x` too. A link on the way, or as the file, is `403 system_file_forbidden` with `details.reason` `link`: never followed. A path that names a directory, or runs through a file, is `400 invalid_file_path`. An archived agent's home is written as any other's. Where \`capabilities.home.writes\` is false (no /proc/self/fd, as on macOS), the write or delete is \`501 unsupported_here\`.";
@@ -2693,7 +2703,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Ten tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond and runs_cancel. A server started with AGENTRUN_MCP_COMPUTERS=1 (off by default) has five computer tools beside them: computers_providers, computers_start, computers_call, computers_list and computers_release. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Fifteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3229,6 +3239,35 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 412, 429, 500, 503),
         "424": { description: "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files": {
+    get: {
+      operationId: "listWorkspaceDiskFiles", tags: ["agents"], summary: "EXPERIMENTAL: files on the workspace's own disk",
+      description: "Every regular file under `desk/` and `agents/` (what people write), or under the folder `under` names (a pane's `wt/<pane>`, say), listed as an agent's home is: reached through no link, a name that starts with `.` left out, up to 2,000 files (`truncated` past that, or past 16 folders deep). Paths are from the disk's root. 404 when the workspace has no disk yet.",
+      parameters: [{ name: "under", in: "query", required: false, description: "A folder of the disk to list instead of `desk/` and `agents/`, from its root.", schema: { type: "string", minLength: 1, maxLength: 1024 } }],
+      responses: { "200": json(closed({ files: { type: "array", items: HOME_FILE }, complete: { type: "boolean" }, truncated: { type: "boolean" } }), "The files."), ...errors(400, 401, 403, 404, 429, 500, 503) },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/files/{path}": {
+    get: {
+      operationId: "readWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: one file of the workspace's own disk, raw",
+      description: `Raw bytes with the file's content type, as an agent's home file is read. Any file on the disk is read, every pane's folder included, as it is now. ${HOME_PATHS} 404 when the workspace has no disk yet, or no such file.`,
+      parameters: [WORKSPACE_DISK_PATH, { name: "download", in: "query", required: false, description: "`1` forces a download.", schema: { type: "integer", enum: [0, 1], default: 0 } }],
+      responses: {
+        "200": { description: "The whole file.", headers: { "Content-Disposition": ref("headers/ContentDisposition"), "X-Content-Type-Options": ref("headers/NoSniff") }, content: RAW },
+        ...errors(400, 401, 403, 404, 429, 500, 503),
+      },
+      ...ARCHIL_MARK,
+    },
+    put: {
+      operationId: "writeWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: write one file under desk/ or an agent's folder",
+      description: `The raw body becomes the file, whole (or, as \`application/json\`, \`{content}\`, its text as UTF-8); of two writes at once the last wins. Only under \`desk/\` (such as \`desk/AGENTS.md\`) and an agent's folder \`agents/<agent>/\` (such as its \`AGENTS.md\`): \`wt/\` (each pane writes its own folder alone), \`repos/\` (the server's mirrors) and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. ${HOME_PATHS} A path more than 16 directories deep is \`400 invalid_file_path\`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.`,
+      parameters: [WORKSPACE_DISK_PATH],
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["content"], properties: { content: { type: "string", description: "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON." } } } }, ...RAW } },
+      responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },
   },

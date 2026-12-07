@@ -1529,7 +1529,8 @@ and `VERCEL_PROJECT_ID`, `SPRITES_TOKEN`, `INSTABOX_API_KEY`, `NORTHFLANK_API_TO
 takes none.
 `GET /v2/computers/running` lists every run still going (queued, working, paused or waiting on its person) whose agent
 has a computer, newest first, each as `GET /v2/runs/{run_id}` answers it: its `computer` says the kind and provider,
-`starting`, `ready` or `taken_over` while its owner drives it, and a held run's hold. The runs list carries no
+the image and a sandbox's GPUs where the agent's setting names them, `starting`, `ready` or `taken_over` while its
+owner drives it, and a held run's hold. The runs list carries no
 computer, so this is the one read of the computers up across runs and agents; the console's Settings → Computers shows
 it as Running now. An agent's own computer kept between runs is on the agent's read (`own_computer`), and a paired
 computer under `paired` in `GET /v2/computers`.
@@ -3410,7 +3411,7 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-In a pane (pi, Claude Code, agy), a command asks for granted names:
+In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
 ```sh
 agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
@@ -3423,8 +3424,11 @@ run's claim, and runs the command in the sandbox with them in that process's env
 environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
 run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
 (`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
-`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
-and are not covered yet.
+`agentrun-secret` refuses the command by name, and nothing runs. Codex runs its commands through its own exec-server in
+the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
+person's `!command` and a view's command (the session's front), and does the same. Where the sandbox's shell is sh, as a
+hosted box's is, a command that uses `agentrun-secret` runs under bash, since sh takes no function of that name; every
+other command runs as Codex sent it.
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's
@@ -3433,9 +3437,17 @@ what commands were given. The bridge puts each value as `*`s of its own length i
 output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
 or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
 agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
-gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
+their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
+view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
+reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
+
+A pane is told the names it may ask for: its instructions end with a generated "Keys" section (`Keys: GH_TOKEN,
+LINEAR_API_KEY.`, and the command), read from the grants at each claim. It holds names only, never a reference or a
+value. An agent granted nothing, and a codex pane, get no such section.
 
 ## MCP servers
 
@@ -4605,7 +4617,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET` and `POST /triggers`, `GET`, `PATCH` and `DELETE /triggers/{id}`, `POST /triggers/{id}/fire`, `GET /triggers/{id}/firings`, `POST` and `PUT /triggers/{id}/secret`, `POST /hooks/{id}` (no token: [signed](#webhook-triggers)) | [Schedules](#schedules), this server's own routes (`x-agentrun-serve: "trigger/1"`): schedules that start an agent's capped runs, each firing once, and their history. |
 | `GET /templates`, `POST /templates/{name}/apply` | [Templates](#templates), this server's own routes (`x-agentrun-serve: "templates/1"`): the template packages it ships, and an apply that makes one's agent and triggers, all or nothing. |
 | `GET /marketplace/templates` | [Templates](#templates), this server's own route (`x-agentrun-serve: "marketplace/1"`): marketplace.agentrun.ai's templates as this server read them, each with the package here that it is. |
-| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its ten tools (fifteen under `AGENTRUN_MCP_COMPUTERS=1`) call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
+| `POST /mcp` | This server's own route (`x-agentrun-serve: "mcp/1"`): the [MCP endpoint](#for-coding-agents), Streamable HTTP with one JSON-RPC message per POST (`server/discover`, `tools/list`, `tools/call`, and the Tasks extension's `tasks/get`, `tasks/update` and `tasks/cancel`, at protocol 2026-07-28, with no handshake; `initialize`, `ping`, `tools/list`, `tools/call` at the 2025 and 2024 revisions), answered as JSON, stateless. Its fifteen tools call these routes in process with the caller's token. The Bearer token only, never the page's cookie; a browser `Origin` other than this server's own is `403`; any other method is `405`. |
 | `GET /usage` | The runs' costs, by meter, agent, key, day or region (`key` and `region` are one line, `local`). By meter, `tools` holds the runs' paid tool calls and the workflow decisions Parallel charged on its own API, as `cost.tools_usd` does. A run of unknown cost adds what it is known to have spent so far (its `so_far_usd`: each priced charge, browser time and paid tools included) and is counted in `unpriced_runs` (in the total and in each line it is unknown on), so no sum is ever null, it never passes as $0, and a total is never below a line of its own: with `unpriced_runs` above 0 the total is a lower bound. `basis` says how the costs were reached ([A run's cost](#a-runs-cost-its-tokens-and-its-basis)). |
 
 Quotes answer `501 unsupported_here` naming the feature. Home export and import (`GET` and `PUT /agents/{id}/home`) and
@@ -5475,8 +5487,7 @@ hand-back route). A workflow run a person paused stays `working`, its `statusMes
 application can stop, an SDK run or a CLI session's, is `409` `not_continuable`) is its error, `-32602` with the
 route's `code` in its `data`. Each takes the task id as its `Mcp-Name`; an unknown task is `-32602`, and a
 caller that does not declare the extension is `400` `MissingRequiredClientCapability` (-32021). A client that does not
-declare it gets the queued run, as before. Its ten tools (and the five computer tools under `AGENTRUN_MCP_COMPUTERS=1`,
-below):
+declare it gets the queued run, as before. Its fifteen tools, the five computer tools among them (below):
 
 | Tool | Routes |
 | --- | --- |
@@ -5488,6 +5499,10 @@ below):
 | `runs_events` | `GET /runs/{id}/timeline` with `limit` (100 by default). |
 | `runs_files` | `GET /runs/{id}/files`, or one file's text up to 64 KiB. |
 | `runs_respond`, `runs_cancel` | `POST /runs/{id}/messages`, `POST /runs/{id}/cancel`. |
+| `computers_providers` | `GET /computers`: the providers that can give a computer here, ranked, each other one skipped saying why. |
+| `computers_start` | `POST /runs` of an inline agent with `hold: true`, read until its computer is up; the next pick when one is at capacity. |
+| `computers_call`, `computers_release` | `POST /runs/{id}/computer/call`, `POST /runs/{id}/computer/release`. |
+| `computers_list` | `GET /runs` by the computer tools' label, then `GET /runs/{id}` for each held one. |
 
 Each tool calls its routes in process, with the caller's token, so it checks and answers as they do: the route's JSON is
 the result's structured content (and its text), and a refusal is a result with `isError` holding the route's `error`. A
@@ -5496,7 +5511,7 @@ run is started, then polled with `runs_get`; no call is held open for one, and a
 page's session cookie is never taken there), refuses a browser `Origin` other than this server's own, and on loopback
 refuses a `Host` that is not a loopback name, as every route does.
 
-**Computer tools: `AGENTRUN_MCP_COMPUTERS=1`.** Off by default. On, the endpoint adds five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. Every token gets a computer on this server's provider accounts, so turn it on only where every token holder may spend them. Off, `tools/list` names none of them and a call of one is answered as an unknown tool.
+**Computer tools.** Always listed: five tools that get a client a held computer from the best provider here and let it go: `computers_providers` (Settings → Computers' ready providers, ranked by measured boot time, round trip and price, each with its isolation, GPU types and images, the image its operator names here, `AGENTRUN_E2B_TEMPLATE` or `AGENTRUN_DAYTONA_SNAPSHOT`, first), `computers_start` (an inline run with `hold: true`, falling back to the next pick when one is at capacity), `computers_call` (`POST /runs/{id}/computer/call`), `computers_list` and `computers_release`. The measured table ships in the package and is judged by its own dates, never by the clock: a provider whose last conformance pass is more than 14 days before the table's newest measurement is skipped, one measured with no pass is offered last saying why (`demoted`), and each pick's `age_days` shows how old its measurement is on this server's clock without changing the order. A client says what it needs, not which vendor: `gpu` ({type, count}, by the vendor's own type names), `image` (one the provider offers for the kind by name) and `isolation` (the least it takes: container < gvisor < microvm = vm < machine), on both `computers_providers` and `computers_start`; the router picks only among providers whose descriptor's configuration gives them, says why it skips each other one, and a named provider that can't is refused in words. The start's answer says what the computer got as its run reads it (`image`, `gpu`). `computers_start`'s `idempotency_key` makes a retry answer the computer the first call got: each provider it tries is a run created under the key and the try's number, in a key space of the tool's own that no client's `Idempotency-Key` can name (so a `POST /runs` under `job:1` is never a start's), and a retry reads those runs back (`AgentRun-Replay-Only`), making none. A retry answers only a run that carries the tool's label and holds its computer: any other is refused (`idempotency_mismatch`), never released or cancelled. Every token holder can start computers on the providers whose keys this server has; with no provider ready, `computers_providers` says why for each one (its key to save, say) and `computers_start` is refused `computer_unavailable` with what it skipped. A server whose token holders must not spend those accounts saves no provider keys. A held computer is let go once no call came for its minutes (30 by default, 120 at most), its run's `max_cost_usd` caps what it spends, and the janitor ends any computer past its deadline or whose run is over.
 
 A long command keeps its computer: the hold lets a computer go once no call came for its minutes (`hold_minutes`, `computers_start`'s `minutes`: default 30, at most 120) and no process the owner started in the background (`process.start` through `POST /runs/{id}/computer/call` or `computers_call`) still runs on it. When the count runs out, the runner asks the computer (`process.list`) which of those still run; while one does, the count starts again, and the hold's journal entry says so, so `computer.held.until` stays true. When it sees the last of them ended, the count starts once more, so the owner has at least the hold's minutes after the end (at most twice them) to read the result. A `process.list` that fails counts as none running. The computer's lifetime still bounds it: 24 hours at most, less on a provider whose own cap is shorter. A 3-hour training job runs to its end with no call in between; the computer is billed meanwhile, so release it once you have read the result.
 
@@ -6390,10 +6405,13 @@ earlier run, and its own learning compiles nothing and checks nothing. An owner'
 `GET /stats` counts the runs that tried to learn under `learning`, over its `from`, `to` and `agent`, from the store
 (each run's kept learning; `in_progress` while its end step runs), never opening a run's files.
 
-The learning bench, `node scripts/learn-bench.mjs`, runs repeated jobs with learning off and on, on pi and
-claude-agent, and reports the follow rate on repeat steps, the work cost per run and its trend, how often workflows are
-proposed and reused, staleness after a rule changes, and wrong keeps after a planted request. Six jobs ship with it, in
-[`learn-bench/`](learn-bench/README.md); it calls real models and spends, so it runs on demand or nightly.
+The learning bench, `node scripts/learn-bench.mjs`, runs repeated jobs with learning off and on, on pi, claude-agent
+and codex: a teach step's correction goes as the run's grade, and the on arm compiles within the series. It reports the
+cost per run and its trend, the follow rate on repeat steps, the workflow's compile, check decision, served share and
+served-against-agent cost, audit rows, staleness after a rule changes, wrong keeps after a planted request, and
+learning's own spend from the cost route, on against off. Two jobs ship with it, in
+[`learn-bench/`](learn-bench/README.md); it calls real models and spends, so it runs on demand, never on a pull
+request.
 
 ### Coming
 

@@ -35,9 +35,8 @@
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
-import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
-import { cutByCap } from "./loop-contract.js";
 import { claudeBinOf, linkScript, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { BOX_CWD } from "./codex-attach.js";
 import { installOf, portOf } from "./pane-jail.js";
@@ -52,6 +51,16 @@ export const AGY_PANE_LEVEL = "high";
 
 /** agy's settings folder in its home. */
 export const AGY_SETTINGS_DIR = join(".gemini", "antigravity-cli");
+/** What the cap bounds the input of agy's first turn request in a pane at, beside the person's words (its system
+ *  prompt, the pane's instructions without the agent's own, its tools with the sandbox's, the metadata it wraps the
+ *  words in, and the provider's tool prompt): measured on its pinned build (1.5.14) as 7,712 for a working directory
+ *  of 40 characters, a pane's being longer (its run id twice), and kept a little under that, a floor of what the cap
+ *  measures (cap-short.ts shareShortOf; a test on the pinned binary holds it under the measure). */
+export const AGY_PANE_BASE_INPUT_TOKENS = 7_500;
+/** agy's title request, which it sends with the first prompt of a conversation beside its turn: the cap's bound for its
+ *  input beside the person's words (the title generator's prompt: 845 measured on the pinned build, kept under it), and
+ *  its thinking level, at whose least output it is held (proxy.ts sideShareOf). */
+export const AGY_TITLE = { baseInputTokens: 800, thinkingLevel: "LOW" } as const;
 
 /** agy's own MCP config in its home. */
 export const AGY_MCP_CONFIG = join(".gemini", "config", "mcp_config.json");
@@ -154,11 +163,13 @@ export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
 }
 
 /** What an agy pane's person reads at the end of an answer the run's spend cap cut (the output it was sent with, all the
- *  cap left, ran out): the cap's cut in a headless run's words (cutByCap) and the command that raises the cap to the
- *  figure that lets it finish. agy itself would discard the answer, ask again four times, and show "Output retries
- *  exhausted". */
+ *  cap left, ran out): where the cap stopped it, and the cap that gives the same step twice that output (kernel/cap
+ *  port.ts shareRaiseUsd: the step at twice its cut, beside what the run has spent and holds), with the command that
+ *  raises it. agy itself would discard the answer, ask again four times, and show "Output retries exhausted". */
 export function agyCapCutWords(runId: string, cut: { capUsd: number; raiseToUsd: number }, outputTokens: number | undefined): string {
-  return `agentrun: ${cutByCap(cut, outputTokens)}.\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${cut.raiseToUsd.toFixed(2)}\`, then ask again.`;
+  const at = outputTokens !== undefined && Number.isSafeInteger(outputTokens) && outputTokens > 0 ? ` at ${outputTokens.toLocaleString("en-US")} tokens` : "";
+  const raise = cut.raiseToUsd.toFixed(2);
+  return `agentrun: the run's ${money(cut.capUsd)} cap stopped the model${at}, before it finished this step. To finish this step, raise the cap to at least $${raise}.\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${raise}\`, then ask again.`;
 }
 
 /** The tools agy's Gemini policy lets the model be offered, by server: the session's file server's, the pane's and each
