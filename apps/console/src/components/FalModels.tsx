@@ -1,5 +1,5 @@
 import { Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Chip, Input, Picker } from "@/components/ui";
 import { ClientError } from "@/lib/clientError";
 import type { FalModel, FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
@@ -38,26 +38,32 @@ export function FalModels({ settings, onChange, search }: {
   const [found, setFound] = useState<{ models: FalModel[]; next?: string } | null>(null);
   const [failed, setFailed] = useState<string | undefined>(undefined);
   const [more, setMore] = useState(false);
+  // The listing's own requests: a new query aborts them all, so no answer of an older query lands on the new one.
+  const listing = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!search) return;
     const controller = new AbortController();
+    listing.current = controller;
     setFound(null);
     setFailed(undefined);
+    setMore(false);
     search(query, controller.signal).then(
-      (page) => setFound({ models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) }),
+      (page) => { if (!controller.signal.aborted) setFound({ models: page.models, ...(page.next_cursor ? { next: page.next_cursor } : {}) }); },
       (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
     );
     return () => controller.abort();
   }, [search, query]);
 
   const nextPage = () => {
-    if (!search || !found?.next) return;
+    const controller = listing.current;
+    if (!search || !found?.next || !controller) return;
     setMore(true);
-    search({ ...query, cursor: found.next }).then(
-      (page) => setFound((was) => ({ models: [...(was?.models ?? []), ...page.models.filter((m) => !was?.models.some((w) => w.id === m.id))], ...(page.next_cursor ? { next: page.next_cursor } : {}) })),
-      (e: unknown) => setFailed(why(e)),
-    ).finally(() => setMore(false));
+    setFailed(undefined);
+    search({ ...query, cursor: found.next }, controller.signal).then(
+      (page) => { if (!controller.signal.aborted) setFound((was) => ({ models: [...(was?.models ?? []), ...page.models.filter((m) => !was?.models.some((w) => w.id === m.id))], ...(page.next_cursor ? { next: page.next_cursor } : {}) })); },
+      (e: unknown) => { if (!controller.signal.aborted) setFailed(why(e)); },
+    ).finally(() => { if (!controller.signal.aborted) setMore(false); });
   };
   const set = (next: FalPrices) => onChange(withFalPrices(settings, next));
   const add = (id: string) => { if (!(id in prices)) set({ ...prices, [id]: null }); };
