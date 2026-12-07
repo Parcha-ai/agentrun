@@ -1,4 +1,4 @@
--- The store's schema on Postgres, version 41: a workflow journal's document keys joined by U+0001, not NUL, as
+-- The store's schema on Postgres, version 43: a workflow journal's document keys joined by U+0001, not NUL, as
 -- store/schema.ts's effectKeyUpgrade makes them on SQLite (version 19). Applied once, after 0040, inside the transaction
 -- migrate.ts opens. Never edit this file once applied: a change is a new file.
 -- runners: breaking
@@ -23,4 +23,4 @@ WHERE kind IN ('"agentrun.effects"', '"agentrun.items"', '"agentrun.states"')
   AND family = 1
   AND key_value ~ '(^|[^\\])(\\\\)*\\u0000';
 
-UPDATE store_meta SET schema_version = 41 WHERE singleton = 1;
+UPDATE store_meta SET schema_version = 43 WHERE singleton = 1;
