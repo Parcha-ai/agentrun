@@ -3410,7 +3410,7 @@ The owner grants 1Password values to agents' panes by name: `PUT /v2/settings/se
 **Granted to panes** list under Vaults in Settings → API Keys. None is granted by default, and only the owner's session
 changes the list. An agent's own grant of a name wins over one to every agent.
 
-In a pane (pi, Claude Code, agy), a command asks for granted names:
+In a pane (pi, Claude Code, agy, Codex), a command asks for granted names:
 
 ```sh
 agentrun-secret exec --keys GH_TOKEN -- gh api user --jq .login
@@ -3423,8 +3423,9 @@ run's claim, and runs the command in the sandbox with them in that process's env
 environment on the runner, never in a file. Pipes and chains in the same command see them. Each value is cut from the
 run's journal and timeline before the command starts, and each grant or refusal shows on the timeline by name
 (`Granted GH_TOKEN from 1Password (pane)`). A name that is not granted, a value 1Password refuses, or any other use of
-`agentrun-secret` refuses the command by name, and nothing runs. Codex panes run commands in their own sandbox server
-and are not covered yet.
+`agentrun-secret` refuses the command by name, and nothing runs. Codex runs its commands through its own exec-server in
+the sandbox, whose stdio the runner relays: the relay finds the same syntax in each command Codex starts there, and in a
+person's `!command` and a view's command (the session's front), and does the same.
 
 What the pane shows holds no value either. At each claim, before the pane serves anything, the runner reads the value of
 every key granted to the agent and cuts it from then on, so a key an earlier claim's command saved in the agent's

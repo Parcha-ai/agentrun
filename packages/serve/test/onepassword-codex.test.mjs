@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,12 +21,18 @@ import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
 import { SECRET_USAGE } from "../dist/onepassword/secret-command.js";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
-import { scratch } from "./support.mjs";
 
 const { bridgeConnection, runnerCodex } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { secretRun } = await import("../dist/onepassword/codex-secrets.js");
 
+/** A folder of the test's own, removed when it ends. Not support.mjs's scratch: support.mjs points npm at no registry,
+ *  and the pinned Codex is fetched from npm as the runner fetches it. */
+const scratch = (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "onepassword-codex-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
 const LINUX = process.platform === "linux" || "the pinned Codex's exec-server is fetched for linux";
 let pinned;
 const codexBinary = () => (pinned ??= runnerCodex(process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex")));
@@ -43,7 +49,7 @@ const THREAD = randomUUID();
 /** Pane keys over the fake 1Password and a settings row of `grants`. `lease` is the claim's: `next()` starts the next
  *  claim's, as a new claim reads 1Password again. */
 async function paneKeys(t, grants = GRANTS) {
-  const fx = onePasswordFixture(await scratch(t));
+  const fx = onePasswordFixture(scratch(t));
   const rows = new Map([[SECRET_GRANTS_KEY, { grants }]]);
   const carried = [];
   const audit = [];
@@ -111,7 +117,7 @@ const startFrame = (id, processId, command, folder) => ({
  *  answers what reached Codex of it (its output, as Codex's client joins it, and its exit). */
 async function relayed(t, secrets) {
   const binary = await codexBinary();
-  const folder = await scratch(t);
+  const folder = scratch(t);
   const client = localClient();
   const ws = fakeSocket();
   t.after(() => (ws.close(), client.stop()));
@@ -245,7 +251,7 @@ test("a chunk Codex reads again after its cut form is no longer kept comes back 
 test("a person's own command in a Codex pane (the front's run: a !command, a view's command/exec) gets the same: keys asked for in its environment, a refusal by name with nothing run, and every value cut from what it prints", async (t) => {
   const { fx, secrets } = await paneKeys(t);
   await secrets.prime();
-  const folder = await scratch(t);
+  const folder = scratch(t);
   writeFileSync(join(folder, "held.txt"), fx.values.github);
   const runs = [];
   // The front's run, here on this machine: argv in the folder, with the environment it adds.
