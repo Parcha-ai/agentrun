@@ -97,7 +97,7 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded, RunProcessGone } from "./loop-contract.js";
 import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
@@ -418,6 +418,15 @@ async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId
   } catch (error) {
     log(`run ${claim.runId}: its scratch folder could not be swept: ${(error as Error)?.message ?? error}`);
   }
+}
+
+/** Whether a claim's start stops short of `step`: its runner lost the claim (runner.ts loseClaim) or is closing, and
+ *  aborted the claim's signal at once. Read in memory, never from the store, before each costly step of the start, so a
+ *  claim this runner no longer holds starts no process, takes no keys and mounts nothing. Said once on the log. */
+function startLetGo(signal: AbortSignal, runId: string, step: string, log: (line: string) => void): boolean {
+  if (!signal.aborted) return false;
+  log(`run ${runId}: its claim was let go before ${step}, so its start goes no further and no process is started`);
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1850,6 +1859,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
+        // A claim lost during its reads (a slow store) opens no keys and takes no slot: nothing is written for it.
+        if (startLetGo(loopDeps.signal, claim.runId, "its keys were opened", log)) {
+          ready();
+          return { state: "interrupted" };
+        }
         const savedGateway = savedGatewayIn(claimEnv);
         // What the run's provider says of the server's own model key, told by its process (`keyHeard` below), kept by this
         // runner (key-refusals.ts): its writer made before the claim opens its keys, so it names the key the run sends.
@@ -1950,6 +1964,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
           await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
+          if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return { state: "interrupted" };
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
           // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
           // own inside it (heldFor: claim.archil, workspace.open).
@@ -1965,6 +1980,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             extra = { TMPDIR: tmp, HOME: scratch };
             argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
           }
+          // Nothing is awaited from here to the spawn: a claim still held now is held when its process starts.
+          if (startLetGo(loopDeps.signal, claim.runId, "its process was spawned", log)) return { state: "interrupted" };
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
           const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}) });
@@ -2089,8 +2106,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
             if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
-            // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
-            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
+            // with why (runner.ts: a loop that threw), as for a loop of its own that threw; or, while the runner closes,
+            // hands the run back (RunProcessGone).
+            if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new RunProcessGone(headCut(cut, `the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`, SHOWN_HEAD_CHARS));
             throw error;
           }
         } finally {

@@ -3,8 +3,9 @@
 // host's gate first, then its intent, the call and its result, all journaled, and only then is it settled into the CLI's
 // transcript (`settle`). A call that ended (completed, or failed of its own accord) is settled with the outcome the records
 // hold, read back with nothing run and no gate asked: the CLI may have let go before it wrote that result (a park beside
-// it). A call cut off or released is left to the CLI's own recovery: never run again here. A gate that parks writes
-// nothing and settles nothing, and the call keeps its id.
+// it). A replay-safe call cut off before its end, which the drive's open released (kernel.retry), runs again through the
+// bridge as an unstarted one does. A call that may not run twice and was cut off is left to the CLI's own recovery: never
+// run again here. A gate that parks writes nothing and settles nothing, and the call keeps its id.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { openDrive } from '@parcha/agentrun-kernel/kernel';
@@ -49,7 +50,7 @@ test('a deny is settled in the host words, and nothing ran or was written', asyn
   assert.deepEqual(starts(await store.read('s2'), 'c2'), []);
 });
 
-test('a call with an intent is never run again here: one that ended is settled with its recorded outcome, one cut off or released is left to the CLI', async () => {
+test('a call with an intent: one that ended is settled with its recorded outcome, a replay-safe one released runs again, one that may not run twice cut off is left to the CLI', async () => {
   const store = memorySessionStore();
   // First drive: two calls start and never end (the process died), one ends, one fails of its own accord.
   const first = await openDrive({ writer: await store.open('s3'), signal: new AbortController().signal });
@@ -64,22 +65,29 @@ test('a call with an intent is never run again here: one that ended is settled w
   await bridge1.call('done', { q: 'y' }, 'ended');
   await bridge1.call('broken', {}, 'failed');
   await new Promise((resolve) => setImmediate(resolve));
-  // Second drive on the same session: the cut-off intents are resolved by its open; none is run again here.
+  // Second drive on the same session: the cut-off intents are resolved by its open (the `never` one ended interrupted,
+  // the replay-safe one released to run again).
   const second = await openDrive({ writer: await store.open('s3'), signal: new AbortController().signal });
-  let asked = 0;
-  const bridge2 = toolBridge(second, [lookupTool(ran), { ...lookupTool(ran, 'safe'), name: 'peek' }, { ...done, name: 'done' }, broken], { gate: async () => { asked += 1; return 'allow'; } });
+  const asked = [];
+  const bridge2 = toolBridge(second, [lookupTool(ran), { ...lookupTool(ran, 'safe'), name: 'peek' }, { ...done, name: 'done' }, broken], { gate: async (call) => { asked.push(call); return 'allow'; } });
   const settled = [];
-  const before = (await store.read('s3')).length;
+  const before = await store.read('s3');
   await resumeUnstartedCalls(second, bridge2, [
     { callId: 'cut', tool: 'lookup', args: {} },
-    { callId: 'released', tool: 'peek', args: {} },
+    { callId: 'released', tool: 'peek', args: { q: 'z' } },
     { callId: 'ended', tool: 'done', args: { q: 'y' } },
     { callId: 'failed', tool: 'broken', args: {} },
   ], async (call, outcome) => { settled.push([call.callId, outcome]); });
-  assert.equal(asked, 0, 'no gate asked');
-  assert.deepEqual(settled, [['ended', { text: 'found y', isError: false }], ['failed', { text: 'no such issue', isError: true }]], 'the ended ones settled with their recorded outcome; the cut-off ones left to the CLI');
-  assert.deepEqual(ran, [{ q: 'y' }, 'broken'], 'only the calls that ended in the first drive ever ran, once each');
-  assert.equal((await store.read('s3')).length, before, 'nothing written: read back from the records');
+  assert.deepEqual(asked, [{ callId: 'released', tool: 'peek', args: { q: 'z' }, replayed: true }], 'the gate asked once, for the released call, told it is a replay');
+  assert.deepEqual(settled, [
+    ['released', { text: 'found z', isError: false }],
+    ['ended', { text: 'found y', isError: false }],
+    ['failed', { text: 'no such issue', isError: true }],
+  ], 'the released one settled with its rerun, the ended ones with their recorded outcome, in order; the cut-off `never` one left to the CLI');
+  assert.deepEqual(ran, [{ q: 'y' }, 'broken', { q: 'z' }], 'the calls that ended in the first drive ran once each; the released one ran again');
+  const written = (await store.read('s3')).slice(before.length);
+  assert.deepEqual(written.map((record) => [record.kind, record.data?.stepId]), [['kernel.start', 'tool:released#1'], ['kernel.end', 'tool:released#1']], "only the released call's rerun written: its intent and its result");
+  assert.deepEqual(starts(written, 'cut'), [], 'the cut-off `never` call never run again');
 });
 
 test('a gate that parks on resume writes nothing and settles nothing; the call keeps its id', async () => {

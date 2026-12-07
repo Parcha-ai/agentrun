@@ -1,8 +1,9 @@
 // On a resume, a host-tool call the Claude transcript left dangling that never started (the host's gate parked it, so
 // no intent of it is on the log) runs before the CLI starts again: the gate is asked once more under the id the model
 // gave it, the call runs once, and its result is in the transcript the CLI loads, so the CLI never answers it
-// "[Tool call interrupted]". A call that started (its intent is on the log) is never run again: the CLI's own repair
-// answers it, as before. On the scripted Agent SDK (./testing) behind the session's real proxy: no key, no network, no
+// "[Tool call interrupted]". A replay-safe call that started (its intent is on the log, released by the drive's open)
+// runs again the same way; one that may not run twice is never run again: the CLI's own repair answers it, as before.
+// On the scripted Agent SDK (./testing) behind the session's real proxy: no key, no network, no
 // Claude Agent CLI.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -30,7 +31,7 @@ const answers = (records, callId) =>
   claudeLines(records).filter((line) => line?.type === 'user' && Array.isArray(line.message?.content) && line.message.content.some((c) => c?.tool_use_id === callId));
 
 /** A session of the adapter over `store`, whose "model" calls `lookup` on "go" (and says the rest). */
-async function openOn(t, store, { gate, lookup, signal, systems = [] }) {
+async function openOn(t, store, { gate, lookup, signal, systems = [], replay = 'never' }) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const adapter = claudeAgentAdapter({
@@ -40,7 +41,7 @@ async function openOn(t, store, { gate, lookup, signal, systems = [] }) {
     standIn: { command: process.execPath },
     sdk: fakeSdk({ mirrorLagMs: 10, onSystem: (system) => systems.push(system), script: (text) => (text === 'go' ? 'call lookup {"q":"x"}' : undefined) }),
   });
-  const tool = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: lookup };
+  const tool = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: lookup };
   const io = { writer: await store.open('s1'), models: MODELS, signal, dir: scratch(), onEvent: () => {}, gate };
   return adapter.open({ key: 's1', label: 'root', system: [], tools: [tool], context: 'fresh' }, io);
 }
@@ -89,7 +90,50 @@ test('a call the gate parked runs on the resume, once, under its own id, and its
   assert.doesNotMatch(resuming.sent, /not shown/, 'never that its output is missing');
 });
 
-test('a call that started before the process died is never run again: the CLI answers it interrupted, as before', async (t) => {
+test('a replay-safe call that started before the claim was lost runs again on the resume, and its result is in the transcript the CLI loads', async (t) => {
+  const store = memorySessionStore();
+  const ran = [];
+  // First claim: the call starts (its intent is written) and the claim is lost before its result is written.
+  const lost = new AbortController();
+  const first = await openOn(t, store, {
+    signal: lost.signal,
+    replay: 'safe',
+    gate: async () => 'allow',
+    lookup: (args, context) => {
+      ran.push(args);
+      setImmediate(() => lost.abort(new Error('claim lost')));
+      return new Promise((_resolve, reject) => context.signal.addEventListener('abort', () => reject(context.signal.reason), { once: true }));
+    },
+  });
+  await first.send('go');
+  await first.turnEnd().catch(() => undefined);
+  await first.close();
+  assert.equal(ran.length, 1);
+  const asked = [];
+  const second = await openOn(t, store, {
+    signal: new AbortController().signal,
+    replay: 'safe',
+    gate: async (call) => { asked.push(call.callId); return 'allow'; },
+    lookup: async (args) => { ran.push(args); return { text: 'found it again' }; },
+  });
+  try {
+    await second.recover();
+    await second.turnEnd();
+  } finally {
+    await second.close();
+  }
+  const records = await store.read('s1');
+  const callId = lookupStarts(records)[0]?.data?.key?.replace(/^tool:/, '');
+  assert.ok(callId, 'its intent from the first claim');
+  assert.deepEqual(asked, [callId], 'the gate asked again, under the id the model gave it');
+  assert.deepEqual(ran, [{ q: 'x' }, { q: 'x' }], 'run again once, on the resume');
+  const lines = answers(records, callId);
+  assert.equal(lines.length, 1, 'one result line for the call in the transcript');
+  assert.match(JSON.stringify(lines[0]), /found it again/, "the rerun's result, as the CLI loads it");
+  assert.doesNotMatch(JSON.stringify(lines[0]), /Tool call interrupted/);
+});
+
+test('a call that may not run twice and started before the process died is never run again: the CLI answers it interrupted, as before', async (t) => {
   const store = memorySessionStore();
   const ran = [];
   // First claim: the call starts (its intent is written), and the claim is lost while it runs; it stops with its signal.

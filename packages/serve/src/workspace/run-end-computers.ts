@@ -62,6 +62,7 @@ import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
+import { serverIdOf } from "./agent-computer.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { keptMountRevoke } from "./computer-janitor.js";
 import { endingKept, finishedKept, forgetEnded, type KeptMountRevoke } from "./computer-kept.js";
@@ -184,6 +185,11 @@ export interface RunEndComputersDeps {
  *  is said in the log. */
 export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly runId: string; readonly epoch: number }) => Promise<void> {
   const { store, computers, log } = deps;
+  let serverId: string | undefined;
+  const releaseForStore = async (provider: ComputerProvider, runId: string, epoch: number, signal: AbortSignal) => {
+    serverId ??= await serverIdOf(store).catch(() => undefined);
+    return releaseOlder(provider, runId, epoch + 1, { signal, serverId });
+  };
   /** Each computer let go here ends its interval (computer-intervals.ts), on its provider's ok alone. */
   const writes = intervalWrites(store, log);
   /** The remove of a kept row's Archil mount credential, its ttl judged on the store's clock. */
@@ -270,7 +276,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       for (const [name, value] of Object.entries(deps.env ?? {})) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
       for (const [vendor] of vendors) {
         try {
-          const released = await releaseOlder(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch + 1, { signal });
+          const released = await releaseForStore(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch, signal);
           if (!released.ok) log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${released.error.message}`);
           else if (released.value.released.length > 0) log(`run ${runId} is over: let go of ${released.value.released.length === 1 ? "the browser session" : "the browser sessions"} its claims left on ${vendor}, ${released.value.released.map((ref) => ref.id).join(", ")}`);
         } catch (error) {
@@ -345,7 +351,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
           if (!found) return;
           const provider = spared !== undefined ? sparing(found, spared, epoch) : kept ? finishing(found, kept.id, seen, gone) : found;
           // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
-          const released = await releaseOlder(provider, runId, epoch + 1, { signal });
+          const released = await releaseForStore(provider, runId, epoch, signal);
           if (released.ok) {
             const names = released.value.released.map((ref) => ref.name);
             if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);

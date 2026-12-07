@@ -401,6 +401,7 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		return {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: [...BROWSERBASE.network],
 			isolation: "vm",
 			os: "linux",

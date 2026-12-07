@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
@@ -989,6 +989,13 @@ const essaySession = () => {
 /** What Gemini bills a request as its prompt, as a stand-in: its words at 3 bytes a token (its system instruction, tools,
  *  prompts, calls and their results, each answer's words), never its thought text or its thought signatures, which a
  *  dogfood run's bills showed it does not count as the prompt. Never more than its bytes. */
+/** A step's bound after `bill` (geminiInputAfter): `added` at every byte, or at what Gemini reads of it (no thought text,
+ *  no thought signature) a quarter more, the lesser, each with the local count's margin. */
+const boundAfter = (bill, added) => {
+  const margin = 16 * added.length + 256;
+  const shown = added.map((c) => ({ ...c, parts: c.parts.map(({ thoughtSignature: _s, ...p }) => (p.thought === true ? { ...p, text: '' } : p)) }));
+  return Math.min(bill + Buffer.byteLength(JSON.stringify(added), 'utf8') + margin, Math.ceil(GEMINI_VISIBLE_MARGIN * (bill + Buffer.byteLength(JSON.stringify(shown), 'utf8') + margin)));
+};
 const geminiBill = (body) => {
   const words = (body.contents ?? []).flatMap((c) => c.parts ?? []).map((p) => (p.thought ? '' : JSON.stringify({ ...p, thoughtSignature: undefined }))).join('');
   return Math.ceil(Buffer.byteLength(JSON.stringify(body.systemInstruction ?? '') + JSON.stringify(body.tools ?? []) + words, 'utf8') / 3);
@@ -1008,9 +1015,8 @@ test("a step after one Gemini billed (A): a $1 run at $0.383 after six long answ
   const bytesBound = asks[7].inputTokensMax;
   assert.ok(bytesBound > 100_000 && bytesBound < 130_000, `its byte bound, as the dogfood run's (~116,000): ${bytesBound}`);
   // Now: the sixth answer's bill and the bytes of what the ask adds (that answer and the ask), with the margin.
-  const added = Buffer.byteLength(JSON.stringify(bodies[6].contents.slice(bodies[5].contents.length)), 'utf8');
   const sent = (k) => origin.requests[k].body;
-  assert.equal(alive.inputTokensMax, geminiBill(sent(5)) + added + 16 * 2 + 256);
+  assert.equal(alive.inputTokensMax, boundAfter(geminiBill(sent(5)), bodies[6].contents.slice(bodies[5].contents.length)));
   assert.ok(alive.inputTokensMax < bytesBound / 2, `${alive.inputTokensMax} against ${bytesBound}`);
   // Judged as the run was: $0.383 spent of $1, at the gateway's prices.
   const before = await judgedAt({ ...alive, inputTokensMax: bytesBound }, { capUsd: 1, spentUsd: 0.383 });
@@ -1041,9 +1047,8 @@ test("agy's title and tool rater, sent on the session's model between a turn's s
   assert.equal((await post(turn, first)).status, 200);
   assert.equal((await post(turn, sideBody())).status, 200);
   assert.equal((await post(turn, second)).status, 200);
-  const added = Buffer.byteLength(JSON.stringify(second.contents.slice(first.contents.length)), 'utf8');
-  // The second step carries the first whole (four contents more): the first's bill, those bytes and the margin.
-  assert.equal(asks[2].inputTokensMax, geminiBill(origin.requests[0].body) + added + 16 * (second.contents.length - first.contents.length) + 256);
+  // The second step carries the first whole (four contents more): the bound after the first's bill.
+  assert.equal(asks[2].inputTokensMax, boundAfter(geminiBill(origin.requests[0].body), second.contents.slice(first.contents.length)));
   assert.deepEqual(lines.filter(([message]) => /input bound$/.test(message)).map(([, f]) => f.by), ['bytes', 'bytes', 'earlier']);
 });
 
@@ -1076,11 +1081,12 @@ async function paneStarted(t, { origin: originOptions, judge }) {
     return target.beforeRequest(request);
   } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) });
   const policy = geminiPolicy({ model: MODEL, tools: ['echo'], capWords: (r) => { const words = paneRefusalWords(r); refusals.push({ refusal: r, words }); return words; }, capCutWords: (cut, tokens) => (cuts.push(cut), paneCutWords(cut, tokens)) });
-  const proxy = await startModelProxy({ policy, hooks, model: MODEL, origin: origin.url, credential: async () => PROVIDER_KEY, price }, 'pane-key-'.repeat(5));
+  const lines = [];
+  const proxy = await startModelProxy({ policy, hooks, model: MODEL, origin: origin.url, credential: async () => PROVIDER_KEY, price, log: (message, fields) => lines.push([message, fields]) }, 'pane-key-'.repeat(5));
   t.after(() => proxy.close());
   const turn = `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
   const post = (body) => fetch(`${proxy.url}${turn}`, { method: 'POST', headers: { 'x-goog-api-key': proxy.key, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
-  return { origin, asks, results, cuts, refusals, post };
+  return { origin, asks, results, cuts, refusals, lines, post };
 }
 /** What a request cost at the gateway's prices (NEON_CAP), from its usage as the fake reported it. */
 const neonCost = (u) => (u.promptTokenCount * NEON_CAP.price.input + ((u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0)) * NEON_CAP.price.output) / 1e6;
@@ -1092,7 +1098,7 @@ test("a cut's figure sends the step asked again (C): it counts what the cut answ
   const usage = (body, k) => (k === 2 ? { promptTokenCount: geminiBill(body), candidatesTokenCount: body.generationConfig.maxOutputTokens - 2_000, thoughtsTokenCount: 2_000 } : { promptTokenCount: geminiBill(body), candidatesTokenCount: 4, totalTokenCount: geminiBill(body) + 4 });
   let spent = 0;
   let cap = 10;
-  const { origin, asks, results, cuts, post } = await paneStarted(t, { origin: { usage, answer: (_body, k) => (k === 2 ? { events: cutParts, finish: 'MAX_TOKENS' } : { events: [[{ text: 'ready' }]] }) }, judge: (request) => capped(cap)({ ...request, spentUsd: spent }) });
+  const { origin, asks, results, cuts, lines, post } = await paneStarted(t, { origin: { usage, answer: (_body, k) => (k === 2 ? { events: cutParts, finish: 'MAX_TOKENS' } : { events: [[{ text: 'ready' }]] }) }, judge: (request) => capped(cap)({ ...request, spentUsd: spent }) });
   const first = agyBody({ extra: { contents: [prompt('Say just the word ready.')] } });
   const r1 = await post(first);
   assert.equal(r1.status, 200, r1.text);
@@ -1103,6 +1109,12 @@ test("a cut's figure sends the step asked again (C): it counts what the cut answ
   const cutAt = origin.requests[1].body.generationConfig.maxOutputTokens;
   assert.equal(cuts.length, 1, 'the cap cut it');
   const [cut] = cuts;
+  // The cut in the run's log, numbers only: the request, the output limit the cap set, the cap and the cap it names.
+  const cutLines = lines.filter(([message]) => message === 'model proxy (agy-gemini): cut').map(([, fields]) => fields);
+  assert.equal(cutLines.length, 1, JSON.stringify(lines.map(([m]) => m)));
+  const { outputTokens, ...cutLine } = cutLines[0];
+  assert.deepEqual(cutLine, { request: 2, limit: cutAt, capUsd: 0.34, raiseToUsd: cut.raiseToUsd });
+  assert.ok(outputTokens === undefined || Number.isSafeInteger(outputTokens), String(outputTokens));
   // The run as the cut left it: the cut answer billed, the cap raised to the figure it named. agy asks again with the cut
   // answer whole in its history.
   spent += neonCost(usage(origin.requests[1].body, 2));
@@ -1119,7 +1131,7 @@ test("a refusal's figure sends the prompt asked again (the cent drift): it count
   let spent = 0;
   let cap = 10;
   const usage = (body) => ({ promptTokenCount: geminiBill(body), candidatesTokenCount: 4, totalTokenCount: geminiBill(body) + 4 });
-  const { asks, results, refusals, post } = await paneStarted(t, { origin: { usage, answer: () => ({ events: [[{ text: 'ready' }]] }) }, judge: (request) => capped(cap)({ ...request, spentUsd: spent }) });
+  const { asks, results, refusals, lines, post } = await paneStarted(t, { origin: { usage, answer: () => ({ events: [[{ text: 'ready' }]] }) }, judge: (request) => capped(cap)({ ...request, spentUsd: spent }) });
   const first = agyBody({ extra: { contents: [prompt('Say just the word ready.')] } });
   assert.equal((await post(first)).status, 200);
   const long = agyBody({ extra: { contents: [...first.contents, { role: 'model', parts: [{ text: 'ready' }] }, prompt(ESSAY_ASK)] } });
@@ -1133,6 +1145,13 @@ test("a refusal's figure sends the prompt asked again (the cent drift): it count
   assert.equal((await post(long)).status, 200);
   const { refusal, words } = refusals.at(-1);
   assert.equal(refusal.figures.leastCapUsd, edge, 'the run is just short of a cent');
+  // The refusal in the run's log: its figures and the input it was judged at in numbers, before its words, which are whole.
+  const refused = lines.filter(([message]) => message === "model proxy (agy-gemini): refused, answered in the client's words").map(([, fields]) => fields).at(-1);
+  assert.ok(refused, JSON.stringify(lines.map(([m]) => m)));
+  assert.deepEqual(Object.keys(refused), ['status', 'code', 'request', 'bound', 'by', 'again', 'spentUsd', 'needsUsd', 'leastCapUsd', 'method', 'path', 'reason']);
+  assert.deepEqual({ request: refused.request, bound: refused.bound, by: refused.by, spentUsd: refused.spentUsd, needsUsd: refused.needsUsd, leastCapUsd: refused.leastCapUsd }, { request: 3, bound: asks[2].inputTokensMax, by: 'earlier', spentUsd: refusal.figures.spentUsd, needsUsd: refusal.figures.needsUsd, leastCapUsd: refusal.figures.leastCapUsd });
+  assert.ok(Number.isSafeInteger(refused.again) && refused.again > 0, String(refused.again));
+  assert.ok(refused.reason.endsWith('to continue.'), refused.reason);
   // The person raises the cap to the figure and sends the prompt again: agy asks with the refusal's words and the prompt.
   cap = refusal.figures.leastCapUsd;
   const again = agyBody({ extra: { contents: [...long.contents, { role: 'model', parts: [{ text: words }] }, prompt(ESSAY_ASK)] } });

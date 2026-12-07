@@ -211,6 +211,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 		return {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: [...KERNEL.network],
 			isolation: "vm",
 			os: "linux",

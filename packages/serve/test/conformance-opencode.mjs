@@ -122,7 +122,7 @@ export function openCodeSpec(setup, options = {}) {
 export const openCodeSubject = {
   name: "opencode through the runner",
   createLoop: (setup) => createAdapterLoop(openCodeSpec(setup), { restartLimit: MAX_RESTARTS }),
-  // What its adapter declares (steer false, rerunsStarted false, recoversCutAnswers 0): the suite derives the cases those
+  // What its adapter declares (steer false, recoversCutAnswers 0): the suite derives the cases those
   // rule out.
   facts,
   unsupported: {

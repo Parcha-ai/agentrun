@@ -44,6 +44,7 @@ const seqOf = (cursor: RunChangeCursor): number => {
 };
 import { cleanText, type Dialect, settledBody } from "../dialect.js";
 import { inMemory } from "./memory.js";
+import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, NOT_A_LEARNING_RUN, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
@@ -107,6 +108,8 @@ export type SqliteStoreOptions = (
   now?: () => number;
   /** How long a write waits for another process's lock before StoreBusy. */
   busyTimeoutMs?: number;
+  /** Startup progress sent to the server's existing notices. */
+  warn?: (message: string) => void;
 };
 
 type AgentRecord = { id: string; name: string; description: string | null; current_revision: string | null; created_at: number; archived_at: number | null; external_ref: string | null; purged_at: number | null };
@@ -535,6 +538,9 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
   let rerecord: (() => Promise<boolean>) | undefined;
   try {
     let found = await versionOf(connection);
+    const finishSnapshot = role === "server" && !inMemory(file)
+      && (found === null || found === SCHEMA_VERSION || SQLITE_UPGRADES.has(found))
+      ? await prepareUpgradeSnapshot(connection, file, found !== null, options) : undefined;
     if (found === null && role === "server") {
       await connection.write([...DDL.map((sql) => ({ sql })), { sql: "INSERT INTO store_meta (singleton, schema_version) VALUES (1, ?) ON CONFLICT (singleton) DO NOTHING", params: [SCHEMA_VERSION] }], { full: true });
       found = await versionOf(connection);
@@ -764,6 +770,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
       // again on the server's timer (Store.rerecordReopened).
       rerecord = await ledgerPasses(connection, options.now ?? Date.now, SQLITE_FLOOR);
       await rerecord();
+      finishSnapshot?.();
     }
   } catch (error) {
     await connection.close().catch(() => undefined);
