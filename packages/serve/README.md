@@ -765,6 +765,15 @@ To restore, put the copy where `--data` points (on Postgres, `pg_restore --dbnam
 trigger, and each sealed secret opens. A store serves one server at a time: a restored copy started while the
 original still runs on the same Postgres schema is refused.
 
+On SQLite, the first successful server open of an existing store by a different installed release keeps a pre-upgrade
+database at `DIR/backups/pre-<version>.db`. An interrupted open reuses its published copy. An empty store starts without
+a copy. The server keeps two published copies and needs room for a third while it takes a backup. Rebuilding a package
+with the same version counts as the same release.
+
+To restore a pre-upgrade database, stop the server and its runners. Use a clean data directory for the restored
+`store.sqlite`, together with the matching data files and seal key. Keep the pre-upgrade database unchanged so it can be
+restored again if needed.
+
 **Losing the seal key loses every sealed secret.** Nothing opens them without it, and the server never makes a new key
 over them: a restore with the store and a missing or different key does not start. Missing, it says
 
