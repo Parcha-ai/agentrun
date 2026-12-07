@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { defineProvider } from "../dist/descriptor.js";
 import { DAYTONA } from "../dist/descriptors/daytona.js";
 import { entryOf } from "../dist/kinds.js";
 import { ROUTE_TABLE } from "../dist/route-table.js";
@@ -8,10 +9,15 @@ import { routeComputer } from "../dist/route.js";
 const cpu = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "container" };
 const small = { type: "cpu-2x4", image: "snapshot-small" };
 const build = { type: "cpu-4x8", image: "snapshot-build" };
-const entry = entryOf({ ...DAYTONA, capabilities: [...DAYTONA.capabilities, { ...cpu, ...small }, { ...cpu, ...build }] });
+const entry = entryOf(defineProvider({ ...DAYTONA, capabilities: [...DAYTONA.capabilities, { ...cpu, ...small }, { ...cpu, ...build }] }));
 const candidates = { providers: [entry], ready: () => undefined };
 const options = { maxAgeDays: 14 };
 const request = { kind: "sandbox", prefer: "fast" };
+
+test("a Daytona descriptor pins one snapshot to each exact CPU type", () => {
+  assert.throws(() => defineProvider({ ...DAYTONA, capabilities: [{ ...cpu, type: small.type }] }), /needs a named image/);
+  assert.throws(() => defineProvider({ ...DAYTONA, capabilities: [{ ...cpu, ...small }, { ...cpu, ...build, type: small.type }] }), /two linux configurations have the type/);
+});
 
 test("Daytona CPU sizes use only evidence from the selected size and snapshot", () => {
   const defaultRow = ROUTE_TABLE.find((row) => row.provider === "daytona" && row.kind === "sandbox");

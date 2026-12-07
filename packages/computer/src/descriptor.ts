@@ -247,10 +247,17 @@ export function descriptorProblems(value: unknown): string[] {
 	else {
 		if (d.capabilities.some((one) => !(ISOLATIONS as readonly unknown[]).includes(one.isolation))) problems.push(`each configuration says its isolation: ${ISOLATIONS.join(", ")}`);
 		const images = new Set<string>();
+		const types = new Set<string>();
 		for (const one of d.capabilities) {
 			if (one.image !== undefined && (typeof one.image !== "string" || one.image.trim() === "" || one.image !== one.image.trim())) problems.push(`a configuration's image ${JSON.stringify(one.image)} is not a name`);
 			else if (one.image !== undefined && images.has(`${one.kind} ${one.image}`)) problems.push(`two ${one.kind} configurations have the image ${one.image}`);
 			else if (one.image !== undefined) images.add(`${one.kind} ${one.image}`);
+			if (one.type !== undefined) {
+				if (typeof one.type !== "string" || one.type.trim() === "" || one.type !== one.type.trim()) problems.push(`a configuration's type ${JSON.stringify(one.type)} is not a name`);
+				else if (one.image === undefined) problems.push(`the ${one.kind} type ${one.type} needs a named image`);
+				else if (types.has(`${one.kind} ${one.type}`)) problems.push(`two ${one.kind} configurations have the type ${one.type}`);
+				else types.add(`${one.kind} ${one.type}`);
+			}
 			if (one.options !== undefined && (typeof one.options !== "object" || one.options === null || Array.isArray(one.options))) problems.push("a configuration's options are an object, as create() takes them");
 		}
 	}
