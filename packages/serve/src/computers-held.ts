@@ -716,6 +716,9 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
  *  /runs/{id} for each not ended): each one's id, provider, kind, state (waiting while it is up for calls) and until. */
 async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
   const held: Json[] = [];
+  // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
+  // read once by its id.
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
     const answer = await call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -723,7 +726,8 @@ async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
     const page = bodyOf(answer) as { runs?: RunRead[]; next_cursor?: string | null };
     // A run listed carries no computer field: each one not ended is read for its hold.
     for (const listed of page.runs ?? []) {
-      if (isTerminalStatus(listed.status)) continue;
+      if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
+      seen.add(listed.run_id);
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
