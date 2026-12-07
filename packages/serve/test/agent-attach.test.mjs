@@ -272,6 +272,37 @@ test("the attach Codex (runner and box) is the pinned release, checked against i
   assert.ok(check > 0 && check < script.indexOf("tar -xzf"), "the integrity is checked before tar");
 });
 
+test("a fetch npm refuses says npm's reason, with no credential a URL or token in it held, and leaves nothing behind", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readdirSync, existsSync, rmSync } = await import("node:fs");
+  const { join, dirname } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  if (!["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"].includes(`${process.platform}-${process.arch}`)) return t.skip("no pinned Codex for this machine");
+  const dir = mkdtempSync(join(tmpdir(), "codex-fetch-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "bin"));
+  // npm as it fails with --silent --json: its error on stdout, nothing on stderr, exit 1.
+  const failing = (answer) => writeFileSync(join(dir, "bin", "npm"), `#!/bin/sh\nprintf '%s\\n' '${answer}'\nexit 1\n`, { mode: 0o755 });
+  const home = join(dir, "home");
+  const run = () => spawnSync("bash", ["-c", boxCodexScript("0.172.0", ATTACH_CODEX_INTEGRITY, JSON.stringify(home), JSON.stringify(join(dir, "none")))], { encoding: "utf8", env: { PATH: `${join(dir, "bin")}:${dirname(process.execPath)}:/usr/bin:/bin` } });
+  const secrets = ["s3cr3t-pass", "npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "hunter2", "detail-secret", "sig=abc"];
+  // A user and password in the address, built so that no one literal reads as a credential URL (export:source credential_url).
+  const authUrl = `https://${["someone", "s3cr3t-pass"].join(":")}@registry.example.com/@openai%2fcodex?sig=abc`;
+  failing(JSON.stringify({ error: { code: "E401", summary: `Unable to authenticate at ${authUrl} with npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 (_authToken=hunter2)`, detail: "_authToken=detail-secret" } }));
+  const refused = run();
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /^npm could not fetch the pinned Codex: E401: Unable to authenticate at https:\/\/\*\*\*@registry\.example\.com\/@openai%2fcodex with \*\*\* \(_authToken=\*\*\*\)$/m, refused.stderr);
+  for (const secret of secrets) assert.equal(refused.stderr.includes(secret) || refused.stdout.includes(secret), false, `${secret} never shown`);
+  assert.deepEqual(readdirSync(join(home, "0.172.0")), [], "no pack.json or tarball left");
+  // A connection refused, as npm says it: its words.
+  failing(JSON.stringify({ error: { code: "ECONNREFUSED", summary: "FetchError: request to http://127.0.0.1:9/@openai%2fcodex failed, reason: connect ECONNREFUSED 127.0.0.1:9" } }));
+  assert.match(run().stderr, /^npm could not fetch the pinned Codex: ECONNREFUSED: FetchError: request to http:\/\/127\.0\.0\.1:9\/@openai%2fcodex failed, reason: connect ECONNREFUSED 127\.0\.0\.1:9$/m);
+  // No JSON at all: said so.
+  failing("not json");
+  assert.match(run().stderr, /^npm could not fetch the pinned Codex: no reason given$/m);
+  assert.equal(existsSync(join(home, "0.172.0", "pack.json")), false);
+});
+
 test("a box whose image carries the pinned Codex under the baked folder runs that one and fetches nothing; without it, the script fetches", async (t) => {
   const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
   const { join } = await import("node:path");

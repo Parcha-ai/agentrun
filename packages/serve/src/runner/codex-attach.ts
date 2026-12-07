@@ -147,6 +147,12 @@ export const ATTACH_CODEX_INTEGRITY: Readonly<Record<string, string>> = {
  *  package unpacked under `<BAKED_CODEX>/<version>/`, as the script below unpacks it under its root. */
 export const BAKED_CODEX = "/opt/agentrun-codex";
 
+/** Why npm could not fetch the package, for the script's stderr: npm's own code and summary from `--json`'s answer
+ *  (pack.json; `--silent` prints nothing else), one line, cut of anything that could be a credential: a URL's user and
+ *  password, its query, an npm token, an `_auth…` value. npm's `detail` (its config hints) is never shown. Single-quoted
+ *  in the script, so it holds no single quote. */
+const NPM_REASON = String.raw`let r = ""; try { const e = JSON.parse(require("fs").readFileSync("pack.json", "utf8")).error || {}; r = [e.code, e.summary].filter((x) => typeof x === "string" && x).join(": "); } catch {} r = (r || "no reason given").replace(/\s+/g, " ").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1***@").replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/npm_[A-Za-z0-9]{20,}/g, "***").replace(/(_auth[A-Za-z]*\s*[=:]\s*)[^\s)]+/gi, "$1***").slice(0, 300); process.stdout.write("npm could not fetch the pinned Codex: " + r + "\n");`;
+
 /** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
  *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
  *  unpacked: a tarball that is not the pinned one never runs. Prints the binary's path. A baked copy is the image's,
@@ -168,7 +174,10 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     'B="$D/package/vendor/$T/bin/codex"',
     'if [ ! -x "$B" ]; then',
     '  mkdir -p "$D" && cd "$D"',
-    `  npm pack --silent --json "@openai/codex@${version}-$P" > pack.json`,
+    `  if ! npm pack --silent --json "@openai/codex@${version}-$P" > pack.json; then`,
+    `    node -e '${NPM_REASON}' >&2 || echo "npm could not fetch the pinned Codex" >&2`,
+    "    rm -f ./*.tgz pack.json; exit 5",
+    "  fi",
     '  GOT=$(node -e \'process.stdout.write(JSON.parse(require("fs").readFileSync("pack.json","utf8"))[0].integrity)\')',
     '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; rm -f ./*.tgz pack.json; exit 4; fi',
     '  tar -xzf ./*.tgz && rm -f ./*.tgz pack.json',
