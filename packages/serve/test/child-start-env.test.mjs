@@ -280,8 +280,9 @@ test("every child a package starts gets an environment of listed names, but the 
   for (const [file, [count]] of Object.entries(BY_HAND)) assert.equal(found[file]?.length ?? 0, count, `${file} is listed with ${count} such starts: make the list match (it only shrinks)`);
 });
 
+const probe = (text) => startsOf("serve/src/probe.ts", ts.createSourceFile("probe.ts", text, ts.ScriptTarget.Latest, true));
+
 test("the lint's own cases: each way to start a child with its starter's environment is caught, and a list of names passes", () => {
-  const probe = (text) => startsOf("serve/src/probe.ts", ts.createSourceFile("probe.ts", text, ts.ScriptTarget.Latest, true));
   const caught = {
     "no env": `import { spawn } from "node:child_process";\nspawn("x", [], {});`,
     "no options": `import { execFile } from "node:child_process";\nexecFile("x", ["a"], () => {});`,
@@ -330,3 +331,14 @@ test("the lint's own cases: each way to start a child with its starter's environ
   };
   for (const [label, text] of Object.entries(passes)) assert.deepEqual(probe(text), [], `the lint refuses ${label}`);
 });
+
+const childStart = `import { spawn } from "node:child_process";\n`;
+for (const [label, text] of Object.entries({
+  "a quoted env name in an options spread": `spawn("x", [], { env: {}, ...{ "env": process.env } });`,
+  "a reassigned env variable": `let env = {}; env = process.env; spawn("x", [], { env });`,
+  "a reassigned options variable": `let opts = { env: {} }; opts = { env: process.env }; spawn("x", [], opts);`,
+  "an import renamed to a trusted builder": `import { pickEnv as helperEnv } from "./helper-env.js"; spawn("x", [], { env: helperEnv(process.env, Object.keys(process.env)) });`,
+  "an unrelated method sharing a builder's name": `import { helperEnv } from "./helper-env.js"; const other = { helperEnv: () => process.env }; spawn("x", [], { env: other.helperEnv() });`,
+})) {
+  test(`the child start lint refuses ${label}`, () => assert.notDeepEqual(probe(childStart + text), []));
+}

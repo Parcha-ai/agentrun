@@ -156,6 +156,17 @@ test("a run whose runner names Azure OpenAI's resource, Bedrock's region and Nod
   assert.throws(() => resolveAzureBaseUrl({ baseUrl: "" }, { env: without }), /Azure OpenAI base URL is required/, "a check of this test: with none of them, the endpoint is not resolved");
 });
 
+test("a run in its own process keeps the runner's browser prices", { timeout: 60_000 }, async (t) => {
+  const { browserPrice } = await import("../dist/browser-cost.js");
+  const env = envOf(await startedWith(t, {
+    ...KEPT,
+    AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE: "0.24",
+    AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL: "0.48",
+    AGENTRUN_BROWSER_USD_PER_HOUR_CDP: "0.12",
+  }));
+  assert.deepEqual(["browserbase", "kernel", "cdp"].map((provider) => browserPrice(provider, env).usdPerHour), [0.24, 0.48, 0.12]);
+});
+
 test("the list's rule: the named settings pass; a platform's variable, a pointer, a name no run reads and a service's link address never do", () => {
   for (const name of ["AGENTRUN_MAX_RUNS", "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "LC_ALL", "LC_CTYPE", "PATH", "HOME", "TMPDIR", "NODE_OPTIONS", "PI_OFFLINE"]) assert.equal(forRun(name, "x"), true, `${name} passes`);
   for (const vars of [PLATFORM, POINTERS, UNREAD]) for (const [name, value] of Object.entries(vars)) assert.equal(forRun(name, value), false, `${name} does not pass`);

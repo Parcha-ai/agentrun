@@ -9,7 +9,7 @@ import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { timelineOf } from "../dist/timeline/index.js";
 import * as modelModule from "../dist/model.js";
 import { runModels } from "../dist/model.js";
-import { agent, follow, responsesEndpoint, serve } from "./support.mjs";
+import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
 
 const GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" };
 const costOf = async (env, tiers = ["default"], ref = undefined) => {
@@ -154,6 +154,28 @@ test("the run's models say which ids serve has no price for: one the catalog doe
   assert.deepEqual(await unpriced({ AGENT_MODEL: "not-a-catalog-model", AGENT_MODEL_PRICE: "0,0" }), [], "a price set, even $0, is a known price");
   assert.deepEqual(await unpriced({ AGENT_MODEL: "gpt-6-luna" }), [], "listed in the catalog");
   assert.deepEqual(await unpriced({ AGENT_MODEL: "not-a-catalog-model", AGENT_MODEL_FAST: "gpt-6-luna" }, ["default", "fast"]), ["not-a-catalog-model"], "per model, not per run");
+});
+
+test("a pi run in its own process uses AGENT_MODEL_PI and books it at AGENT_MODEL_PI_PRICE", { timeout: 90_000 }, async (t) => {
+  const tokens = 1_000;
+  const endpoint = await responsesEndpoint(t, "42", tokens);
+  withEnv(t, {
+    AGENT_MODEL_BASE_URL: endpoint.url,
+    AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+    AGENT_MODEL: "gpt-fixture-default",
+    AGENT_MODEL_PRICE: "1,2",
+    AGENT_MODEL_PI: "gpt-fixture-pi",
+    AGENT_MODEL_PI_PRICE: "3,4",
+  });
+  const { api } = await serve(t, { faux: undefined, childRuns: {} });
+  assert.equal((await api("POST", "/agents", agent("pi-priced", { harness: "pi" }))).status, 201);
+  const started = await api("POST", "/agents/pi-priced/runs", { input: { content: "What is six times seven?" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(endpoint.models, ["gpt-fixture-pi"]);
+  assert.equal(view.cost.usd, tokens * (3 + 4) / 1e6, "booked at AGENT_MODEL_PI_PRICE");
 });
 
 /** One answer of `tier` of `env`'s gateway at `url`: the message pi writes as its entry. */
