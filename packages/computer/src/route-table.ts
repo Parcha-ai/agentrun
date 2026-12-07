@@ -1,9 +1,11 @@
-// The router's measured table (route.ts RouteRow): one row per provider and kind, from the live conformance and bench
+// The router's measured table (route.ts RouteRow): a row for a provider and kind, optionally for an exact type and image,
+// from the live conformance and bench
 // sweep, each saying where it was measured from and when. "us" is one host in the US; "render" is a service on Render
 // that dials the computer out (the providers whose computers reach the server, not the other way). A number holds for a
 // caller near the place it was measured from, so the router ranks rows from the caller's region first. Data only: a
 // sweep replaces it whole, and a release ships it: nothing fetches a newer one at run time. Its age is its own, never the
-// clock's: the router counts a conformance pass within its maxAgeDays of the newest measuredAt here, so an old install
+// clock's: the router counts a conformance pass within its maxAgeDays of the newest measurement for the requested type
+// (or for the default sweep), so an old install
 // ranks as a new one does. A provider with no row is offered after every measured one that passed; a row with no pass is
 // offered after those, demoted; a pass older than the router's age, by this table's own dates, is not offered at all.
 // usdPerHour is set only where the sweep read a published price.

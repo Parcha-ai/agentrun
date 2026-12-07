@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DAYTONA } from "../dist/descriptors/daytona.js";
+import { entryOf } from "../dist/kinds.js";
+import { ROUTE_TABLE } from "../dist/route-table.js";
+import { routeComputer } from "../dist/route.js";
+
+const cpu = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "container" };
+const small = { type: "cpu-2x4", image: "snapshot-small" };
+const build = { type: "cpu-4x8", image: "snapshot-build" };
+const entry = entryOf({ ...DAYTONA, capabilities: [...DAYTONA.capabilities, { ...cpu, ...small }, { ...cpu, ...build }] });
+const candidates = { providers: [entry], ready: () => undefined };
+const options = { maxAgeDays: 14 };
+const request = { kind: "sandbox", prefer: "fast" };
+
+test("Daytona CPU sizes use only evidence from the selected size and snapshot", () => {
+  const defaultRow = ROUTE_TABLE.find((row) => row.provider === "daytona" && row.kind === "sandbox");
+  const smallRow = { ...defaultRow, setting: small, bootMs: 1100 };
+  const oldBuildRow = { ...defaultRow, setting: { ...build, image: "snapshot-previous" }, bootMs: 1200 };
+  const table = [...ROUTE_TABLE, smallRow, oldBuildRow];
+  const pick = (ask, rows = table) => routeComputer({ ...request, ...ask }, candidates, rows, options).picks[0];
+
+  assert.equal(pick({}).why, defaultRow);
+  assert.equal(pick({ type: "cpu-2x4" }).why, smallRow);
+  assert.deepEqual(pick({ type: "cpu-4x8" }), { provider: "daytona", setting: build, unmeasured: true });
+
+  const buildRow = { ...defaultRow, setting: build, bootMs: 1300, conformancePassedAt: undefined };
+  const routed = pick({ type: "cpu-4x8" }, [...table, buildRow]);
+  assert.equal(routed.why, buildRow);
+  assert.match(routed.demoted, /no conformance pass/);
+});
+
+test("CPU sizes leave the default sweep and the default GPU offer intact", () => {
+  const defaultRow = ROUTE_TABLE.find((row) => row.provider === "daytona" && row.kind === "sandbox");
+  const typedRow = { ...defaultRow, setting: small, measuredAt: "2027-01-01T00:00:00Z" };
+  const table = [...ROUTE_TABLE, typedRow];
+  const route = (ask) => routeComputer({ ...request, ...ask }, candidates, table, options);
+  const gpu = { type: "H100", count: 1 };
+
+  assert.equal(route({ gpu }).picks[0]?.why, defaultRow);
+  assert.equal(route({ type: small.type, image: build.image }).picks.length, 0);
+  assert.match(route({ type: small.type, image: build.image }).skipped[0].reason, /snapshot-small/);
+  assert.match(route({ type: small.type, image: small.image, gpu }).skipped[0].reason, /offers no GPU/);
+});

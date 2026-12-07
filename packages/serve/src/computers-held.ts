@@ -52,7 +52,7 @@
 // and the janitor, which ends any computer past its deadline or whose run is over.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, selectingImage, servingRefusals } from "@parcha/agentrun-computer";
+import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -293,12 +293,14 @@ async function providersAnswer(call: Dispatch, deps: ComputersDeps, query: URLSe
 
 // ---- The walk ----
 
-/** The inline run that is attempt `runId` of a walk: a computer of `kind` on `provider` with `needs`' image and GPUs,
- *  its agent one line long, never started (hold: true), the walk in its labels. A version's definition never changes
- *  (an inline agent's), so each computer setting is an agent of its own: the needs' digest is in its external id. */
-function attemptBody(kind: string, provider: string, needs: Needs, minutes: number | undefined, maxCost: unknown, runId: string, labels: Record<string, string>): Json {
-  const pinned = { ...(needs.image === undefined ? {} : { image: needs.image }), ...(needs.gpu === undefined ? {} : { gpu: { type: needs.gpu.type, count: needs.gpu.count } }) };
-  const digest = Object.keys(pinned).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(pinned)).digest("hex").slice(0, 12)}`;
+type HeldSetting = Pick<Needs, "image" | "gpu"> & ({ readonly type?: never } | RouteSetting);
+
+/** A held attempt's inline run. Its external id identifies the immutable setting. An exact type contributes to that
+ *  id alongside its pinned image. The run's existing computer setting starts the pinned image. */
+export function attemptBody(kind: string, provider: string, setting: HeldSetting, minutes: number | undefined, maxCost: unknown, runId: string, labels: Record<string, string>): Json {
+  const pinned = { ...(setting.image === undefined ? {} : { image: setting.image }), ...(setting.gpu === undefined ? {} : { gpu: { type: setting.gpu.type, count: setting.gpu.count } }) };
+  const identity = setting.type === undefined ? pinned : { ...pinned, type: setting.type };
+  const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
   return {
     external: { source: "computers", kind: "held", id: `${kind}-${provider}${digest}`, version: DEFINITION_VERSION },
     definition: { name: `Held ${kind} on ${provider}`, instructions: HELD_INSTRUCTIONS, tools: [], computer: { kind, provider, ...pinned } },

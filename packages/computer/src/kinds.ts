@@ -25,6 +25,8 @@ import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type Setti
  */
 export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "gpu" | "persistence" | "isolation"> & {
 	readonly image?: string;
+	/** Exact type for internal routing. An exact type needs a named image to pin the returned setting. */
+	readonly type?: string;
 	readonly options?: Readonly<Record<string, unknown>>;
 };
 

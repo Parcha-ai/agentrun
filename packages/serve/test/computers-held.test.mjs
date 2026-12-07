@@ -12,12 +12,27 @@ import { PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 
 const LABEL = "agentrun.mcp:computer";
 const runsLabelled = async (server) => (await server.api("GET", `/runs?label=${LABEL}`)).body.runs;
+
+test("a held Daytona type joins the setting identity and launches its pinned snapshot", () => {
+  const make = (setting, runId) => attemptBody("sandbox", "daytona", setting, undefined, undefined, runId, {});
+  const small = { type: "cpu-2x4", image: "snapshot-small" };
+  const build = { type: "cpu-4x8", image: "snapshot-build" };
+  const first = make(small, "first");
+  const second = make(build, "second");
+
+  assert.equal(make(small, "retry").external.id, first.external.id);
+  assert.notEqual(first.external.id, second.external.id);
+  assert.notEqual(first.external.id, make({ image: small.image }, "untyped").external.id);
+  assert.deepEqual(first.definition.computer, { kind: "sandbox", provider: "daytona", image: small.image });
+  assert.deepEqual(second.definition.computer, { kind: "sandbox", provider: "daytona", image: build.image });
+  assert.equal(make({}, "default").external.id, "sandbox-daytona");
+});
 
 // ---- Over HTTP ----
 
