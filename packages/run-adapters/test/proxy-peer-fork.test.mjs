@@ -33,6 +33,7 @@ async function checked(t, scenario) {
   let scans = 0;
   const released = () => scenario === 'release' && scans > 1;
   const changed = () => scenario === 'changed' || released();
+  const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
   const childOwns = () => !released();
   function intercept(module, method, read) {
     const original = module[method];
@@ -45,11 +46,18 @@ async function checked(t, scenario) {
     const [, , pid, entry] = path.split('/');
     const child = Number(pid) === CHILD;
     if (entry === 'stat') {
-      const parent = child && scenario !== 'unrelated' ? PIN.pid : 1;
-      return `${pid} (fixture) S ${parent} ${'0 '.repeat(17)}${child ? 200 : PIN.start} 0\n`;
+      const fields = Array(50).fill('0');
+      fields[0] = 'S';
+      fields[1] = child && scenario !== 'unrelated' ? PIN.pid : 1;
+      fields[19] = child ? 200 : PIN.start;
+      for (const field of [26, 27, 28, 48, 49, 50, 51]) {
+        fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
+      }
+      if (child && restarted()) fields[28 - 3] = '10100';
+      return `${pid} (fixture (cli)) ${fields.join(' ')}\n`;
     }
     if (entry === 'comm') return child && changed() ? 'fixture-tool\n' : 'fixture-cli\n';
-    if (entry === 'cmdline') return child ? 'fixture child\0' : 'fixture parent\0';
+    if (entry === 'cmdline') return child && !(scenario === 'restart-on-rescan' && scans > 1) ? 'fixture child\0' : 'fixture parent\0';
     return missing();
   }
   function executable(pid) {
@@ -102,7 +110,7 @@ test('a child still holding the socket at the end of the short wait is refused',
   assert.equal(verdict.rescans, 5);
 });
 
-for (const scenario of ['changed', 'unreadable', 'unrelated']) {
+for (const scenario of ['changed', 'unreadable', 'unrelated', 'restarted', 'unreadable-layout']) {
   test(`the ${scenario} holder is refused on the first scan`, async (t) => {
     const verdict = await checked(t, scenario);
     assert.equal(verdict.ok, false);
@@ -110,6 +118,13 @@ for (const scenario of ['changed', 'unreadable', 'unrelated']) {
     assert.equal(verdict.rescans, undefined);
   });
 }
+
+test('a holder with a changed layout on the next scan is refused', async (t) => {
+  const verdict = await checked(t, 'restart-on-rescan');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, 1);
+});
 
 // Measure the spawn call on the client side, including the time until the new program has started.
 const clientScript = `
