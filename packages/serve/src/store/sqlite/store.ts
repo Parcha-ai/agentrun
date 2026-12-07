@@ -3570,7 +3570,17 @@ class SqliteStore implements Store {
   }
 
   async flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void> {
-    const write = async () => void (await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }));
+    const flush: Statement = { sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" };
+    // With a proof (RunStorage.landed): read first in the flush's own transaction (on Postgres pipelined behind its BEGIN,
+    // the same round trip), then the write with the COMMIT behind it; a proof that fails rolls the flush back.
+    const write = async (prove?: (tx: Tx) => Promise<void>) => {
+      if (prove === undefined) return void (await this.#db.write([flush], { full: true }));
+      await this.#db.transaction(async (tx) => {
+        await prove(tx);
+        if (tx.later !== undefined) void tx.later(flush);
+        else await tx.step(flush);
+      }, { full: true });
+    };
     // A run's loop's flush: its journal's lazy commits proven held (RunStorage.landed), a closed journal's too.
     if (claim === undefined) return write();
     const key = journalKey(claim);
