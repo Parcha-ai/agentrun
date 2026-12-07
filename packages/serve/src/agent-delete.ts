@@ -237,10 +237,9 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   await host.forgetCopies(run.agentId, runId);
 }
 
-/** The one per-run step of both purges: the figures its spend's readers read from its journal, its things outside its
- *  rows, then its rows (a tombstone), then the key naming it among its agent's asking runs (unnameRun: the store's purge
- *  writes no setting in its transaction). That take-out goes only after the purge committed: one before would leave a run
- *  that is there, its purge refused, unnamed. A take-out that fails answers the DELETE's error and the next DELETE does it
+/** Each purge reads the run's kept figures and forgets its files. The store writes the tombstone and removes the
+ *  browser settings in one transaction. After commit, unnameRun takes the run out of its agent's asking runs. If the
+ *  purge is refused, the run stays named. A take-out that fails answers the DELETE's error and the next DELETE does it
  *  again (purgeRun); until then a reader passes over the name of a run that is not there (agent-run-learning.ts). Its
  *  store's refusal of a run gone live again since it was read (a follow-up opened
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk

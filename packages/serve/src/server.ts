@@ -301,8 +301,6 @@ import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, delete
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { sdkRunKey } from "./sdk/runs.js";
-import { waitEndedKey } from "./browser-wait-ended.js";
-import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
@@ -4025,14 +4023,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
         throw new ApiError("unavailable", `The run's folder under ${tmpdir()} could not be removed (${(error as Error)?.message ?? String(error)}). ${again}`, { retry_after_ms: 5_000 });
       });
-      // Its settings: an SDK run's row, its browser wait's end and take, the Archil disk it resolved to, the learning work it
-      // started (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
+      // Its settings: an SDK run's row, the Archil disk it resolved to, and the learning work it started
+      // (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
       // key copy erased before this, agent-delete.ts endLearningWork).
       // Its kept computer's row (workspace/computer-kept.ts) is left to the janitor, which deletes the computer of a run no
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await store.settings.remove(sdkRunKey(runId));
-      await store.settings.remove(waitEndedKey(runId));
-      await store.settings.remove(browserHoldKey(runId));
       await store.settings.remove(runDiskKey(runId));
       await store.settings.remove(learningWorkKey(runId));
       await forgetKept("run", runId);
