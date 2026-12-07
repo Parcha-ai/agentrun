@@ -32,8 +32,8 @@ export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "gemini-generate",
   // ACP has no steer: a message mid-turn waits for the turn's end.
   steer: false,
-  // A call agy started is never run again: one cut off is reported interrupted, never repeated.
-  rerunsStarted: false,
+  // A call agy started and the log ended is answered from it on a resume. One cut off before its end runs again only when
+  // it is replay-safe (resumeUnstartedCalls); one that may not run twice is reported interrupted, never repeated.
   // An answer cut at the output limit (finishReason MAX_TOKENS) ends the turn.
   recoversCutAnswers: 0,
   // One run's memory, beside the run's: agy is one process (no child of its own was seen under strace), set at Cursor's

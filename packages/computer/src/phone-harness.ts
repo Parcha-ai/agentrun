@@ -568,6 +568,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			os: "android",
 			daemon: "none",
 			lifetime: "vendor",
+			listing: "bulk",
 			network: [...PHONE_HARNESS.network],
 			isolation: "vm",
 			groups: [...PHONE_GROUPS],

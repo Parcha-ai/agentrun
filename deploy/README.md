@@ -10,7 +10,7 @@ AgentRun runs as two kinds of process on one store:
   process. The image's default command runs the server with `--no-runner` and one runner as two processes in a single
   container (as on Render).
 - **A runner** claims runs from the store and runs them, many at once, as many as its host's memory holds by each run's
-  harness (a claude-agent run 288 MB, a pi run 128 MB; its host's memory is its container's limit when it has one, so
+  harness and its own process (a claude-agent run 296 MB, a pi run 136 MB; its host's memory is its container's limit when it has one, so
   give each runner on a shared host its own) and at most `--loops` (default `AGENTRUN_MAX_RUNS`, else as
   many pi runs as its host's memory holds, as the server's `--max-runs`); the rest wait queued. Run as many runners as
   you need; each one holds a run under a claim it renews every 10 s. A runner that stops lets each busy run finish its
@@ -515,7 +515,7 @@ up), is started again if it exits with an error, and is given 45 s to stop: its 
 stuck loop after it, or a browser's release up to 40 s from the SIGTERM.
 
 **Memory.** Each runner container is limited to 2 GB (`mem_limit`), and a runner budgets its runs from that limit:
-1920 MiB, six claude-agent runs or fifteen pi runs at once, the rest queued. Without a limit, each runner would read
+1920 MiB, six claude-agent runs, seven Codex runs or fourteen pi runs at once, the rest queued. Without a limit, each runner would read
 the whole host's memory and budget all of it, so two runners on one host could take twice what it holds. Set
 `AGENTRUN_RUNNER_MEMORY` in `.env` (`1g`, `4g`, ...) so the runners' limits together, with room for the server, fit
 the host: about 5 GB for the default two. `docker compose logs runner-1` shows the budget each runner read
@@ -609,6 +609,8 @@ token in the list as an entry (`old:<its secret>`) at step 1, since a server giv
 file.
 
 ## Upgrading from an earlier server
+
+Back up your Postgres store before upgrading to a release that applies a runner-breaking migration. Follow [Back up and restore](../packages/serve/README.md#back-up-and-restore).
 
 There is no upgrade in place. The earlier server kept its agents in `/data/store.sqlite`, under the same name as the new
 store's file, and the new server refuses to start on a data directory that holds one, saying so. Then either:

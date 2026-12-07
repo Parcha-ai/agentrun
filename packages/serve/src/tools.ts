@@ -537,7 +537,7 @@ const browserTool: ToolEntry = {
   // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -580,7 +580,8 @@ const browserTool: ToolEntry = {
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
             if (host.planeBrowsers) return { browser: await host.planeBrowsers.open(vendor) };
-            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { sweep: true }) };
+            const serverId = host.claim ? await browserServerOf(host.store) : undefined;
+            return { browser: await openPlaneBrowser(await planeComputer(vendor, host.env), host.claim, { serverId }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             // A refusal made on the runner crosses a run's channel as its name and fields (run-channel.ts): made again here.

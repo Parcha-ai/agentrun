@@ -250,11 +250,13 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
  *  newest first (lastRunsOf: runs its workflow served since never push them out of the read). The one read of what
  *  compile_after counts and of a check's inputs. `caller`: only the runs started for that caller (run-caller.ts), as a
  *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
- *  caller's (an agent-wide count). */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null): Promise<RunRow[]> => {
+ *  caller's (an agent-wide count). `upTo`: only the runs started at or before it (a run's receipt counts the runs up to
+ *  its own, so it reads the same however many runs came after). */
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }): Promise<RunRow[]> => {
   if (caller === null) return [];
   const since = await sinceReset(store, agentId);
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
+  const before = (row: RunRow) => upTo === undefined || row.startedAt <= upTo.startedAt;
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or

@@ -19,6 +19,9 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { computerForClaim, localWorkspace } from "../dist/workspace/index.js";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
+const SERVER = "0123456789ab";
+const OTHER_SERVER = "fedcba987654";
+
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
@@ -28,7 +31,7 @@ function browserProvider(id, url, record) {
   return {
     id,
     version: "0",
-    capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
+    capabilities: () => ({ lifetime: id === "local-chrome" ? "janitor" : "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
     check: () => [],
     async list(labels) {
       const held = record.created.filter((one) => !record.released.some(([released]) => released === one.id) && Object.entries(labels).every(([name, value]) => one.labels[name] === value));
@@ -68,6 +71,7 @@ for (const [provider, keys, url] of [
     mkdirSync(root);
     const sealed = new Map();
     const store = {
+      settings: { putIfAbsent: async () => ({ v: 1, id: SERVER }) },
       agents: { revision: async () => undefined },
       sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed].map(([name]) => ({ name })) },
       computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
@@ -90,7 +94,9 @@ for (const [provider, keys, url] of [
     const session = (tag, maxLifetimeS) => ({ tag, maxLifetimeS, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1288, height: 711 }, metadata: {} });
     const first = await sessions.create(session("ar-run-1-1", 120), new AbortController().signal);
     assert.deepEqual(first, { id: `${provider}-1`, tag: "ar-run-1-1" });
-    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": "ar-run-1-1" }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
+    const tags = { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": "ar-run-1-1" };
+    const marker = provider === "local-chrome" ? {} : { "agentrun.run.server": SERVER };
+    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { ...tags, ...marker }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
     assert.deepEqual(await sessions.findByTag("ar-run-1-1"), [first], "a create whose answer was lost is found by its tag");
     const atStart = record.connects;
     const target = await sessions.attach(first);
@@ -106,9 +112,21 @@ for (const [provider, keys, url] of [
     // A session the tool left open is let go with the claim, once.
     const second = await sessions.create(session("ar-run-1-2", 6_000), new AbortController().signal);
     assert.equal(record.created[1].lifetimeMs, 600_000, "never past the computer's own lifetime");
+    const sweptIds = [];
+    if (provider !== "local-chrome") {
+      record.created.push(
+        { id: "here", labels: { ...tags, "agentrun.run.server": SERVER } },
+        { id: "legacy", labels: tags },
+        { id: "elsewhere", labels: { ...tags, "agentrun.run.server": OTHER_SERVER } },
+      );
+      assert.deepEqual((await sessions.findByTag("ar-run-1-1")).map(({ id }) => id), ["here", "legacy"]);
+      const swept = await answer.computer.browser.releaseUnheld(() => ({ ids: new Set([second.id]), tags: new Set() }));
+      sweptIds.push(...swept.released.map(({ id }) => id));
+      assert.deepEqual(sweptIds, ["here", "legacy"]);
+    }
     await answer.release();
     await answer.release();
-    assert.deepEqual(record.released, [[`${provider}-1`, "delete"], [second.id, "delete"]]);
+    assert.deepEqual(record.released, [[first.id, "delete"], ...sweptIds.map((id) => [id, "delete"]), [second.id, "delete"]]);
   });
 }
 

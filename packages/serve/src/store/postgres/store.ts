@@ -97,7 +97,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   let rerecord: (() => Promise<boolean>) | undefined;
   try {
     if (role === "server") {
-      const found = await connection.withClient((client) => migrate(client, schema, now(), migrations));
+      const found = await connection.withClient((client) => migrate(client, schema, now(), migrations, options.warn));
       if (found !== known) throw new SchemaVersionUnknown(placeOf(schema), found, known);
     } else {
       const state = await connection.withClient((client) => runnerFloorOf(client, schema));

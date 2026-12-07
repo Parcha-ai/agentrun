@@ -12,6 +12,7 @@
     "run-adapters-codex",
     "run-adapters-acp",
     "computer",
+    "client",
     "serve"
   ],
   "companions": [
@@ -25,6 +26,7 @@
     "@parcha/agentrun-harness-claude",
     "@parcha/agentrun-harness-codex",
     "@parcha/agentrun-harness-acp",
+    "@parcha/agentrun-client",
     "@parcha/agentrun-computer"
   ],
   "peers": [

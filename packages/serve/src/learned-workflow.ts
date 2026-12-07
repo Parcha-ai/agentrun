@@ -5,13 +5,10 @@
 // checker, draftProblems, as at learn time: a call node on a tool the agent was not granted or its run resolves
 // unavailable, a model node that names any tool, a code node or a shell or executor call is refused before any node
 // runs, never after earlier ones spent), then runs it with the workflow DSL's runWorkflow:
-//   - a model node (agent, decide, extract, report) on the run's model of its tier, else the run's own model (the one
-//     model the run was made with and handed the key of: app.ts), in a fresh session of its own (the host
-//     runner, workflow/host-session.ts), with no tool of its own;
-//   - a call node `via: "tool"` on the tool table's effect, as a workflow revision's (app.ts), for a tool the agent has,
-//     its paid requests booked under the tool's call (paid-calls.ts), each node's under a call of its own; web_search
-//     where it resolves native on the provider's hosted search through the run's models (hosted-search.ts), on a harness
-//     whose own search it is too (harness-app.ts gives that harness no host tool of the name).
+//   - A model node uses the run's model for its tier or falls back to the run's default model. It opens a fresh
+//     session with no tools of its own.
+//   - A call node with `via: "tool"` uses the tool table's effect for a tool the agent has. Each node books paid
+//     requests under its own call. When web search resolves to a provider's hosted search, it uses the run's models.
 //   - a decision node (judge, pick, sift, a route by question, an ask predicate, a verify: LS-07), on a run handed its
 //     decisions (`run.decisions`: its decision providers on its own keys, and the adapter loop's ledger.decisions on
 //     the run's one cap), asked of the provider it names, else the run's default, held to the run's gate under that
@@ -180,8 +177,7 @@ registerOutcome(LEARNED_WORKFLOW_TOOL, (result) => {
   return line === undefined ? undefined : { failed: false, text: line };
 });
 
-/** The models a learned workflow's model nodes run on, as pi-ai's: on pi the run's own (capped and marked: app.ts), on
- *  another harness the session's port (port-models.ts). */
+/** Model nodes use the run's metered models on pi and the session's model port on other harnesses. */
 type RunModels = {
   getModel(provider: string, id: string): unknown;
   getModels(): readonly unknown[];
@@ -531,9 +527,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     }
     const effect = tool && allows(CALL_TOOLS, tool) && tools.includes(tool) ? toolOf(tool)?.effect : undefined;
     if (!effect) throw new Error(`call node "${node.label}": this agent runs no tool ${tool ?? `via ${node.via}`}`);
-    // The gate's one rule, read as each call node runs, as a workflow revision's call node reads it (app.ts runEffect):
-    // a tool set to deny since the call began is refused in the gate's words, one set to ask too, since a call node
-    // cannot wait for an approval. Neither runs.
+    // Refresh the gate policy for each call. A deny uses the gate's refusal message. An ask also refuses because
+    // call nodes cannot wait for approval.
     await run.refresh?.();
     const permission = run.policy(tool!);
     if (permission === "deny") throw new Error(deniedText(tool!, undefined, run.denyFrom(tool!)));
