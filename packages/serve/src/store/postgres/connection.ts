@@ -650,7 +650,7 @@ export class PgConnection implements StoreConnection {
    *  queued. After the commit, on its own: a NOTIFY that fails is never the write's failure. */
   notifyQueued(runId: string): void {
     if (this.#closed || this.#ownerLost) return;
-    void this.#call(() => this.#pool.query("SELECT pg_notify($1, $2)", [this.#queuedChannel, runId])).catch(() => undefined);
+    void this.#single({ sql: "SELECT pg_notify(?, ?)", params: [this.#queuedChannel, runId] }).catch(() => undefined);
   }
 
   /** Calls `listener` with each run id queued in this schema by any process (notifyQueued), over one connection of its
