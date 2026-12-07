@@ -24,6 +24,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { RUN_STORE_FAULT_RESUMES } = await import("../dist/runner/run-death.js");
 const { StoreConstraint, StoreDeadline } = await import("../dist/store/index.js");
 const { storeFault } = await import("../dist/store/fault.js");
+const { viewOverStore } = await import("../dist/store-view.js");
 after(closeOpenSessions);
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -78,8 +79,12 @@ async function runOn(t, createLoop, throwsAt, fault) {
     const now = await s.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run's end", 30_000);
+  const ended = await until(async () => events.find((event) => event.type === "ended"), "the runner said the run's end", 5_000);
+  const view = await viewOverStore(s.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
   return {
     row,
+    ended,
+    error: view.error,
     thrown,
     handedBack: events.filter((event) => event.type === "handed-back").length,
     said: events.filter((event) => event.type === "error" && event.step === "store fault").map((event) => event.message),
@@ -117,8 +122,10 @@ test("a fault in the store's own Postgres words (a connection the database shut 
 });
 
 test("a store that fails every step ends the run in words once its budget is spent", { timeout: 60_000 }, async (t) => {
-  const { row, handedBack, said } = await faulted(t, () => new StoreDeadline(8_000), { every: true });
+  const { row, handedBack, said, ended, error } = await faulted(t, () => new StoreDeadline(8_000), { every: true });
   assert.equal(row.state, "failed");
+  assert.equal(ended.cause, "platform", "the store's failure is the platform's, on the run's end line");
+  assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
   assert.equal(handedBack, RUN_STORE_FAULT_RESUMES, `handed back ${RUN_STORE_FAULT_RESUMES} times, to resume, before its budget was spent`);
   assert.match(row.summary, new RegExp(`^the store failed this run's step ${RUN_STORE_FAULT_RESUMES + 1} times in this turn, the last: the store's transaction was still open after 8000 ms`), "the end names the store's fault and how many times it was tried");
   assert.ok(!row.summary.includes(SESSION_FAILED), "in the store's words, not pi's");
@@ -126,8 +133,10 @@ test("a store that fails every step ends the run in words once its budget is spe
 });
 
 test("a fault no retry can mend (a row the store's constraints refuse) ends the run at once, in the store's words", { timeout: 60_000 }, async (t) => {
-  const { row, handedBack } = await faulted(t, () => new StoreConstraint("a row the store refused"));
+  const { row, handedBack, ended, error } = await faulted(t, () => new StoreConstraint("a row the store refused"));
   assert.equal(row.state, "failed");
+  assert.equal(ended.cause, "platform", "the store's failure is the platform's, on the run's end line");
+  assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
   assert.equal(handedBack, 0, "never handed back");
   assert.equal(row.summary, "the store failed this run's step with a fault no retry mends: a row the store refused");
 });

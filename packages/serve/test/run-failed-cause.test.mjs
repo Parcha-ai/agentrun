@@ -109,3 +109,10 @@ test("a failure's class is read off its type or its setup code, never its words;
   assert.equal(causeOfEnd({ error: { code: "run-failed", cause: "level=error injected" } }), undefined, "no class it does not know");
   assert.equal(causeOfEnd({ error: { code: "workflow-failed" } }), "workflow_failed");
 });
+
+test("a failed run looking back serves its job's class, as its job's end kept it", async () => {
+  const { keptEndOf } = await import("../dist/runner/feedback-round.js");
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const kept = keptEndOf([{ kind: KINDS.jobEnd, data: { end: { state: "failed", summary: "401 from the provider", cause: "model_error" }, endedAt: 1_000 } }], []);
+  assert.equal(kept?.cause, "model_error", JSON.stringify(kept));
+});
