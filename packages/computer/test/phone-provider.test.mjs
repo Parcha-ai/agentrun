@@ -253,6 +253,11 @@ test("a pending phone request keeps its recorded identity after a server upgrade
 		assert.deepEqual(found.value, { id: "sess_0001", name });
 		assert.deepEqual(fake.requests().filter((r) => r.method === "POST").map((r) => r.headers["idempotency-key"]), [key]);
 		assert.deepEqual((await ledger.list()).map((row) => row.labels), [labels]);
+		assert.deepEqual(await restarted.release(found.value, "delete"), { ok: true, value: undefined });
+		assert.deepEqual(await ledger.list(), []);
+		const spent = await restarted.create(stamped, request);
+		assert.equal(spent.error?.code, "exists", "a spent legacy request cannot rent another phone");
+		assert.equal(fake.requests().filter((r) => r.method === "POST").length, 1);
 	}
 });
 
