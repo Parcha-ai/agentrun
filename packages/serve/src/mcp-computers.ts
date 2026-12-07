@@ -16,11 +16,11 @@
 //
 // No tool stays silent for that 60 s (mcp.ts answers any past MCP_TIMING.answerMs in words, lateResult): computers_start
 // answers `starting` with its idempotency_key (one it made when none was given) once its start outlives startMs, and a
-// retry with that key moves the same start on; computers_list lists the starts still on their way, moving each on;
+// retry with that key moves the same start on; computers_list lists the starts still on their way as stored, moving none;
 // computers_call asks the computer to wait EXEC_MS at most; computers_release answers its release requested once it
 // outlives startMs.
 import { randomUUID } from "node:crypto";
-import { ISOLATION_NEEDS } from "@parcha/agentrun-computer";
+import { DEFAULT_EXPECT_MS, ISOLATION_NEEDS, MAX_SETTLE_MS, SET_HOLD_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, killExec, type ProcessCall, processOf, readExec, type StreamTail, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK } from "./computers-held.js";
@@ -29,8 +29,8 @@ import { type Answered, ArgumentError, type Call, type Context, id, json, MAX_TE
 import { isObject, type Json } from "./validate.js";
 
 /** The longest computers_call asks the computer to wait, under the 60 s a stock Claude Code cuts a silent tool call at:
- *  an exec.run's timeoutMs (and its default: the computer refuses an exec.run without one), a process.wait's, a ui.act
- *  expect's, and the timed actions of an input.actions batch or a ui.act's steps. */
+ *  an exec.run's timeoutMs (and its default: the computer refuses an exec.run without one), a process.wait's, the timed
+ *  actions of an input.actions batch, and a ui.act's steps, settle and expect together (actBudget). */
 export const EXEC_MS = WAIT_MS;
 /** How long exec.run's guard waits after SIGTERM before SIGKILL (computerd's execrun.KillGrace). */
 const KILL_GRACE_S = 2;
@@ -107,7 +107,7 @@ const mintKey = (): string => `mcp-${randomUUID()}`;
 const keyed = (args: Json): Json => (args.idempotency_key === undefined ? { ...args, idempotency_key: mintKey() } : args);
 /** What a start still on its way says to do next. */
 const startNext = (key: string): string =>
-  `It is still starting. Call computers_start again with the same arguments and idempotency_key "${key}": that moves this same start on, starts no second computer, and answers the computer once it is up; use the id that answer gives (when a provider after this one gave it, the computer's id is that provider's run). computers_list lists it meanwhile, state "starting", under this id.`;
+  `It is still starting. Call computers_start again with the same arguments and idempotency_key "${key}": that moves this same start on, starts no second computer, and answers the computer once it is up; use the id that answer gives (when a provider after this one gave it, the computer's id is that provider's run). computers_list lists it meanwhile, state "starting", under this id; only a call like this one moves it on.`;
 
 /** computers_start: POST /computers/held, answered within timing.startMs. A start that outlives startMs less one step's
  *  time goes on as it was (its walk steps to its end), and the tool answers where it is: a retry under its key with wait
@@ -128,8 +128,8 @@ async function startRun(args: Json, context: Context): Promise<Json> {
 /** The starts that may still be on their way (computers_start's walks): each one's first run's id and its last attempt's,
  *  for each whose last attempt has not ended, or failed with a provider left to try; from the held computers' runs, by
  *  their labels. */
-async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string }[]> {
-  const walks = new Map<string, { plan: number; last: Json; attempts: number }>();
+async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null }[]> {
+  const walks = new Map<string, { plan: string[]; last: Json; attempts: number }>();
   let cursor: string | undefined;
   do {
     const answer = await context.call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
@@ -139,45 +139,36 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
       const labels = isObject(run) && isObject(run.labels) ? run.labels : {};
       const first = labels[WALK.first];
       if (typeof first !== "string" || !isObject(run)) continue;
-      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean).length, last: run, attempts: 0 };
+      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0 };
       walk.attempts += 1;
       if (String(run.created_at ?? "") > String(walk.last.created_at ?? "")) walk.last = run;
       walks.set(first, walk);
     }
     cursor = typeof page.next_cursor === "string" ? page.next_cursor : undefined;
   } while (cursor);
+  // The provider it is on: its last attempt's; once that failed with one left, the next one's, which a step makes.
   return [...walks]
-    .filter(([, walk]) => !ENDED.has(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan))
-    .map(([first, walk]) => ({ first, last: String(walk.last.run_id) }));
+    .filter(([, walk]) => !ENDED.has(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
+    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ENDED.has(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null }));
 }
 
-/** computers_list: the held computers (GET /computers/held), and each start still on its way, moved on one step (GET
- *  /computers/held/{id}) while startMs allows another step, listed `starting` under its id (its first run's: the id
- *  computers_start answered), in place of its attempt's row. One already up is listed as GET /computers/held lists it. */
+/** computers_list: the held computers (GET /computers/held), and each start still on its way, listed `starting` under
+ *  its id (its first run's: the id computers_start answered) with the provider it is on, as its runs are stored. It only
+ *  reads: no step is made, so it starts no provider's attempt; a keyed computers_start retry, or the start's own walk,
+ *  moves a start on. A start whose attempt is up is listed as GET /computers/held lists it. */
 async function listRun(context: Context): Promise<Json> {
-  const timing = context.timing ?? MCP_TIMING;
-  const at = Date.now();
   const held = await context.call({ method: "GET", path: "/computers/held" });
   if (held.status >= 400 || held.tooBig) return resultOf(held);
-  let computers = (json(held).computers as Json[] | undefined) ?? [];
-  for (const { first, last } of await startsOnTheirWay(context)) {
-    if (context.signal?.aborted) break;
-    const row = computers.find((one) => one.id === last);
-    if (row && row.state !== "starting") continue;
-    const unstepped = Date.now() - at + timing.stepMs > timing.startMs;
-    const step = unstepped ? undefined : await context.call({ method: "GET", path: `/computers/held/${id(first)}` });
-    if (step && (step.status !== 202 || step.tooBig)) continue;
-    const where = step ? json(step) : {};
-    computers = computers.filter((one) => one.id !== last && one.id !== first);
-    computers.push({ id: first, provider: where.provider ?? row?.provider ?? null, kind: where.kind ?? row?.kind ?? null, state: "starting", ...(step ? { tried: where.tried ?? [] } : {}) });
-  }
-  return ownResult({ computers });
+  const computers = (json(held).computers as Json[] | undefined) ?? [];
+  const up = new Set(computers.map((one) => one.id));
+  const starting = (await startsOnTheirWay(context)).filter(({ last }) => !up.has(last));
+  return ownResult({ computers: [...computers, ...starting.map(({ first, provider }) => ({ id: first, provider, state: "starting" }))] });
 }
 
 /** computers_call's params as sent: an exec.run with no timeoutMs gets EXEC_MS, and one over it is refused; a
- *  process.wait's timeoutMs and a ui.act expect's over EXEC_MS are capped there, `note` saying so; an input.actions
- *  batch or ui.act steps whose timed actions add up to more than EXEC_MS are refused. Each refusal names
- *  params.<field>, and nothing is sent. */
+ *  process.wait's timeoutMs over EXEC_MS is capped there, `note` saying so; an input.actions batch whose timed actions
+ *  add up to more than EXEC_MS, and a ui.act whose steps, settle and expect do (actBudget), are refused: an act is never
+ *  cut short partway, its steps having changed the screen. Each refusal names params.<field>, and nothing is sent. */
 function cappedParams(method: string, given: Json | undefined): { params: Json | undefined; note?: string } {
   const over = (ms: unknown): ms is number => typeof ms === "number" && ms > EXEC_MS;
   const timedMs = (list: unknown, timed: (one: Json) => boolean): number =>
@@ -194,13 +185,27 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
     throw new ArgumentError("params.actions", "too_long", `the batch's timed actions add up to more than ${EXEC_MS} ms, longer than a call here waits (a client such as Claude Code cuts a tool call that answers nothing for 60 s): split it into batches of ${EXEC_MS} ms or less`);
   }
   if (method === "ui.act") {
-    if (timedMs(given?.steps, () => true) > EXEC_MS) throw new ArgumentError("params.steps", "too_long", `the steps' ms add up to more than ${EXEC_MS} ms, longer than a call here waits: split them into acts of ${EXEC_MS} ms or less`);
-    const expect = isObject(given?.expect) ? given.expect : undefined;
-    if (expect && over(expect.timeoutMs)) {
-      return { params: { ...given, expect: { ...expect, timeoutMs: EXEC_MS } }, note: `expect.timeoutMs was capped at ${EXEC_MS} (a client such as Claude Code cuts a tool call that answers nothing for 60 s): act again with steps [] and the same expect to wait longer` };
+    const budget = actBudget(given);
+    if (budget.total > EXEC_MS) {
+      const words = `ui.act runs its steps, settles and then waits for its expect, one after the other: here ${budget.words}, ${budget.total} ms in all, more than the ${EXEC_MS} ms a call here waits (a client such as Claude Code cuts a tool call that answers nothing for 60 s). Nothing was sent`;
+      if (budget.steps + budget.settle > EXEC_MS) throw new ArgumentError("params.steps", "too_long", `${words}: split the steps into acts whose drags take ${EXEC_MS - MAX_SETTLE_MS} ms or less`);
+      throw new ArgumentError("params.expect.timeoutMs", "too_long", `${words}: give expect.timeoutMs ${Math.max(0, EXEC_MS - budget.steps - budget.settle)} or less (it is ${DEFAULT_EXPECT_MS} when left out), then act again with steps [] and the expect (timeoutMs ${EXEC_MS - MAX_SETTLE_MS} or less) to wait for the rest`);
     }
   }
   return { params: given };
+}
+
+/** How long a ui.act may take, its parts one after the other: its drags' ms (0 when left out, as the computer counts
+ *  them), one settle (MAX_SETTLE_MS) and a set's hold (SET_HOLD_MS) after its steps, and its expect's timeoutms
+ *  (DEFAULT_EXPECT_MS when left out). */
+function actBudget(given: Json | undefined): { steps: number; settle: number; expect: number; total: number; words: string } {
+  const steps = Array.isArray(given?.steps) ? given.steps.filter(isObject) : [];
+  const drags = steps.reduce<number>((sum, one) => sum + ("drag" in one && typeof one.ms === "number" ? one.ms : 0), 0);
+  const settle = MAX_SETTLE_MS + (steps.some((one) => "set" in one) ? SET_HOLD_MS : 0);
+  const expect = isObject(given?.expect) ? given.expect : undefined;
+  const wait = expect === undefined ? 0 : typeof expect.timeoutMs === "number" ? expect.timeoutMs : DEFAULT_EXPECT_MS;
+  const said = expect === undefined ? "no expect" : `expect ${wait} ms${typeof expect.timeoutMs === "number" ? "" : " (its default)"}`;
+  return { steps: drags, settle, expect: wait, total: drags + settle + wait, words: `drags ${drags} ms, settling up to ${settle} ms, ${said}` };
 }
 
 /** An exec.run's answer, said when its timeoutMs stopped the command: what was killed, and where longer work goes. */
@@ -400,7 +405,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, and ui.act's expect.timeoutMs too, each capped there saying so (note); input.actions or ui.act steps timed past ${EXEC_MS} ms in all are refused: split them; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions timed past ${EXEC_MS} ms in all is refused: split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose drags, settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -453,7 +458,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
-      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls) and until, when it is let go if no call comes before. A start still on its way is listed too, state \"starting\" with the provider it is trying and what came of each one tried, and is moved on by the read: call computers_start again with its idempotency_key for its computer once it is up.",
+      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls) and until, when it is let go if no call comes before. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
       inputSchema: { type: "object", properties: {} },
       run: (_args, context) => listRun(context),
     },
