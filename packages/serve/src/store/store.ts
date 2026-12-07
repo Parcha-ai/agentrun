@@ -1353,9 +1353,10 @@ export interface Runs {
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
    *  neither); `status` on the row's status (`list_status`: a settled run's from its row, in the write that settled it;
-   *  another's from its listing); `going` keeps only runs still going whose listing is behind. A built-in learning run and
-   *  an audit's shadow run are never listed. */
-  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean }>;
+   *  another's from its listing); `going` keeps only runs still going whose listing is behind. With `status`, `stale`
+   *  tells whether any run still going in the filter's scope has a behind listing in the same read, even outside the
+   *  page. A built-in learning run and an audit's shadow run are never listed. */
+  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean; readonly stale: boolean }>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
