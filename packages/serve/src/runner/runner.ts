@@ -27,7 +27,7 @@ import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, PlatformEnded, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
-import type { EndableRun } from "./memory-pressure.js";
+import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
@@ -325,10 +325,16 @@ export interface RunnerOptions {
 }
 
 /** A runner's memory budget and its runs' weights, in MiB (RunnerOptions.memory). `weigh` answers each id it is given; an
- *  id it leaves out weighs nothing. */
+ *  id it leaves out weighs nothing. `room` and `claimed`, the claim reserve (memory-pressure.ts claimReserve): read once a
+ *  poll, `room` is how many MiB the runner may still claim against what its container holds, its runs still starting
+ *  counted at what they have still to grow (`held`: the runs it holds, each with its loop's Loop.starting; undefined when
+ *  it can't tell), and each run claimed is told to `claimed` with its weight. A claim past that room waits as one past
+ *  the budget does, unless the runner holds nothing. */
 export interface RunnerMemory {
   readonly budgetMib: number;
   weigh(runIds: readonly string[]): Promise<ReadonlyMap<string, number>>;
+  room?(held: ReadonlyMap<string, StartingRun | undefined>): number | undefined;
+  claimed?(runId: string, mib: number): void;
 }
 
 export type RunnerEvent =
@@ -463,6 +469,9 @@ interface Held {
   done?: Promise<void>;
   /** What the run weighs against the memory budget (RunnerOptions.memory), in MiB; 0 without one. */
   mib: number;
+  /** Whether the run's session has sent its first model request of this claim (LoopDeps.modelAsked): the claim reserve
+   *  (RunnerMemory.room) reserves nothing more for it. */
+  asked(): boolean;
   /** A learning child's deadline (ms), read from its launch at its claim; undefined for any other run. */
   learningDeadline?: number;
   /** Aborted at that deadline: its loop's request gate sends no model request after it (LoopDeps.pastDeadline). */
@@ -1476,10 +1485,13 @@ export function startRunner(options: RunnerOptions): Runner {
     let ending: () => void = () => {};
     // Set below, once held is made: the loop asks deliverNow only once its first turn has ended, well after.
     let heldNow: Held | undefined;
+    // The run's session sent its first model request (LoopDeps.modelAsked): the claim reserve lets go of it.
+    let asked = false;
     // This runner's process as its word in the store names it (presence.ts), for the claim's computer: a park that keeps one
     // only this runner can reach again pins it to this runner and this incarnation (computer-kept.ts pinnedOf).
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
+      modelAsked: () => void (asked = true),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending()),
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
@@ -1546,7 +1558,7 @@ export function startRunner(options: RunnerOptions): Runner {
         return now.handingBack;
       },
     });
-    const held: Held = { passed: new Set(), claim, loop, fence, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
+    const held: Held = { passed: new Set(), claim, loop, fence, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, asked: () => asked, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
     heldNow = held;
     // The loop's own end landed: the run is ending from here, its teardown included (no renew, no lost claim).
     ending = () => {
@@ -1875,12 +1887,18 @@ export function startRunner(options: RunnerOptions): Runner {
     const weighed = await budget.weigh(waiting);
     let heldMib = [...runs.values(), ...replaced].reduce((sum, held) => sum + held.mib, 0);
     let holding = runs.size + replaced.size;
+    // What its container may still take, the runs it claimed lately counted at what they have still to grow to their
+    // weight: a burst of claims made before any of them grew never takes it past the claim pause's line once they do. A run
+    // claimed again while its earlier hold still settles is read by its new hold (put last, so it wins): the earlier one
+    // asked long ago, and the new claim's process starts only once that hold settles.
+    let room = budget.room?.(new Map([...replaced, ...runs.values()].map((held) => [held.claim.runId, { root: held.loop.processRoot?.(), asked: held.asked() }])));
     const claims: Claim[] = [];
     for (const runId of waiting) {
       const mib = weighed.get(runId) ?? 0;
       // A run this runner still holds, its lease run out while this process was held (claimMore): never claimed here.
       if (liveHold(runs.get(runId))) continue;
       if (holding > 0 && heldMib + mib > budget.budgetMib) break;
+      if (holding > 0 && room !== undefined && mib > room) break;
       if (closed || killed) break;
       // Another runner may have taken it since the read: then it is not this one's, and the next is tried. A claim that
       // throws ends this poll's claims, keeping those that landed: they are held below, never left claimed and unstarted.
@@ -1897,6 +1915,8 @@ export function startRunner(options: RunnerOptions): Runner {
       weights.set(runId, mib);
       heldMib += mib;
       holding += 1;
+      if (room !== undefined) room -= mib;
+      budget.claimed?.(runId, mib);
     }
     return claims;
   };
