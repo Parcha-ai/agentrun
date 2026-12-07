@@ -20,7 +20,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, MCP_COMPUTERS_ENV, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -684,9 +684,12 @@ if (process.argv[2] === "eval-template") {
   // AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS=1: a workspace's per_run MCP server at any public https origin, read with
   // AGENTRUN_API_ONLY alone.
   let workspaceMcpPublicHttps: boolean;
+  // AGENTRUN_MCP_COMPUTERS=1: the MCP endpoint's computer tools (mcp-computers.ts), off unless the operator turns them on.
+  let mcpComputers: boolean;
   // AGENTRUN_WORKSPACE_TOKENS: the tokens whose every request names its workspace (workspace-scope.ts); the start checks them.
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
   try {
+    mcpComputers = switchFrom(MCP_COMPUTERS_ENV);
     apiOnly = switchFrom(API_ONLY_ENV);
     runKeys = switchFrom(RUN_KEYS_ENV);
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
@@ -780,7 +783,7 @@ if (process.argv[2] === "eval-template") {
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
-      ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
+      ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}), ...(mcpComputers ? { mcpComputers } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
       // A local install only as its operator says, never inferred: an MCP server on loopback is refused without it.

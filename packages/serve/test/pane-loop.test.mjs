@@ -1452,6 +1452,33 @@ test("a Claude Code pane on its workspace's disk is told the workspace's and its
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+test("a pane whose launch names an archil_disk while its workspace keeps panes on another disk is refused at its claim in words naming both, never moved to the workspace's disk", { timeout: 120_000 }, async (t) => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const named = "dsk-00000000000000bb";
+  const setup = async (server) => {
+    await saveArchilSettings(server, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+    await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+    // The workspace's disk, made after the launch named its own (the launch's check reads none then).
+    await server.settings.put(workspaceDiskKey(null), { diskId: disk.id });
+  };
+  const opened = [];
+  const { server, logged } = await paneRun(t, { setup, launched: { archil_disk: { disk_id: named, kind: "launch" } }, hosted: { makeArchilDisk: (options) => (opened.push(options?.disk), disk), mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } });
+  const said = () => logged.join("\n");
+  const row = await until(async () => {
+    if (await readAgentAttach(server, SEAL_KEY, RUN, "codex")) return { state: "handed over on the workspace's disk" };
+    const one = await server.runs.get(RUN);
+    return ["failed", "ended", "stopped"].includes(one.state) ? one : undefined;
+  }, `the pane ended or was handed over: ${said()}`, 60_000);
+  assert.equal(row.state, "failed", `refused: ${JSON.stringify(row)}`);
+  const words = JSON.stringify(row.error ?? row);
+  assert.match(words, new RegExp(named), `the launch's disk named: ${words}`);
+  assert.match(words, new RegExp(disk.id), `the workspace's disk named: ${words}`);
+  assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "no session handed over");
+  assert.ok(!opened.includes(disk.id), `the workspace's disk was never opened for it: ${JSON.stringify(opened)}`);
+});
+
 /** Each pane CLI's launch and its runner's stand-ins (a fake CLI where the pane would fetch or install one). */
 const PANE_KINDS = {
   codex: {},
@@ -1527,6 +1554,8 @@ test("a pane's model request is judged by the cap's rule before it is sent: one 
   await until(async () => (await entries()).some((e) => e.kind === ROLLOUT && e.data.text.includes('"mcp"')), `the stand-in went on past its refused request: ${said()}`);
   assert.equal(requests.length, 0, `no request reached the model: ${requests.join(" | ")}`);
   assert.deepEqual((await entries()).filter((e) => e.kind.startsWith("runner.")), [], "nothing booked for a request never sent");
+  // Refused as the cap's, by its code: what a CLI's proxy answers the cap's refusal by (agy's in plain words).
+  assert.match(said(), /model: model proxy \([^)]*\): refused \{[^\n]*"code":"spend_cap_reached"/, `the refusal carries the cap's code: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 0.0000001 } });
   await until(async () => (await server.commands(RUN, 0)).find((one) => one.kind === "raise")?.refused, `a lower cap is refused: ${said()}`);
   await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 5 } });
