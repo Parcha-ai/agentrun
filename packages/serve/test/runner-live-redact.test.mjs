@@ -1,8 +1,6 @@
 // A run's live view (run_live) never holds a secret the runner holds: the live ticker cuts every value of a run's held
 // state (a running tool's name, its args and its streamed output, the partial answer) with the run's one redactor (the
-// runner's, LoopDeps.redact, the one its journal's text goes through) before it writes it. The live stream a console
-// watches (live/stream.ts watchRun) builds its held events from that row alone (heldEvents: a running tool's name and
-// args, the partial answer), so it shows the secret cut, never whole. A loop whose redactor cannot name its values
+// runner's, LoopDeps.redact, the one its journal's text goes through) before it writes it. A loop whose redactor cannot name its values
 // writes no live view; one given no redactor that holds keys is never made (runner-redact-required.test.mjs).
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -31,7 +29,7 @@ const SECRET = `held-live-${"k".repeat(12)}-${"7".repeat(12)}`;
 /** A held value of digits alone (a gateway's key can be), which a tool's args can quote as a JSON number. */
 const DIGITS = `4${"8".repeat(11)}`;
 
-test("a run's live view holds its running tool's name, args and output and its partial answer cut of a held secret: the row the store keeps and the live stream serves, a secret paused mid-stream showing none of itself", async (t) => {
+test("run_live redacts a held secret from the tool's name, arguments and output and the partial answer", async (t) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-live-redact-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -103,11 +101,11 @@ test("a run's live view holds its running tool's name, args and output and its p
 
 // A run with no mounting computer has no shell (#2088): this run's claim is handed a sandbox bound to its folder
 // (fixtures/streaming-sandbox.mjs), whose processes stream as computerd's do, so its bash exists and streams.
-test("a real pi run's running bash streaming a held secret: its live row (and so the live stream, which serves that row) holds the output cut", async (t) => {
+test("run_live redacts a held secret from a running Pi tool's output", async (t) => {
   // Through the real stack: the pi adapter's session on a scripted model, the runner's own ticker and redactor (the runner
   // holds the secret by its environment, a key's name), the kernel's bash over the run's Workspace streaming its output
   // into pi's live slot. The bash prints the secret, then waits for the test's release file: its live row is read while
-  // it runs. The live stream builds its held events from this same row (live/stream.ts heldEvents), never another.
+  // it runs.
   const before = process.env.AGENTRUN_TEST_LIVE_TOKEN;
   process.env.AGENTRUN_TEST_LIVE_TOKEN = SECRET;
   t.after(() => (before === undefined ? delete process.env.AGENTRUN_TEST_LIVE_TOKEN : (process.env.AGENTRUN_TEST_LIVE_TOKEN = before)));
