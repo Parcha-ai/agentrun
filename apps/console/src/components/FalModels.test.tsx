@@ -8,6 +8,8 @@ import { FalModels, falIdsOf, falPricedBefore, withFalIds } from "./FalModels";
 // The Tools step's fal models: the agent's own list (tool_settings.fal.models, ids alone) and the priced models to pick
 // from (GET /v2/settings/fal/models). A pick adds an id; a price is the server's, shown read-only, never typed.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// The category picker's positioning watches its field's size; jsdom has no ResizeObserver.
+globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
 
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; });
