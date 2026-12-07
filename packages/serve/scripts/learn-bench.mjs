@@ -270,6 +270,11 @@ export const waitUntil = (options, now = Date.now()) => Math.min(now + options.r
  *  is still running. */
 export const learningSettled = (learning) => !learning || (["merged", "dropped"].includes(learning.state) && learning.graded?.feedback_status !== "running");
 
+/** Whether a learning run is done with its learning work: no `learning_work` still running (GET /runs/{id}: its
+ *  end-of-run compile turn, which runs inside the run's claim while the run already reads completed and its learning
+ *  read is still null, a check's replays or an audit's shadow) and its learning settled (learningSettled). */
+export const runSettled = (view, learning, learns) => !learns || (view?.learning_work?.state !== "running" && learningSettled(learning));
+
 /** Waits for run `runId` to end and, for a learning agent, for its learning to settle (learningSettled, read from GET
  *  /runs/{id}/learning). Past `deadline`, a run still going is cancelled (timedOut); one that ended stands, and if its
  *  learning has not settled it says so (learningUnsettled): its lesson is not ready, so its series stops (unsettledStop). */
@@ -278,7 +283,7 @@ export async function settled(api, runId, learns, deadline) {
     const view = ok(`reading run ${runId}`, await api("GET", `/runs/${runId}`));
     const ended = !["queued", "working"].includes(view.status);
     const learning = ended && learns && view.status !== "input_required" ? (await api("GET", `/runs/${runId}/learning`)).body : null;
-    if (ended && learningSettled(learning)) return { view, learning, timedOut: false, learningUnsettled: false };
+    if (ended && runSettled(view, learning, learns && view.status !== "input_required")) return { view, learning, timedOut: false, learningUnsettled: false };
     if (Date.now() > deadline) {
       if (ended) return { view, learning, timedOut: false, learningUnsettled: true };
       await api("POST", `/runs/${runId}/cancel`, {});

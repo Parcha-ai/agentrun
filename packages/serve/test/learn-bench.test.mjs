@@ -319,6 +319,12 @@ test("a run's learning is settled once merged or dropped and no grade's round on
   assert.equal(bench.checkRunning({ promotions: [{ digest: "a", decided: "replaying" }, { digest: "a", decided: "promote" }], serving: [] }), false);
   assert.equal(bench.checkRunning({ promotions: [], serving: [{ replaying: "b" }] }), true);
   assert.equal(bench.checkRunning(undefined), false);
+  // A learning run reads completed while its end-of-run compile turn still runs inside its claim, its learning read null
+  // until that turn writes it: not settled until learning_work stops running (seen live: the next step raced the compile).
+  assert.equal(bench.runSettled({ status: "completed", learning_work: { state: "running", runs: [] } }, null, true), false);
+  assert.equal(bench.runSettled({ status: "completed", learning_work: { state: "ended", runs: [] } }, { state: "merged" }, true), true);
+  assert.equal(bench.runSettled({ status: "completed", learning_work: { state: "ended", runs: [] } }, { state: "reflecting" }, true), false);
+  assert.equal(bench.runSettled({ status: "completed", learning_work: { state: "running", runs: [] } }, null, false), true, "a run that does not learn waits on nothing");
   // A check is decided at a claim or at its replay's read: the wait reads each digest's newest replaying record's replay.
   assert.deepEqual(bench.replaysToRead({ promotions: [
     { workflow: "w", digest: "a", decided: "replaying", replay_id: "old" }, { workflow: "w", digest: "a", decided: "hold" },
