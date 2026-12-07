@@ -59,7 +59,7 @@ test("a URL fragment's and a query's pass, pw or passphrase, a password with a r
 const TOKEN = "fake-test-token-0123456789abcdef0123";
 const SHARED = { publicUrl: "https://agentrun.example.invalid" };
 
-test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a credential written into a variable (a URL's password, its slashes JSON-escaped too, or a scheme-less proxy's password), is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
+test("a server that reaches more than one caller refuses to start while a key-named variable off the launcher's list, or a credential written into a variable (a URL's password, its slashes JSON-escaped too or a raw # in it, or a scheme-less proxy's password), is shorter than 8 characters, naming the variable and never its value; one owner's own server on loopback starts", async (t) => {
   const cases = [
     ["SCRUB_SERVICE_API_KEY", "abc123", "abc123"],
     ["SCRUB_SIGNING_SECRET", "s3cr3t", "s3cr3t"],
@@ -68,6 +68,7 @@ test("a server that reaches more than one caller refuses to start while a key-na
     ["SCRUB_SHARE_LINK", `https://files.invalid/share#${"password"}=${"frag12"}`, "frag12"],
     ["SCRUB_UPSTREAM_JSON", `{"url":"${"https"}:\\/\\/app:${"pw123"}@gw.invalid\\/v1"}`, "pw123"],
     ["SCRUB_HTTPS_PROXY", `app:${"pw12"}@proxy.invalid:3128`, "pw12"],
+    ["SCRUB_DB", `postgres://app:${"pw#1234"}@db.invalid/app`, "pw#1234"],
   ];
   for (const [name, value, secret] of cases) {
     withEnv(t, { [name]: value });

@@ -183,13 +183,14 @@ const tooShort = (value: string): boolean => {
  *  secret the redactor cuts from nothing, as it would match too much text by chance. Each launcher name (SECRET_NAMES) as
  *  this process holds it, every other variable of `env` named like a secret (SECRET_NAME), and every variable of `env`
  *  or launcher name that writes a short credential into itself in a form the redactor reads one in (secretsRead): a
- *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key), its
- *  slashes JSON-escaped too, or a scheme-less proxy's password. Names alone, never a value. A server that more than one caller reaches
+ *  URL's password or credential parameter (urlCredentials; a user with no password beside it is a name, not a key; a
+ *  password with a raw `#` or `?` in it, read as libpq reads it), its slashes JSON-escaped too, or a scheme-less proxy's
+ *  password. Names alone, never a value. A server that more than one caller reaches
  *  does not start with one (server.ts startServe), nor does a runner apart from its server that counts it as serving
  *  others (runner/main.ts runnerServesOthers). */
 export const shortSecretNames = (env: NodeJS.ProcessEnv = process.env): string[] => {
   const urlShort = (value: string): boolean =>
-    URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys").some(tooShort));
+    URL_START.test(value) && urlSpans(value).some(({ start, end }) => urlCredentials(value, start, end, { spans: new Set(), left: QUERY_BUDGET }, "keys", false).some(tooShort));
   // A credential written into a value as one reading gives it whole: a URL's (its slashes JSON-escaped too, as urlSeeds
   // reads it) and a scheme-less proxy's password (schemelessPassword). A credential-named pair's readings (pairSeeds)
   // are every prefix and piece its value might end at, so the redactor finds the key whatever ends it; none of them is
@@ -479,7 +480,7 @@ const asParsed = (part: string): string => {
  *  userinfo for its keys alone (urlSeeds): a user beside a password is an account's name and is left out, a password the
  *  same as its user is left out with it below KEY_AS_USER, and a user with no password beside it is read only in its
  *  forms KEY_AS_USER long or more. Its query is read the same either way. */
-const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "keys" = "all"): string[] => {
+const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, users: "all" | "keys" = "all", wideFloor = true): string[] => {
   const url = urlParts(text, start, end);
   if (!url) return [];
   const forms = (part: string) => [part, decoded(part) ?? part, asParsed(part)];
@@ -494,9 +495,10 @@ const urlCredentials = (text: string, start = 0, end = text.length, queriesRead:
     return at === 0 ? parts : parts.filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET);
   });
   // libpq's wider reading (urlParts `wide`): its password alone, at MIN_SECRET or more, since a `?` or `#` before an `@`
-  // may as well be a query's or fragment's.
+  // may as well be a query's or fragment's. `wideFloor` false (shortSecretNames): at any length, since where the RFC's
+  // reading finds no `@` it is the only reading of the password there is.
   const colon = url.wide?.indexOf(":") ?? -1;
-  if (url.wide !== undefined && colon >= 0) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => part.replace(/\s+/g, "").length >= MIN_SECRET));
+  if (url.wide !== undefined && colon >= 0) userinfo.push(...password(url.wide.slice(0, colon), url.wide.slice(colon + 1)).filter((part) => !wideFloor || part.replace(/\s+/g, "").length >= MIN_SECRET));
   return [...userinfo, ...[url.query, url.fragment].flatMap(([from, to]) => pairsRead(text, from, to, queriesRead))];
 };
 

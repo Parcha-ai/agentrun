@@ -80,7 +80,7 @@ test("libpq's password the same as its user (PGPASSWORD as PGUSER) is as known a
 });
 
 test("a short user or password in a URL adds nothing the runner's redactor counts: a runner that holds no other secret still runs its claims", () => {
-  const env = { SCRUB_GIT_REMOTE: "ssh://git@host.invalid/repo.git", SCRUB_PROXY: `${"http"}://u:${"pw"}@proxy.invalid:3128`, SCRUB_DB_URL: "postgres://postgres@localhost/app" };
+  const env = { SCRUB_GIT_REMOTE: "ssh://git@host.invalid/repo.git", SCRUB_PROXY: `${"http"}://u:${"pw"}@proxy.invalid:3128`, SCRUB_DB_URL: "postgres://postgres@localhost/app", SCRUB_DB_WIDE: `postgres://app:${"pw#1"}@db.invalid/app` };
   const redact = secretRedactor(offeredSecrets(env));
   assert.doesNotThrow(() => mustSeed(redact));
   assert.equal(redact("git pushed to postgres"), "git pushed to postgres");
