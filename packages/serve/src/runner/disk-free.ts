@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { ARCHIL_SETTINGS_ENV, archilSettingsFromEnv, loadArchilSettings } from "../archil-settings.js";
 import { envValue, type KeyEnv } from "../key-meta.js";
 import type { Settings } from "../store/store.js";
-import { localRunFolderRefusal } from "./local-run-folders.js";
+import { localRunFolderRefusal, unstampedPause } from "./local-run-folders.js";
 import { serverRunEnv } from "./runner-check.js";
 
 /** The file in the server's data root that holds its id (made once, kept across starts). */
@@ -78,9 +78,9 @@ export async function serverInArchilMode(store: { settings: Pick<Settings, "get"
  *  server is in Mode 2 by its own environment and this runner holds no Archil settings, so its claim would keep the run's
  *  folder on its own disk. */
 export async function diskFreeRefusal(store: { settings: Pick<Settings, "get"> }, dataDir: string, env: KeyEnv, storeKind: string): Promise<string | undefined> {
-  // A store no server has said whom it serves in: its server is older than this. A runner on SQLite is on the server's
-  // own data directory, whose start says it before a run is made; one on Postgres may run beside an older server.
-  const local = await localRunFolderRefusal(store, env, storeKind === "sqlite" ? "local" : "refuse");
+  // A store no server has said in whether it is API-only (its server is older than this) is no refusal here: a runner on
+  // Postgres pauses on it instead (unstampedGate), so the runs queued wait for the server's upgrade.
+  const local = await localRunFolderRefusal(store, env);
   if (storeKind === "sqlite" || (await sharesServerDisk(store, dataDir)) !== false) return local;
   // A saved row that does not read: `local` says so, in its words.
   const serverMode2 = await serverInArchilMode(store).catch(() => undefined);
@@ -125,6 +125,13 @@ export const DISK_FREE_GATE_MS = 5_000;
  *  answer kept for DISK_FREE_GATE_MS between polls and read again when asked fresh. */
 export function diskFreeGate(store: { settings: Pick<Settings, "get"> }, dataDir: string, env: KeyEnv, storeKind: string, now: () => number = Date.now): (fresh: boolean) => Promise<string | undefined> {
   return keptGate(async () => (await archilS3Refusal(store, env)) ?? (await diskFreeRefusal(store, dataDir, env, storeKind)), now);
+}
+
+/** The claim pause of a runner on Postgres (runner.ts claimPause, main.ts runnerGates): local-run-folders.ts
+ *  unstampedPause, its answer kept as diskFreeGate's is. A runner on SQLite is on its server's own data directory, whose
+ *  start says it before a run is made. */
+export function unstampedGate(store: { settings: Pick<Settings, "get"> }, env: KeyEnv, now: () => number = Date.now): (fresh: boolean) => Promise<string | undefined> {
+  return keptGate(() => unstampedPause(store, env), now);
 }
 
 /** The claim gate of the runner beside the server (runner/beside.ts): localRunFolderRefusal alone, since it shares the

@@ -233,16 +233,60 @@ const runnerData = (t, shared) => {
   return dir;
 };
 
-test("a runner of an API-only server, with no Archil settings, claims nothing: on the server's disk, on SQLite, or with no word from its server", async (t) => {
+test("a runner of an API-only server, with no Archil settings, claims nothing: on the server's disk or on SQLite", async (t) => {
   const apiOnly = storeSaying({ [API_ONLY]: said(true) });
   assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, true), {}, "postgres")), /API-only/, "a runner on the server's disk refuses");
   assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, false), {}, "sqlite")), /API-only/, "a runner on a SQLite store refuses");
   assert.match(String(await diskFreeRefusal(apiOnly, runnerData(t, true), { [ARCHIL_SETTINGS_ENV.region]: "" }, "postgres")), /AGENTRUN_ARCHIL_REGION is set blank/, "a runner with a blank variable refuses, naming it");
-  assert.match(String(await diskFreeRefusal(storeSaying({}), runnerData(t, true), {}, "postgres")), /API-only/, "a runner whose server never said refuses");
   // A server that is not API-only, serving others or not: its runners keep Mode 1 (local run folders).
   const own = storeSaying({ [API_ONLY]: said(false) });
   assert.equal(await diskFreeRefusal(own, runnerData(t, true), {}, "postgres"), undefined, "not API-only, shared disk");
   assert.equal(await diskFreeRefusal(own, runnerData(t, false), {}, "sqlite"), undefined, "not API-only, SQLite");
+});
+
+test("a runner on Postgres whose server never said whether it is API-only (one older than this) pauses, never refuses: its row says nothing, the run queued waits, and the server's start lets it claim", async (t) => {
+  const { runnerGates } = await import("../dist/runner/main.js");
+  const { UNSTAMPED_PAUSE } = await import("../dist/runner/local-run-folders.js");
+  const { runnersRefused } = await import("../dist/runner/presence.js");
+  const dir = scratchDir(t, "unstamped");
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+  });
+  await server.agents.create({ id: "agent-1", name: "A" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await server.runs.create({ id: "run-waits", agentId: "agent-1", revisionId: "rev-1" });
+  // The gates a runner process on Postgres wires (main.ts runnerGates), on the server's disk, with no Archil settings.
+  const gates = runnerGates(store, dir, {}, "postgres", () => undefined);
+  assert.equal(await gates.claimGate(true), undefined, "no refusal: an older server's sweep fails no queued run over it");
+  assert.equal(await gates.claimPause(true), UNSTAMPED_PAUSE, "a pause, in words");
+  assert.equal(await runnerGates(store, dir, { [ARCHIL_SETTINGS_ENV.region]: "aws-us-east-1" }, "postgres", () => undefined).claimPause(true), undefined, "a runner with Archil settings of its own claims");
+  const started = new Set();
+  const createLoop = () => ({
+    async start(claim) {
+      started.add(claim.runId);
+      return { state: "ended", outcome: "completed", summary: "done" };
+    },
+    async command() {
+      return { taken: true };
+    },
+    async stop() {},
+  });
+  runner = startRunner({ store, createLoop, name: "runner-new", ...gates, leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 });
+  const from = Date.now();
+  while (Date.now() - from < 1_500) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(started.size, 0, "nothing claimed while no server has said");
+  assert.equal(await runnersRefused(server.runners), undefined, "its presence row says no refusal");
+  assert.equal((await server.runs.get("run-waits")).state, "queued", "the run waits");
+  // A server of this release starts on the store and says it is not API-only: the runner claims, at its next ask.
+  await server.settings.put(API_ONLY, said(false));
+  for (const end = Date.now() + 20_000; !started.has("run-waits"); ) {
+    if (Date.now() > end) assert.fail("the run was never claimed after the server said it");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 });
 
 // The claim's pick reads api_only alone: a server that serves others and is not API-only keeps Mode 1 on its own disk.

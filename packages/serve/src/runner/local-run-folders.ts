@@ -9,9 +9,10 @@
 // A runner can't read the server's options, so the server says at each start, in the store, whether it is API-only
 // (API_ONLY_KEY), as it says its data root (disk-free.ts). Every pick of a run's mode reads it (runArchilSettings), and so
 // does each runner's claim gate (localRunFolderRefusal). A store where no server has said it yet (its server is older than
-// this) is the gate's to refuse, on Postgres, where a runner apart may meet one: a claim there reads it as before, a local
-// run folder where no Archil settings are set. Whom the server serves is never read from this setting: a runner apart
-// proves that only as serves-others.ts says.
+// this) pauses a runner apart on Postgres, where it may meet one, while it has no Archil settings of its own
+// (unstampedPause): a pause, never a refusal, so the runs queued wait for the server's upgrade and none fails over it. A
+// claim there reads it as before, a local run folder where no Archil settings are set. Whom the server serves is never
+// read from this setting: a runner apart proves that only as serves-others.ts says.
 import { ARCHIL_SETTINGS_ENV, type ArchilSettings, ArchilSettingsEnvInvalid, ArchilSettingsRowInvalid, loadArchilSettings } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { Settings } from "../store/store.js";
@@ -61,15 +62,16 @@ const noneWhy = (env: KeyEnv): string => {
 const rowWords = (what: string): string =>
   `This server's saved Archil settings do not read (${what}). A run never falls back to a local run folder from settings that were saved: save them again (PUT /v2/workspace/archil) or remove them (DELETE /v2/workspace/archil).`;
 
-const UNSAID = `No server has said in this store whether it is API-only (its server is older than this runner), and this runner has no Archil settings, so it claims no run: an API-only server's runs keep their files on Archil, never this machine's disk. Start the server at this release, or ${FIX}.`;
+/** The words of a runner's pause on a store no server has said whether it is API-only in (unstampedPause). */
+export const UNSTAMPED_PAUSE = `No server has said in this store whether it is API-only (its server is older than this runner), and this runner has no Archil settings, so it claims nothing for now: an API-only server's runs keep their files on Archil, never this machine's disk. The runs queued wait; it claims once a server of this release starts on the store, or ${FIX}.`;
 
 /** The Archil settings a run's folder is opened with: the settings (Mode 2), or undefined where a local run folder is
- *  allowed (Mode 1: a server that is not API-only). Anything else is LocalRunFolderRefused, in words: settings that don't
- *  load (a saved row that does not read, a variable set without the region) on any server; none set on an API-only
- *  server; or, with `unsaid: "refuse"`, none set where no server has said whether it is API-only (the claim gate's, on
- *  Postgres). The one pick of a run's mode on every claim path (the pi and CLI specs, a run's own process's host, a
- *  workflow run, a moved project's placement) and the server's read of a run's folder. */
-export async function runArchilSettings(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}, unsaid: "local" | "refuse" = "local"): Promise<ArchilSettings | undefined> {
+ *  allowed (Mode 1: a server that is not API-only, or one older than this, which says nothing). Anything else is
+ *  LocalRunFolderRefused, in words: settings that don't load (a saved row that does not read, a variable set without the
+ *  region) on any server, or none set on an API-only server. The one pick of a run's mode on every claim path (the pi and
+ *  CLI specs, a run's own process's host, a workflow run, a pane, a moved project's placement) and the server's reads of a
+ *  run's folder and its uploads. */
+export async function runArchilSettings(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<ArchilSettings | undefined> {
   let settings: ArchilSettings | undefined;
   try {
     settings = await loadArchilSettings(store, env);
@@ -79,10 +81,19 @@ export async function runArchilSettings(store: { readonly settings: Pick<Setting
     throw error;
   }
   if (settings !== undefined) return settings;
-  const apiOnly = await apiOnlySaid(store);
-  if (apiOnly === true) throw new LocalRunFolderRefused(apiOnlyWords(noneWhy(env)));
-  if (apiOnly === false || unsaid === "local") return undefined;
-  throw new LocalRunFolderRefused(UNSAID);
+  if ((await apiOnlySaid(store)) === true) throw new LocalRunFolderRefused(apiOnlyWords(noneWhy(env)));
+  return undefined;
+}
+
+/** Why a runner pauses its claims now (runner.ts claimPause), or undefined while it need not: a store where no server has
+ *  said whether it is API-only (its server is older than this runner) while no Archil settings load here, so a claim
+ *  could make a local run folder for an API-only server. A pause, never the claim gate's refusal: a refusal on every live
+ *  runner fails the runs queued (server.ts's sweep, an older server's too), where a pause leaves them waiting for the
+ *  server's start to say it. Settings that don't load are the gate's to refuse, in their own words. */
+export async function unstampedPause(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<string | undefined> {
+  if ((await apiOnlySaid(store)) !== undefined) return undefined;
+  const settings = await loadArchilSettings(store, env).catch(() => null);
+  return settings === undefined ? UNSTAMPED_PAUSE : undefined;
 }
 
 /** The code an API-only server's start without the Archil settings is refused under. */
@@ -116,12 +127,10 @@ export async function runFoldersLocal(store: { readonly settings: Pick<Settings,
 }
 
 /** Why a runner can't claim now because a claim would be refused a local run folder (runArchilSettings), or undefined
- *  while it can: its claim gate's words (runner.ts claimGate), so queued runs wait, and fail, in them. `unsaid`: what a
- *  store no server has said whether it is API-only in is (default refused: a runner meets one only beside an older
- *  server). */
-export async function localRunFolderRefusal(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}, unsaid: "local" | "refuse" = "refuse"): Promise<string | undefined> {
+ *  while it can: its claim gate's words (runner.ts claimGate), so queued runs wait, and fail, in them. */
+export async function localRunFolderRefusal(store: { readonly settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<string | undefined> {
   try {
-    await runArchilSettings(store, env, unsaid);
+    await runArchilSettings(store, env);
     return undefined;
   } catch (error) {
     if (error instanceof LocalRunFolderRefused) return error.message;

@@ -115,13 +115,15 @@ test("the running gauge reads the container's memory at each line", async () => 
 test("a runner's memory is its claim pause and its disk its claim gate: the pause reads the memory it is handed, the gate the disk gate's store", async () => {
   const { runnerGates } = await import("../dist/runner/main.js");
   const reads = [];
-  const store = { settings: { get: async (key) => (reads.push(key), null) } };
+  // A store a server of this release started on: it said whether it is API-only (local-run-folders.ts API_ONLY_KEY).
+  const store = { settings: { get: async (key) => (reads.push(key), key === "server.api_only" ? { v: 1, api_only: false } : null) } };
   let pct = 90;
   const { claimPause, claimGate } = runnerGates(store, "/nonexistent-data-dir", {}, "postgres", () => ({ usedBytes: pct * MIB, limitBytes: 100 * MIB }));
   assert.equal(await claimPause(true), MEMORY_HIGH, "the memory it was handed, at 90%");
-  assert.deepEqual(reads, [], "the pause reads no store");
+  assert.deepEqual(reads, [], "the pause reads no store while memory pauses it");
   pct = 10;
   assert.equal(await claimPause(true), undefined);
+  reads.length = 0;
   assert.notEqual(await claimGate(true), MEMORY_HIGH, "the gate is the disk's, never the memory's words");
   assert.notDeepEqual(reads, [], "and it read the disk gate's store");
 });

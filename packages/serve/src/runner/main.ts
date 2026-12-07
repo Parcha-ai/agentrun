@@ -70,7 +70,7 @@ import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspac
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
 import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
-import { diskFreeGate } from "./disk-free.js";
+import { diskFreeGate, unstampedGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
@@ -318,12 +318,17 @@ export const runnerCensus = (store: Store, dataDir: string, sealKey: Buffer, env
   runCensus(store, { data: dataDir, sealKey, env: withSecrets(env, "own"), ...(makeDisk ? { makeDisk } : {}) });
 
 /** A runner's gates on its claims (runner.ts): its container's memory as a pause (claimPause: memory-pressure.ts
- *  memoryGate, read by `readMemory`), which passes, so the runs queued wait for it; its disk as a refusal (claimGate:
- *  disk-free.ts diskFreeGate), on its presence row. */
-export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: string, env: Parameters<typeof diskFreeGate>[2], kind: string, readMemory: () => ContainerMemory | undefined = containerMemory): { claimPause: (fresh: boolean) => Promise<string | undefined>; claimGate: (fresh: boolean) => Promise<string | undefined> } => ({
-  claimPause: memoryGate(readMemory),
-  claimGate: diskFreeGate(store, dataDir, env, kind),
-});
+ *  memoryGate, read by `readMemory`), which passes, so the runs queued wait for it, and on Postgres a store no server of
+ *  this release has said whether it is API-only in as a pause too (disk-free.ts unstampedGate), once memory lets it; its
+ *  disk as a refusal (claimGate: disk-free.ts diskFreeGate), on its presence row. */
+export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: string, env: Parameters<typeof diskFreeGate>[2], kind: string, readMemory: () => ContainerMemory | undefined = containerMemory): { claimPause: (fresh: boolean) => Promise<string | undefined>; claimGate: (fresh: boolean) => Promise<string | undefined> } => {
+  const memory = memoryGate(readMemory);
+  const unstamped = kind === "sqlite" ? undefined : unstampedGate(store, env);
+  return {
+    claimPause: async (fresh) => (await memory(fresh)) ?? (await unstamped?.(fresh)),
+    claimGate: diskFreeGate(store, dataDir, env, kind),
+  };
+};
 
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
