@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import v8 from "node:v8";
 import { ARCHIL_SETTINGS_ENV, ARCHIL_SETTINGS_KEY } from "../dist/archil-settings.js";
 import { HEAP_WATCH_EVERY_MS } from "../dist/heap-watch.js";
@@ -41,8 +43,11 @@ test("server close drains an active upload sweep before closing the store and ca
   const order = [];
   let armed = false;
   let reads = 0;
+  const listener = createServer();
+  await once(listener.listen(0, "127.0.0.1"), "listening");
+  t.after(() => listener.close());
   const server = await startServe({
-    data: join(await scratch(t), "agents"), faux: FAUX, port: 0, uploadRetention: "7d",
+    data: join(await scratch(t), "agents"), faux: FAUX, listener, uploadRetention: "7d",
     openStore: async (options) => {
       const store = await openStore(options);
       const get = store.settings.get;
@@ -68,10 +73,12 @@ test("server close drains an active upload sweep before closing the store and ca
     armed = true;
     clock.advance();
     await within(reading.promise, "upload sweep reaches the store", 30_000);
+    const listenerClosed = once(listener, "close");
     const closed = server.close();
     const first = await within(Promise.race([clock.cancelled, storeClosing.promise]), "shutdown reaches the upload timer or the store", 30_000);
-    await setImmediate();
-    const storeClosedEarly = order.includes("store closing");
+    // Keep the sweep blocked while the listener shuts down and the remaining cleanup gets a chance to reach the store.
+    await within(listenerClosed, "the listener closes while the sweep is blocked", 30_000);
+    const storeClosedEarly = await Promise.race([storeClosing.promise.then(() => true), delay(200, false)]);
     finishRead.resolve();
     await closed;
     clock.advance();
