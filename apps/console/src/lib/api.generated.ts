@@ -5560,6 +5560,7 @@ export interface operations {
         id: string;
         price_usd?: number;
         name?: string;
+        priced_by?: "length" | "count";
         category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
         featured?: true;
         retires_at?: string;

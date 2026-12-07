@@ -2714,8 +2714,10 @@ is used in its place.
   alone, read-only, and takes no price. On the gateway it is the operator's `AGENT_FAL_PRICES` and nothing else, each id
   with the price of one job, searched with `q`; fal is not asked. With no prices that read, it lists none and says why.
   On a server's own `FAL_KEY` it is a short featured order, then fal's public catalog of image, video and audio models
-  (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), less each model whose rate serve
-  does not decide; each job is priced at fal's list price for its input when it is made. With neither, it lists none.
+  (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
+  marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  is priced at fal's list price for its input when it is made. With neither, it lists none.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the

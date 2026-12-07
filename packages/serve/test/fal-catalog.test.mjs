@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CACHE_MS, DIRECT_PRICING, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
+import { CACHE_MS, DIRECT_PRICING, offerOf, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
 import { falStartWords } from "../dist/fal-gateway.js";
-import { falMeter, falRateDecided, falTable } from "../dist/fal-price.js";
+import { falMeter, falPricedBy, falRateDecided, falTable } from "../dist/fal-price.js";
 import { falModelIdIssue } from "../dist/fal-gateway-models.js";
 
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
@@ -158,7 +158,7 @@ test("on a server's own fal key, fal's catalog less every model whose rate is no
   forgetFalCatalog();
   const fal = faked(json({ models: [entry("fal-ai/new-image", "text-to-image"), entry("fal-ai/veo3.1/new-ultra", "text-to-video"), entry("ideogram/v4/new-variant", "text-to-image")], has_more: true, next_cursor: "Mg" }));
   const answer = await falModelOptions(query("q=new"), { FAL_KEY: "fal-server-key-1" }, { fetch: fal.fetch });
-  assert.deepEqual(answer, { route: "direct", pricing: DIRECT_PRICING, models: [{ id: "fal-ai/new-image", name: "fal-ai/new-image name", category: "text-to-image" }], next_cursor: "Mg" });
+  assert.deepEqual(answer, { route: "direct", pricing: DIRECT_PRICING, models: [{ id: "fal-ai/new-image", name: "fal-ai/new-image name", category: "text-to-image", priced_by: "count" }], next_cursor: "Mg" });
   assert.equal(fal.asked[0].init.headers.authorization, undefined, "the server's fal key is never sent to the catalog");
   assert.ok(!JSON.stringify(fal.asked).includes("fal-server-key-1"));
 });
@@ -200,4 +200,17 @@ test("every featured model is priced end to end on a server's own fal key: a kno
     assert.equal(quote.unpriceable, undefined, `${model.id}: ${quote.unpriceable}`);
     assert.ok(quote.holdUsd > 0, model.id);
   }
+});
+
+test("a video model is offered only where serve names the input that sets the length fal bills it by; others by their count", () => {
+  const offered = (id, category) => offerOf({ id, name: id, category });
+  assert.equal(offered("fal-ai/kling-video/v3/standard/text-to-video", "text-to-video"), undefined, "a decided rate, and no input known to set its length");
+  assert.equal(offered("fal-ai/some-new/video", "image-to-video"), undefined);
+  assert.equal(offered("fal-ai/veo3.1/fast", "text-to-video").priced_by, "length");
+  assert.equal(offered("fal-ai/stable-audio-25/text-to-audio", "text-to-audio").priced_by, "length");
+  assert.equal(offered("fal-ai/flux/schnell", "text-to-image").priced_by, "count");
+  assert.equal(offered("fal-ai/nano-banana-2/new-variant", "text-to-image"), undefined, "no rate decided");
+  assert.deepEqual(falPricedBy("fal-ai/veo3.1/fast"), { length: "duration" });
+  assert.deepEqual(falPricedBy("veed/fabric-1.0"), { length: "the voice at its audio_url" });
+  assert.deepEqual(falPricedBy("fal-ai/elevenlabs/dubbing"), { length: "its input media" });
 });
