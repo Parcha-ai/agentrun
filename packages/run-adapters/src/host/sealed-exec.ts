@@ -66,26 +66,39 @@ export function rootNamedIn(file: string = BAKED_ROOT_FILE): string | undefined 
   }
 }
 
-// ---- a run's process in a user namespace that maps no id onto root's -----------------------------------------------------
+// ---- a run's process started as a slot's uid, in a user namespace of that uid alone -------------------------------------
 //
-// A run started in a user namespace of its own uid alone (a sandbox around each run) sees every file root holds as
-// the kernel's overflow uid (65534), so no check above can tell root's files from anyone else's there. Its runner, which
-// sees the owners, has already looked at the install for the claim (the server's harness-install.ts bakedLook): root's
-// alone, every entry's stat line taken. Such a process holds the install to that look by stat alone, less the owner
-// (heldWithoutOwners there), and records here what it held, so that an exec-only program in it is answered by its seal
-// (sealedExecOnly) only while it is that same file.
+// A run's process started as a slot's uid in a user namespace that maps that uid to itself and nothing else sees every
+// file root holds as the kernel's overflow uid (65534), so no check above can tell root's files from anyone else's
+// there, and its / may be its own (a sandbox's tmpfs), so no chain up to / is the host's. Its runner, which sees the
+// owners and the host's /, has already looked at the install for the claim (the server's harness-install.ts bakedLook):
+// root's alone, every entry's stat line taken. Such a process holds the install to that look by every stat line of it
+// but the owner (heldWithoutOwners there), its walk stopping at the install's own folder, and records here what it held.
 
-/** An entry's stat line, without its owner: device, inode, size, modification and change times (ns), and mode. Nothing
- *  is lost by leaving the owner out: chown and chmod each set the change time to the kernel's clock, which no call from
- *  userspace sets back, so an owner changed since a line was taken changes that line too; and a file put in its place is
- *  another inode. The owner is the one field a user namespace shows otherwise (an unmapped owner is the overflow uid). */
-export const statLine = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}`;
+/** The fields of an entry's stat line (statLine), in its order. */
+export const STAT_FIELDS: readonly string[] = Object.freeze(["dev", "ino", "size", "mtime", "ctime", "mode", "nlink"]);
 
-/** Whether this process is in a user namespace that maps no id onto its parent namespace's uid 0: its uid map
- *  (`/proc/self/uid_map`, lines of `inside outside count`) read, at least one line, every line well formed, and none whose
- *  outside range holds 0. False when the map can't be read or parsed, and in the initial namespace (`0 0 4294967295`).
- *  `map` is a parameter for tests only. */
-export function rootUnmapped(map?: string): boolean {
+/** An entry's stat line, without its owner: device, inode, size, modification and change times (ns), mode and link
+ *  count. Nothing is lost by leaving the owner out: chown and chmod each set the change time to the kernel's clock, which
+ *  no call from userspace sets back, so an owner changed since a line was taken (even one put back) changes that line
+ *  too; a hard link made to it moves both its link count and its change time; a file put in its place is another
+ *  inode. The owner is the one field a user namespace shows otherwise (an unmapped owner is the overflow uid). */
+export const statLine = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.nlink}`;
+
+/** The fields (STAT_FIELDS) in which two stat lines differ, in that order: every field where either line is not one. */
+export function statFieldsDiffering(was: string, now: string): string[] {
+  const a = was.split(":");
+  const b = now.split(":");
+  if (a.length !== STAT_FIELDS.length || b.length !== STAT_FIELDS.length) return [...STAT_FIELDS];
+  return STAT_FIELDS.filter((_, index) => a[index] !== b[index]);
+}
+
+/** Whether this process's uid map (`/proc/self/uid_map`, lines of `inside outside count`) is exactly one line mapping
+ *  `uid` to itself, one id wide: `<uid> <uid> 1`, the map of a user namespace of a slot's uid alone. False for any
+ *  other map (root mapped, a range, more lines, the initial namespace's `0 0 4294967295`), for uid 0, and where the map
+ *  can't be read. `map` is a parameter for tests only. */
+export function mappedAlone(uid: number, map?: string): boolean {
+  if (!Number.isInteger(uid) || uid <= 0) return false;
   let text: string;
   try {
     text = map ?? readFileSync("/proc/self/uid_map", "utf8");
@@ -93,53 +106,28 @@ export function rootUnmapped(map?: string): boolean {
     return false;
   }
   const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
-  if (lines.length === 0) return false;
-  for (const line of lines) {
-    const fields = line.split(/\s+/);
-    if (fields.length !== 3 || !fields.every((field) => /^\d+$/.test(field))) return false;
-    const outside = Number(fields[1]);
-    const count = Number(fields[2]);
-    if (count < 1) return false;
-    if (outside === 0) return false;
-  }
-  return true;
+  if (lines.length !== 1) return false;
+  const fields = lines[0]!.split(/\s+/);
+  return fields.length === 3 && fields[0] === String(uid) && fields[1] === String(uid) && fields[2] === "1";
 }
 
-/** The installs this process holds to its runner's look without their owners (holdWithoutOwners), by folder: each file's
- *  stat line in its walk (statLine), by its path inside the install, and its seal's stat line. */
-const heldInstalls = new Map<string, { readonly files: ReadonlyMap<string, string>; readonly seal: string }>();
+/** The installs this process holds to its runner's look without their owners (holdWithoutOwners), by folder: the slot
+ *  uid it was held as, each file's stat line in its walk (statLine), by its path inside the install, and its seal's. */
+const heldInstalls = new Map<string, { readonly uid: number; readonly files: ReadonlyMap<string, string>; readonly seal: string }>();
 
-/** Records that this process, in a user namespace that maps no id onto root's (rootUnmapped), held the install at
- *  `install` to a look its runner took (the walk's stat line of each of its files, `files`, by path inside it, and its
- *  seal's, `seal`, as the runner found them): sealedExecOnly answers an exec-only program in it by that seal while the
- *  program and the seal keep those lines. Nothing is recorded where root's ids are mapped here. */
-export function holdWithoutOwners(install: string, files: ReadonlyMap<string, string>, seal: string): void {
-  if (!rootUnmapped() || !isAbsolute(install) || normalize(install) !== install) return;
-  heldInstalls.set(install, { files, seal });
+/** Records that this process, started as slot uid `uid` in a user namespace of that uid alone (mappedAlone), held the
+ *  install at `install` to a look its runner took: the walk's stat line of each of its files (`files`, by path inside
+ *  it) and its seal's (`seal`), as the runner found them. Nothing is recorded unless this process is that uid, so mapped. */
+export function holdWithoutOwners(install: string, uid: number, files: ReadonlyMap<string, string>, seal: string): void {
+  if (process.getuid?.() !== uid || !mappedAlone(uid) || !isAbsolute(install) || normalize(install) !== install) return;
+  heldInstalls.set(install, { uid, files, seal });
 }
 
-/** sealedExecOnly where the owners can't be seen: the program at `path` is a file of an install this process held
- *  (holdWithoutOwners) with the stat line the walk found, the install's seal has the line the runner found, and the
- *  seal's entry for it names the program's mode and size. Else undefined. */
-function heldSealed(path: string): SealedExecOnly | undefined {
-  if (!rootUnmapped()) return undefined;
-  for (const [install, held] of heldInstalls) {
-    if (!path.startsWith(install + sep)) continue;
-    const within = path.slice(install.length + 1);
-    const line = held.files.get(within);
-    try {
-      const st = lstatSync(path, { bigint: true });
-      if (line === undefined || !st.isFile() || statLine(st) !== line) return undefined;
-      const sealSt = lstatSync(sealPathOf(install), { bigint: true });
-      if (!sealSt.isFile() || statLine(sealSt) !== held.seal) return undefined;
-      const entry = sealEntryIn(sealPathOf(install), within);
-      if (!entry || Number(st.mode & 0o7777n) !== entry.mode || Number(st.size) !== entry.size) return undefined;
-      return entry;
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
+/** Whether this process holds the install at `install` without owners (holdWithoutOwners), still as that uid, so mapped:
+ *  its owner-installed harness's own check then takes the runner's look for its bake and never reads it again. */
+export function heldWithoutOwnersAt(install: string): boolean {
+  const held = heldInstalls.get(install);
+  return held !== undefined && process.getuid?.() === held.uid && mappedAlone(held.uid);
 }
 
 /** The seal's entry for `within` in the install at `install`, when the seal is a regular file root alone holds on the
@@ -149,15 +137,6 @@ function sealedEntry(install: string, within: string, dev: number): SealedExecOn
     const path = sealPathOf(install);
     const st = lstatSync(path);
     if (!st.isFile() || !rootOnly(st) || st.dev !== dev) return undefined;
-    return sealEntryIn(path, within);
-  } catch {
-    return undefined;
-  }
-}
-
-/** The whole entry for `within` in the seal at `path`, read as it is; else undefined. */
-function sealEntryIn(path: string, within: string): SealedExecOnly | undefined {
-  try {
     const seal = JSON.parse(readFileSync(path, "utf8")) as { execOnly?: Record<string, Partial<SealedExecOnly>> };
     const entry = seal.execOnly && Object.hasOwn(seal.execOnly, within) ? seal.execOnly[within] : undefined;
     if (!entry || typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) return undefined;
@@ -177,9 +156,7 @@ export function sealedExecOnly(path: string, openError: unknown, rootFile: strin
   if ((openError as NodeJS.ErrnoException | undefined)?.code !== "EACCES") return undefined;
   if (!isAbsolute(path) || normalize(path) !== path) return undefined;
   const baked = bakedRoot(rootFile);
-  // No root this process can see root's: only an install it held to its runner's look without owners (heldSealed).
-  if (!baked) return heldSealed(path);
-  if (!path.startsWith(baked.root + sep)) return undefined;
+  if (!baked || !path.startsWith(baked.root + sep)) return undefined;
   const parts = path.slice(baked.root.length + 1).split(sep);
   if (parts.length < 2 || parts.some((part) => part === "" || part === "." || part === "..")) return undefined;
   const install = `${baked.root}${sep}${parts[0]}`;

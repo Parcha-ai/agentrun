@@ -32,7 +32,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
-import { BAKED_ROOT_FILE, bakedRoot, holdWithoutOwners, rootNamedIn, rootUnmapped, type SealedExecOnly, sealedExecOnly, statLine } from "@parcha/agentrun-kernel/host";
+import { BAKED_ROOT_FILE, bakedRoot, holdWithoutOwners, mappedAlone, rootNamedIn, type SealedExecOnly, sealedExecOnly, STAT_FIELDS, statFieldsDiffering, statLine } from "@parcha/agentrun-kernel/host";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
 import { pickEnv } from "./helper-env.js";
@@ -395,11 +395,12 @@ function aboveHeld(path: string): boolean {
   return true;
 }
 
-// An entry's stat line is the kernel's statLine: its device, inode, size, modification and change times (ns) and mode.
-// A write, truncate, chmod, chown or rename sets its change time to the kernel's clock, which no call from userspace sets
-// back, and a file put in its place is another inode. It names no owner: a chown since a line was taken moved the change
-// time, so the line already differs, and an owner is the one field a run's user namespace shows otherwise (the overflow
-// uid for root's files), where a run's process holds an install to its runner's look (heldWithoutOwners).
+// An entry's stat line is the kernel's statLine: its device, inode, size, modification and change times (ns), mode and
+// link count. A write, truncate, chmod, chown, rename or new hard link sets its change time to the kernel's clock, which
+// no call from userspace sets back, and a file put in its place is another inode. It names no owner: a chown since a line
+// was taken moved the change time, so the line already differs, and an owner is the one field a run's user namespace
+// shows otherwise (the overflow uid for root's files), where a run's process holds an install to its runner's look
+// (heldWithoutOwners).
 
 /** For tests: how many files a look at a tree read to hash (`hashed`) and how many trees it walked (`walks`), and a step
  *  run after each file's read, before its stat is taken again (`afterRead`: a write landing mid-hash). */
@@ -527,7 +528,7 @@ const statDigestOf = (entries: readonly HeldEntry[]): string =>
 /** heldTreeDigest's digest of `at` (`tree`), with the digest of every entry's stat line in that same walk (`stat`,
  *  statDigestOf), each file's digest paired with the stat line taken before its read and found again after it
  *  (fileSha256); else why not: not held alone, or a file changed while it was read. */
-async function heldTree(at: string): Promise<{ tree: string; stat: string; files: ReadonlyMap<string, string>; rootAlone: boolean } | { why: string }> {
+async function heldTree(at: string): Promise<{ tree: string; stat: string; entries: readonly HeldLine[]; rootAlone: boolean } | { why: string }> {
   // The walk is one pass of lstat (an install holds thousands of entries; a claim waits for it); only the files whose
   // digest is not known at their stat line are read, a few at a time.
   const entries = heldWalk(at);
@@ -546,11 +547,16 @@ async function heldTree(at: string): Promise<{ tree: string; stat: string; files
   } catch (error) {
     return { why: error instanceof ReadWhileChanged ? "a file in it changed while it was read" : NOT_HELD };
   }
-  return { tree: createHash("sha256").update(lines.join("\n")).digest("hex"), stat: statDigestOf(entries), files: fileLinesOf(entries), rootAlone: entries.every((each) => each.st.uid === 0n) };
+  return { tree: createHash("sha256").update(lines.join("\n")).digest("hex"), stat: statDigestOf(entries), entries: heldLinesOf(entries), rootAlone: entries.every((each) => each.st.uid === 0n) };
 }
 
+/** One entry of a walk as a runner hands it to a run's process: `<kind> <path inside>` (with a link's target after a
+ *  NUL), and its stat line (statLine). */
+export type HeldLine = readonly [string, string];
+const heldLinesOf = (entries: readonly HeldEntry[]): HeldLine[] => entries.map((each) => [`${each.kind} ${each.rel}${each.target === undefined ? "" : `\0${each.target}`}`, statLine(each.st)] as const);
+
 /** Each file's stat line in a walk, by its path inside the tree: what a run's process records of an install it held
- *  without owners (the kernel's holdWithoutOwners), so its exec-only programs answer by their seal. */
+ *  without owners (the kernel's holdWithoutOwners). */
 const fileLinesOf = (entries: readonly HeldEntry[]): ReadonlyMap<string, string> => new Map(entries.filter((each) => each.kind === "f").map((each) => [each.rel, statLine(each.st)]));
 
 /** The device and inode of `at` and of each folder above it, up to /, as named (each followed to what it names): what a
@@ -734,7 +740,7 @@ async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: Nod
   const sealAfter = await lstat(bakedSealOf(at), { bigint: true }).catch(() => undefined);
   const sealLine = sealBefore && sealAfter && statLine(sealBefore) === statLine(sealAfter) ? statLine(sealAfter) : undefined;
   const rootAlone = named?.fromFile === true && held.rootAlone && sealAfter?.uid === 0n;
-  return { at, tree: held.tree, stat: held.stat, rootId, ...(rootAlone && sealLine !== undefined ? { rootAlone: true as const, seal: sealLine } : {}) };
+  return { at, tree: held.tree, stat: held.stat, rootId, ...(rootAlone && sealLine !== undefined ? { rootAlone: true as const, seal: sealLine, entries: held.entries } : {}) };
 }
 
 const NOT_HELD_ABOVE = "someone other than root or this server's user can write to it or to a folder above it, or it is a link";
@@ -744,7 +750,18 @@ const NOT_WHOLE = "it is not whole at the pin";
  *  its seal names, which the look matched (`tree`), the digest of every entry's stat line in that same walk (`stat`:
  *  statDigestOf), and the device and inode of the folder and of each folder above it (`rootId`: rootIdOf). A runner
  *  hands it to a run's process (runner/harness-look.ts), which holds the install to it by stat alone (bakedHolds). */
-export type BakedSeen = { readonly at: string; readonly tree: string; readonly stat: string; readonly rootId: string; readonly rootAlone?: true; readonly seal?: string };
+export type BakedSeen = {
+  readonly at: string;
+  readonly tree: string;
+  readonly stat: string;
+  readonly rootId: string;
+  /** Set only where the image's root file named the root and every entry of the install, and its seal, is root's: with the
+   *  seal's stat line, unmoved across its read, and every entry's (`entries`), what a run's process that can't see owners
+   *  holds the install to (heldWithoutOwners). */
+  readonly rootAlone?: true;
+  readonly seal?: string;
+  readonly entries?: readonly HeldLine[];
+};
 /** What a look at the image's install of a harness finds: none (the image holds none at the pin), the folder, or why it
  *  can't be used, in words that name no path. */
 export type BakedFound = { readonly at: string } | { readonly why: string } | undefined;
@@ -772,10 +789,17 @@ export async function bakedCheck(entry: HarnessInstallEntry, pins: HarnessPins, 
  *  stat line as the runner's walk found it (statDigestOf). A file written, replaced, renamed, chmod'ed or chown'ed since
  *  has another line (its change time, which no call from userspace sets back, or its inode), so it is refused, as a
  *  folder swapped in is. The folder when it holds; else why not, in words that name no path. */
-export function bakedHolds(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, seen: BakedSeen): { at: string } | { why: string } {
-  // Two positive signals, both required: the runner saw the install root's alone (rootAlone, with its seal's line), and
-  // this process reads its own uid map and finds no id mapped onto root's. Anything else is held as before.
-  if (seen.rootAlone === true && typeof seen.seal === "string" && rootUnmapped()) return heldWithoutOwners(entry, pins, seen, seen.seal);
+export function bakedHolds(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, seen: BakedSeen, slotUid?: number): { at: string } | { why: string } {
+  // Two positive signals, both exact and both required (slotWithoutOwners): the runner's channel says it started this
+  // process as slot uid `slotUid`, and this process's uid map is exactly `<slotUid> <slotUid> 1`. With them, a look the
+  // runner found root's alone is held without owners; anything else is held as before.
+  if (slotWithoutOwners(slotUid)) {
+    const root = rootNamedIn();
+    if (root === undefined || bakedDirOf(root, entry.id, pins) !== seen.at) return { why: "its runner looked at another install than the one this image names" };
+    if (entry.lacking(seen.at, pins) !== undefined) return { why: NOT_WHOLE };
+    const held = heldWithoutOwners(seen, slotUid!);
+    if (held) return held;
+  }
   const named = bakedRootOf(env);
   if (named && "why" in named) return named;
   const root = named?.root;
@@ -789,30 +813,57 @@ export function bakedHolds(entry: HarnessInstallEntry, pins: HarnessPins, env: N
   return statDigestOf(entries) === seen.stat ? { at } : { why: NOT_SEALED };
 }
 
-/** bakedHolds in a run's process whose user namespace maps no id onto root's (a run sandboxed in a user namespace of its own uid: the kernel
- *  shows every file root holds as the overflow uid there, and the run's / is its own), for a look its runner took that
- *  found the install root's alone. Nothing here can tell root's files from another's, nor see the folders above the
- *  install as its runner did, so the runner's look stands for those checks, and this process holds the install to it
- *  by what a user namespace leaves as it is: the image's file names the root the look was taken under; the install is
- *  whole at the pin; one walk of it (heldWalk, every rule but the owner's) finds every entry's stat line as the runner's
- *  walk found it, device, inode, size, times and mode, the install's own folder first; and its seal has the line the
- *  runner read it at. The owner is the one field not compared, and leaving it out loses nothing: chown and chmod set the
- *  change time, which no call from userspace sets back, so an owner or mode changed since the runner's look has another
- *  line, and a file or folder put in its place is another inode. Held, the install's files are recorded for its
- *  exec-only programs (the kernel's holdWithoutOwners). The folder when it holds; else why not, in words that name no path. */
-function heldWithoutOwners(entry: HarnessInstallEntry, pins: HarnessPins, seen: BakedSeen, seal: string): { at: string } | { why: string } {
-  const root = rootNamedIn();
-  if (root === undefined || bakedDirOf(root, entry.id, pins) !== seen.at) return { why: "its runner looked at another install than the one this image names" };
+/** Whether this process takes its runner's look without owners: the runner's channel named the slot uid it started this
+ *  process as (`slotUid`: handed over that channel, never read from the environment), this process is that uid, and its
+ *  uid map is exactly one line mapping that uid to itself (the kernel's mappedAlone): a user namespace of the slot's uid
+ *  alone, where every file root holds shows as the overflow uid. Both signals are positive; a missing or unreadable one
+ *  is false, and the full check, by owners, is made instead (which refuses root's install in such a namespace). */
+export function slotWithoutOwners(slotUid: number | undefined): boolean {
+  return slotUid !== undefined && process.getuid?.() === slotUid && mappedAlone(slotUid);
+}
+
+/** A run's process, started as a slot's uid in a user namespace of that uid alone (slotWithoutOwners), holding the image's
+ *  install at `seen.at` to the look its runner took of it, for a look that found it root's alone (`rootAlone`, with every
+ *  entry's stat line and the seal's); undefined for a look that did not, which the caller checks by owners as before.
+ *
+ *  Nothing here can tell root's files from another's, and the folders above the install are not the runner's to it: the
+ *  run's / may be its own (a sandbox's tmpfs, measured: the run's / was another device and inode, owned by the slot,
+ *  while every folder and file below it, the root file, the image's root and the install, kept its device, inode, size,
+ *  times and mode, and only its owner read as the overflow uid). So every check that climbs to / (the root file's chain,
+ *  heldAlone, aboveHeld, rootIdOf) stays the runner's, made in the host's view; this walk (heldWalk, every rule but the
+ *  owner's) stops at the install's own folder, its first entry. Each entry's stat line must be the runner's: device,
+ *  inode, size, times, mode and link count, the owner the one field not compared. That loses nothing: chown and chmod set
+ *  the change time, which no call from userspace sets back, so an owner or mode changed since the runner's look (even put
+ *  back) has another line; a hard link made to an entry moves its link count and change time; a file or folder put in
+ *  its place is another inode. The seal's line must be the runner's too. A refusal names the fields that moved (never a
+ *  path), so a sandbox whose binds keep no device or inode is seen for what it is. Held, the install's files are recorded
+ *  in this process (the kernel's holdWithoutOwners). */
+export function heldWithoutOwners(seen: BakedSeen, slotUid: number): { at: string } | { why: string } | undefined {
+  if (seen.rootAlone !== true || typeof seen.seal !== "string" || !Array.isArray(seen.entries)) return undefined;
   const at = seen.at;
-  if (entry.lacking(at, pins) !== undefined) return { why: NOT_WHOLE };
   const entries = heldWalk(at, false);
   if (!entries) return { why: NOT_HELD };
-  if (statDigestOf(entries) !== seen.stat) return { why: NOT_SEALED };
+  const now = heldLinesOf(entries);
+  const looked = new Map(seen.entries.map(([key, line]) => [key, line]));
+  if (now.length !== looked.size || now.some(([key]) => !looked.has(key))) return { why: `${NOT_LOOKED} (an entry was added, removed or renamed)` };
+  const fields = new Set<string>();
+  for (const [key, line] of now) for (const field of statFieldsDiffering(looked.get(key)!, line)) fields.add(field);
+  if (fields.size > 0) return { why: `${NOT_LOOKED} (${fieldWords(fields)})` };
   const sealNow = lstatOr(bakedSealOf(at));
-  if (!sealNow?.isFile() || statLine(sealNow) !== seal) return { why: NOT_SEALED };
-  holdWithoutOwners(at, fileLinesOf(entries), seal);
+  if (!sealNow?.isFile()) return { why: "its seal is not the one its runner looked at (it is gone)" };
+  const sealFields = statFieldsDiffering(seen.seal, statLine(sealNow));
+  if (sealFields.length > 0) return { why: `its seal is not the one its runner looked at (${fieldWords(new Set(sealFields))})` };
+  holdWithoutOwners(at, slotUid, fileLinesOf(entries), seen.seal);
   return { at };
 }
+
+/** Why an install is not the one its runner looked at, in words that name no path. */
+const NOT_LOOKED = "its files are not the ones its runner looked at";
+/** The fields that moved, in statLine's order, as a refusal says them: `ctime differs`, `ctime, nlink differ`. */
+const fieldWords = (fields: ReadonlySet<string>): string => {
+  const named = STAT_FIELDS.filter((field) => fields.has(field));
+  return `${named.join(", ")} ${named.length === 1 ? "differs" : "differ"}`;
+};
 
 const lstatOr = (path: string): BigIntStats | undefined => {
   try {

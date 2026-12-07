@@ -7,9 +7,10 @@
 // each folder above it, and its pass of the harness's binary there (claude-agent's CLI: its sha256 and `--version`). The
 // process reads no file of the install: it walks it once by stat and holds it to that look (bakedHolds), and keeps the
 // binary's pass while the binary is the file the runner checked. A process handed no look, or a look for another claim,
-// is refused. Where the runner saw the install root's alone (rootAlone, with its seal's stat line), a process whose user
-// namespace maps no id onto root's (a run sandboxed in a user namespace of its own uid) holds it by every line but the owner, which it can't
-// see (harness-install.ts heldWithoutOwners).
+// is refused. Where the runner saw the install root's alone (rootAlone, with every entry's stat line and the seal's), and
+// says on this channel which slot uid it started the process as (slotUid), a process that is that uid, in a user
+// namespace of it alone (its uid map exactly that one line), holds the install by every stat line but the owner, which
+// it can't see there (harness-install.ts slotWithoutOwners, heldWithoutOwners).
 import type { Claim } from "../store/store.js";
 import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "../harness-install.js";
 import { type HarnessEntry, harnessOf } from "../harness-table.js";
@@ -21,19 +22,23 @@ export type HarnessLook = {
   readonly claim: { readonly runId: string; readonly epoch: number };
   readonly baked?: BakedSeen | { readonly why: string };
   readonly vouch?: string;
+  /** The uid the runner started the claim's process as, through its run-as helper (a slot's: run-child-host.ts): the
+   *  walled flag a process holds itself to its runner's look without owners by, with its own uid map. Never read from the
+   *  environment; none where the runner started it as its own user. */
+  readonly slotUid?: number;
 };
 
 /** The runner's look for `claim`, of `entry`'s install (the harness its run's launch or revision names): the image's
  *  install checked against its seal now (bakedCheck, the image's root as `env` and the image name it), and its binary's
  *  pass where the entry vouches for one. */
-export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env): Promise<HarnessLook> {
-  const look = { claim: { runId: claim.runId, epoch: claim.epoch } };
+export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "pins" | "vouch"> | undefined, claim: Pick<Claim, "runId" | "epoch">, env: NodeJS.ProcessEnv = process.env, slotUid?: number): Promise<HarnessLook> {
+  const look = { claim: { runId: claim.runId, epoch: claim.epoch }, ...(slotUid !== undefined ? { slotUid } : {}) };
   if (!entry?.installs || !entry.pins) return look;
   const found = await bakedCheck(entry.installs, await entry.pins(), env);
   if (!found) return look;
   if ("why" in found) return { ...look, baked: { why: found.why } };
   const vouch = await entry.vouch?.(found.at).catch(() => undefined);
-  const rootAlone = found.rootAlone === true && found.seal !== undefined ? { rootAlone: true as const, seal: found.seal } : {};
+  const rootAlone = found.rootAlone === true && found.seal !== undefined && found.entries !== undefined ? { rootAlone: true as const, seal: found.seal, entries: found.entries } : {};
   return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId, ...rootAlone }, ...(vouch ? { vouch } : {}) };
 }
 
@@ -61,6 +66,9 @@ export function heldHarnessLook(look: HarnessLook | undefined, claim: Pick<Claim
   if (look.claim.runId !== claim.runId || look.claim.epoch !== claim.epoch) return { found: { why: OTHER_CLAIM } };
   if (!look.baked) return { found: undefined };
   if ("why" in look.baked) return { found: { why: look.baked.why } };
-  const found = bakedHolds(entry, pins, env, look.baked);
+  const found = bakedHolds(entry, pins, env, look.baked, slotOf(look));
   return "at" in found && look.vouch ? { found, vouch: look.vouch } : { found };
 }
+
+/** The slot uid a look names (HarnessLook.slotUid), when it is a whole positive number; else none. */
+const slotOf = (look: HarnessLook): number | undefined => (typeof look.slotUid === "number" && Number.isInteger(look.slotUid) && look.slotUid > 0 ? look.slotUid : undefined);
