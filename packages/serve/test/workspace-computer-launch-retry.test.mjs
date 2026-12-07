@@ -79,7 +79,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {} } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId, startNow } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -87,6 +87,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const { provider, record } = scripted(root, script);
   const sealed = new Map();
   const store = {
+    ...(serverId ? { settings: { putIfAbsent: async () => ({ v: 1, id: serverId }) } } : {}),
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
@@ -97,7 +98,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
@@ -139,6 +140,32 @@ test("a create that timed out and then answered a 502 is tried again, each try a
   await answer.release();
   assert.deepEqual(record.released, [["c1", "delete"]], "one computer made, released once");
 });
+
+const HERE = "0123456789ab";
+const THERE = "fedcba987654";
+const shared = (id, epoch, server) => ({
+  ref: { id, name: id },
+  labels: { "agentrun.run": "run-1", "agentrun.epoch": String(epoch), ...(server ? { "agentrun.run.server": server } : {}) },
+});
+
+test("server-scoped failed create cleanup leaves the other server's computer", async () => {
+  const listed = [shared("local", 3, HERE), shared("foreign", 3, THERE), shared("legacy", 3)];
+  const { answer, made, record } = await claim({ creates: [TIMEOUT], listed }, { serverId: HERE });
+  await made;
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  assert.deepEqual(record.released, [["local", "delete"], ["legacy", "delete"]]);
+  await answer.release();
+});
+
+for (const startNow of [true, false]) {
+  test(`server-scoped ${startNow ? "eager" : "lazy"} claim cleanup leaves the other server's lower epoch`, async () => {
+    const listed = [shared("local", 2, HERE), shared("foreign", 2, THERE), shared("legacy", 2)];
+    const { answer, made, record } = await claim({ listed }, { serverId: HERE, startNow });
+    await made;
+    assert.deepEqual(record.released, [["local", "delete"], ["legacy", "delete"]]);
+    await answer.release();
+  });
+}
 
 test("a computer that did not connect for a timeout is deleted, then a new one is made in its place", async () => {
   const { answer, made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] });
