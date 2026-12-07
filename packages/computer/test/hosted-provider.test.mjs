@@ -96,6 +96,7 @@ test("capabilities come from the host's descriptor (network, mounts, the kind's 
 	assert.equal(provider.version, VERSION);
 	assert.equal(typeof provider.extend, "function", "extend with a vendor timer");
 	assert.equal(typeof setup({}, { facts: { lifetime: "janitor" } }).provider.extend, "function", "extend with the janitor's label: the host's extend either way");
+	assert.equal(setup({}, { facts: { labels: { named: true } } }).provider.capabilities().listing, undefined, "name-only hosts do not advertise recovery listing");
 	assert.equal(setup({}, { timer: "none" }).provider.extend, undefined, "no extend where the host has none");
 	assert.throws(() => setup({ maxLifetimeMs: 25 * HOUR }), /at most 86400000 ms, the longest Fakehost keeps a computer/);
 	assert.throws(() => setup({ daemonUser: "0:0" }), /root or in root's group/);

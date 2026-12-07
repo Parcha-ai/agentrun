@@ -281,6 +281,23 @@ test("vendor recovery uses listing capabilities and keeps providers without keys
   assert.deepEqual([keyless.released, scoped.released, unknown.released], [[], [], []]);
 });
 
+test("vendor recovery leaves the other store's live computer and the unmarked computer on a shared account", async () => {
+  const { account, configured, run, here, there } = sharedAccount("daytona", 1, { lifetime: "vendor", listing: "bulk" });
+  assert.equal((await here.runs.get(run)).state, "ended");
+  assert.equal((await there.runs.get(run)).state, "running");
+  const [swept] = await sweepServerComputers({ store: here, computers: configured, now: () => NOW });
+  assert.equal(swept.swept.ok, true, JSON.stringify(swept));
+  assert.deepEqual(account.released, [["local", "delete"]]);
+  assert.deepEqual(account.computers.map(({ name }) => name), ["foreign", "legacy"]);
+});
+
+test("vendor recovery leaves all computers when the store identity is unreadable", async () => {
+  const { account, configured, here } = sharedAccount("daytona", 1, { lifetime: "vendor", listing: "bulk" });
+  const settings = { ...here.settings, putIfAbsent: async () => { throw new Error("identity unavailable"); } };
+  await sweepServerComputers({ store: { ...here, agents: undefined, settings }, computers: configured, now: () => NOW });
+  assert.deepEqual(account.released, []);
+});
+
 test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
   const daytona = provider("daytona", [{ name: "ended", labels: labels("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
   const release = daytona.made.release;
