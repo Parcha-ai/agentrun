@@ -63,6 +63,20 @@ test('finds citations in comments and resolves exact paths, including real TSX c
   assert.ok(lines.every((line) => line.startsWith(source + ':')));
 });
 
+test('ignores file globs and still checks concrete paths in emphasis', (t) => {
+  const file = 'packages/example/src/tool.ts';
+  const repo = fixture(t, {
+    [file]: [
+      '// The installed dependency ships dist/*.d.ts and *.types.ts.',
+      '// The build reads packages/*/src/examples.ts.',
+      '// See *./removed.ts*.',
+    ].join('\n'),
+  });
+  const result = repo.run('--base', repo.base);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.trim(), `${file}:3 A comment cites "./removed.ts", which has no tracked target. Fix the cite or state the current guarantee.`);
+});
+
 test('a baseline survives line moves, and an edited citation points to the exact row to delete', (t) => {
   const file = 'packages/example/src/tool.ts';
   const original = '// See ./old.ts for the original contract.\n';
