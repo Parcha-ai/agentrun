@@ -160,6 +160,7 @@ export async function holdAgentComputer(
     at: new Date().toISOString(),
     ...(until === undefined ? {} : { until: new Date(until).toISOString() }),
   };
+  // JSON.stringify of the hold this take wrote matches the stored text on both backends. Keep those bytes for publish.
   const publish = (expected: string, computer: Computer, state: "held" | "detached") =>
     store.settings.moveAgentComputerRecord(agentId, expected, recordOf(computer, state, { run }));
   const hold: AgentComputerHold = {

@@ -1691,7 +1691,8 @@ export interface Settings {
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
-  /** Publish the computer record only while the agent's hold still has these exact bytes. */
+  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
+   *  forget and reconcile. */
   moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
