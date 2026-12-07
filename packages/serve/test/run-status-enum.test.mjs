@@ -147,6 +147,19 @@ test("the console shares its run status sets", async () => {
   assert.equal(activeGroups.length, 1, "The console status module owns one queued or working group.");
 });
 
+test("the console guard detects exact status equality chains", () => {
+  const source = [
+    'const waiting = run.status === "paused" || run.status === "input_required";',
+    'const final = status === "completed" || status === "failed" || status === "cancelled";',
+    'const mixed = run.status === "paused" || other.status === "input_required";',
+    'const inTurn = status === "queued" || (status === "working" && state === "working");',
+  ].join("\n");
+  assert.deepEqual(statusSets(source, "run-fixture.ts", { groups: consoleGroups, equalityChains: true }), [
+    { key: "input_required, paused", line: 1 },
+    { key: "cancelled, completed, failed", line: 2 },
+  ]);
+});
+
 test("only the console run status module imports from the client", async () => {
   const clientRoot = fileURLToPath(new URL("../../client", import.meta.url));
   const { config } = ts.readConfigFile(join(consoleRoot, "tsconfig.json"), ts.sys.readFile);
