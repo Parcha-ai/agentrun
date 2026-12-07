@@ -8,45 +8,46 @@
 // started as Codex starts the host, says every layer held (Landlock among them) and every row held: no socket of any
 // family, no connect, no input pushed into a terminal, RLIMIT_DATA binding.
 //
-// It needs the jail's binary (AGENTRUN_SCRIPT_JAIL_PATH, as CI's runas job builds it): without it, it skips; with
-// AGENTRUN_CODEX_REQUIRE_JAIL=1 (CI) a missing one fails. Without the pinned binary it skips; with
+// It needs the jail's binary (AGENTRUN_SCRIPT_JAIL_PATH) and a Codex with the wrapper in its package, each beyond the run
+// user's reach (trusted-codex.mjs: CI's runas job lays them out as root under /opt, CODEX_BIN). Without them it skips;
+// with AGENTRUN_CODEX_REQUIRE_JAIL=1 (CI) it fails. Then, as the run user, it tries to change the wrapper and the real
+// host (write, chmod, remove, rename away, put another file beside them) and is refused each time. Without the pinned binary it skips; with
 // AGENTRUN_CODEX_REQUIRE_BINARY=1 a missing one fails. Run it as an ordinary user, never root: the jail refuses root.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, statSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { env } from 'node:process';
 import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS, installHostWrapper } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, HOST_JAIL_FLAGS } from '../dist/host-jail.js';
+import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary } from '../dist/verify.js';
 
 const binary = verifyCodexBinary(findCodex());
 const JAIL = env.AGENTRUN_SCRIPT_JAIL_PATH?.startsWith('/') && existsSync(env.AGENTRUN_SCRIPT_JAIL_PATH) ? env.AGENTRUN_SCRIPT_JAIL_PATH : undefined;
-const why = binary instanceof Error
+const trusted = binary instanceof Error || !JAIL ? undefined : trustedCodex(binary.path, JAIL);
+const jailWhy = binary instanceof Error
   ? (env.AGENTRUN_CODEX_REQUIRE_BINARY === '1' ? undefined : binary.message)
   : !JAIL ? (env.AGENTRUN_CODEX_REQUIRE_JAIL === '1' ? undefined : 'no jail: set AGENTRUN_SCRIPT_JAIL_PATH to agentrun-jail')
   : process.platform !== 'linux' ? 'the jail is Linux only' : undefined;
+/** The probe needs only the jail; the turn and the reach rows need Codex laid out beyond the run user's reach too. */
+const skipJail = jailWhy ?? false;
+const why = jailWhy ?? (trusted?.why && env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : undefined);
 const skip = why ?? false;
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-host-jailed-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
-const place = (from, to) => { try { linkSync(from, to); } catch { copyFileSync(from, to); } };
 const read = (path) => { try { return readFileSync(path, 'utf8'); } catch (error) { return `unreadable: ${error.code}`; } };
 const link = (path) => { try { return readlinkSync(path); } catch (error) { return `unreadable: ${error.code}`; } };
 
-/** The pinned Codex and host in the package's layout, the wrapper where Codex looks first: Codex's path, the real host's. */
+/** The pinned Codex laid out beyond the run user's reach (trusted-codex.mjs): Codex's real path, the real host's. */
 function jailedPackage() {
-  const pkg = join(ROOT, 'pkg');
-  for (const sub of ['bin', 'codex-resources', 'codex-path']) mkdirSync(join(pkg, sub), { recursive: true });
-  copyFileSync(join(dirname(dirname(binary.path)), 'codex-package.json'), join(pkg, 'codex-package.json'));
-  place(binary.path, join(pkg, 'bin', 'codex'));
-  place(join(dirname(binary.path), 'codex-code-mode-host'), join(pkg, 'bin', 'codex-code-mode-host'));
-  installHostWrapper(join(pkg, 'bin', 'codex'));
-  return { codex: join(pkg, 'bin', 'codex'), real: join(pkg, 'bin', 'codex-code-mode-host') };
+  assert.equal(trusted?.why, undefined, 'a Codex and jail the run user can\'t change');
+  return trusted;
 }
 
 /** The process whose executable is `real`. */
@@ -163,7 +164,7 @@ test('the code-mode host runs under the jail: no_new_privs, a filter, no environ
   assert.ok(!seen.some((body) => body.includes('not-a-secret-canary-jailed')), 'the provider key reached the model');
 });
 
-test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skip || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {
+test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex starts the host: every layer and every row holds', { skip: skipJail || (spawnSync('bash', ['-c', 'true']).status !== 0 && 'no bash, to start a group leader'), timeout: 60_000 }, () => {
   // The wrapper's flags, read from the wrapper itself.
   const line = /exec --parent "\$PPID" (.*) --read "\$host"/.exec(CODE_MODE_HOST_WRAPPER)?.[1];
   assert.equal(line, HOST_JAIL_FLAGS.join(' '));
@@ -184,7 +185,7 @@ test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex s
     assert.match(layers.limits, /AS 2199023255552, DATA 4294967296/);
     for (const row of report.rows) assert.notEqual(row.blocked, row.allowed === true, `${row.row}: ${row.answer}`);
     const rows = Object.fromEntries(report.rows.map((row) => [row.row, row.answer]));
-    for (const name of ['open an INET socket', 'open an INET6 socket', 'open a UNIX socket', 'open a NETLINK socket', "connect the pair's socket to an address", 'open an AF_INET socketpair', 'push input into a terminal on fd 0 (ioctl TIOCSTI)', 'drive a virtual console on fd 0 (ioctl TIOCLINUX)', 'shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)']) {
+    for (const name of ['open an INET socket', 'open an INET6 socket', 'open a UNIX socket', 'open a NETLINK socket', "connect the pair's socket to an address", 'open an AF_INET socketpair', 'open an AF_NETLINK socketpair', 'anonymous memory growing down (mmap MAP_GROWSDOWN)', 'push input into a terminal on fd 0 (ioctl TIOCSTI)', 'drive a virtual console on fd 0 (ioctl TIOCLINUX)', 'shared anonymous memory (mmap MAP_SHARED|MAP_ANONYMOUS)']) {
       assert.equal(rows[name], 'operation not permitted', name);
     }
     assert.equal(rows['map 5 GiB of private writable memory, past RLIMIT_DATA (4 GiB)'], 'cannot allocate memory');
@@ -193,5 +194,33 @@ test('the jail\'s own probe under the wrapper\'s exact flags, started as Codex s
     assert.equal(report.ok, true);
   } finally {
     try { process.kill(Number(victim)); } catch {}
+  }
+});
+
+test('the run user can\'t change the wrapper or the real host: no write, chmod, removal, rename, or another file beside them', { skip }, () => {
+  const { wrapper, real } = jailedPackage();
+  const refused = (what, act) => {
+    let code;
+    try {
+      act();
+    } catch (error) {
+      code = error.code;
+    }
+    assert.ok(code === 'EACCES' || code === 'EPERM', `${what}: ${code ?? 'it went through'}`);
+  };
+  for (const file of [wrapper, real]) {
+    // Never on files this test could change: the rows act for real.
+    for (const path of [file, dirname(file)]) {
+      assert.notEqual(statSync(path).uid, process.getuid(), `${path} is the run user's: not trying to change it`);
+      assert.throws(() => accessSync(path, constants.W_OK), undefined, `${path} is writable by the run user: not trying to change it`);
+    }
+    const before = readFileSync(file);
+    refused(`write ${file}`, () => writeFileSync(file, '#!/bin/sh\nexec "$@"\n'));
+    refused(`chmod ${file}`, () => chmodSync(file, 0o777));
+    refused(`remove ${file}`, () => unlinkSync(file));
+    refused(`rename ${file} away`, () => renameSync(file, `${file}.away`));
+    refused(`put a file beside ${file}`, () => writeFileSync(join(dirname(file), `.${basename(file)}.next`), 'x'));
+    refused(`put a link beside ${file}`, () => symlinkSync('/bin/sh', join(dirname(file), `.${basename(file)}.link`)));
+    assert.deepEqual(readFileSync(file), before, `${file} is as it was`);
   }
 });

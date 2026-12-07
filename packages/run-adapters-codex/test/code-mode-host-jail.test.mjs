@@ -18,7 +18,8 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostWrapperOf, installHostWrapper } from '../dist/host-jail.js';
+import { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, hostWrapperOf, installHostWrapper, replaceableBy } from '../dist/host-jail.js';
+import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
 import { CODE_MODE_HOST_WRAPPER_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
 
@@ -138,7 +139,7 @@ for (const [name, verify] of [['verifyCodexBinary', async (...args) => verifyCod
   test(`${name}: a wrapper changed by one byte, or the host it runs not the pinned build, or not there, is refused`, async () => {
     const changed = fakePackage();
     const pins = pinsOf(changed);
-    writeFileSync(changed.wrapper, CODE_MODE_HOST_WRAPPER.replace('--threads 65536', '--threads 65535'));
+    writeFileSync(changed.wrapper, CODE_MODE_HOST_WRAPPER.replace('--threads 8192', '--threads 8191'));
     let result = await verify({ path: changed.codex }, pins);
     assert.ok(result instanceof CodexPinMismatch && result.pin === 'code_mode_host_sha256' && result.path === changed.wrapper, String(result));
     const other = fakePackage();
@@ -197,10 +198,15 @@ async function openWith(codex, jail, model = 'gpt-6-sol') {
 
 const words = (why) => `agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
 
-test('required, a code-mode model\'s session opens only with the wrapper in place and the jail there; else it is refused in words, nothing started', { skip, timeout: 120_000 }, async () => {
+test('required, a code-mode model\'s session opens only with the wrapper in place, the jail there, and neither in the run user\'s reach; else it is refused in words, nothing started', { skip, timeout: 120_000 }, async () => {
   const jail = fakeJail();
   const wrapped = realPackage();
-  assert.equal((await openWith(wrapped, { mode: 'required', binary: jail })).refused, undefined);
+  const uid = process.getuid();
+  // This test's own package is the run user's: it could swap the wrapper after the check.
+  const own = await openWith(wrapped, { mode: 'required', binary: jail });
+  assert.ok(own.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), own.refused);
+  assert.ok(own.refused.includes(`is the run user's (uid ${uid})`), own.refused);
+  assert.equal(own.asked, 0);
   for (const [codex, binary, why] of [
     [wrapped, join(ROOT, 'no-such-jail'), `no jail at ${join(ROOT, 'no-such-jail')}`],
     [wrapped, 'agentrun-jail', 'AGENTRUN_SCRIPT_JAIL_PATH "agentrun-jail" is not an absolute path'],
@@ -213,6 +219,36 @@ test('required, a code-mode model\'s session opens only with the wrapper in plac
   }
   const misset = await openWith(wrapped, { mode: 'misset', value: 'on' });
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
+});
+
+// Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under /opt): the session
+// opens, the wrapper told the jail.
+const trusted = found && process.env.AGENTRUN_SCRIPT_JAIL_PATH ? trustedCodex(found.path, process.env.AGENTRUN_SCRIPT_JAIL_PATH) : { why: 'no AGENTRUN_SCRIPT_JAIL_PATH' };
+test('required, with Codex, its wrapper, its real host and the jail beyond the run user\'s reach, a code-mode model\'s session opens', { skip: skip || (trusted.why && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : false), timeout: 120_000 }, async () => {
+  assert.equal(trusted.why, undefined);
+  const r = await openWith(found.path, { mode: 'required', binary: process.env.AGENTRUN_SCRIPT_JAIL_PATH });
+  assert.equal(r.refused, undefined, r.refused);
+});
+
+test('replaceableBy: a file of the run user\'s, or in a folder of its, can be changed; root\'s, in root\'s folders, can\'t; root changes any', () => {
+  const uid = process.getuid();
+  const mine = join(ROOT, 'mine.txt');
+  writeFileSync(mine, 'x');
+  assert.match(replaceableBy(mine, uid), /is the run user's \(uid \d+\)$/);
+  assert.equal(replaceableBy('relative/path', uid), 'relative/path is not an absolute path');
+  assert.match(replaceableBy(join(ROOT, 'gone'), uid), /can't be read: ENOENT$/);
+  assert.equal(replaceableBy('/bin/sh', 0), 'the run user is root, which can change any file');
+  if (uid !== 0) assert.equal(replaceableBy('/bin/sh', uid), undefined, 'root\'s /bin/sh, through its link, in root\'s folders');
+});
+
+// CI's runas job lays out, as root, a folder anyone may write (0777) and a sticky one (1777), each with a file of
+// root's, and a file of root's anyone may write (0666).
+const ROWS = '/opt/agentrun-trust-rows';
+test('replaceableBy: root\'s file in a folder the run user may write can be changed; in a sticky one, not; root\'s file it may write, can', { skip: !existsSync(ROWS) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${ROWS}: CI lays it out as root` : false }, () => {
+  const uid = process.getuid();
+  assert.equal(replaceableBy(`${ROWS}/open/file`, uid), `${ROWS}/open is writable by the run user (uid ${uid})`);
+  assert.equal(replaceableBy(`${ROWS}/sticky/file`, uid), undefined);
+  assert.equal(replaceableBy(`${ROWS}/world-writable`, uid), `${ROWS}/world-writable is writable by the run user (uid ${uid})`);
 });
 
 test('required, a classic model\'s session opens whatever the wrapper: Codex starts no host for it', { skip, timeout: 120_000 }, async () => {

@@ -714,18 +714,33 @@ jobs:
       # installed Codex package, as the server's install writes it, and the setting required, so every code-mode model's
       # script runs in the jailed host or the session is refused. code-mode-host-jailed.test.mjs reads the jailed host
       # from outside and runs the jail's probe under the wrapper's flags. As the runner's user, never root.
+      # The adapter opens a code-mode session with the jail required only when the run user can't change Codex, its
+      # host's wrapper, the real host or the jail (src/host-jail.ts replaceableBy). As an image lays them out: root's,
+      # under /opt, the wrapper written as root; and, for replaceableBy's rows, a folder anyone may write and a sticky
+      # one, each with a file of root's, and a file of root's anyone may write.
+      - name: A Codex and a jail the run user can't change (root's, under /opt)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          pkg=$(node --input-type=module -e "import { findCodex } from './packages/run-adapters-codex/dist/binary.js'; import { realpathSync } from 'node:fs'; import { dirname } from 'node:path'; console.log(dirname(dirname(realpathSync(findCodex().path))))")
+          sudo mkdir -p /opt/agentrun-codex /opt/agentrun-trust-rows/open /opt/agentrun-trust-rows/sticky
+          sudo cp -a "$pkg" /opt/agentrun-codex/pkg
+          sudo install -m 0755 "$RUNNER_TEMP/agentrun-jail" /opt/agentrun-codex/agentrun-jail
+          sudo env "PATH=$PATH" node --input-type=module -e "import { installHostWrapper } from './packages/run-adapters-codex/dist/host-jail.js'; console.log('wrapper:', installHostWrapper('/opt/agentrun-codex/pkg/bin/codex'))"
+          sudo chown -R root:root /opt/agentrun-codex && sudo chmod -R go-w /opt/agentrun-codex
+          sudo touch /opt/agentrun-trust-rows/open/file /opt/agentrun-trust-rows/sticky/file /opt/agentrun-trust-rows/world-writable
+          sudo chmod 0777 /opt/agentrun-trust-rows/open && sudo chmod 1777 /opt/agentrun-trust-rows/sticky && sudo chmod 0666 /opt/agentrun-trust-rows/world-writable
+          ls -la /opt/agentrun-codex /opt/agentrun-codex/pkg/bin /opt/agentrun-codex/pkg/codex-resources
       - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
         if: steps.paths.outputs.run == 'true'
         working-directory: packages/run-adapters-codex
         env:
           AGENTRUN_SCRIPT_JAIL: required
-          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_SCRIPT_JAIL_PATH: /opt/agentrun-codex/agentrun-jail
+          CODEX_BIN: /opt/agentrun-codex/pkg/bin/codex
           AGENTRUN_CODEX_REQUIRE_BINARY: '1'
           AGENTRUN_CODEX_REQUIRE_JAIL: '1'
           AGENTRUN_TELEMETRY: '0'
-        run: |
-          node --input-type=module -e "import { findCodex } from './dist/binary.js'; import { installHostWrapper } from './dist/host-jail.js'; console.log('wrapper:', installHostWrapper(findCodex().path))"
-          node --test --test-concurrency=4 'test/*.test.mjs'
+        run: node --test --test-concurrency=4 'test/*.test.mjs'
       # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
       # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's

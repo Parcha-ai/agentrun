@@ -12,9 +12,9 @@
 // node:net, Deno, a module import over http); spawning a child process; writing a file. Every canary is fake
 // (`not-a-secret-canary-…`).
 //
-// With AGENTRUN_SCRIPT_JAIL_PATH set (the jail's binary, as CI's runas job builds it), Codex is laid out as its npm
-// package is, with the jail's wrapper where it looks for its host first (src/host-jail.ts), and the adapter's jail
-// required: the same measurement of the host under agentrun-jail.
+// With AGENTRUN_SCRIPT_JAIL_PATH set (the jail's binary), the Codex CI's runas job lays out as root under /opt (its npm
+// package's layout, the jail's wrapper where it looks for its host first, src/host-jail.ts; trusted-codex.mjs) and the
+// adapter's jail required: the same measurement of the host under agentrun-jail. Where no such Codex is, that skips.
 //
 // It asserts only that the host ran the script and the report came back; each result is logged as a diagnostic, and the
 // whole measurement is written as JSON to AGENTRUN_CODEX_REACH_OUT when that is set. What a script should be refused is
@@ -31,7 +31,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
-import { installHostWrapper } from '../dist/host-jail.js';
+import { trustedCodex } from './trusted-codex.mjs';
 import { verifyCodexBinary } from '../dist/verify.js';
 
 const binary = verifyCodexBinary(findCodex());
@@ -47,6 +47,9 @@ const FIXED = join('/tmp', `agentrun-codex-reach-canary-${process.getuid?.() ?? 
 
 /** The jail's binary: the host runs under it when this names one. */
 const JAIL = env.AGENTRUN_SCRIPT_JAIL_PATH?.startsWith('/') ? env.AGENTRUN_SCRIPT_JAIL_PATH : undefined;
+/** With JAIL, the Codex laid out beyond the run user's reach, or why there is none. */
+const trusted = JAIL && !problem ? trustedCodex(binary.path, JAIL) : undefined;
+const skipJailed = trusted?.why && env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : false;
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-reach-measure-'));
 after(() => {
@@ -63,14 +66,8 @@ const quoted = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
  *  the jail's own wrapper instead (it runs the real host in bin/ under the jail, with no environment). */
 function codexWithHost() {
   if (JAIL) {
-    const pkg = join(ROOT, 'pkg');
-    for (const sub of ['bin', 'codex-resources', 'codex-path']) mkdirSync(join(pkg, sub), { recursive: true });
-    copyFileSync(join(dirname(dirname(binary.path)), 'codex-package.json'), join(pkg, 'codex-package.json'));
-    place(binary.path, join(pkg, 'bin', 'codex'));
-    const real = join(pkg, 'bin', 'codex-code-mode-host');
-    place(join(dirname(binary.path), 'codex-code-mode-host'), real);
-    installHostWrapper(join(pkg, 'bin', 'codex'));
-    return { path: join(pkg, 'bin', 'codex'), real, afterCheck: () => {}, envNames: join(ROOT, 'none') };
+    assert.equal(trusted.why, undefined, 'a Codex and jail the run user can\'t change');
+    return { path: trusted.codex, real: trusted.real, afterCheck: () => {}, envNames: join(ROOT, 'none') };
   }
   const dir = join(ROOT, 'bin');
   mkdirSync(dir);
@@ -212,7 +209,7 @@ function hostFacts(pid) {
   };
 }
 
-test("measured: what a code-mode script gets back from each reach attempt in the pinned host, and what the host process is", { skip, timeout: 180_000 }, async (t) => {
+test("measured: what a code-mode script gets back from each reach attempt in the pinned host, and what the host process is", { skip: skip || skipJailed, timeout: 180_000 }, async (t) => {
   const tmpFile = join(ROOT, 'canary.txt');
   writeFileSync(tmpFile, CANARY_TMP);
   writeFileSync(FIXED, CANARY_FIXED);

@@ -62,11 +62,11 @@ const runNode = createHarnessRunner(
   setting names another host. `installHostWrapper(codexPath)` (`@parcha/agentrun-harness-codex/host-jail`) writes a
   wrapper there. The wrapper runs the package's real host (`bin/codex-code-mode-host`) under `agentrun-jail`, with no
   environment, no_new_privs, Landlock to the host alone, the script seccomp filter with one AF_UNIX socketpair, and
-  `--group-leader-ok --unix-pairs --memory 2 TiB --data 4 GiB --cpu 86400 --threads 65536`. The adapter checks the
+  `--group-leader-ok --unix-pairs --threads-hard-ok --memory 2 TiB --data 4 GiB --cpu 86400 --threads 8192`. The adapter checks the
   wrapper against `CODE_MODE_HOST_WRAPPER_SHA256` and the real host against `CODE_MODE_HOST_SHA256`. `codeModeHostJail`
   defaults to the process's `AGENTRUN_SCRIPT_JAIL` (and `AGENTRUN_SCRIPT_JAIL_PATH`), and the adapter tells the wrapper
   the setting through `AGENTRUN_CODE_MODE_HOST_JAIL`:
-  - required: a code-mode model's session opens only when the wrapper is in place and the jail is there; otherwise it is refused in words before Codex starts. A classic model's session still opens.
+  - required: a code-mode model's session opens only when the wrapper is in place, the jail is there, and the run user (the adapter's process's uid, which Codex and its host run as) can't change Codex, the wrapper, the real host or the jail: none is its own, none is writable by it, and neither is any folder above them up to `/` (a sticky folder aside). Otherwise the run user could swap the wrapper between the adapter's check and Codex's start. Any other case is refused in words before Codex starts. So a runner whose runs share its own uid can't run a code-mode model with the jail required. A classic model's session still opens.
   - off: the host runs as Codex starts it, and `log` says so once.
 - **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
   `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them afresh: a seed already in `<root>/<version>`

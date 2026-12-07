@@ -10,7 +10,6 @@
 // start of every drive, where Codex finds a user's skills even in a turn with no environment, and Codex's own bundled
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
@@ -202,7 +201,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   let saidUnjailed = false;
   const hostJailOf = (model: string): Record<string, string> => {
     if (checked === undefined) return {};
-    const verdict = hostJailFor(realpathSync(checked), hostJail, codexRunsCodeMode(model));
+    const verdict = hostJailFor(checked, hostJail, codexRunsCodeMode(model));
     if ("refused" in verdict) throw new Error(`agentrun-harness-codex: ${verdict.refused}`);
     if (verdict.unjailed && !saidUnjailed) {
       saidUnjailed = true;

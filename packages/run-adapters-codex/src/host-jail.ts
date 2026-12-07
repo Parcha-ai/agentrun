@@ -12,8 +12,8 @@
 // refused in words, and nothing runs). The adapter tells the wrapper which in Codex's environment
 // (AGENTRUN_CODE_MODE_HOST_JAIL); the wrapper refuses to run anything when it is told neither. Written for AgentRun.
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 /** Serve's script-jail setting, which the host's jail follows, the jail's binary it names, and the jail's path in the image. */
 export const SCRIPT_JAIL_ENV = "AGENTRUN_SCRIPT_JAIL";
@@ -41,11 +41,12 @@ export function codeModeHostJailOf(env: NodeJS.ProcessEnv = process.env): CodeMo
  *  - --memory 2 TiB, --data 4 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
  *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB);
  *  - --cpu 86400: the host lives as long as Codex's app-server, every script of the session in it;
- *  - --threads 65536, the most the jail allows: RLIMIT_NPROC counts every task of the uid, and the host, which lives as
- *    long as Codex does, starts threads as it needs them (21 at rest): a smaller headroom fails its next thread once the
- *    uid's other tasks grow past it (measured: 256 failed a yielded cell with "code-mode host transport failed"). Its
- *    filter refuses a clone that is no thread, so this bounds only its threads, and RLIMIT_DATA their stacks. */
-export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "65536"]);
+ *  - --threads 8192, --threads-hard-ok: RLIMIT_NPROC counts every task of the uid, and the host, which lives as long as
+ *    Codex does, starts threads as it needs them (21 at rest): 256, a script's headroom, failed its next thread once the
+ *    uid's other tasks grew past it (a yielded cell ended "code-mode host transport failed"). Its filter refuses a clone
+ *    that is no thread, so this bounds only its threads; each is a task whose kernel stack RLIMIT_DATA does not count,
+ *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit. */
+export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "8192"]);
 
 const HOST = "codex-code-mode-host";
 
@@ -118,15 +119,69 @@ export function installHostWrapper(exe: string): string {
   return at.wrapper;
 }
 
+/** Why the run user (`uid`, this process's: Codex and its host run as it) could change the file at `path`, or put
+ *  another in its place, or undefined when it can't. The wrapper, the real host, Codex and the jail are checked by
+ *  their bytes before a session opens, and run after: a run user that could change one could swap it between the two,
+ *  and Codex would start a host no jail holds. So each must be: not the run user's (an owner can make it writable); not
+ *  writable by it; and in folders, every one up to /, that are not the run user's either and that it can't write (a
+ *  folder it writes lets it rename the file away and put another there), unless the folder is sticky and the entry is
+ *  not the run user's. Both the path as given and its real path are checked, every link on the way. Root can change
+ *  any file. */
+export function replaceableBy(path: string, uid: number = process.getuid?.() ?? -1): string | undefined {
+  if (uid === 0) return "the run user is root, which can change any file";
+  if (!isAbsolute(path)) return `${path} is not an absolute path`;
+  let real: string;
+  try {
+    real = realpathSync(path);
+  } catch (error) {
+    return `${path} can't be read: ${(error as NodeJS.ErrnoException).code}`;
+  }
+  for (const each of new Set([resolve(path), real])) {
+    const parts = each.split(sep).filter(Boolean);
+    for (let i = 0; i <= parts.length; i++) {
+      const at = sep + parts.slice(0, i).join(sep);
+      let entry;
+      try {
+        entry = lstatSync(at);
+      } catch (error) {
+        return `${at} can't be read: ${(error as NodeJS.ErrnoException).code}`;
+      }
+      if (entry.uid === uid) return `${at} is the run user's (uid ${uid})`;
+      if (i === 0) continue;
+      const folder = dirname(at);
+      if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})`;
+    }
+    if (writable(each)) return `${each} is writable by the run user (uid ${uid})`;
+  }
+  return undefined;
+}
+
+/** Whether this process may write `path` (access(2), as the kernel decides it for this process's user). */
+function writable(path: string): boolean {
+  try {
+    accessSync(path, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A code-mode model's session can't open: the setting or the jail. Nothing ran. */
 export function unjailedHostWords(why: string): string {
   return `${HOST} can't run here: this runner can't jail it (${why}), and a code-mode model's scripts run jailed or not at all. Nothing was run.`;
 }
 
-/** What a session of Codex at real path `exe` gets under `jail`: the value the wrapper is told (when the wrapper is
- *  there), or, for a code-mode model under a setting that can't be met, why it is refused. A classic model's session is
- *  never refused: Codex starts no host for it. */
-export function hostJailFor(exe: string, jail: CodeModeHostJail, codeMode: boolean): { env: Record<string, string>; unjailed: boolean } | { refused: string } {
+/** What a session of Codex at `codex` (the path it is started by) gets under `jail`: the value the wrapper is told
+ *  (when the wrapper is there), or, for a code-mode model under a setting that can't be met, why it is refused. Under
+ *  required, Codex, the wrapper, the real host and the jail must each be beyond the run user's reach (replaceableBy).
+ *  A classic model's session is never refused: Codex starts no host for it. */
+export function hostJailFor(codex: string, jail: CodeModeHostJail, codeMode: boolean, uid?: number): { env: Record<string, string>; unjailed: boolean } | { refused: string } {
+  let exe: string;
+  try {
+    exe = realpathSync(codex);
+  } catch {
+    exe = codex;
+  }
   const at = hostWrapperOf(exe);
   const wrapped = at !== undefined && isHostWrapper(at.wrapper);
   if (jail.mode === "misset") {
@@ -137,5 +192,11 @@ export function hostJailFor(exe: string, jail: CodeModeHostJail, codeMode: boole
   const binary = jail.binary;
   const why = !binary.startsWith("/") ? `${SCRIPT_JAIL_PATH_ENV} ${JSON.stringify(binary.slice(0, 120))} is not an absolute path` : !isFile(binary) ? `no jail at ${binary}` : !at ? `Codex at ${exe} is in no package's layout, where its host's wrapper goes` : !wrapped ? `its wrapper is not at ${at.wrapper}` : undefined;
   if (why) return codeMode ? { refused: unjailedHostWords(why) } : { env: wrapped ? { [HOST_JAIL_ENV]: "unset" } : {}, unjailed: false };
+  if (codeMode) {
+    for (const [what, path] of [["Codex", codex], ["its host's wrapper", at!.wrapper], ["its real host", at!.host], ["the jail", binary]] as const) {
+      const reach = replaceableBy(path, uid);
+      if (reach) return { refused: unjailedHostWords(`the run user could change ${what} after its check: ${reach}`) };
+    }
+  }
   return { env: { [HOST_JAIL_ENV]: binary }, unjailed: false };
 }
