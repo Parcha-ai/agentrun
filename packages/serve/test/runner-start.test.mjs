@@ -332,11 +332,13 @@ test("a SIGTERM during the runner's start (it already claims runs) is its own st
   // One run queued, so the runner holds a claim when the stop comes.
   const dir = await serverData(t, ["run-held"]);
   // A child that runs runnerMain with a start hook: once the runner holds the run, before its stop handlers take over, it
-  // sends itself SIGTERM and waits for the signal to land. Ended by the signal, the child never says its code.
+  // sends itself SIGTERM and waits for the signal to land (a listener of its own hears it beside the runner's), no longer:
+  // a fixed wait let the run reach its model request and fail on its own first, leaving no run to drain. Ended by the
+  // signal, the child never says its code.
   const script = [
     `const { runnerMain } = await import(${JSON.stringify(new URL("../dist/runner/main.js", import.meta.url).href)});`,
     `const held = async (process) => { for (let i = 0; i < 1000 && process.runner.held().length === 0; i++) await new Promise((r) => setTimeout(r, 10)); console.log("held " + process.runner.held().map((c) => c.runId).join(",")); };`,
-    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
+    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); await new Promise((r) => { process.once("SIGTERM", r); process.kill(process.pid, "SIGTERM"); }); } });`,
     `console.log("exit " + code);`,
     `process.exit(code);`,
   ].join("\n");
