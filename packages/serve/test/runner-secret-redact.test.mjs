@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { queue, stores, until } from "./runner-support.mjs";
+import { queue, release, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -180,23 +180,21 @@ test("a run spec's own log lines hold no key: a CLI run's computer release refus
   const { fileURLToPath } = await import("node:url");
   const { createModels } = await import("@earendil-works/pi-ai/models");
   const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
-  const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
   const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
   const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
   process.env.AGENTRUN_OPENCODE_STANDIN = "1";
+  const opened = await stores();
+  const { server, runners: [store] } = opened;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-spec-redact-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let harness;
   t.after(async () => {
     await harness?.close(ctx).catch(() => {});
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    await release(opened);
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "opencode", tools: ["read"] } });
+  await server.agents.create({ id: "agent-opencode", name: "Agent" }, { id: "rev-opencode", kind: "agentic", body: { instructions: "Answer.", harness: "opencode", tools: ["read"] } });
   const launch = { input: { content: "Go." }, title: "t", place: { mode: "runner" }, harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  await server.runs.create({ id: "run-1", agentId: "agent-opencode", revisionId: "rev-opencode" }, { body: launch });
   await server.flush?.();
   const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
   const registry = createRegistry();
@@ -213,7 +211,10 @@ test("a run spec's own log lines hold no key: a CLI run's computer release refus
   const built = await cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness, registry, setModels: (given) => (models = given) }, deps, claim);
   await built.release?.();
   const text = logged.join("\n");
-  assert.match(text, /computer could not be let go/, `the release's failure is logged: ${text}`);
+  const failure = logged.find((line) => /(?:^| )event=claim_computer_release_failed(?: |$)/.test(line));
+  assert.ok(failure, "the release's failure event is logged");
+  assert.match(failure, / reason="the computer refused to go, key \[redacted\]"$/);
+  assert.ok(!failure.includes(PLANTED), "the release's failure event holds no key");
   assert.ok(!text.includes(PLANTED) && text.includes("[redacted]"), `the spec's log holds no key: ${text}`);
 });
 

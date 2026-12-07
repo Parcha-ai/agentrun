@@ -113,16 +113,23 @@ test("a run's process and every process it starts score above the runner for the
 const scopes = LINUX && spawnSync("systemd-run", ["--user", "--scope", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
 
 test("in a container out of memory, the kernel's OOM kill takes a run's process, never the runner's: the run ends in the machine's words, the runner and the other runs go on", { skip: !scopes && "needs systemd-run --user scopes with a memory limit", timeout: 90_000 }, async (t) => {
-  if (scoreOf("self") === 1000) return t.skip("this process already scores the most there is");
+  if (scoreOf("self") > 500) return t.skip("this process scores over 500: a run's process can't be raised the whole 500 above it, which the sizes below count on");
   const undo = undoing(t);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "oom-runner-"));
   undo.push(() => rmSync(data, { recursive: true, force: true }));
-  // A runner of 220 MiB and four runs' processes that grow to 160 MiB each, in 640 MiB: the four don't fit, three do
-  // with room to spare. Each run's process alone is smaller than the runner, so on scores alone the runner is the one taken.
-  // The scope stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd to stop it), and is stopped at the
-  // end with whatever a runner the kill took left in it.
+  // A runner holding 220 MiB more than its baseline, and four runs' processes. How many runs go on is decided by the
+  // sizes, set from what this host holds once every run's process is up and before any grows (Node baselines: a fixed
+  // limit left room for one run here and for none on a CI host, where the kernel took all four):
+  // - each run grows to 70% of the runner's RSS, so at its full size it is still smaller than the runner, and on sizes
+  //   alone the runner is the one taken;
+  // - the limit is what is held plus one run and a half's growth: one run fits with half a run to spare and two are half
+  //   a run past it, so the kill takes three runs and one goes on, by a margin of half a run either way;
+  // - a run's score is the runner's raised by 500, which the kernel counts as half the limit (oom_score_adj is in
+  //   thousandths of it): over the runner's whole RSS, so a run's process outscores the runner at any size.
+  // The scope starts with room for all of it, and stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd
+  // to stop it), and is stopped at the end with whatever a runner the kill took left in it.
   const unit = `agentrun-oom-victim-${process.pid}-${Date.now()}`;
-  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=640M", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "160", "220", "3000"], { stdio: ["ignore", "pipe", "pipe"] });
+  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "220", "3000"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
   undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
@@ -133,13 +140,24 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   const lines = [];
   let err = "";
   runner.stderr.on("data", (chunk) => void (err += chunk));
-  createInterface({ input: runner.stdout }).on("line", (line) => lines.push(JSON.parse(line)));
+  let sized;
+  createInterface({ input: runner.stdout }).on("line", (line) => {
+    const said = JSON.parse(line);
+    lines.push(said);
+    if (!said.up) return;
+    const growMib = 16 * Math.floor((said.runner.rssMib * 0.7) / 16);
+    const limitMib = said.heldMib + Math.round(growMib * 1.5);
+    const set = spawnSync("systemctl", ["--user", "set-property", "--runtime", `${unit}.scope`, `MemoryMax=${limitMib}M`], { encoding: "utf8", timeout: 20_000 });
+    sized = { runnerMib: said.runner.rssMib, heldMib: said.heldMib, growMib, limitMib, set: set.status === 0 || `${set.status} ${set.stderr}` };
+    runner.stdin.end(`${set.status === 0 ? growMib : 0}\n`);
+  });
   const how = await exited;
   await sleep(50);
   const up = lines.find((line) => line.up);
   const ends = lines.filter((line) => line.ended);
-  const told = `runner exit ${JSON.stringify(how)}, its lines ${JSON.stringify(lines)}, stderr ${err.slice(0, 600)}`;
+  const told = `sizes ${JSON.stringify(sized)}, runner exit ${JSON.stringify(how)}, its lines ${JSON.stringify(lines)}, stderr ${err.slice(0, 600)}`;
   assert.ok(up, `the runs started: ${told}`);
+  assert.equal(sized.set, true, `the limit was set from what is held: ${told}`);
   assert.ok(up.up.every((run) => run.oom_score_adj > up.runner.oom_score_adj), `each run's process scores above the runner: ${told}`);
   assert.deepEqual(how, { code: 0, signal: null }, `the runner was not the OOM kill's: ${told}`);
   assert.ok(lines.some((line) => line.alive), `the runner went on to the end: ${told}`);

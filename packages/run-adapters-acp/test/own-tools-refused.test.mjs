@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -362,8 +362,6 @@ test('(ownTools refused, work unset) a planted server that starts is seen by the
 });
 
 for (const [how, make] of [
-  ['writable by others', (base) => (mkdirSync(base, { recursive: true }), chmodSync(base, 0o777))],
-  ['writable by its group', (base) => (mkdirSync(base, { recursive: true }), chmodSync(base, 0o770))],
   ['a link to a directory', (base) => {
     const real = `${base}-real`;
     mkdirSync(real, { recursive: true, mode: 0o700 });
@@ -384,6 +382,79 @@ for (const [how, make] of [
     assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'new'), [], 'the agent was not started');
   });
 }
+
+// A session directory that is this user's own but comes out writable by its group or by others (a parent folder's setgid
+// bit, a umask of 002, a host that hands a run its folders group-writable) is made this user's alone (0700) through a
+// descriptor opened on it without following a link, then held to the same check: the agent starts.
+for (const [how, mode] of [['writable by its group', 0o770], ['writable by its group, setgid', 0o2770], ['writable by others', 0o777]]) {
+  test(`(work "fresh") a session directory that is this user's own and ${how} is made 0700, and the agent starts`, async (t) => {
+    const dir = scratch();
+    const sessionsDir = join(dir, 'sessions');
+    mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+    const base = dirOf(sessionsDir);
+    mkdirSync(base, { recursive: true });
+    chmodSync(base, mode);
+    const recipe = fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity' }, { work: 'fresh' });
+    const { session } = await openSession(t, recipe, { sessionsDir });
+    await session.send('go');
+    const end = await ended(session);
+    assert.equal(end.status, 'completed', String(end.error));
+    assert.equal(lstatSync(base).mode & 0o7777, 0o700, 'its mode is this user\'s alone');
+  });
+}
+
+test('privateSessionDir: this user\'s own directory is made 0700 through its descriptor; another user\'s, a link, a file, nothing, or a refused change of mode is refused, in the words the refusal names', async () => {
+  const { privateSessionDir } = await import('../dist/harness.js');
+  assert.equal(typeof privateSessionDir, 'function', 'harness.js exports privateSessionDir');
+  const dir = scratch();
+  const uid = process.getuid?.();
+  const own = join(dir, 'own');
+  mkdirSync(own, { mode: 0o700 });
+  chmodSync(own, 0o2775);
+  assert.equal(privateSessionDir(own, uid), undefined, 'its own: held');
+  assert.equal(lstatSync(own).mode & 0o7777, 0o700);
+  const theirs = join(dir, 'theirs');
+  mkdirSync(theirs, { mode: 0o700 });
+  chmodSync(theirs, 0o770);
+  if (uid !== undefined) {
+    assert.equal(privateSessionDir(theirs, uid + 1), "another user's", 'another user\'s: refused');
+    assert.equal(lstatSync(theirs).mode & 0o7777, 0o770, 'and left as it was');
+  }
+  const link = join(dir, 'link');
+  symlinkSync(own, link);
+  assert.equal(privateSessionDir(link, uid), 'not a directory', 'a link: refused, never followed');
+  const file = join(dir, 'file');
+  writeFileSync(file, '');
+  assert.equal(privateSessionDir(file, uid), 'not a directory', 'a file: refused');
+  assert.equal(privateSessionDir(join(dir, 'gone'), uid), 'not a directory', 'nothing there: refused');
+  const shut = join(dir, 'shut');
+  mkdirSync(shut, { mode: 0o700 });
+  chmodSync(shut, 0o770);
+  const eperm = () => {
+    throw Object.assign(new Error('EPERM: operation not permitted, fchmod'), { code: 'EPERM' });
+  };
+  assert.equal(privateSessionDir(shut, uid, eperm), 'writable by others', 'a change of mode the kernel refuses: refused');
+  assert.equal(lstatSync(shut).mode & 0o7777, 0o770, 'and left as it was');
+  const swapped = join(dir, 'swapped');
+  const seen = [];
+  mkdirSync(swapped, { mode: 0o700 });
+  chmodSync(swapped, 0o770);
+  // The name swapped for a link between the open and the change: the change goes through the descriptor, to the folder
+  // that was opened, never to what the name points at now.
+  const elsewhere = join(dir, 'elsewhere');
+  mkdirSync(elsewhere, { mode: 0o700 });
+  chmodSync(elsewhere, 0o770);
+  const { fchmodSync, renameSync } = await import('node:fs');
+  assert.equal(privateSessionDir(swapped, uid, (fd, mode) => {
+    renameSync(swapped, `${swapped}-moved`);
+    symlinkSync(elsewhere, swapped);
+    seen.push(mode);
+    fchmodSync(fd, mode);
+  }), undefined, 'the opened folder is held');
+  assert.deepEqual(seen, [0o700]);
+  assert.equal(lstatSync(`${swapped}-moved`).mode & 0o7777, 0o700, 'the folder that was opened is 0700');
+  assert.equal(lstatSync(elsewhere).mode & 0o7777, 0o770, 'what the name points at now is untouched');
+});
 
 test('recipeProblems takes ownTools "refused" and work "fresh", and names any other value', () => {
   const recipe = { id: 'x', command: '/bin/true', billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 1 }, declares: { load: true, mcp: 'http' } };

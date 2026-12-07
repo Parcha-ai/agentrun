@@ -2529,12 +2529,15 @@ class SqliteStore implements Store {
         }),
       // On the claim's epoch alone, as run_live's drop: a runner clearing its own rows after its lease ran out takes no
       // one else's. No kind clears the whole run; a kind with no tag that kind's rows; a kind and a tag that one row.
-      drop: async (claim, kind, tag) => {
+      drop: async (claim, kind, tag, expectedId) => {
+        if (expectedId !== undefined && (kind === undefined || tag === undefined)) throw new TypeError("a viewer ID requires a kind and tag");
         const narrow = kind === undefined ? "" : tag === undefined ? " AND kind = ?" : " AND kind = ? AND tag = ?";
         const narrowParams = kind === undefined ? [] : tag === undefined ? [kind] : [kind, tag];
+        const identity = expectedId === undefined ? "" : " AND epoch = ? AND viewer_id = ?";
+        const identityParams = expectedId === undefined ? [] : [claim.epoch, expectedId];
         await db.write([{
-          sql: `DELETE FROM computer_viewers WHERE run_id = ?${narrow} AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ?${d.shareLock})`,
-          params: [claim.runId, ...narrowParams, claim.runId, claim.epoch],
+          sql: `DELETE FROM computer_viewers WHERE run_id = ?${narrow}${identity} AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ?${d.shareLock})`,
+          params: [claim.runId, ...narrowParams, ...identityParams, claim.runId, claim.epoch],
         }]);
       },
       // The server's read: only the run's epoch, under a live lease on the store's clock, written by the run's runner.
@@ -3570,7 +3573,17 @@ class SqliteStore implements Store {
   }
 
   async flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void> {
-    const write = async () => void (await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true }));
+    const flush: Statement = { sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" };
+    // With a proof (RunStorage.landed): read first in the flush's own transaction (on Postgres pipelined behind its BEGIN,
+    // the same round trip), then the write with the COMMIT behind it; a proof that fails rolls the flush back.
+    const write = async (prove?: (tx: Tx) => Promise<void>) => {
+      if (prove === undefined) return void (await this.#db.write([flush], { full: true }));
+      await this.#db.transaction(async (tx) => {
+        await prove(tx);
+        if (tx.later !== undefined) void tx.later(flush);
+        else await tx.step(flush);
+      }, { full: true });
+    };
     // A run's loop's flush: its journal's lazy commits proven held (RunStorage.landed), a closed journal's too.
     if (claim === undefined) return write();
     const key = journalKey(claim);

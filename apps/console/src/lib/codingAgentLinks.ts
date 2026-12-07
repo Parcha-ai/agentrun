@@ -8,7 +8,11 @@ export const codingAgentLabels: Record<CodingAgent, string> = {
 export function readCodingAgent(): CodingAgent | "" {
   try {
     const value = localStorage.getItem(CODING_AGENT_PREFERENCE);
-    return codingAgents.includes(value as CodingAgent) ? value as CodingAgent : "";
+    if (value !== null) return codingAgents.includes(value as CodingAgent) ? value as CodingAgent : "";
+    const legacy = localStorage.getItem("agentrun.coding-agent") as CodingAgent;
+    if (!codingAgents.includes(legacy)) return "";
+    rememberCodingAgent(legacy);
+    return legacy;
   } catch { return ""; }
 }
 export function rememberCodingAgent(agent: CodingAgent) {
