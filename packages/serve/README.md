@@ -662,9 +662,11 @@ server's public address, `AGENTRUN_PUBLIC_URL` (the image gives both processes t
 the server, and the server relays its socket to the runner that made it: the runner keeps its own attach hub on a
 private listener (loopback; across hosts, its `AGENTRUN_RUNNER_LIVE_HOST`, which the server's `AGENTRUN_RUNNER_HOSTS`
 must list; runners that are replicas with no host name of their own give both an IPv4 block instead, below), and the server reaches it only with a proof for that machine's token, that runner and a
-time within 10 seconds, taken once: signed with the server's Ed25519 key (`AGENTRUN_RELAY_SIGNING_KEY`) for a runner
-that holds the public key (`AGENTRUN_RELAY_PUBLIC_KEY`), which takes no other proof, else an HMAC under a key derived from
-the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart). A dial it cannot relay (its runner gone, not answering, or restarted since) is
+time within 10 seconds, taken once: signed with the server's Ed25519 or ML-DSA-65 key (`AGENTRUN_RELAY_SIGNING_KEY`) for
+a runner that holds public keys (`AGENTRUN_RELAY_PUBLIC_KEY`: one or more, up to 4, each Ed25519 or ML-DSA-65, their SPKI
+PEMs one after another), which takes a proof good under any of them and no other proof, else an HMAC under a key derived
+from the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart, which also says how the
+server's key changes with no dial or live view refused). A dial it cannot relay (its runner gone, not answering, or restarted since) is
 answered 503 in words that name the run, `a dial for run <run> (machine <machine>)`, and never the machine's token. The
 runner's create, waiting for that machine, ends at once in the same words and deletes it; the run makes a new machine at
 its next claim. A runner apart with no public address refuses such a create, naming the fix above,
@@ -1595,6 +1597,13 @@ kind; a stored setting or a launch's computer that has them on another kind fail
 started); an agent without it is checked for nothing, and its revision is as before. A template states them as `needs`
 beside `computer: [shell]` ([templates](templates/README.md)), and apply writes them onto the sandbox it picks, or
 refuses where the shell here is no sandbox.
+
+**A sandbox that stops answering as it starts.** A sandbox whose provider can't mount the run's folder has the folder
+pushed into it at the run's first tool call that needs it. One that stops answering during that push (a call past its
+time, its connection lost) is deleted, and one new sandbox is made in its place and pushed the folder from the start. The
+tool call waits for it, and its command runs once, on the new one. The second one's failure ends the run. No second
+sandbox is made when the first one's delete fails, the run was stopped or another runner has it, or the failure is any
+other: the disk's, a refusal, or the sandbox's set-up after the push.
 
 **A lost sandbox.** A run's sandbox can be lost mid-run: its vendor deleted it (from its own console or API), or no
 longer has it. The tool call in flight when the loss is confirmed fails with code `gone`: `the computer <name> was lost
@@ -6405,6 +6414,14 @@ round on the agent's learning, whatever its harness:
   cut first). Its request is the served run's, under the run's cost cap. The setting is read at each compile: turning
   it on or off changes only the workflows compiled after that, never one already kept. An agent whose workflows run
   through an SDK bridge ignores it.
+- Its answer's step-down, with `learning.answer_step_down: true` (off by default): once a workflow is promoted and
+  serving, the server writes the same workflow with its answering step on the fast tier (`AGENT_MODEL_FAST`) as its
+  newest revision and checks it at the same bar as a promotion, on the agent's own answers alone. It serves only runs
+  its audits can rebuild, each of its first 10 served runs audited and one disagreement holding it. Held, the revision
+  that answers on the agent's model serves again (never the agent), its text goes back to the folder, and the answer
+  is not stepped down again until a new revision is promoted. Nothing happens where the fast tier is the run's own
+  model, where the agent can call a tool that writes, or where a run can't be audited. The run's receipt and the
+  console's Learning tab say when a fast-answer revision served, is being checked, or fell back.
 
 The turn runs under the run's own cap, with no reserve, and within 10 minutes; its rows are labelled `learning`, and the
 run's answer stays the job's. While it runs, the run reads `reflecting` on every harness. A run with no words from its

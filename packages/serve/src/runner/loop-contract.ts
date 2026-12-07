@@ -50,6 +50,12 @@ export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d
  *  and never finished, which its read serves as the answer, cut as it came. */
 export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
 
+/** A run's failed end when its turn gave no answer and no error of its own (pi's, whose model error is its journal's
+ *  alone): it says nothing of why, so the run's read serves the model error the run ended on (store-view.ts). */
+export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the run gave no answer (${status})`;
+const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
+export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
+
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
 export type EndOfRunKept = Readonly<Record<string, string | number | boolean | null>>;
@@ -106,8 +112,11 @@ export type LoopEnd =
   /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
    *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
    *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
-   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean }
+   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
+   *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
+   *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
+   *  selfClosed). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since

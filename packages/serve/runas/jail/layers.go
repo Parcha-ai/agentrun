@@ -21,6 +21,7 @@ type policy struct {
 	reads   []string
 	cpu     uint64 // RLIMIT_CPU in seconds, soft and hard alike: the kernel kills at it (the caller's deadline comes first)
 	memory  uint64 // RLIMIT_AS in bytes
+	data    uint64 // RLIMIT_DATA in bytes
 	files   uint64 // RLIMIT_NOFILE
 	threads uint64 // RLIMIT_NPROC's headroom over the tasks the uid runs when the jail starts
 }
@@ -30,6 +31,7 @@ type policy struct {
 const (
 	maxCPU     = 86400
 	maxMemory  = 64 << 30
+	maxData    = 64 << 30
 	maxFiles   = 1 << 16
 	maxThreads = 1 << 16
 )
@@ -427,6 +429,7 @@ func setLimits(p policy) (string, error) {
 	// POSIX messages (mq_open is refused too).
 	limits := []lim{
 		{"AS", syscall.RLIMIT_AS, p.memory},
+		{"DATA", syscall.RLIMIT_DATA, p.data},
 		{"CORE", syscall.RLIMIT_CORE, 0},
 		{"FSIZE", syscall.RLIMIT_FSIZE, 0},
 		{"NOFILE", syscall.RLIMIT_NOFILE, p.files},
@@ -442,10 +445,14 @@ func setLimits(p policy) (string, error) {
 	for _, c := range []struct {
 		flag       string
 		value, max uint64
-	}{{"--cpu", p.cpu, maxCPU}, {"--memory", p.memory, maxMemory}, {"--files", p.files, maxFiles}} {
+	}{{"--cpu", p.cpu, maxCPU}, {"--memory", p.memory, maxMemory}, {"--data", p.data, maxData}, {"--files", p.files, maxFiles}} {
 		if c.value > c.max {
 			return "", fmt.Errorf("%s %d is above %d, the most the jail allows", c.flag, c.value, c.max)
 		}
+	}
+	// Always a memory limit: a policy that set none would leave the program's writable memory to the host's.
+	if p.data == 0 {
+		return "", errors.New("--data 0 would leave the program no writable memory")
 	}
 	limits = append(limits, lim{"CPU", syscall.RLIMIT_CPU, p.cpu})
 	var said []string

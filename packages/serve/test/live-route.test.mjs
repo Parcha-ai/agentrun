@@ -9,6 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { within } from "./runner-support.mjs";
 import { serve } from "./support.mjs";
 import { atTestEnd, client as pgClient, connectionsLeft, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -161,7 +162,10 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   });
   assert.equal((await get(server, "/v2/health")).status, 200, "health reads the store while it works");
   try {
-    const live = await get(server, "/v2/live");
+    const [live] = await Promise.all([
+      get(server, "/v2/live"),
+      within(feedRead, "the run-change feed read the broken store during GET /v2/live", 10_000),
+    ]);
     assert.equal(live.status, 200, JSON.stringify(live.body));
     assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
     assert.deepEqual(liveCalls, [], "live called nothing of the store");

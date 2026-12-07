@@ -5,36 +5,9 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { timelineWake } from "../dist/live/timeline-wake.js";
 import { wakeCommands } from "../dist/store/command-wake.js";
 import { openStore } from "../dist/store/index.js";
+import { timelineFrames } from "./fixtures/timeline-sse.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
-
-async function* frames(server, runId, signal, { after, limit } = {}) {
-  const url = new URL(`/v2/runs/${runId}/timeline`, server.url);
-  if (limit !== undefined) url.searchParams.set("limit", String(limit));
-  const response = await fetch(url, {
-    headers: {
-      authorization: `Bearer ${server.token}`, accept: "text/event-stream",
-      ...(after === undefined ? {} : { "Last-Event-ID": String(after) }),
-    },
-    signal,
-  });
-  assert.equal(response.status, 200);
-  let pending = "";
-  for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
-    pending += text;
-    let boundary;
-    while ((boundary = pending.indexOf("\n\n")) !== -1) {
-      const frame = pending.slice(0, boundary);
-      pending = pending.slice(boundary + 2);
-      if (frame.startsWith(":")) continue;
-      const lines = Object.fromEntries(frame.split("\n").map((line) => {
-        const colon = line.indexOf(":");
-        return [line.slice(0, colon), line.slice(colon + 1).trimStart()];
-      }));
-      yield { event: lines.event, id: lines.id, data: JSON.parse(lines.data) };
-    }
-  }
-}
 
 async function useTimelineStore(t) {
   if (PG_URL) {
@@ -80,14 +53,14 @@ test("timeline SSE resumes a live run and sends the final rows before one end wi
     });
     await commitWrites(journal, [{ type: "conversation", value: { id: 1 } },
       { type: "entry", value: await entry("pi.user", "user", "First question.") }], BACKGROUND_CONTEXT);
-    stream = frames(server, runId, signal);
+    stream = timelineFrames(server, runId, signal);
     const initial = (await stream.next()).value;
     assert.equal(initial.event, "rows");
     assert.equal(initial.id, String(initial.data.next_after));
     assert.ok(initial.data.rows.some((row) => row.text === "First question."));
     assert.deepEqual(wakeJournals, [], "the SSE wake never opens a claim journal to replay history");
 
-    resumed = frames(server, runId, signal, { after: initial.id });
+    resumed = timelineFrames(server, runId, signal, { after: initial.id });
     const caughtUp = (await resumed.next()).value;
     assert.equal(caughtUp.event, "rows");
     assert.equal(caughtUp.data.final, false);
@@ -115,7 +88,7 @@ test("timeline SSE resumes a live run and sends the final rows before one end wi
     assert.equal((await resumed.next()).done, true);
     assert.deepEqual(wakeJournals, [], "the readers never open a wake journal");
 
-    resumed = frames(server, runId, signal, { after: initial.id, limit: 1 });
+    resumed = timelineFrames(server, runId, signal, { after: initial.id, limit: 1 });
     const replay = [];
     for await (const frame of resumed) replay.push(frame);
     const pages = replay.slice(0, -1);
@@ -144,7 +117,7 @@ test("timeline SSE closes when a claim fails before any messages arrive", { time
   assert.ok(claim);
   const abort = new AbortController();
   const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]);
-  const stream = frames(server, runId, signal);
+  const stream = timelineFrames(server, runId, signal);
   try {
     assert.equal((await stream.next()).value.data.final, false);
     const journal = server.store.journal(claim);

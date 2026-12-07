@@ -583,6 +583,7 @@ export interface components {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
     max_requests?: number;
@@ -1261,6 +1262,10 @@ export interface components {
       } | {
         kind: "learning_cost_usd";
         usd: number | null;
+      } | {
+        kind: "answer_step_down";
+        workflow: string;
+        state: "served" | "checking" | "fell_back";
       })[];
     } | null;
     path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
@@ -1321,6 +1326,7 @@ export interface components {
         stop_window?: number;
         repick?: boolean;
         repick_max_chars?: number;
+        answer_step_down?: boolean;
       };
     };
     repo?: string;
@@ -5813,6 +5819,9 @@ export interface operations {
         replay_id?: string;
         commit?: string;
         via?: "sdk";
+        step_down?: {
+          from: string;
+        };
         audit?: {
           window: number;
           disagree: number;
