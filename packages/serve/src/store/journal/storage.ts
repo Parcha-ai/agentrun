@@ -112,6 +112,8 @@ function readsOf(db: JournalConnection): Pick<SqliteExecutor, "get" | "all"> {
 /** A run's first id to mint: pi's root conversation is 1. */
 export const JOURNAL_FIRST_ID = 2;
 const FIRST_ID = JOURNAL_FIRST_ID;
+/** The most ids one statement of a batch's id check reads (#readChecks): far under what SQLite or Postgres binds. */
+const ID_READ_GROUP = 1000;
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 
@@ -627,7 +629,14 @@ export class RunStorage implements Journal {
       const id = write.type === "document.create" || write.type === "document.copy" ? write.record.id : write.value.id;
       return [id as unknown as number];
     }))];
-    const types = ids.length > 0 ? executor.all<{ id: number; record_type: string }>(`SELECT id, record_type FROM ${T.recordIds} WHERE run_id = ? AND id IN (${ids.map(() => "?").join(", ")})`, this.#runId, ...ids) : Promise.resolve([]);
+    // In groups of ID_READ_GROUP, all sent before any is awaited: a batch can hold a whole imported conversation (import.ts
+    // transcriptOf), more ids than one statement may bind (SQLite: 32,766 parameters; Postgres: 65,535).
+    const groups: Promise<{ id: number; record_type: string }[]>[] = [];
+    for (let at = 0; at < ids.length; at += ID_READ_GROUP) {
+      const group = ids.slice(at, at + ID_READ_GROUP);
+      groups.push(ahead(executor.all<{ id: number; record_type: string }>(`SELECT id, record_type FROM ${T.recordIds} WHERE run_id = ? AND id IN (${group.map(() => "?").join(", ")})`, this.#runId, ...group)));
+    }
+    const types = Promise.all(groups).then((rows) => rows.flat());
     const documents = [...actions].map(([id, action]) => {
       const row = executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, this.#runId, id);
       const version = action.content?.kind === "delta" ? executor.get<{ version: number }>(`SELECT version FROM ${T.documentRevisions} WHERE run_id = ? AND document_id = ? ORDER BY seq DESC LIMIT 1`, this.#runId, id) : Promise.resolve(undefined);
