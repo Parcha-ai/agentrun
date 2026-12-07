@@ -99,15 +99,33 @@ const broughtBy = (computer: unknown): readonly string[] => {
   return kind === "browser" ? ["browser"] : kind === "desktop" || kind === "phone" ? COMPUTER_TOOLS : [];
 };
 
-/** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only by
- *  the rule a check's replay skips a write by (learn/replay-calls.ts toolClassOf: an MCP tool by its pinned annotations,
- *  readOnlyHint, a built-in by READ_TOOLS); undefined when every one only reads. An agent that can call one is never
- *  audited: its shadow, a second run of the agent on the same input, could do that write again. */
+/** The built-ins a shadow may call with nothing changed outside its own run: the audit's own list, by what each tool does
+ *  (tool-list.ts TOOL_LIST), never the replay's READ_TOOLS (which tools a check's call node may run live, another
+ *  question: a replay's live file read would read the replay run's folder, not the graded run's).
+ *    read             reads a file in the run's own work/ (in a sandbox, an image in the run's own box too).
+ *    web_fetch        reads a public page.
+ *    web_search       reads a search's results.
+ *    pdf_pages        draws a document's pages into the run's own work/.
+ *    llm              one model completion, no tools.
+ *    email_search     searches mailboxes opened read-only (EXAMINE): no flag changes (email/mail.ts).
+ *    email_read       reads a message with BODY.PEEK: it stays as unread as it was (email/tools.ts).
+ *    calendar_events  reads the calendar's iCal address.
+ *  Every other built-in can change something outside the run, or reach a person: write, edit, web_save and fal write
+ *  files or spend; bash and its background tools run commands; email_draft, email_send and email_file change the
+ *  mailbox; browser and a computer's tools act on a live page or screen; ask_person asks a person; subagent,
+ *  learned_workflow, tools_call and codemode call other tools. A name not listed is a write. */
+export const AUDIT_READ_TOOLS: readonly string[] = ["read", "web_fetch", "web_search", "pdf_pages", "llm", "email_search", "email_read", "calendar_events"];
+
+/** The first tool agent revision `revision` can call (its grants, and what its computer brings) that is not read-only:
+ *  an MCP tool by its pinned annotations, readOnlyHint (learn/replay-calls.ts toolClassOf), a built-in by
+ *  AUDIT_READ_TOOLS; undefined when every one only reads. An agent that can call one is never audited: its shadow, a
+ *  second run of the agent on the same input, could do that write again. */
 export function auditWriterOf(revision: { readonly body: unknown; readonly mcpPin: unknown } | undefined): string | undefined {
   const body = revision?.body as { tools?: unknown; computer?: unknown } | undefined;
   const granted = Array.isArray(body?.tools) ? body.tools.filter((tool): tool is string => typeof tool === "string") : [];
   const annotations = pinAnnotations(revision?.mcpPin as McpPin | null | undefined);
-  return [...granted, ...broughtBy(body?.computer)].find((tool) => toolClassOf(tool, annotations) !== "read");
+  const reads = (tool: string) => (tool.startsWith("mcp:") ? toolClassOf(tool, annotations) === "read" : AUDIT_READ_TOOLS.includes(tool));
+  return [...granted, ...broughtBy(body?.computer)].find((tool) => !reads(tool));
 }
 
 /** What the promotions read says of an agent never audited (auditWriterOf names `tool`). */

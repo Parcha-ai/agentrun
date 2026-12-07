@@ -750,7 +750,7 @@ test("(agree_on) with an output schema of enum and boolean fields, no agree_on a
 });
 
 // Review on #3061 r4 (PRRT_kwDOUmdVMs64SUUv): a shadow never waits on a person. Its agent only reads (web_fetch, a
-// built-in the readOnlyHint rule reads as a read: learn/replay-calls.ts READ_TOOLS), and its owner set web_fetch to ask:
+// built-in the audit reads as a read: learn/audit.ts AUDIT_READ_TOOLS), and its owner set web_fetch to ask:
 // the shadow's call is asked at the gate (never let through) and the shadow ends there at once, `parked`, the ask
 // withdrawn in that end, so nothing waits on anyone, and the served run's all-in is known (its batch row closes).
 test("(r5) an all-read agent whose owner set web_fetch to ask: the shadow ends parked at the ask, no approval pending anywhere, the served run's all-in known", { timeout: 300_000 }, async (t) => {
