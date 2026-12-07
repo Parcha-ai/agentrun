@@ -1,8 +1,5 @@
-// The stalled case's fence check (conformance/harness.ts fenceHeld), read on the runner process's own events. Once the
-// process went on, its lease run out, the fence is kept in one of two ways, and which one a box shows is its timing:
-// the old loop's write is tried and refused by the fence, by name; or the runner sees its claim lost and stops the loop
-// before it writes at all. Both pass, deterministically; a write of the old epoch that lands fails, saying how long after
-// the claim was lost; and a process that neither tried a write nor said its claim was lost fails.
+// The stalled process can write again after a successful same-epoch revival. Otherwise its writes are refused by the
+// fence or the runner stops the loop when it loses the claim. These traces check all three outcomes in event order.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -13,12 +10,12 @@ const claimed = { runner: "runner-process", at: 1_000, type: "claimed", claim: {
 const lost = { runner: "runner-process", at: WENT_ON + 5, type: "claim-lost", runId: "run-1", epoch: 1, why: "not-renewed" };
 
 test("a write the old loop tried once it went on, refused by the fence by name, keeps the fence", () => {
-  fenceHeld([claimed, { at: WENT_ON + 3, type: "commit-refused", epoch: 1, name: "Fenced" }, lost], WENT_ON);
+  assert.equal(fenceHeld([claimed, { at: WENT_ON + 3, type: "commit-refused", epoch: 1, name: "Fenced" }, lost], WENT_ON), undefined);
 });
 
 test("a loop the runner stopped before any write, its claim said lost once it went on, keeps the fence (a loaded box's order)", () => {
   // CI's order on a loaded runner: the lapsed lease is seen and the loop stopped before its intent is committed.
-  fenceHeld([claimed, lost], WENT_ON);
+  assert.equal(fenceHeld([claimed, lost], WENT_ON), undefined);
 });
 
 /** #1979's CI, node 24 (job 128921560458), the runner process's own events as the failing check printed them: its first
@@ -57,4 +54,27 @@ test("a write of the old epoch that lands after the claim was lost fails, saying
 test("a process that neither tried a write nor said its claim was lost once it went on fails", () => {
   assert.throws(() => fenceHeld([claimed, { ...lost, at: WENT_ON - 1 }], WENT_ON), /^AssertionError.*: the old loop /);
   assert.throws(() => fenceHeld([claimed], WENT_ON), /^AssertionError.*: the old loop /);
+});
+
+const resumed = [claimed, { at: WENT_ON - 1, type: "stopping" }, { at: WENT_ON, type: "continued" }];
+const revived = { at: WENT_ON + 4, type: "claim-revived", epoch: 1 };
+const resumedCommit = { at: WENT_ON + 4, type: "commit-landed", epoch: 1 };
+
+test("a successful revival authorizes a following commit of the same epoch, even in the same millisecond", () => {
+  assert.equal(fenceHeld([...resumed, revived, resumedCommit], WENT_ON), claimed.claim.epoch);
+});
+
+test("a takeover unseen by the old runner can never authorize its commit without a confirmed revival", () => {
+  assert.throws(() => fenceHeld([...resumed, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
+});
+
+test("a revival at a later event or a different epoch cannot authorize an old commit", () => {
+  assert.throws(() => fenceHeld([...resumed, resumedCommit, revived], WENT_ON), /an epoch-1 commit landed/);
+  assert.throws(() => fenceHeld([...resumed, { ...revived, epoch: 2 }, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
+});
+
+test("an earlier revival cannot authorize an old commit after the epoch is lost or superseded", () => {
+  const takeover = { type: "claimed", at: revived.at, claim: { ...claimed.claim, epoch: 2 } };
+  assert.throws(() => fenceHeld([...resumed, revived, { ...lost, at: revived.at }, resumedCommit], WENT_ON), /after its claim was lost/);
+  assert.throws(() => fenceHeld([...resumed, revived, takeover, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
 });
