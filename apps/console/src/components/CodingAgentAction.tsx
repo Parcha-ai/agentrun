@@ -156,10 +156,13 @@ export function CodingAgentAction({ label, prompt, playgroundHref, playgroundLab
       {playgroundHref && <a role="menuitem" tabIndex={-1} href={playgroundHref} className={itemStyle} onClick={() => setOpen(false)}><Code className="size-4" aria-hidden />{playgroundLabel}</a>}
       <button type="button" role="menuitem" tabIndex={-1} className={itemStyle} onClick={() => { if (review) openDraft(); else { trigger.current?.focus(); void copy(); } }}><Copy className="size-4" aria-hidden />{review ? "Review prompt" : "Copy prompt"}</button>
     </div>, document.body)}
-    {(reviewing || fallback) && <Dialog open onClose={closePrompt} initialFocus={field} title={reviewing ? label : "Copy prompt"}
+    {(reviewing || fallback) && <Dialog open onClose={closePrompt} initialFocus={field} hideClose title={reviewing ? label : "Copy prompt"}
       description={reviewing ? `Review and edit this prompt, then paste it into ${agent ? codingAgentLabels[agent] : "your coding agent"}.` : undefined}
-      footer={reviewing ? <>{copied && <span role="status">Prompt copied</span>}
-        <Button size="sm" onClick={() => void copy(draft)} disabled={!draft.trim()}><Copy aria-hidden /> Copy prompt</Button></> : undefined}>
+      footer={<>
+        {reviewing && copied && <span role="status">Prompt copied</span>}
+        <Button size="sm" onClick={closePrompt} aria-label="Close prompt">Close</Button>
+        {reviewing && <Button size="sm" onClick={() => void copy(draft)} disabled={!draft.trim()}><Copy aria-hidden /> Copy prompt</Button>}
+      </>}>
       {fallback && <p className="mb-3 text-body text-muted-foreground" role="status">Clipboard access is unavailable. {reviewing ? "Copy the selected prompt with your keyboard." : "Copy this prompt into your coding agent."}</p>}
       <Textarea ref={field} readOnly={!reviewing} aria-label="Prompt to copy" value={draft ?? prompt} rows={9} className="w-full resize-y border bg-card p-3 font-mono text-small"
         onFocus={(event) => { if (!reviewing) event.currentTarget.select(); }}
