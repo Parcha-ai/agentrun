@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.245 (2026-12-04)
+
+- `openrouterProvider` now lists the Decisions models in OpenRouter's public catalog. `listedModels()` returns the ids from the last successful read and never waits or sends a request; before a read succeeds it returns undefined. `readCatalog()` starts that read, or joins the one in progress, and returns the ids, or null when the catalog can't be read. Listing and `priceOf` share one read, so listing a model and pricing it cost a single catalog request. <!-- changes/decisions-openrouter-listed-models.md -->
+
 ## 0.1.0-beta.60 (2026-11-26)
 
 - OpenRouter, Anthropic and Parallel now map a 402 (the account is out of credit) to `payment_required`, as Jev does. It was `http`. A workflow decision on an out-of-credit account is now booked at $0, and serve's run cost says $0, where it booked the hold. <!-- changes/decisions-payment-required.md -->
