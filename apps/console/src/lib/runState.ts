@@ -1,3 +1,4 @@
+import { when } from "./format";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
@@ -92,5 +93,17 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     canCancel: !final,
     canMessage: messageMode !== null,
     messageMode,
+  };
+}
+
+/** Why a queued run has not started, from its read's `queued_for` (sent by a backend that holds a start, never by
+ *  serve): the badge's label and the Report tab's words, or null for a run nothing holds. */
+export function heldStart(run: Pick<Run, "status" | "queued_for">): { label: string; title: string; note: string } | null {
+  const held = run.status === "queued" ? run.queued_for : null;
+  if (!held) return null;
+  return {
+    label: "Usage limit",
+    title: "Waiting for the usage limit",
+    note: `The usage limit holds its start until ${when(held.retry_at)}, then it starts on its own. Nothing is charged while it waits.`,
   };
 }

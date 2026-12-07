@@ -28,7 +28,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
+import { heldStart, isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/viewing";
@@ -115,7 +115,10 @@ const NOT_THE_ASK = {
  *  that asked a question (named so, or with no `pending` served) waits for the answer, in the box below where the server
  *  takes one from here; a stopped one (input required, idle) stopped before it wrote one, and a message continues it; a
  *  paused workflow run starts no step until it is resumed. */
-function beforeAnswer(run: Pick<Run, "status" | "state" | "pending">, view: RunView): { title: string; note: string; spin: boolean } {
+function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "queued_for">, view: RunView): { title: string; note: string; spin: boolean } {
+  // A start the backend's usage limit holds: when it starts on its own.
+  const held = heldStart(run);
+  if (held) return { title: held.title, note: held.note, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
