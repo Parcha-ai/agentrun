@@ -6589,6 +6589,7 @@ class _ListFalModelsResponseModelsItemRequired(TypedDict):
 class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
     price_usd: float
     name: str
+    priced_by: Literal["length", "count"]
     category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
     featured: Literal[True]
     retires_at: str
