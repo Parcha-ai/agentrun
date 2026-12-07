@@ -62,7 +62,7 @@ const runNode = createHarnessRunner(
   setting names another host. `installHostWrapper(codexPath)` (`@parcha/agentrun-harness-codex/host-jail`) writes a
   wrapper there. The wrapper runs the package's real host (`bin/codex-code-mode-host`) under `agentrun-jail`, with no
   environment, no_new_privs, Landlock to the host alone, the script seccomp filter with one AF_UNIX socketpair, and
-  `--group-leader-ok --unix-pairs --memory 2 TiB --data 4 GiB --cpu 86400 --threads 256`. The adapter checks the
+  `--group-leader-ok --unix-pairs --memory 2 TiB --data 4 GiB --cpu 86400 --threads 65536`. The adapter checks the
   wrapper against `CODE_MODE_HOST_WRAPPER_SHA256` and the real host against `CODE_MODE_HOST_SHA256`. `codeModeHostJail`
   defaults to the process's `AGENTRUN_SCRIPT_JAIL` (and `AGENTRUN_SCRIPT_JAIL_PATH`), and the adapter tells the wrapper
   the setting through `AGENTRUN_CODE_MODE_HOST_JAIL`:

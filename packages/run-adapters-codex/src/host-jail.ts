@@ -41,8 +41,11 @@ export function codeModeHostJailOf(env: NodeJS.ProcessEnv = process.env): CodeMo
  *  - --memory 2 TiB, --data 4 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
  *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB);
  *  - --cpu 86400: the host lives as long as Codex's app-server, every script of the session in it;
- *  - --threads 256: its 21 threads, and room for the uid's other tasks that start meanwhile (serve's SCRIPT_THREADS). */
-export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "256"]);
+ *  - --threads 65536, the most the jail allows: RLIMIT_NPROC counts every task of the uid, and the host, which lives as
+ *    long as Codex does, starts threads as it needs them (21 at rest): a smaller headroom fails its next thread once the
+ *    uid's other tasks grow past it (measured: 256 failed a yielded cell with "code-mode host transport failed"). Its
+ *    filter refuses a clone that is no thread, so this bounds only its threads, and RLIMIT_DATA their stacks. */
+export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "65536"]);
 
 const HOST = "codex-code-mode-host";
 

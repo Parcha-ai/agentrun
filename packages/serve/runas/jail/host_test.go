@@ -3,10 +3,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,8 +22,10 @@ import (
 
 // The flags a code-mode host's wrapper passes (the Codex adapter's src/host-jail.ts, HOST_JAIL_FLAGS): Codex starts its
 // host as a process-group leader of its own, the host opens one AF_UNIX socketpair as it starts, and its V8 reserves
-// about 1.35 TiB of address space it never touches, so its writable memory is bounded by RLIMIT_DATA instead.
-var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "256"}
+// about 1.35 TiB of address space it never touches, so its writable memory is bounded by RLIMIT_DATA instead. It lives
+// as long as its Codex does, starting threads as it needs them while its uid's other tasks come and go, so its thread
+// headroom is the most the jail allows (TestTheHostStartsThreadsAfterItsUidGrew).
+var hostFlags = []string{"--group-leader-ok", "--unix-pairs", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "65536"}
 
 // The host's filter is the script filter with two changes, each behind its own flag: socketpair takes AF_UNIX
 // (--unix-pairs), and TIOCSTI and TIOCLINUX are refused on any descriptor (--group-leader-ok, whose program shares its
@@ -172,7 +176,7 @@ func TestGroupLeaderOKRefusesAControllingTerminal(t *testing.T) {
 }
 
 // cttyHelper is the `ctty` helper: it takes a pty as its controlling terminal (it was started in a session of its own),
-// then runs the jail, as a group leader in that session, on /bin/true with --group-leader-ok. Its exit is the jail's.
+// then runs the jail, as a group leader in that session, on the noop helper with --group-leader-ok. Its exit is the jail's.
 func cttyHelper(args []string) int {
 	ptmx, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -319,4 +323,85 @@ func TestTheProbeRefusesAFlagItDoesNotKnow(t *testing.T) {
 			t.Errorf("%v: %v, stdout %q, stderr %q; want refused, nothing run", args, err, stdout.String(), stderr.String())
 		}
 	}
+}
+
+// RLIMIT_NPROC counts every task of the uid, and the jail sets it at the uid's count when the program starts plus
+// --threads. A code-mode host lives as long as its Codex does, beside everything else its uid runs, and starts threads
+// as it needs them (its runtime's pools): the uid's tasks that start after it must leave it room for its own. Its
+// filter refuses a clone that is no thread, so the limit bounds only its threads. The host runs, the uid starts 400
+// more tasks (above the 256 the host's flags once gave), and the host then starts 64 threads.
+func TestTheHostStartsThreadsAfterItsUidGrew(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := append(append([]string{"exec", "--parent", caller}, hostFlags...), "--read", self, "--", self, "-test.run=^TestHelper$", "--", "late-threads", "64")
+	cmd := exec.Command(jailBinary(t), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	ready := make([]byte, len("ready\n"))
+	if _, err := io.ReadFull(stdout, ready); err != nil || string(ready) != "ready\n" {
+		cmd.Wait()
+		t.Fatalf("the host never ran: %q %v, stderr %q", ready, err, stderr.String())
+	}
+	var grown []*exec.Cmd
+	defer func() {
+		for _, c := range grown {
+			c.Process.Kill()
+			c.Wait()
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		c := exec.Command("sleep", "60")
+		if err := c.Start(); err != nil {
+			t.Fatalf("task %d of the uid's growth: %v", i, err)
+		}
+		grown = append(grown, c)
+	}
+	stdin.Write([]byte("go\n"))
+	rest, _ := io.ReadAll(stdout)
+	cmd.Wait()
+	if strings.TrimSpace(string(rest)) != "threads 64" {
+		t.Errorf("the host's threads after its uid grew by 400 tasks: %q, stderr %q; want \"threads 64\"", rest, stderr.String())
+	}
+}
+
+// lateThreadsHelper is the `late-threads N` helper: it says it is ready, waits for a line, then starts N threads of
+// its own and says so once each runs. A thread the kernel refuses ends it (the Go runtime's fatal error).
+func lateThreadsHelper(args []string) int {
+	n, err := strconv.Atoi(args[0])
+	if err != nil {
+		return 3
+	}
+	fmt.Println("ready")
+	if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		return 3
+	}
+	started := make(chan struct{})
+	hold := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func() {
+			runtime.LockOSThread()
+			started <- struct{}{}
+			<-hold
+		}()
+	}
+	for i := 0; i < n; i++ {
+		<-started
+	}
+	fmt.Printf("threads %d\n", n)
+	return 0
 }

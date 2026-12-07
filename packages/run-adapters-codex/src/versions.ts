@@ -53,7 +53,7 @@ export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.fr
 /** The sha256 of the code-mode host's wrapper (host-jail.ts CODE_MODE_HOST_WRAPPER), a pin of the adapter's own: a file
  *  where Codex looks for its host first (codex-resources/) runs only if it is the pinned host or this wrapper, byte for
  *  byte, and the wrapper only with the pinned host beside it in bin/ (verify.ts). */
-export const CODE_MODE_HOST_WRAPPER_SHA256 = "6d1bd652160f831ef11ed82edd88cd172b0267500d19ada7b6b3e92195cec6ac";
+export const CODE_MODE_HOST_WRAPPER_SHA256 = "e09e019239ea7d08476b8d2487ac1d46935af1b391f9476fe2f0ee1cbc042d3d";
 
 /** The pinned Codex's bundled model catalog (`codex debug models --bundled`): each model id, and whether its `tool_mode` is
  *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs

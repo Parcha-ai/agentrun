@@ -39,6 +39,8 @@ func TestHelper(t *testing.T) {
 		os.Exit(paneTtyHelper(args[1:]))
 	case "ctty":
 		os.Exit(cttyHelper(args[1:]))
+	case "late-threads":
+		os.Exit(lateThreadsHelper(args[1:]))
 	case "gatewhy":
 		os.Exit(gateWhyHelper(args[1:]))
 	case "listening":

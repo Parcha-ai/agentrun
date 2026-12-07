@@ -138,7 +138,7 @@ for (const [name, verify] of [['verifyCodexBinary', async (...args) => verifyCod
   test(`${name}: a wrapper changed by one byte, or the host it runs not the pinned build, or not there, is refused`, async () => {
     const changed = fakePackage();
     const pins = pinsOf(changed);
-    writeFileSync(changed.wrapper, CODE_MODE_HOST_WRAPPER.replace('--threads 256', '--threads 257'));
+    writeFileSync(changed.wrapper, CODE_MODE_HOST_WRAPPER.replace('--threads 65536', '--threads 65535'));
     let result = await verify({ path: changed.codex }, pins);
     assert.ok(result instanceof CodexPinMismatch && result.pin === 'code_mode_host_sha256' && result.path === changed.wrapper, String(result));
     const other = fakePackage();
