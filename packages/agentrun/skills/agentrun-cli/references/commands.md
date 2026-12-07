@@ -375,6 +375,16 @@ Route: `POST /computers/held/{id}/call`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun computers exec ID`
+
+Start a command in the background on a held computer.
+
+Route: `POST /computers/held/{id}/exec`.
+
+- `--cwd STRING` (string): Where it runs, absolute or from the user's home. Absent: the computer's own.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
 ### `agentrun computers get ID`
 
 A held computer: where its start is, or the computer.
