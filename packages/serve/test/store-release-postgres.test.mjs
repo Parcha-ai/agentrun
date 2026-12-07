@@ -12,6 +12,12 @@ import { dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-targ
 
 const deps = { origin: "https://runs.example.test", serverSecrets: () => [], now: () => fixtureTime };
 const answer = "The fixture was read.";
+const waits = {
+  "run-held-person": "browser",
+  "run-parked-approval": "approval",
+  "run-parked-budget": "budget",
+  "run-parked-question": "question",
+};
 
 for (const [version, beforeVersion] of [["0.1.0-beta.230", 38], ["0.1.0-beta.363", 40]]) {
   test(`Postgres ${version} upgrades to the current schema and its runs can still be read`, postgresOnly("released Postgres store"), async (t) => {
@@ -48,6 +54,7 @@ for (const [version, beforeVersion] of [["0.1.0-beta.230", 38], ["0.1.0-beta.363
         }
         const view = await viewOverStore(store, id, deps);
         assert.ok(view, id);
+        if (id in waits) assert.equal(view.pending?.kind, waits[id], id);
         if (id === "run-completed-workflow") assert.deepEqual(view.result?.output, { answer }, id);
         if (id === "run-imported") {
           assert.equal(view.result?.final_answer, answer, id);
