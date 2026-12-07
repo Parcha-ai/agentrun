@@ -130,6 +130,40 @@ export function heldWithoutOwnersAt(install: string): boolean {
   return held !== undefined && process.getuid?.() === held.uid && mappedAlone(held.uid);
 }
 
+/** sealedExecOnly where the owners can't be seen (a process started as a slot's uid in a user namespace of it alone):
+ *  the program at `path` is a file of an install this process held to its runner's look (holdWithoutOwners), this
+ *  process is still the uid it held it as, so mapped (mappedAlone), the file's stat line is the one the walk found, less
+ *  the owner but with its link count, the install's seal has the line the runner found, and the seal's entry for the
+ *  program names its mode and size. Else undefined.
+ *
+ *  What this vouches for is the file the image's build hashed. That build's bake (the server's harness-install.ts
+ *  sealPrograms, run as root) read the program, wrote its sha256, mode and size into the seal, and made it exec-only
+ *  (root's, 0711). Nothing hashes it at runtime: neither the runner's user nor the slot's can read a root 0711 file, and
+ *  the runner's own check answers it by this same seal (above, by owners). So the guarantee is the install's chain held
+ *  by root alone since its build, which the runner saw in the host's view and this process holds by stat line: not a
+ *  sha256 taken now. */
+function heldSealed(path: string): SealedExecOnly | undefined {
+  for (const [install, held] of heldInstalls) {
+    if (!path.startsWith(install + sep)) continue;
+    if (process.getuid?.() !== held.uid || !mappedAlone(held.uid)) return undefined;
+    const within = path.slice(install.length + 1);
+    const line = held.files.get(within);
+    if (line === undefined) return undefined;
+    try {
+      const st = lstatSync(path, { bigint: true });
+      if (!st.isFile() || statLine(st) !== line) return undefined;
+      const sealSt = lstatSync(sealPathOf(install), { bigint: true });
+      if (!sealSt.isFile() || statLine(sealSt) !== held.seal) return undefined;
+      const entry = sealEntryIn(sealPathOf(install), within);
+      if (!entry || Number(st.mode & 0o7777n) !== entry.mode || Number(st.size) !== entry.size) return undefined;
+      return entry;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** The seal's entry for `within` in the install at `install`, when the seal is a regular file root alone holds on the
  *  root's device and names a whole entry for it; else undefined. */
 function sealedEntry(install: string, within: string, dev: number): SealedExecOnly | undefined {
@@ -137,6 +171,15 @@ function sealedEntry(install: string, within: string, dev: number): SealedExecOn
     const path = sealPathOf(install);
     const st = lstatSync(path);
     if (!st.isFile() || !rootOnly(st) || st.dev !== dev) return undefined;
+    return sealEntryIn(path, within);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The whole entry for `within` in the seal at `path`, read as it is; else undefined. */
+function sealEntryIn(path: string, within: string): SealedExecOnly | undefined {
+  try {
     const seal = JSON.parse(readFileSync(path, "utf8")) as { execOnly?: Record<string, Partial<SealedExecOnly>> };
     const entry = seal.execOnly && Object.hasOwn(seal.execOnly, within) ? seal.execOnly[within] : undefined;
     if (!entry || typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) return undefined;
@@ -151,12 +194,16 @@ function sealedEntry(install: string, within: string, dev: number): SealedExecOn
  *  to the seal without being read: `openError` is EACCES; `path` is absolute and normalized, inside an install directly
  *  under the image's baked root (bakedRoot); it and every folder from it up to that root are no link, root's alone and
  *  on the root's device; it is a regular file whose mode is exactly the sealed mode and whose size is the sealed size;
- *  and its install's seal is root's alone and names it. Undefined otherwise: the caller refuses as it would have. */
+ *  and its install's seal is root's alone and names it. Where this process can see no root's file as root's, only a file
+ *  of an install it held to its runner's look without owners (heldSealed). Undefined otherwise: the caller refuses as it
+ *  would have. */
 export function sealedExecOnly(path: string, openError: unknown, rootFile: string = BAKED_ROOT_FILE): SealedExecOnly | undefined {
   if ((openError as NodeJS.ErrnoException | undefined)?.code !== "EACCES") return undefined;
   if (!isAbsolute(path) || normalize(path) !== path) return undefined;
   const baked = bakedRoot(rootFile);
-  if (!baked || !path.startsWith(baked.root + sep)) return undefined;
+  // No root this process can see as root's: only a file of an install it held to its runner's look without owners.
+  if (!baked) return heldSealed(path);
+  if (!path.startsWith(baked.root + sep)) return undefined;
   const parts = path.slice(baked.root.length + 1).split(sep);
   if (parts.length < 2 || parts.some((part) => part === "" || part === "." || part === "..")) return undefined;
   const install = `${baked.root}${sep}${parts[0]}`;
