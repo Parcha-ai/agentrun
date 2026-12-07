@@ -46,8 +46,8 @@ test("--dry plans every job on each of its harnesses, both arms, with the on arm
   assert.deepEqual(plan.map((p) => `${p.job}/${p.harness}/${p.arm}`).sort(), expected.sort());
   for (const p of plan) {
     if (p.arm === "off") assert.equal(p.learning, false, `${p.job}/${p.harness}/off learns nothing`);
-    // A series is about ten steps: it compiles within it, never at the server's default of 20.
-    else assert.ok(p.learning.compile_after < p.steps.length, `${p.job}/${p.harness}/on compiles after ${p.learning?.compile_after} of ${p.steps.length} steps`);
+    // A series is about ten steps: it drafts and checks the draft within it, never at the server's default of 20.
+    else assert.ok(p.learning.draft_after <= p.learning.serve_after && p.learning.serve_after < p.steps.length, `${p.job}/${p.harness}/on drafts after ${p.learning?.draft_after} and checks after ${p.learning?.serve_after} of ${p.steps.length} steps`);
   }
 });
 
@@ -86,8 +86,8 @@ test("a correction is the owner's words, folded to one line, with the grade's ex
 test("the on arm's loop settings: the template's own (its agree_on), then the bench's defaults, then the job's", () => {
   assert.equal(typeof bench.learningFor, "function", "the bench sets the on arm's loop settings");
   assert.deepEqual(bench.learningFor({ agree_on: ["next_step.action"] }, { learning: {} }), { agree_on: ["next_step.action"], ...bench.LEARNING_DEFAULT });
-  assert.deepEqual(bench.learningFor(true, { learning: { compile_after: 6, agree_min: 0.75 } }), { ...bench.LEARNING_DEFAULT, compile_after: 6, agree_min: 0.75 });
-  assert.ok(bench.LEARNING_DEFAULT.compile_after >= 1 && bench.LEARNING_DEFAULT.compile_after < 10);
+  assert.deepEqual(bench.learningFor(true, { learning: { serve_after: 8, agree_min: 0.75 } }), { ...bench.LEARNING_DEFAULT, serve_after: 8, agree_min: 0.75 });
+  assert.ok(bench.LEARNING_DEFAULT.draft_after >= 1 && bench.LEARNING_DEFAULT.draft_after <= bench.LEARNING_DEFAULT.serve_after && bench.LEARNING_DEFAULT.serve_after < 10);
 });
 
 /** A step as the runner records it, with its graders' verdicts. */
@@ -138,6 +138,8 @@ const series = () => {
 
 test("the metrics: follow on the repeat steps after the teach step, the cost's trend, all in from the bill, the workflow's story, staleness after a change", () => {
   const { steps, learning } = series();
+  // 05 is an agent run that called the draft itself and took its answer.
+  steps.find((s) => s.id === "05").agent_calls = ["abc"];
   const m = metricsOf(steps, true, learning);
   assert.deepEqual([m.follow_k, m.follow_n], [6, 8], "02-10 less the change step 07: 03 and 10 failed");
   assert.ok(m.cost_trend_usd_per_run < 0, "the runs got cheaper");
@@ -151,7 +153,7 @@ test("the metrics: follow on the repeat steps after the teach step, the cost's t
     history: [{ digest: "abc", decided: "promoted", step: "05" }, { digest: "abc", decided: "held", step: "08" }, { digest: "def", decided: "promoted", step: "08" }],
     holds: 1, audit_holds: 0, state: "serving",
     // From 06 on: 06, 07, 09 and 10 served of five.
-    served_share: 0.8, served_steps: 4, handed_back_steps: 0, served_pass_rate: 0.75,
+    served_share: 0.8, served_steps: 4, handed_back_steps: 0, agent_called_steps: 1, served_pass_rate: 0.75,
     cost_served_usd: 0.0005, cost_agent_usd: r6((0.004 + 0.0039 + 0.0038 + 0.0037 + 0.0036 + 0.0033) / 6),
     all_in_served_usd: 0.001,
     audits: { rows: 3, agreed: 1, disagreed: 1, no_verdict: 1, off: null },

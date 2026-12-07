@@ -53,8 +53,9 @@ function memorySettings() {
 /** A store of `graded` graded agent runs the workflow fits (each with its launch), runs created and commands sent kept, and
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
- *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding } = {}) {
+ *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`: by
+ *  default its serve_after is `graded`, so a check starts once on them all (startCheck waits for serve_after runs). */
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = { serve_after: Math.max(1, graded) }, sourceBinding } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));

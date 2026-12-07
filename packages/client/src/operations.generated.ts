@@ -289,6 +289,8 @@ export type DefinitionInput = {
   };
   approvals?: "ask" | "never";
   learning?: boolean | {
+    draft_after?: number;
+    serve_after?: number;
     compile_after?: number;
     agree_min?: number;
     alone_min?: number;
@@ -1148,6 +1150,8 @@ export type RunCreate = {
   workflow_first?: boolean;
   learning?: "use" | {
     settings?: {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;

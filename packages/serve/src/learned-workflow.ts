@@ -38,7 +38,7 @@ import { repickLabels, repickSiteOf } from "./learn/check.js";
 import { capState, REPICK_MARK, repickMarked } from "./learn/repick.js";
 import { decisionsAsked, deniedDecisionWords } from "./learn/workflow-draft.js";
 import { DEFAULT_DECISION_PROVIDER } from "./decisions.js";
-import { type LearnedWorkflow, workflowLine } from "./learning.js";
+import { DRAFT_MARK, type LearnedWorkflow, workflowLine } from "./learning.js";
 import type { ModelRef } from "./model.js";
 import { type Ledger, ledgerOf } from "./paid-calls.js";
 import { PORT_PROVIDER } from "./port-models.js";
@@ -281,12 +281,18 @@ export const REPICK_STATE_REFUSED = "a quote re-pick's pass over the pages is no
  *  no more: one line of what the tool does (one call, by name, a JSON input with the listed fields, `*` marking a required
  *  one; what it answers: a text output as it is, to reply with unchanged, since a model handed it otherwise writes its own
  *  reply around it and a format the workflow's last node wrote is lost, #2412), then each workflow on a line of its own
- *  (workflowLine): its name, its input's fields and the line its README says what it does with. */
+ *  (workflowLine): its name, its input's fields and the line its README says what it does with. With an unchecked draft
+ *  among them (LearnedWorkflow.draft, its line marked DRAFT_MARK), one more line says what that means (DRAFT_WORDS);
+ *  with none, the description is as it was before drafts were offered, byte for byte. */
 export const learnedWorkflowDescription = (workflows: readonly LearnedWorkflow[]): string =>
   [
     "Runs a learned workflow in one call, by name, on a JSON input: fields below (* required). Text output: reply with it unchanged. Else JSON, or why it did not run.",
+    ...(workflows.some((flow) => flow.draft) ? [DRAFT_WORDS] : []),
     ...workflows.map(workflowLine),
   ].join("\n");
+
+/** What the learned_workflow tool's description tells the model of a workflow marked as an unchecked draft. */
+export const DRAFT_WORDS = `A workflow marked ${DRAFT_MARK} was learned from your earlier runs and not yet checked against your own answers: check its output against the job and your instructions before you use it, and where it is wrong or misses something, do the job yourself.`;
 
 /** A learned workflow's output as its tool hands it back: its text when it is text, a string or an object of one string
  *  field (a node's record of one field, as a last node that writes the answer gives it), so the lines its last node wrote

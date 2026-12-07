@@ -5328,7 +5328,8 @@ body with no `kind` is a firing):
 - `learning_served`: what a run of a learning agent is about to be given, asked at each claim of the run, before the
   model sees any of it: its `# Learned` corrections as its prompt would hold them (`corrections`), and each learned
   workflow its `learned_workflow` tool would run (`workflow:<name>`), a champion's text in place of a revision not
-  promoted. One ask holds every item, at most 256. It covers what was kept before the host judged learning, and what
+  promoted, and an unchecked first draft with `"draft": true` (the agent may call it; nothing runs it first until its
+  check promotes it). One ask holds every item, at most 256. It covers what was kept before the host judged learning, and what
   the host would judge otherwise now.
 
 `event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
@@ -6199,7 +6200,7 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
 - `"use"`: the run starts from what its agent learned and keeps nothing (a held-out evaluation).
 - `{"settings": {...}}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers,
   whatever its revision's `learning` says, one that says none included. `settings` takes what a definition's `learning`
-  object takes (`compile_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
+  object takes (`draft_after`, `serve_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
   that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
   bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
   of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
@@ -6224,9 +6225,12 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
 
 An agent learns two things. Its owner's corrections: the words they give after a run (a grade's, or a message after
 the job's first) become one line of the agent's `corrections.md`, and every later run reads the file whole. And its
-job, once it repeats: after `learning.compile_after` completed runs (20 by default) the run's end asks one compile turn
-for the whole job as one workflow, which is checked in code, replayed on the agent's own past inputs, and served as one
-tool once it agrees with the agent's own answers. The console reads `GET /v2/agents/{id}/learning` for the agent's
+job, once it repeats: after `learning.draft_after` completed runs (3 by default) the run's end asks one compile turn
+for the whole job as one workflow, a first draft, checked in code. From the next run the agent may call that unchecked
+draft through its `learned_workflow` tool, told to check its output before it uses it. Once the agent has
+`learning.serve_after` completed runs (20 by default; `compile_after` is its old name) the draft is replayed on the
+agent's own last `serve_after` inputs, and it runs first, before the agent, only once it agrees with the agent's own
+answers. The console reads `GET /v2/agents/{id}/learning` for the agent's
 corrections, workflows and history, and `GET /v2/runs/{id}/learning` and its `/diff` for an individual result.
 Observation requires no model key. Creating workflow drafts requires an agentic run executed or reported through this
 server with learning enabled and access to its configured compile model. For a connected SDK agent, compilation runs
@@ -6345,7 +6349,7 @@ round on the agent's learning, whatever its harness:
   job, or only an older revision does in place of a newest one that does not take the input, which no revise reaches;
   `after_revise`, when the newest revision is the one serving, or is held at its check with its revise not asked yet;
   or `waits`, when the workflow's one revise was asked already or a revision of it is still in its check.
-- Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
+- Its job, when a compile is due: once the agent has its `learning.draft_after` completed runs (3 by default) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again
   and the run takes it once. The turn (`compilePrompt`, in `src/learn/compile.ts`) gives the agent's last runs (each
@@ -6381,10 +6385,12 @@ a conflict, never written over; a seed the agent's learning no longer holds (a r
 conflict that says so.
 
 A new workflow revision serves only once its promotion check passes. For a server-run agent, the first run that lays it replays it on the
-inputs of the agent's last `compile_after` completed runs, one replay run each at workflow cost, and scores each against
-the agent's own recorded answer. It is promoted when it agrees on at least `learning.agree_min` (0.8) of them and
+inputs of the agent's last `serve_after` completed runs (once it has that many; until then the agent may call the
+unchecked draft itself, and nothing runs it first), one replay run each at workflow cost, and scores each against
+the agent's own recorded answer (a run whose agent answered through that very draft is no input, unless graded: it
+would agree with itself). It is promoted when it agrees on at least `learning.agree_min` (0.8) of them and
 answers at least `learning.alone_min` (0.7) alone; under either bar it is held, and the next run asks one revision with
-the inputs it disagreed on. Held again, it stops, and nothing compiles again until a correction merges after the stop or `compile_after` more of
+the inputs it disagreed on. Held again, it stops, and nothing compiles again until a correction merges after the stop or `serve_after` more of
 the agent's own runs start after it; that restarts it as a first compile (one revise, one recompile, then it stops
 again). A promotion by
 check is never moved by grades. `GET /agents/{agent_id}/learning/promotions` reads every record.
@@ -6449,10 +6455,10 @@ A run learns only from runs started by the same caller as itself. Its caller is 
 and never changes: the server token that started it (`token:<id>`, the console's sessions counting as the server's
 first token), a key made in the console (`key:<id>`), the person a backend names on its server token in the
 `AgentRun-Caller` header (`token:<id>/<name>`, see Workspaces), or the trigger that started it (`trigger:<id>`, whoever
-made or fired it). The compile turn's earlier runs, the runs `compile_after` counts, the inputs a promotion check
+made or fired it). The compile turn's earlier runs, the runs `draft_after` and `serve_after` count, the inputs a promotion check
 replays and the disagreements a revise is told are all that caller's. So two people who run one agent never see each
-other's inputs, tool results or answers in a prompt made for their own run, and each compiles once they have
-`compile_after` completed runs of their own. What the agent has learned (its corrections and its promoted workflows)
+other's inputs, tool results or answers in a prompt made for their own run, and each drafts once they have
+`draft_after` completed runs of their own. What the agent has learned (its corrections and its promoted workflows)
 stays the agent's, and serves everyone who runs it. A run started before callers were kept has none: it is no one's
 earlier run, and its own learning compiles nothing and checks nothing. An owner's replay
 (`POST .../revisions/{digest}/replays`) is no run's and replays the agent's runs of every caller.

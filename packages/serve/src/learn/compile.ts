@@ -1,4 +1,4 @@
-// Compile: once an agent has its definition's `compile_after` completed agent runs (learning-setting.ts, default 20) and
+// Compile: once an agent has its definition's `draft_after` completed agent runs (learning-setting.ts, default 3) and
 // no learned workflow, its run's end asks one more turn in the same session: the whole job as one workflow draft, from
 // its last runs (each run's input, tool calls, answer and what the person said after it). A workflow its promotion holds
 // asks the same turn for its next revision, once per hold: the check that held a first draft (runner/promotion.ts) gives
@@ -259,7 +259,7 @@ export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agent
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or
  *  waiting for its owner's OK), and it has `compileAfter` completed
- *  agent runs (its definition's compile_after, learning-setting.ts), the ending one counted. */
+ *  agent runs (its definition's draft_after, learning-setting.ts draftAfterOf: its first draft), the ending one counted. */
 export const compileDue = (facts: { readonly completed: boolean; readonly runs: number; readonly workflows: number; readonly compileAfter: number }): boolean =>
   facts.completed && facts.workflows === 0 && facts.runs >= facts.compileAfter;
 

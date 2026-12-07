@@ -80,10 +80,11 @@ export type LearningQuestion =
 export type ToolCheckQuestion = { readonly kind: "tool_check"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly tool: string; readonly arguments: unknown };
 /** One thing a run is about to be given of what its agent learned: its corrections, as its # Learned section would hold
  *  them (`text`), or one learned workflow its learned_workflow tool would run (its name, the line its README says what it
- *  does with, and its workflow.json whole). `id`: `corrections`, or `workflow:<name>`. */
+ *  does with, and its workflow.json whole; `draft` true on an unchecked draft, which the agent may call and nothing serves
+ *  first). `id`: `corrections`, or `workflow:<name>`. */
 export type ServedItem =
   | { readonly id: string; readonly kind: "corrections"; readonly text: string }
-  | { readonly id: string; readonly kind: "workflow"; readonly name: string; readonly description: string; readonly workflow: string };
+  | { readonly id: string; readonly kind: "workflow"; readonly name: string; readonly description: string; readonly workflow: string; readonly draft?: true };
 /** What the host is asked before run `run_id` of agent `agent_id` is given what its agent learned: every item at once,
  *  and the run's labels, as its start gave them. */
 export type ServedQuestion = { readonly kind: "learning_served"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly items: readonly ServedItem[] };

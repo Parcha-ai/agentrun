@@ -1943,6 +1943,8 @@ class DefinitionToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -2465,6 +2467,8 @@ class DefinitionInputToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionInputLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -9314,6 +9318,8 @@ class RunCreateLearning(TypedDict, total=False):
 
 
 class RunCreateLearningSettings(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float

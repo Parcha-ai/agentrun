@@ -1,10 +1,14 @@
 // An agent definition's `learning`: true, false, or an object, which is on (as true) with the loop's numbers set
 // on it. Every number of the loop lives here, on the agent, each with a default: none is an engine constant.
-//   compile_after (N): the agent's job compiles into a workflow once it has this many completed agent runs;
-//   agree_min (A): the compiled draft is checked once on the inputs of those N runs, and promoted only when, of the inputs
-//     it answered alone, at least this share say what the agent's own recorded answer said;
+//   draft_after (D): the agent's job compiles into a first draft once it has this many completed agent runs; the agent
+//     may call that unchecked draft through its learned_workflow tool from its next run, and nothing serves it first;
+//   serve_after (N; compile_after its old name, still read): the draft's promotion check starts once the agent has this
+//     many completed agent runs, and replays the last N of them; only a promoted revision serves first;
+//   agree_min (A): the check promotes a draft only when, of the inputs it answered alone, at least this share say what
+//     the agent's own recorded answer said;
 //   alone_min (S): ...and when it answered at least this share of them alone (no escalate, no failed step).
-// learn/compile.ts compileDue reads compile_after; runner/promotion.ts's check reads all three.
+// learn/compile.ts compileDue reads draft_after (draftAfterOf); runner/promotion.ts's check reads the other three, a
+// check's bar keeping serve_after as its `compile_after` (the window it replayed), the name its records have always had.
 // Once a workflow serves, its shadow audit (runner/audit.ts) reads the other six:
 //   audit_every (k): a run it serves is audited at 1 in k, drawn from the run's id (learn/audit.ts auditDrawn);
 //   audit_every_later, audit_later_after: 1 in this many once the digest served audit_later_after runs;
@@ -23,6 +27,9 @@
 
 /** The loop's settings as a definition may set them (each optional: its default stands in). */
 export interface LearningLoop {
+  readonly draft_after?: number;
+  readonly serve_after?: number;
+  /** serve_after's old name: read as serve_after when that is left out. */
   readonly compile_after?: number;
   readonly agree_min?: number;
   readonly alone_min?: number;
@@ -39,17 +46,25 @@ export interface LearningLoop {
 /** The re-pick's settings (learn/repick.ts), each at its default where the definition leaves it out. */
 export type RepickLoop = Required<Pick<LearningLoop, "repick" | "repick_max_chars">>;
 /** The check's numbers (runner/promotion.ts): what a check record keeps of the loop, with the paths it compares on (the
- *  definition's agree_on; absent, the whole answer). */
+ *  definition's agree_on; absent, the whole answer). `compile_after` is the definition's serve_after (else its
+ *  compile_after): the agent's completed runs the check waits for and replays. */
 export type CheckLoop = Required<Pick<LearningLoop, "compile_after" | "agree_min" | "alone_min">> & Pick<LearningLoop, "agree_on">;
 /** The audit's numbers (runner/audit.ts). */
 export type AuditLoop = Required<Pick<LearningLoop, "audit_every" | "audit_every_later" | "audit_later_after" | "hold_window" | "hold_disagree" | "stop_window">>;
 /** A definition's `learning`, as kept on an agentic revision. */
 export type LearningSetting = boolean | LearningLoop;
 
-export const COMPILE_AFTER_DEFAULT = 20;
+/** serve_after's default: the completed runs a draft's check waits for and replays. */
+export const SERVE_AFTER_DEFAULT = 20;
+/** The same number by its old name. */
+export const COMPILE_AFTER_DEFAULT = SERVE_AFTER_DEFAULT;
+/** draft_after's default, and its most when the definition sets serve_after (or compile_after) under it: the first draft
+ *  comes after this many completed runs, never after its check. */
+export const DRAFT_AFTER_DEFAULT = 3;
 export const AGREE_MIN_DEFAULT = 0.8;
 export const ALONE_MIN_DEFAULT = 0.7;
-/** The most completed runs a compile may wait for: the newest this many of an agent's runs are what it counts and checks. */
+/** The most completed runs a draft or a check may wait for (draft_after, serve_after, compile_after): the newest this
+ *  many of an agent's runs are what they count and the check replays. */
 export const COMPILE_AFTER_MAX = 200;
 export const AUDIT_DEFAULTS: AuditLoop = { audit_every: 10, audit_every_later: 20, audit_later_after: 50, hold_window: 10, hold_disagree: 3, stop_window: 100 };
 /** The most any audit number may be: 1 in 1,000 runs, a window of 1,000 (the ledger keeps more rows than that). */
@@ -61,7 +76,7 @@ export const REPICK_MAX_CHARS_DEFAULT = 150_000;
 export const REPICK_MAX_CHARS_MAX = 400_000;
 
 const AUDIT_KEYS = ["audit_every", "audit_every_later", "audit_later_after", "hold_window", "hold_disagree", "stop_window"] as const;
-const LOOP_KEYS = ["compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS, "repick", "repick_max_chars"] as const;
+const LOOP_KEYS = ["draft_after", "serve_after", "compile_after", "agree_min", "alone_min", "agree_on", ...AUDIT_KEYS, "repick", "repick_max_chars"] as const;
 /** The most paths agree_on names, the most characters of each, and the most segments of each. */
 export const AGREE_ON_MAX = 16;
 export const AGREE_ON_PATH_MAX = 128;
@@ -110,11 +125,26 @@ export function loopOf(learning: unknown): CheckLoop {
   const set = isLoop(learning) ? learning : {};
   const on = agreeOnOf(learning);
   return {
-    compile_after: set.compile_after ?? COMPILE_AFTER_DEFAULT,
+    compile_after: serveAfterOf(learning),
     agree_min: set.agree_min ?? AGREE_MIN_DEFAULT,
     alone_min: set.alone_min ?? ALONE_MIN_DEFAULT,
     ...(on ? { agree_on: on } : {}),
   };
+}
+
+/** The completed runs a revision's `learning` has a draft's check wait for and replay: its serve_after, else its
+ *  compile_after (the old name), else SERVE_AFTER_DEFAULT. */
+export function serveAfterOf(learning: unknown): number {
+  const set = isLoop(learning) ? learning : {};
+  return set.serve_after ?? set.compile_after ?? SERVE_AFTER_DEFAULT;
+}
+
+/** The completed runs after which a revision's `learning` compiles its first draft: its draft_after, else
+ *  DRAFT_AFTER_DEFAULT, or its serve_after when that is less (a definition that sets only compile_after, the old name,
+ *  drafts at min(3, compile_after)). */
+export function draftAfterOf(learning: unknown): number {
+  const set = isLoop(learning) ? learning : {};
+  return set.draft_after ?? Math.min(DRAFT_AFTER_DEFAULT, serveAfterOf(learning));
 }
 
 /** The audit's numbers for a revision's `learning`: its object's, each one it leaves out at its default (AUDIT_DEFAULTS). */
@@ -148,8 +178,13 @@ export function learningSettingIssue(value: unknown, at = "learning"): string | 
       if (why) return `${at}.agree_on[${i}] is not a dotted path into the answer's JSON object (e.g. verdict.decision): ${why}`;
     }
   }
-  const { compile_after: after, agree_min: agree, alone_min: alone } = value as Record<string, unknown>;
-  if (after !== undefined && !(Number.isInteger(after) && (after as number) >= 1 && (after as number) <= COMPILE_AFTER_MAX)) return `${at}.compile_after is a whole number of completed runs from 1 to ${COMPILE_AFTER_MAX}`;
+  const { agree_min: agree, alone_min: alone } = value as Record<string, unknown>;
+  for (const key of ["draft_after", "serve_after", "compile_after"] as const) {
+    const n = (value as Record<string, unknown>)[key];
+    if (n !== undefined && !(Number.isInteger(n) && (n as number) >= 1 && (n as number) <= COMPILE_AFTER_MAX)) return `${at}.${key} is a whole number of completed runs from 1 to ${COMPILE_AFTER_MAX}`;
+  }
+  if (value.serve_after !== undefined && value.compile_after !== undefined) return `${at}.compile_after is serve_after's old name: set serve_after alone`;
+  if (value.draft_after !== undefined && value.draft_after > serveAfterOf(value)) return `${at}.draft_after is at most serve_after (${serveAfterOf(value)}): the first draft comes before the check that serves it`;
   for (const [key, share] of [["agree_min", agree], ["alone_min", alone]] as const) {
     if (share !== undefined && !(typeof share === "number" && Number.isFinite(share) && share >= 0 && share <= 1)) return `${at}.${key} is a share from 0 to 1`;
   }

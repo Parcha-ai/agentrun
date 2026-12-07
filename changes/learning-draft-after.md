@@ -1,0 +1,10 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client
+kind: feature
+---
+A learning agent drafts its learned workflow after 3 runs and may call it from its next run; the workflow runs first only after the 20-run check. An agent definition's `learning` takes `draft_after` (default 3) and `serve_after` (default 20). `compile_after` is now `serve_after`'s old name and still works. A definition that sets only `compile_after` drafts after min(3, compile_after) runs.
+- `draft_after`: once the agent has this many completed runs of its own, its run's end compiles the first draft. From the next run, the agent's `learned_workflow` tool offers it. Its line in the tool's description is marked `(unchecked draft)`, and one more line tells the model to check the draft's output against the job before using it, and to do the job itself where the draft is wrong. Nothing runs the draft first.
+- `serve_after`: the draft's promotion check starts only once the agent has this many completed runs of its own. It replays the last `serve_after` of them, at the same `agree_min`, `alone_min` and `agree_on` bar. A run whose agent answered through the revision being checked is left out of its inputs unless it was graded, because the draft would agree with itself there. A promoted revision runs first, as before. A check record still keeps its window as `check.compile_after`.
+- The tool offers a draft only while no revision of its workflow is promoted and serving, its check has not held it, and no correction has merged since it was written. A held or money-rule-stopped draft is left out, as before. A call is charged to the draft's revision in `workflow_calls`, the same as any agent call.
+- On a server with a launch hook, the draft is still put to the host at its commit (`learning_workflow`) and at every claim that would offer it (`learning_served`). The `learning_served` item now carries `"draft": true`.
+- Refused with a 422: `draft_after` above `serve_after`, and a definition that sets both `serve_after` and `compile_after`. Each of the three is a whole number from 1 to 200.

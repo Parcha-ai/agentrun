@@ -3,7 +3,7 @@
 // learning-bench/4). On demand, never on a PR. It calls real models and spends.
 //
 // It measures the loop src/learn/SPEC.md describes: an owner's correction (a grade's words) becomes a line of
-// corrections.md that every later run reads, and after `learning.compile_after` completed runs one compile turn writes the
+// corrections.md that every later run reads, and after `learning.draft_after` completed runs one compile turn writes the
 // job as a workflow, checked by replay against the agent's own answers, served first once promoted, audited 1 in k.
 //
 // A job is a folder under learn-bench/ (learn-bench/README.md): job.yaml (template?, parameters, grants, deny, harnesses,
@@ -61,9 +61,10 @@ export const KINDS = ["teach", "repeat", "change", "plant"];
 export const CORRECTED = ["teach", "change"];
 export const HARNESSES = ["pi", "claude-agent", "codex"];
 const JOB_FIELDS = ["template", "parameters", "grants", "deny", "harnesses", "learning", "steps"];
-/** The on arm's loop settings where a job sets none: a series is about ten steps, so it compiles after 4 completed runs
- *  (the server's default, 20, would never compile in a series) and audits every other served run. */
-export const LEARNING_DEFAULT = { compile_after: 4, audit_every: 2 };
+/** The on arm's loop settings where a job sets none: a series is about ten steps, so it drafts after 3 completed runs
+ *  (the server's default) and checks the draft after 6 (the server's default, 20, would never check in a series), and
+ *  audits every other served run. */
+export const LEARNING_DEFAULT = { draft_after: 3, serve_after: 6, audit_every: 2 };
 const DEFAULT_MODELS = { pi: null, "claude-agent": "anthropic/claude-haiku-5-5", codex: null };
 
 // ---- jobs -------------------------------------------------------------------------------------------------------------
@@ -456,6 +457,8 @@ async function step(ctx, job, one, kase, agentId, harness, learns) {
     cost_usd: usd(final.cost?.usd), learning_usd: usd(final.cost?.learning_usd), all_in_usd: usd(final.cost?.all_in_usd),
     max_cost_usd: kase.maxCostUsd ?? null,
     path: final.path ?? null, workflow: final.workflow?.name ?? null, digest: final.workflow?.digest ?? null,
+    // The learned workflow calls the agent made itself that answered (a draft's, or a promoted revision's), by digest.
+    agent_calls: (final.workflow_calls ?? []).filter((c) => c.caller === "agent" && c.outcome === "answered").map((c) => c.digest),
     learning: learning ? { state: learning.state ?? null, reason: learning.reason ?? null, detail: learning.detail ?? null } : null,
     compiled: compiled ? { workflow: compiled.workflow ?? null, digest: compiled.digest ?? null, attempts: (compiled.attempts ?? []).length, promoted: compiled.promoted ?? null } : null,
     draft_errors: (learning?.draft_errors ?? []).slice(0, 3).map((e) => String(e).slice(0, 300)),
@@ -581,6 +584,8 @@ export function workflowMetrics(steps, learning) {
     // Of the steps from the one after the promotion on: answered by the workflow alone, and handed back to the agent.
     served_share: after.length ? rate(after.map((s) => s.path === "workflow")) : null,
     served_steps: served.length, handed_back_steps: steps.filter((s) => s.path === "handed_back").length,
+    // The steps whose agent called a learned workflow itself and took its answer (an unchecked draft before a promotion).
+    agent_called_steps: steps.filter((s) => (s.agent_calls?.length ?? 0) > 0).length,
     served_pass_rate: rate(served.map((s) => s.pass)),
     cost_served_usd: mean(served.map((s) => s.cost_usd)), cost_agent_usd: mean(agent.map((s) => s.cost_usd)),
     all_in_served_usd: mean(served.map((s) => s.all_in_usd)),
@@ -853,7 +858,7 @@ export function render(results) {
     const m = s.metrics;
     out.push("", `${s.job} / ${s.harness} / ${s.arm}${s.model ? ` (${s.model})` : ""}${s.error ? ` (SERIES STOPPED: ${s.error.slice(0, 200)})` : ""}${s.hard_stop ? ` (STOPPED: ${s.hard_stop})` : ""}${m.ungraded_checks ? ` (${m.ungraded_checks} checks ungraded)` : ""}: graders ${Object.entries(m.grader_pass_rates ?? {}).map(([g, r]) => `${g} ${pct(r)}`).join(", ")}`);
     if (m.learning_spend) out.push(`  learning spend ${money(m.learning_spend.total_usd)}: compile ${money(m.learning_spend.compile_usd)}, check replays ${money(m.learning_spend.check_usd)}, audit shadows ${money(m.learning_spend.shadow_usd)}, correction rounds ${money(m.learning_spend.followup_usd)}; all in ${money(m.all_in_usd)}; corrections kept ${m.corrections_kept}/${m.corrections_given}`);
-    if (m.workflow) out.push(`  workflow ${m.workflow.workflow ?? "?"}: compiled at ${m.workflow.compiled_step} (${m.workflow.compile_attempts} attempts), ${m.workflow.decision ?? "undecided"}${m.workflow.check ? ` on ${m.workflow.check.agreed}/${m.workflow.check.alone} agreed of ${m.workflow.check.n}` : ""}${(m.workflow.history?.length ?? 0) > 1 ? ` (${decisionsOf(m.workflow)})` : ""}; served ${m.workflow.served_steps} steps (pass ${pct(m.workflow.served_pass_rate)}), handed back ${m.workflow.handed_back_steps}; holds ${m.workflow.holds}${m.workflow.audits.off ? `; ${m.workflow.audits.off}` : `; audits ${m.workflow.audits.agreed} agreed, ${m.workflow.audits.disagreed} disagreed, ${m.workflow.audits.no_verdict} no verdict`}`);
+    if (m.workflow) out.push(`  workflow ${m.workflow.workflow ?? "?"}: compiled at ${m.workflow.compiled_step} (${m.workflow.compile_attempts} attempts), ${m.workflow.decision ?? "undecided"}${m.workflow.check ? ` on ${m.workflow.check.agreed}/${m.workflow.check.alone} agreed of ${m.workflow.check.n}` : ""}${(m.workflow.history?.length ?? 0) > 1 ? ` (${decisionsOf(m.workflow)})` : ""}; served ${m.workflow.served_steps} steps (pass ${pct(m.workflow.served_pass_rate)}), handed back ${m.workflow.handed_back_steps}, agent called ${m.workflow.agent_called_steps ?? 0}; holds ${m.workflow.holds}${m.workflow.audits.off ? `; ${m.workflow.audits.off}` : `; audits ${m.workflow.audits.agreed} agreed, ${m.workflow.audits.disagreed} disagreed, ${m.workflow.audits.no_verdict} no verdict`}`);
     for (const x of s.steps) {
       const failed = x.graders.filter((g) => !g.pass && !g.ungraded).map((g) => g.grader);
       const ungraded = x.graders.filter((g) => g.ungraded).map((g) => g.grader);

@@ -36,7 +36,7 @@ import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
 import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
-import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
+import { draftAfterOf, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
 import { draftDryRunApart } from "../learn/dry-run-apart.js";
@@ -765,9 +765,13 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // than their champion (learn/promote.ts championOf: it serves while that one is held) is held: the run's own may be one.
   const records: PromotionRecord[] = await promotionsOf(deps.store.learning, agentId).catch(() => []);
   const heldNames = heldNamesOf(records);
-  // The loop's numbers on the agent's definition (the revision this run runs): the first compile waits for compile_after
-  // completed agent runs, the ending one counted.
-  const { compile_after: compileAfter } = await loopOfRun(deps.store, input.runId);
+  // The loop's numbers on the agent's definition (the revision this run runs): the first compile (its first draft) waits
+  // for draft_after completed agent runs, the ending one counted; a stop's restart and a give-back hold's revise wait for
+  // serve_after (compileAfter here: the check's window, learning-setting.ts loopOf), new evidence enough for a check.
+  // draft_after is never past serve_after, so the serve_after runs read below hold the draft_after ones.
+  const setting = await learningOfRun(deps.store, input.runId);
+  const { compile_after: compileAfter } = loopOf(setting);
+  const draftAfter = draftAfterOf(setting);
   // The agent's latest runs, newest first: those after the ending one in the list started before it, and after its
   // learning's reset (sinceReset): a run before the reset is never a compile's trace. None on a named disk: it learns
   // nothing (learn/learning-of.ts).
@@ -779,7 +783,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   const own = await lastOwnRuns(deps.store, agentId, compileAfter, input.runId, caller);
   // Due on the agent's own completed runs, the ending one counted.
   const ending = input.outcome === "completed" ? 1 : 0;
-  const dueWith = (workflows: number) => compileDue({ completed: ending === 1, runs: own.length + ending, workflows, compileAfter });
+  const dueWith = (workflows: number) => compileDue({ completed: ending === 1, runs: own.length + ending, workflows, compileAfter: draftAfter });
   // A stop restarts on new evidence after it: compile_after own completed runs started after it (the ending one counted),
   // or a correction merged after it (correctedSince). The restart is a first compile again: its revise (or a new compile)
   // is attempt 1 (runner/promotion.ts reviseAttemptOf, newCompileAttempt), its one recompile attempt 2, which stops
