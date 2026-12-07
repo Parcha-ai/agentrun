@@ -1,12 +1,16 @@
-// A run's own process (run-child-host.ts starts it, one per claim): `node --import dist/secrets.js dist/runner/run-child.js`,
-// as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from descriptor 3 and
-// closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
+// A run's own process (run-child-host.ts starts it, one per claim): `node --max-semi-space-size=N --import
+// dist/runner/run-child-oom.js --import dist/secrets.js dist/runner/run-child.js`, or the runner bundle's three
+// (childArgv), as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from
+// descriptor 3 and closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
 //
 // It runs the claim's loop as the runner would have in its own process (the dispatch, the run's harness loop), with what
 // the runner holds asked over the channel: the run's journal (the runner's, behind its fence), the store's reads of the
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
 // the channel closes under it (its runner gone).
+// First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads. Its
+// start's `--import` (childArgv) runs it sooner, before this module's graph is read, and before a split bundle's chunks.
+import "./run-child-oom.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
@@ -123,6 +127,8 @@ channel.expose("loop", async (method, args) => {
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         live: (reader) => void (read = reader),
+        // Its first model request, told to its runner's claim reserve (run-child-host.ts starting).
+        modelAsked: () => channel.post("runner", "asked", []),
         redact: own.redact,
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
@@ -177,6 +183,10 @@ channel.expose("loop", async (method, args) => {
       // The close's cut of the release, for a loop already stopping (run-child-host.ts closing).
       if (typeof args[0] === "number") releaseBy = args[0];
       return (await loopMade).closing?.();
+    case "ping":
+      // The runner's ask that this process answer (run-child-host.ts watch): answered at once, from its event loop, so a
+      // process stopped, stuck in the kernel or spinning answers nothing, and its runner kills it and hands its run back.
+      return true;
     default:
       throw new Error(`a run's loop has no ${method}`);
   }

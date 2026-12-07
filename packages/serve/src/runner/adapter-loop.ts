@@ -98,6 +98,7 @@ import { McpClaimRefused } from "./mcp-claim.js";
 import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
+import { storeFault } from "../store/fault.js";
 import { answerAsServed } from "../answer-json.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
@@ -3220,6 +3221,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (firstRequestAt === undefined) {
                 firstRequestAt = stepNow();
                 markOnce("loop.model.request", firstRequestAt);
+                // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
+                try {
+                  deps.modelAsked?.();
+                } catch {
+                  // A runner that could not be told reserves until its minute is out.
+                }
               }
               if (resultAt !== undefined) {
                 markOnce("loop.tool.result", resultAt);
@@ -4110,6 +4117,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     } catch (error) {
       if (gate?.sealed || deps.signal.aborted) return await interrupted("its claim's signal aborted");
+      // A store fault a retry can mend (store/fault.ts: a deadline, a lock, a lost connection, here or wrapped in pi's
+      // SessionFailed) writes no end: thrown as it is, its runner hands the run back to resume from its journal, under the
+      // turn's budget of such resumes (runner.ts storeFaulted), and ends it there in the store's words.
+      if (storeFault(error) === "transient") throw error;
       // A failure with no end written yet. While the journal still takes a commit, the run's end is written with why (the
       // run patch in that commit), so the journal and the live view read it failed too. A parked run brought back is never
       // failed by its resume: thrown, it stays parked and is tried again after a backoff, as is any failure whose end could

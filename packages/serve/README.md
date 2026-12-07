@@ -5345,7 +5345,8 @@ body with no `kind` is a firing):
 - `learning_served`: what a run of a learning agent is about to be given, asked at each claim of the run, before the
   model sees any of it: its `# Learned` corrections as its prompt would hold them (`corrections`), and each learned
   workflow its `learned_workflow` tool would run (`workflow:<name>`), a champion's text in place of a revision not
-  promoted. One ask holds every item, at most 256. It covers what was kept before the host judged learning, and what
+  promoted, and, for an agent whose `learning.draft_after` is under its `serve_after`, an unchecked first draft with
+  `"draft": true` (the agent may call it; nothing runs it first until its check promotes it). One ask holds every item, at most 256. It covers what was kept before the host judged learning, and what
   the host would judge otherwise now.
 
 `event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
@@ -6225,7 +6226,7 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
 - `"use"`: the run starts from what its agent learned and keeps nothing (a held-out evaluation).
 - `{"settings": {...}}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers,
   whatever its revision's `learning` says, one that says none included. `settings` takes what a definition's `learning`
-  object takes (`compile_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
+  object takes (`draft_after`, `serve_after`, `agree_min`, `audit_every`, ...), each left out at its default. The numbers stand for
   that run: when its job compiles, the bar its check passes, how often its served answer is audited. The start must
   bring its own `model_key` and `max_cost_usd`, else `400 learning_needs_cap` and nothing starts or is stored, since all
   of its learning work spends that key inside that cap: the compile turn inside its claim, a check's replay runs on
@@ -6250,9 +6251,14 @@ A run can also ask for it at its start (`POST /v2/agents/{id}/runs`, the field `
 
 An agent learns two things. Its owner's corrections: the words they give after a run (a grade's, or a message after
 the job's first) become one line of the agent's `corrections.md`, and every later run reads the file whole. And its
-job, once it repeats: after `learning.compile_after` completed runs (20 by default) the run's end asks one compile turn
-for the whole job as one workflow, which is checked in code, replayed on the agent's own past inputs, and served as one
-tool once it agrees with the agent's own answers. The console reads `GET /v2/agents/{id}/learning` for the agent's
+job, once it repeats: after `learning.serve_after` completed runs (20 by default; `compile_after` is its old name) the
+run's end asks one compile turn for the whole job as one workflow, which is checked in code, replayed on the agent's own
+past inputs, and served as one tool once it agrees with the agent's own answers. An agent may opt in to an earlier
+draft: with `learning.draft_after` under `serve_after` (left out, it is `serve_after`), the first draft compiles after
+`draft_after` runs, and from the next run the agent may call that unchecked draft through its `learned_workflow` tool,
+told to check its output before it uses it. A run that draft answered alone, when the agent called it, counts as one of
+the agent's own runs. Its check still waits for `serve_after` runs, and nothing runs it first before the check passes.
+The console reads `GET /v2/agents/{id}/learning` for the agent's
 corrections, workflows and history, and `GET /v2/runs/{id}/learning` and its `/diff` for an individual result.
 Observation requires no model key. Creating workflow drafts requires an agentic run executed or reported through this
 server with learning enabled and access to its configured compile model. For a connected SDK agent, compilation runs
@@ -6371,7 +6377,8 @@ round on the agent's learning, whatever its harness:
   job, or only an older revision does in place of a newest one that does not take the input, which no revise reaches;
   `after_revise`, when the newest revision is the one serving, or is held at its check with its revise not asked yet;
   or `waits`, when the workflow's one revise was asked already or a revision of it is still in its check.
-- Its job, when a compile is due: once the agent has its `learning.compile_after` completed runs (20 by default) and no
+- Its job, when a compile is due: once the agent has its `learning.draft_after` completed runs (its `serve_after`, 20
+  by default, when left out) and no
   learned workflow, or once per hold of one its promotion held, the server asks the same session one more turn, under
   the fixed request id `learn-reflect-<run id>` and the origin `reflect`, so a server that restarts mid-turn asks again
   and the run takes it once. The turn (`compilePrompt`, in `src/learn/compile.ts`) gives the agent's last runs (each
@@ -6407,10 +6414,12 @@ a conflict, never written over; a seed the agent's learning no longer holds (a r
 conflict that says so.
 
 A new workflow revision serves only once its promotion check passes. For a server-run agent, the first run that lays it replays it on the
-inputs of the agent's last `compile_after` completed runs, one replay run each at workflow cost, and scores each against
-the agent's own recorded answer. It is promoted when it agrees on at least `learning.agree_min` (0.8) of them and
+inputs of the agent's last `serve_after` completed runs (with an earlier `draft_after`, once it has that many; until
+then the agent may call the unchecked draft itself, and nothing runs it first), one replay run each at workflow cost, and scores each against
+the agent's own recorded answer (a run whose agent answered through that very draft is no input, unless graded: it
+would agree with itself). It is promoted when it agrees on at least `learning.agree_min` (0.8) of them and
 answers at least `learning.alone_min` (0.7) alone; under either bar it is held, and the next run asks one revision with
-the inputs it disagreed on. Held again, it stops, and nothing compiles again until a correction merges after the stop or `compile_after` more of
+the inputs it disagreed on. Held again, it stops, and nothing compiles again until a correction merges after the stop or `serve_after` more of
 the agent's own runs start after it; that restarts it as a first compile (one revise, one recompile, then it stops
 again). A promotion by
 check is never moved by grades. `GET /agents/{agent_id}/learning/promotions` reads every record.
@@ -6475,10 +6484,10 @@ A run learns only from runs started by the same caller as itself. Its caller is 
 and never changes: the server token that started it (`token:<id>`, the console's sessions counting as the server's
 first token), a key made in the console (`key:<id>`), the person a backend names on its server token in the
 `AgentRun-Caller` header (`token:<id>/<name>`, see Workspaces), or the trigger that started it (`trigger:<id>`, whoever
-made or fired it). The compile turn's earlier runs, the runs `compile_after` counts, the inputs a promotion check
+made or fired it). The compile turn's earlier runs, the runs `draft_after` and `serve_after` count, the inputs a promotion check
 replays and the disagreements a revise is told are all that caller's. So two people who run one agent never see each
 other's inputs, tool results or answers in a prompt made for their own run, and each compiles once they have
-`compile_after` completed runs of their own. What the agent has learned (its corrections and its promoted workflows)
+`draft_after` (else `serve_after`) completed runs of their own. What the agent has learned (its corrections and its promoted workflows)
 stays the agent's, and serves everyone who runs it. A run started before callers were kept has none: it is no one's
 earlier run, and its own learning compiles nothing and checks nothing. An owner's replay
 (`POST .../revisions/{digest}/replays`) is no run's and replays the agent's runs of every caller.
@@ -6751,6 +6760,33 @@ row holds the claim's turn and attempt, and `cause`, which says why the attempt 
 | `crash` | Its lease ran out and nobody said why (its runner died). |
 | `lease_lapse` | Its runner was still there but could not renew the claim in time. |
 | `retry` | Its loop ended interrupted on its own, and the run was released to be tried again. A stopped run whose end was refused is no cut: the claim that retries the end runs no turn, so it starts a new one and redoes nothing. |
+
+A claim whose run process died (a signal, the kernel's OOM kill, a crash, or a hang its runner killed) and was handed
+back to resume from its journal is a `retry` cut. Its row also says how the process died, in `died` (`oom-kill`,
+`signal`, `crash`, `hung` or `gone`). The release writes that in its own transaction, and a release whose claim was
+fenced writes nothing. Each claim counts the `died` rows of the run's current turn in its own transaction. So a turn is
+resumed after at most two deaths, on whichever runners they happened, and a runner's restart forgets none of them. The
+turn's third death ends the run failed, in words that name its cause. A claim that starts a new turn (a person's next
+message, a resume after a park) starts at none, so deaths in a turn long past never end a run now. Postgres gets the
+column from migration `0041_run_attempts_died.sql`, which is additive. It adds the column and its check `NOT VALID`, so
+the migration's transaction scans no rows; the server validates the check after that transaction commits, in its own,
+which blocks no claim or release. A SQLite store gets the column at the server's open, and a runner waits for that
+server.
+
+A claim whose step the store failed is handled by what the store's own error says, read where the run's journal threw
+it. pi fails its Session on any storage error and says only "Session failed after a storage error", so the runner keeps
+the store's error as it passes. A fault a retry can mend hands the run back to resume from its journal, as a `retry`
+cut with `fault` set to `store`. Those faults are a deadline (a transaction or statement past it, a session the database
+ended, a connection not made or not free in time), a lock or conflict (lock timeout, deadlock, serialization failure,
+SQLite busy), a statement or commit left unanswered, a Postgres connection error (`08`, `53` such as too many clients,
+`57P01`-`57P03`), or a lost network connection. The `fault` rows of a turn are counted the same way as its `died` rows,
+in the same statement but apart: a turn is resumed after at most three store faults, and the fourth ends the run failed,
+in words that name the store's error and the count. A fault no retry mends ends the run at once, in the store's words: a
+row the store's constraints refuse, a schema this build does not know, a store this process can no longer reach, or any
+error the runner does not know. This holds whether the loop threw or pi's Session closed first; before, a Session that
+closed on a store fault was handed back for ever, fatal faults too. A hand-back carries one cause: when the run's process
+died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
+in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside

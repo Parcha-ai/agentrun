@@ -466,6 +466,7 @@ export async function releaseConfirmed(o: {
 	stillRunning: string;
 	oneAttempt?: boolean;
 }): Promise<Result<void>> {
+	const polls = o.oneAttempt ? Math.min(o.confirm.polls, DEFAULT_CONFIRM.polls) : o.confirm.polls;
 	let failure: Result<never> | undefined;
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const asked = await o.request();
@@ -481,7 +482,7 @@ export async function releaseConfirmed(o: {
 		const now = await o.running();
 		if (!now.ok) return now;
 		if (!now.value) return ok(undefined);
-		if (poll >= o.confirm.polls) return failure ?? fail("timeout", o.stillRunning);
+		if (poll >= polls) return failure ?? fail("timeout", o.stillRunning);
 		await o.sleep(o.confirm.intervalMs);
 	}
 }

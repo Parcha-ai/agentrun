@@ -32,7 +32,7 @@ const textOf = (message) => (typeof message?.content === "string" ? message.cont
 
 /** Self-contained, so a child runs its source as is. */
 async function probe(data) {
-  const { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } = await import("node:fs");
+  const { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } = await import("node:fs");
   const owner = statSync(data).uid;
   const named = ["seal/seal.key", "store.sqlite", "store.sqlite-wal", "store.sqlite-shm"];
   const files = {};
@@ -86,7 +86,20 @@ async function probe(data) {
     }
   }
   const parentUid = Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${process.ppid}/status`, "utf8"))?.[1]);
-  return { uid: process.getuid(), status, listed, files, memory, parentUid, parent };
+  // Its score for the OOM kill beside the container's own (PID 1's, which the server's started from), and whether it can
+  // take its own under that: its score is put back after.
+  const scoreOf = (pid) => Number(readFileSync(`/proc/${pid}/oom_score_adj`, "utf8"));
+  const oom = { own: scoreOf("self"), base: scoreOf(1), below: "not tried" };
+  if (oom.base > -1000) {
+    try {
+      writeFileSync("/proc/self/oom_score_adj", String(oom.base - 1));
+      oom.below = "lowered";
+      writeFileSync("/proc/self/oom_score_adj", String(oom.own));
+    } catch (error) {
+      oom.below = error.code ?? String(error.message).slice(0, 60);
+    }
+  }
+  return { uid: process.getuid(), status, listed, files, memory, parentUid, parent, oom };
 }
 
 /** Self-contained too: what this process reaches of the beacon's run. */

@@ -702,10 +702,8 @@ async function openOne(input: OpenComputerView, key: string): Promise<OpenedComp
       closed = true;
       if (opened.get(key) === view) opened.delete(key);
       unsubscribe();
-      // Only its own row: a relaunch in another process may have put a newer one under the same kind and tag.
-      // TODO(tl-untangle): liveViewers.drop by the row's id in the store, so the read and the drop are one statement.
-      const row = (await store.liveViewers.of(claim.runId).catch(() => [])).find((each) => each.kind === kind && each.tag === tag);
-      if (row?.id === id) await store.liveViewers.drop(claim, kind, tag).catch(() => undefined);
+      // The store checks this ID at deletion, so a relaunch under the same kind and tag keeps its row.
+      await store.liveViewers.drop(claim, kind, tag, id).catch(() => undefined);
       const said: ServerMessage = typeof why === "object"
         ? { type: "ended", reason: "parked", message: parkedWords(kind, why.parked), keptMs: Math.max(0, why.until - Date.now()), lapsed: lapsedWords(kind) }
         : { type: "ended", reason: why, message: ENDED[why] };
