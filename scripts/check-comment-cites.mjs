@@ -15,6 +15,8 @@ const PATH = /(?<![\w./@-])(?:[\w./-]+-<[A-Za-z][\w-]*>\.test\.mjs|(?:[\w./-][\w
 const REPO_PATH = /^\/?(?:\.github|apps|changes|connector|docs|examples|packages|python|scripts|spec)\//;
 const RUNTIME_PATH = /^(?:\.?\/)?(?:desk|dist|inputs|node_modules|outputs|tmp|work)\//;
 const URLS = /\b(?:https?|file):\/\/[^\s)>`"']+/g;
+// Only an explicit e.g. followed by one same-line code span marks a file-path example.
+const PATH_EXAMPLE = /(?<![\w.])(e\.g\.[ \t]+)(`[^`\r\n]+`)(?!`)/g;
 const REVIEW = /\b(?:PR|pull request|review (?:on|of))\s*(#?\d+)\b|(#\d+)\s+review\b|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/gi;
 const RULING = /\b[Rr]ulings?\s+((?:[A-Z]|[IVXLCDM]{2,})(?:,\s*(?:[A-Z]|[IVXLCDM]{2,}))*)\b/g;
 const REASON = {
@@ -188,8 +190,10 @@ function scan(cwd) {
       for (const match of text.matchAll(RULING)) {
         add('ruling', match[1].replace(/,\s*/g, ', '), match.index);
       }
-      const withoutUrls = '  ' + text.slice(2).replace(URLS, (url) => ' '.repeat(url.length));
-      for (const match of withoutUrls.matchAll(PATH)) {
+      const filePaths = '  ' + text.slice(2)
+        .replace(URLS, (url) => ' '.repeat(url.length))
+        .replace(PATH_EXAMPLE, (_, marker, span) => marker + ' '.repeat(span.length));
+      for (const match of filePaths.matchAll(PATH)) {
         const context = text.slice(0, match.index);
         const target = completedPath(match[0], context, previous);
         if (!recordedUpstream(source, target, text, previous)

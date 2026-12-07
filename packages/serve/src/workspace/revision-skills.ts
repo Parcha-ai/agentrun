@@ -33,8 +33,8 @@ const bytesOf = (file: string | Uint8Array): Uint8Array => (typeof file === "str
  *  laid as `<name>/SKILL.md` beside the agent's own, unless one of the agent's skills has that name (the agent's stays,
  *  and the kind's is not laid).
  *
- *  A file whose name folds to SKILL.md but is not exactly SKILL.md (`cite/skill.md`, `cite/SKILL.md.`) is skipped
- *  (shadowsSkillFile): it is never laid, and never in what this returns.
+ *  A file whose name folds to SKILL.md but is not exactly SKILL.md is skipped (shadowsSkillFile). This includes case
+ *  variants, e.g. `cite/skill.md`, and trailing dots, e.g. `cite/SKILL.md.`. The file is never laid or returned.
  *
  *  `modes`: a moved project's skill modes, its pinned snapshot's (claim.ts movedSkills). A file this writes, and a
  *  folder this makes, that has one is given it again after the lay: a written file is a new one, whose mode is the
@@ -78,7 +78,7 @@ export type SkillModes = { readonly has: (path: string) => boolean; readonly set
 /** Whether skill path `path` ends in a name a filesystem that folds names reads as SKILL.md (folded.ts foldedName:
  *  `skill.md`, `Skill.MD`, `SKILL.md.`) and is not exactly SKILL.md. On a server whose disk folds names it is the
  *  SKILL.md beside it (the later write replaces the other), so it is never laid, listed or read. A skill is each
- *  exact `<name>/SKILL.md` (validate.ts skillNames), so `team/review/SKILL.md` is the skill team/review's. */
+ *  exact `<name>/SKILL.md` (validate.ts skillNames), e.g. `team/review/SKILL.md` for the skill `team/review`. */
 function shadowsSkillFile(path: string): boolean {
   const name = path.slice(path.lastIndexOf("/") + 1);
   return name !== "SKILL.md" && foldedName(name) === "skill.md";

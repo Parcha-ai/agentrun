@@ -1781,7 +1781,7 @@ const assign = (text: string, lines: LineBounds, source?: string) => (m: RegExpE
   // it is a keyword argument's, never cut bare.
   const key = m.index - (DOTTED_KEY_BEFORE.exec(text.slice(Math.max(0, m.index - 320), m.index))?.[0].length ?? 0);
   if (CODE_KEYWORD.test(text.slice(key, m.index))) return undefined; // `self.token=token`: an attribute's, code's
-  // Before a command on its line (`db_password=x ./run.sh`), a lower-case name=value is that command's environment, as
+  // Before a command on its line (e.g. `db_password=x ./run.sh`), a lower-case name=value is that command's environment, as
   // an upper-case one is (ruling LXI c).
   // After a `;` alone (code's statement as much as a shell's) code's shapes stay no value (ruling LXX).
   const env = key === m.index ? commandEnv(text, m.index, end, lines) : undefined;
@@ -1941,7 +1941,7 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   const value = escapeQuoted(source, m, nameGroup + 4) ? undefined : m[nameGroup + 4];
   // `name= next=v`: `=` right after the name, then a blank, then a word that is itself an assignment. Where blanks
   // separate assignments that blank ends an empty value: another assignment right before it on its line (libpq's
-  // `host=db password= dbname=x`, a shell's `A=1 B= c=2`) or a command it prefixes (`TOKEN= OTHER=1 ./run.sh`). Nothing
+  // `host=db password= dbname=x`, a shell's `A=1 B= c=2`) or a command it prefixes (e.g. `TOKEN= OTHER=1 ./run.sh`). Nothing
   // else decides it: a .env's or a .properties' `DB_PASSWORD= realm=x` may hold the password `realm=x`, so the next
   // word is the value, cut (ruling LXVII, narrowing LXI's empty-value negative).
   if (value !== undefined && text[m.index + name.length] === "=" && NEXT_ASSIGNMENT.test(value) && emptyByContext(text, m.index, m.index + name.length + 1, lines)) return undefined;
@@ -2629,7 +2629,7 @@ const MEMBER_BREAK = /[ \t]{0,64}\r?\n\s{0,64}(?=\.[A-Za-z_$])/g;
  *  /proc file, awk's ENVIRON, Python's os.environ), environment (systemd's Environment property, /etc/environment),
  *  getenv and GetEnvironmentVariables, PHP's $_ENV and $_SERVER, compgen, systemd's show-environment, a container's
  *  inspect, xtrace. An env token in a file's name is read so too
- *  (`ls src/env.ts`, `cp .env.example .env`): an over-cut, ruled so. */
+ *  (e.g. `ls src/env.ts`, `cp .env.example .env`): an over-cut, ruled so. */
 const ENV_WORD = /^(?:(?:print)?env|envsubst|environ(?:ment)?|compgen|show-environment|inspect|_env|_server|xtrace)$|^getenv/;
 /** A variable's expansion: sh's `$NAME` and any `${...}` (`${!v}` too), cmd's `%NAME%`. */
 const VARIABLE_WORD = /\$(?:\{|[A-Za-z_])|%[A-Za-z_][A-Za-z0-9_]{0,127}%/;

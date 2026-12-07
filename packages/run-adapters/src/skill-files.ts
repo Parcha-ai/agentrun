@@ -15,7 +15,7 @@ import type { HostTool } from "./types.js";
 export interface HostSkill {
   /** Lowercase letters, digits and dashes; `SKILL.md`'s front matter names it the same. */
   name: string;
-  /** Each file's text by its path inside the skill (`SKILL.md`, `reference/sources.md`). */
+  /** Each file's text by its path inside the skill, from `SKILL.md` to nested files, e.g. `reference/sources.md`. */
   files: Readonly<Record<string, string>>;
 }
 
@@ -55,8 +55,8 @@ export function skillProblems(skills: readonly HostSkill[]): string[] {
       if (!/^description:\s*\S/m.test(front)) problems.push(`the skill ${name}'s SKILL.md has no description`);
     }
     // A case-insensitive filesystem (macOS, Windows) takes two paths that differ only in case for one file, the later
-    // write replacing the earlier (a skill.md over the SKILL.md served); and a path that is another's folder (reference,
-    // and reference/sources.md) can't be written as both. Each path is kept by its fold.
+    // write replacing the earlier (a skill.md over the SKILL.md served). A path that is another's folder can't be written
+    // as both (the folder for e.g. `reference/sources.md` is `reference`). Each path is kept by its fold.
     // A SKILL.md in any case anywhere but the top folder has no use in a skill, and is the shape a loader could take for
     // a skill of its own.
     const byFold = new Map<string, string>();
