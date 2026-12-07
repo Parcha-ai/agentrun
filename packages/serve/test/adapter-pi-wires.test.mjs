@@ -31,6 +31,11 @@ const SOURCES = {
   openai: { model: "openai/gpt-6.1-sol", env: () => ({ OPENAI_API_KEY: KEY }), wire: "openai-responses", path: "/v1/responses", calls: true },
   openrouter: { model: "openrouter/openai/gpt-6.1-sol", env: () => ({ OPENROUTER_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
   particle: { model: "particle/particle-1", env: () => ({ PARTICLE_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
+  // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: none is a wire pi's session speaks to a
+  // vendor of its own, so each goes through the route's translation, pi-ai speaking the vendor's API.
+  google: { model: "google/gemini-4-neon", env: () => ({ GEMINI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", calls: false, translated: true },
+  xai: { model: "xai/grok-4.7", env: () => ({ XAI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/responses", calls: false, translated: true },
+  deepseek: { model: "deepseek/deepseek-flash", env: () => ({ DEEPSEEK_API_KEY: KEY }), wire: "anthropic-messages", path: "/chat/completions", calls: false, translated: true },
 };
 
 /** A fetch that sends each request to the gateway at `url`, on its own path: a provider's origin (OpenAI's, OpenRouter's)
@@ -47,7 +52,7 @@ const countingGateway = (url, paths) => (target, init) => {
   return pathname === COUNT_PATH ? Promise.resolve(Response.json({ object: "response.input_tokens", input_tokens: COUNTED })) : toGateway(url)(target, init);
 };
 /** The tool names a request body offers, on its path's API. */
-const toolsOf = (request) => (request.body?.tools ?? []).map((tool) => tool.name ?? tool.function?.name).sort();
+const toolsOf = (request) => (request.body?.tools ?? []).flatMap((tool) => tool.functionDeclarations ?? [tool]).map((tool) => tool.name ?? tool.function?.name).sort();
 /** The session's tool, sorted: the session's tool and the host's codemode (no catalog tools: no search or call). */
 const OFFERED = ["codemode", "note"];
 /** What the run booked: each runner.turn record of its sessions, read under a reader's claim. */

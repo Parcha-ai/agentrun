@@ -1986,9 +1986,10 @@ connection is tested, and no run's process gets them, in its environment or on i
 An agentic revision names its model as `provider/model-id` (`"model"` in its definition), or names none and runs on
 this host's default, `AGENT_MODEL`. With no `AGENT_MODEL`, a model provider's key, the server's own or saved as a
 [tool key](#tool-keys), gives the default, the first of: `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`,
-`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, then
+`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, `google/gemini-4-neon`
+with `GEMINI_API_KEY`, `xai/grok-4.7` with `XAI_API_KEY`, `deepseek/deepseek-flash` with `DEEPSEEK_API_KEY`, then
 `openrouter/openai/gpt-6.1-terra` with `OPENROUTER_API_KEY`. With none of those, pi's default is the first model of this
-machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle runs on Pi;
+machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle, Gemini, xAI and DeepSeek run on pi;
 claude-agent takes the Anthropic one and codex the OpenAI one. A workflow revision names no model: each model node names a tier (`fast`, `default`
 or `strong`), and the host maps it, `fast` to `AGENT_MODEL_FAST` and `strong` to `AGENT_MODEL_STRONG`, each falling back
 to `AGENT_MODEL`. Capabilities show the mapping in `models` (`{source, route_prefix, fast, default, strong}`):
@@ -5578,7 +5579,10 @@ back.
 `GET /v2/capabilities` lists each in `harnesses`, with `available` and, when not, the `reason`, and `default_model`: the
 model the harness runs when a definition names none (`provider/model-id`, as a save and a run resolve it), or null where
 it runs none (the harness does not run here, or no default model here runs on it: claude-agent never takes a gateway's
-model). Its `models` are those a save takes; `ready_models`, those of them a run takes now, their provider connected here
+model). Its `models` are those a save takes, each vendor's featured models first (Claude Sonnet, Opus, Haiku and Fable,
+GPT-6.2 Sol and Astra, Gemini 4, Grok, DeepSeek, Particle-1), then the rest of the vendor's current models in pi-ai's
+catalog: neither dated (`-20251001`), a preview, nor an earlier version of one the catalog carries later
+(`claude-opus-5` beside `claude-opus-5-5`); `ready_models`, those of them a run takes now, their provider connected here
 (its key set, or the ChatGPT sign-in where that is how the harness runs them). One that lacks only its key is in `models`
 and not in `ready_models`: a save of it warns, and the console's Model picker lists it only when asked. A definition naming a
 harness this server does not run yet saves with a warning on `definition.harness`, and a run of it is

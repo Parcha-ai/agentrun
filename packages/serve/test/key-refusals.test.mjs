@@ -189,7 +189,7 @@ test("a writer names each refusal by the version of the key its claim read as it
   await settle();
   assert.equal(refusalIn(rows, "anthropic"), undefined, "another run on the same key clears it");
   // A key the claim's environment holds is the environment's: no saved key's read is needed when it holds every one.
-  const envKeys = { ANTHROPIC_API_KEY: fakeKey("env-a"), OPENAI_API_KEY: fakeKey("env-o"), PARTICLE_API_KEY: fakeKey("env-p"), OPENROUTER_API_KEY: fakeKey("env-r") };
+  const envKeys = { ANTHROPIC_API_KEY: fakeKey("env-a"), OPENAI_API_KEY: fakeKey("env-o"), PARTICLE_API_KEY: fakeKey("env-p"), GEMINI_API_KEY: fakeKey("env-g"), XAI_API_KEY: fakeKey("env-x"), DEEPSEEK_API_KEY: fakeKey("env-d"), OPENROUTER_API_KEY: fakeKey("env-r") };
   const readBefore = reads.sealed;
   const onEnv = keyRefusalsWriter(store, envKeys, "run-env", never);
   onEnv("anthropic", { refused: "no_credit", status: 400, words: CREDIT });

@@ -20,6 +20,7 @@ import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
+import { PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
@@ -29,6 +30,9 @@ import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
 import { keepText, type Redact, runnerSecrets, secretRedactor } from "./redact.js";
 import { type EdgeAsks, responsesFetch } from "./responses-fetch.js";
 import { callsOfText, type PiContext, toolsAsText } from "./text-tools.js";
+
+/** The providers whose Responses models are OpenAI's API (provider.ts providerFor's Responses branch). */
+const OPENAI_RESPONSES: ReadonlySet<string> = new Set(["openai", "openrouter", PLAN_PROVIDER, MODEL_PROVIDER]);
 
 /** What a request on a model costs, USD per million tokens, as pi-ai's catalog lists it (tiers included). */
 export type RouteCost = {
@@ -155,8 +159,10 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const to = providerFor("anthropic-messages", env, chosen.model, "pi");
     return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}) }, like: settings };
   }
-  // A model pi-ai speaks Responses to, for a caller that speaks it: that wire itself, where main sends it (provider.ts).
-  if (target.api === "openai-responses" && wires.includes("openai-responses")) {
+  // A model pi-ai speaks Responses to at OpenAI's API (OpenAI's own, through OpenRouter, a ChatGPT plan's, the gateway's),
+  // for a caller that speaks it: that wire itself, where main sends it (provider.ts). Another vendor's Responses API
+  // (xAI's) is no endpoint providerFor sends to: its model goes through the translation below, pi-ai speaking it.
+  if (target.api === "openai-responses" && wires.includes("openai-responses") && OPENAI_RESPONSES.has(chosen.model.provider)) {
     const to = providerFor("openai-responses", env, chosen.model, "pi");
     // A ChatGPT plan's model: billed to the plan, at no price here (unpriced, never $0), its instructions sent as a
     // developer message (the plan takes no system one).

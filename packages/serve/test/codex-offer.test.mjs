@@ -24,10 +24,17 @@ const codexOf = async (given) => {
   return offer;
 };
 
+/** An offer with its models cut to the featured ones (model-form.ts FEATURED, first in the picker): the catalog's other
+ *  current models follow them, and move with each pi-ai release. */
+const featuredOf = (offer, n = 5) => {
+  assert.ok(offer.models.length > n && offer.ready_models.length === offer.models.length, JSON.stringify(offer.models));
+  return { ...offer, models: offer.models.slice(0, n), ready_models: offer.ready_models.slice(0, n) };
+};
+
 test("codex is offered on the pinned build: available with a model key, unavailable for the key it names without one", { skip }, async (t) => {
   const data = await scratch(t);
   await linkHarnesses(data);
-  assert.deepEqual(await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: "fake-test-key" }), { id: "codex", available: true, steer: false, keys: ["OPENAI_API_KEY", "OPENROUTER_API_KEY"], default_model: "openai/gpt-6.1-terra", models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], ready_models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], free_models: [], run_memory_mib: 256 }, "on the key's default model (model.ts MODEL_KEYS)");
+  assert.deepEqual(featuredOf(await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: "fake-test-key" })), { id: "codex", available: true, steer: false, keys: ["OPENAI_API_KEY", "OPENROUTER_API_KEY"], default_model: "openai/gpt-6.1-terra", models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], ready_models: ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna"], free_models: [], run_memory_mib: 256 }, "on the key's default model (model.ts MODEL_KEYS)");
   const keyless = await codexOf({ AGENTRUN_SERVE_DATA: data });
   assert.equal(keyless.available, false);
   assert.match(keyless.reason, /^codex needs OPENAI_API_KEY, OPENROUTER_API_KEY \(OpenAI's models through OpenRouter\), or a gateway in AGENT_MODEL_BASE_URL\.$/);

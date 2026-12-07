@@ -81,3 +81,10 @@ export function chat(res, body, text, usage, stream) {
     { ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: counts },
   ], { done: true });
 }
+
+/** Gemini's API (generateContent, streamGenerateContent with `alt=sse`): a text answer and its usage. */
+export function gemini(res, body, text, usage, stream) {
+  const answer = { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: usage.input, candidatesTokenCount: usage.output, totalTokenCount: usage.input + usage.output }, modelVersion: body?.model ?? "faux" };
+  if (!stream) return json(res, answer);
+  sse(res, [answer]);
+}
