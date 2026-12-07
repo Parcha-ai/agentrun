@@ -104,7 +104,7 @@ import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow,
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
 import { probeSubreaper, SUBREAPER_PERL, subreaperEnv, subreaperPrefix } from "./subreaper.js";
 import { Channel, ChannelBroken, ChannelClosed } from "./run-channel.js";
-import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths } from "./run-death.js";
+import { deathOf, deathWords, diedForGood, killTreeNow, procState, stopDeath, RUN_HUNG_MS, RUN_PING_EVERY_MS, RUN_START_HUNG_MS, RunDeaths, turnCount } from "./run-death.js";
 import { serialize } from "node:v8";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -2321,8 +2321,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const how = unasked ? await exitWithin(DEATH_EXIT_WAIT_MS) : undefined;
             if (unasked && (hungFor !== undefined || how?.code !== 0)) {
               const death = deathOf(how, oomKillsAtSpawn, (options.oomKills ?? oomKills)(), hungFor);
-              const here = deaths.died(claim.runId);
-              const count = claim.deaths === undefined ? here : claim.deaths + 1;
+              const count = turnCount(claim.deaths, deaths.died(claim.runId));
               if (count <= deaths.resumes) {
                 log(`run ${claim.runId}: its process died (${deathWords(death)}): handed back to resume from its journal (resume ${count} of ${deaths.resumes})`);
                 return { state: "interrupted", died: death.kind, ...(stopDeath(death) ? { byStop: true } : {}) };

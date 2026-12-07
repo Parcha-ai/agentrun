@@ -421,6 +421,7 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     journal_from INTEGER NOT NULL,
     claimed_at INTEGER NOT NULL,
     died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
+    fault TEXT CHECK (fault IS NULL OR fault = 'store'),
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
 /** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
@@ -430,6 +431,13 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
  *  table an earlier build of this version made, nullable, as RUNS_FETCH_GROUP is. A runner writes it at a death's
  *  hand-back and reads it at each claim, so a runner of this build waits for the server that adds it. */
 export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone'))";
+/** Why the claim handed its run back when that was no death (store AttemptFault, the release's `fault`, in the release's
+ *  transaction): `store`, the store failed the run's step with a fault a retry can mend (store/fault.ts); null for every
+ *  other claim. A claim counts its turn's earlier ones (Claim.storeFaults) with its deaths, so a turn the store keeps
+ *  failing ends after RUN_STORE_FAULT_RESUMES across every runner (run-death.ts). Added as RUN_ATTEMPTS_DIED is: in
+ *  RUN_ATTEMPTS, and at a server open to a table an earlier build of this version made; a runner of this build waits for
+ *  the server that adds it. */
+export const RUN_ATTEMPTS_FAULT = "ALTER TABLE run_attempts ADD COLUMN fault TEXT CHECK (fault IS NULL OR fault = 'store')";
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the

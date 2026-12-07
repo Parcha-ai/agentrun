@@ -236,6 +236,8 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
 export const VALIDATED_AT_OPEN: readonly { readonly table: string; readonly name: string }[] = [
   // 0041_run_attempts_died.sql
   { table: "run_attempts", name: "run_attempts_died_check" },
+  // 0042_run_attempts_fault.sql
+  { table: "run_attempts", name: "run_attempts_fault_check" },
 ];
 
 /** SQLSTATE of a lock not granted within lock_timeout, and of a statement its role may not run (VALIDATE CONSTRAINT

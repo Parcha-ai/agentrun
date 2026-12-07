@@ -392,7 +392,7 @@ const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1
  *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
  *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
  *  apart from its server's). */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
   // has closed (fixtures/sqlite-guard.mjs), also when its server closed before it.
@@ -401,11 +401,18 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // lands while the test runs (a dead process writes nothing more), and fails when the runner's handle is closed.
   let dead = false;
   const frozen = [];
+  // A journal-commit fault (`failJournalCommit(n)`, a test's): the n-th commit of any journal of this runner's, counting
+  // from 1, rejects with the error it returns, writing nothing; undefined lets the commit through.
+  let commits = 0;
   const journalOf = (journal) => new Proxy(journal, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
       if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
-      return (...args) => (dead ? new Promise((_, reject) => frozen.push(reject)) : value.apply(target, args));
+      return (...args) => {
+        if (dead) return new Promise((_, reject) => frozen.push(reject));
+        const fault = failJournalCommit?.(++commits);
+        return fault === undefined ? value.apply(target, args) : Promise.reject(fault);
+      };
     },
   });
   // A store-write fault (`failRunsUpdate(claim, patch)`, a test's): a runs.update it answers true for throws, writing
