@@ -194,7 +194,7 @@ test("a server started from the bundle's cli.js runs an agent on the faux model 
   assert.ok(JSON.stringify(rows).includes("On Say hello.: done."), "the faux model's answer");
 });
 
-test("the runner's bundle, bundled from the stage as the image bundles it: its runner claims a run beside a server started from the stage, and runs it in a process started from that bundle", { timeout: 240_000 }, async (t) => {
+test("the runner's bundle, bundled from the stage as the image bundles it: its runner claims a run beside a server started from the stage, and runs it in a process started from that bundle", { skip: process.platform !== "linux" && "reads the run's process's arguments from /proc", timeout: 240_000 }, async (t) => {
   const { out } = await bundled();
   const { imports } = await bundleRunner(out);
   t.after(() => rmSync(join(out, RUNNER_BUNDLE), { recursive: true, force: true }));

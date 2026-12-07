@@ -91,7 +91,7 @@ process.stdout.write("one instance");
   assert.equal(ran.stdout, "one instance");
 });
 
-test("a runner started through the launcher from the bundle's bin.js claims a run beside its server and runs it to the end in a process started from the same bundle", { timeout: 180_000 }, async (t) => {
+test("a runner started through the launcher from the bundle's bin.js claims a run beside its server and runs it to the end in a process started from the same bundle", { skip: process.platform !== "linux" && "reads the run's process's arguments with GNU ps", timeout: 180_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
   const home = await scratch(t);
   const base = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: home, TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL, AGENTRUN_RUN_USER: "same" };
