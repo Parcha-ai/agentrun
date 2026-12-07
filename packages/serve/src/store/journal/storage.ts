@@ -24,6 +24,7 @@ import {
   type EntryQuery,
   type EntryRecord,
   type Id,
+  LiveDoc,
   type Page,
   type Seq,
   StorageRequestError,
@@ -155,6 +156,24 @@ const isAliveAt = (record: DocumentRecord, at: DocumentPoint): boolean => {
 /** A forked conversation's parent and the entry it forked at. */
 type Parent = { readonly conversationId: ConversationId; readonly at: number };
 const parentOf = (conversation: ConversationRecord): Parent | undefined => (conversation as { parent?: Parent }).parent;
+/** The most characters of one string of a task the commit log keeps (#logWrites): far above any id or status the live
+ *  view reads of it. */
+export const LOG_STRING_MAX = 4096;
+/** `value` with each string longer than LOG_STRING_MAX cut to its first LOG_STRING_MAX characters and a note of its
+ *  length; everything else as it is. */
+export function cutLongStrings(value: unknown): unknown {
+  if (typeof value === "string") return value.length > LOG_STRING_MAX ? `${value.slice(0, LOG_STRING_MAX)}… [${value.length} characters]` : value;
+  if (Array.isArray(value)) return value.map(cutLongStrings);
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, cutLongStrings(field)]));
+  return value;
+}
+/** A task as the commit log keeps it: its strings cut (cutLongStrings), but a failed task's outcome whole, since the live
+ *  view says why it failed in its words (live/translate.ts task_failed). */
+export function taskForLog(task: StoredTask): unknown {
+  const outcome = (task.state as { outcome?: { status?: string } } | undefined)?.outcome;
+  const cut = cutLongStrings(task) as StoredTask;
+  return outcome?.status === "faulted" || outcome?.status === "orphaned" ? { ...cut, state: { ...(cut.state as object), outcome } } : cut;
+}
 const isCurrentOnly = (record: DocumentRecord): boolean => record.scope.kind !== "conversation" || (record as { history?: string }).history === "latest";
 const writeId = (write: StorageWrite): number | undefined => {
   switch (write.type) {
@@ -507,18 +526,27 @@ export class RunStorage implements Journal {
   }
 
   /** This commit's own writes of the rows kept only as they are now (tasks, submissions, latest-only documents), as it
-   *  wrote them, in its transaction (pi_commit_writes): the last write of a row within the commit is the one kept. */
+   *  wrote them, in its transaction (pi_commit_writes): the last write of a row within the commit is the one kept. The
+   *  log is the live view's alone (commitsAfter, live/translate.ts), so it keeps what that view reads:
+   *  - a task with each string over LOG_STRING_MAX cut, a failed one's outcome aside (taskForLog: the view reads its
+   *    kind, state, call id and why it failed; its input and result are whole in its own row and in the call's entries).
+   *    Whole, a call with a big argument was copied at each of its task's writes;
+   *  - no pi.live: the view takes what runs now from the run's live row, never from here. pi stores pi.live as deltas
+   *    while a call runs, but its whole value here at each commit held every running nested call's arguments again, so a
+   *    script that wrote n big files logged each of them about n times;
+   *  - submissions whole: the view sends them as they are. */
   async #logWrites(executor: SqliteExecutor, writes: readonly StorageWrite[], documentActions: Map<number, DocumentAction>, seq: Seq): Promise<void> {
     const log = (kind: string, id: number, value: unknown) =>
       executor.run(`INSERT INTO ${T.commitWrites} (run_id, seq, kind, id, value) VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id, seq, kind, id) DO UPDATE SET value = excluded.value`, this.#runId, seq as unknown as number, kind, id, encodeJson(value as JsonValue));
     for (const write of writes) {
-      if (write.type === "task" || write.type === "submission") await log(write.type, write.value.id as unknown as number, write.value);
+      if (write.type === "task") await log(write.type, write.value.id as unknown as number, taskForLog(write.value as StoredTask));
+      else if (write.type === "submission") await log(write.type, write.value.id as unknown as number, write.value);
     }
     for (const id of documentActions.keys()) {
       const row = await executor.get<Row>(`SELECT record FROM ${T.documents} WHERE run_id = ? AND id = ?`, this.#runId, id);
       if (row === undefined) continue;
       const record = parseJson<DocumentRecord & { retiredAt?: number }>(row.record!);
-      if (!isCurrentOnly(record)) continue;
+      if (!isCurrentOnly(record) || record.kind === LiveDoc.definition.kind) continue;
       if (record.retiredAt === (seq as unknown as number)) {
         await log("document", id, { retired: true });
         continue;
