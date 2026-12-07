@@ -384,7 +384,8 @@ laptop server as well; files go in and out through `computers_call` (`files.writ
 3. `computers_call` with `{"id": "...", "method": "exec.run", "params": {"argv": ["sh", "-c", "..."]}}`, and
    `files.read` or `files.write`. For work longer than a couple of minutes (a build, a training job), `computers_exec`
    with `{"id": "...", "argv": ["sh", "-c", "..."]}`: the computer stays held while it runs, and its answer says how to
-   wait for it (`process.wait` with `timeoutMs` 240000 at most, again until it has ended) and read its output.
+   wait for it (`process.wait` with `timeoutMs` 50000 at most, again until it has ended: Claude Code cuts a tool call that answers
+   nothing for 60 s) and read its output.
 4. `computers_release` with `{"id": "..."}` once you are done. It is billed until then.
 
 The CLI calls the same routes (`GET /v2/computers/providers`, `POST /v2/computers/held` and the rest): `agentrun

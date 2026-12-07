@@ -12,7 +12,7 @@
 //
 // computers_exec is POST /v2/computers/held/{id}/exec, a command in the background. A client that takes MCP tasks
 // (mcp-tasks.ts) gets it as a task, `exec:<computer id>:<process id>`, followed below (EXEC_TASKS); any other gets the
-// process's id with a poll line whose waits stay under the 300 s a client may cut a silent tool call at.
+// process's id with a poll line whose waits stay under the 60 s a stock Claude Code cuts a silent tool call at.
 import { ISOLATION_NEEDS } from "@parcha/agentrun-computer";
 import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
 import { EXEC_TAIL, ExecError, killExec, type ProcessCall, processOf, readExec, type StreamTail, WAIT_MS } from "./computer-exec.js";
@@ -245,7 +245,7 @@ export const EXEC_TASKS: TaskKind = {
 
 /** How a client without tasks follows process `processId` on computer `computerId`: computers_exec's plain answer. */
 const execPoll = (computerId: string, processId: string): string =>
-  `It runs in the background, and the computer stays held while it does. Wait for its end with computers_call {id: "${computerId}", method: "process.wait", params: {id: "${processId}", timeoutMs: ${WAIT_MS}}}, again while it answers running: true; exitCode and signal once it ended. Keep timeoutMs under your client's cut for a tool call that answers nothing meanwhile (Claude Code's is 300 s). Read its output with process.read {id: "${processId}", stream: "stdout" or "stderr", offset} from offset 0, then each answer's nextOffset. Stop it with process.signal {id: "${processId}", signal: "TERM" or "KILL"}.`;
+  `It runs in the background, and the computer stays held while it does. Wait for its end with computers_call {id: "${computerId}", method: "process.wait", params: {id: "${processId}", timeoutMs: ${WAIT_MS}}}, again while it answers running: true; exitCode and signal once it ended. Keep timeoutMs under your client's cut for a tool call that answers nothing meanwhile (Claude Code's is 60 s unless MCP_TOOL_TIMEOUT raises it). Read its output with process.read {id: "${processId}", stream: "stdout" or "stderr", offset} from offset 0, then each answer's nextOffset. Stop it with process.signal {id: "${processId}", signal: "TERM" or "KILL"}.`;
 
 /** The computer tools, each over its held computers' route. */
 export function computerTools(): Tool[] {
@@ -301,7 +301,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each, as text when UTF-8); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: a client may cut a tool call that answers nothing for 300 s) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each, as text when UTF-8); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {

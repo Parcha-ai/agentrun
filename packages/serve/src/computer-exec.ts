@@ -15,9 +15,9 @@ import { isObject, type Json } from "./validate.js";
 /** How much of each stream a read of an ended process gives, and of a running one's (its ends, to show). */
 export const EXEC_TAIL = 24 << 10;
 export const STATUS_TAIL = 512;
-/** The process.wait timeoutMs a caller is told to use: under the 300 s a client such as Claude Code waits for a tool
- *  call that sends nothing before it cuts it. */
-export const WAIT_MS = 240_000;
+/** The process.wait timeoutMs a caller is told to use: under the 60 s Claude Code waits for a tool call that sends
+ *  nothing before it cuts it, unless its MCP_TOOL_TIMEOUT raises that. */
+export const WAIT_MS = 50_000;
 
 /** Why a call for a background process did not answer: the computer or the process is not there (`not_found`), the
  *  computer was let go (`gone`), or any other refusal (`failed`). Each door says it its own way. */
