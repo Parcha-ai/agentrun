@@ -197,7 +197,9 @@ test("the bench's scratch folder is removed even with read-only folders in it (a
   bench.removeScratch(dir);
   assert.equal(existsSync(dir), false, "removed, read-only folders and all");
   const busy = Object.assign(new Error("busy"), { code: "EBUSY" });
-  assert.throws(() => bench.removeScratch(scratch(), () => { throw busy; }), /busy/, "anything but a permission refusal is not swallowed");
+  const dir1 = scratch();
+  assert.throws(() => bench.removeScratch(dir1, () => { throw busy; }), /busy/, "anything but a permission refusal is not swallowed");
+  rmSync(dir1, { recursive: true, force: true });
   const stuck = Object.assign(new Error("still refused"), { code: "EACCES" });
   const dir2 = scratch();
   assert.throws(() => bench.removeScratch(dir2, () => { throw stuck; }), /still refused/, "a refusal that making it writable does not cure throws");
@@ -283,7 +285,7 @@ test("the summary: on against off, one row per series, the workflow and learning
   assert.equal(text.split("\n").filter((line) => line.startsWith("| expense |") && / \| (on|off) \| /.test(line)).length, 3);
   assert.match(text, /compiled@04, promoted@05 → held@08 → promoted@08, serving/);
   assert.match(text, /learning spend \$0\.0200: compile \$0\.0100, check replays \$0\.0040, audit shadows \$0\.0030, correction rounds \$0\.0030; all in \$0\.0500; corrections kept 2\/2/);
-  assert.match(text, /workflow weekly: compiled at 04 \(1 attempts\), promoted on 3\/4 agreed of 4; served 4 steps/);
+  assert.match(text, /workflow weekly: compiled at 04 \(1 attempts\), promoted on 4\/4 agreed of 4 \(promoted@05 → held@08 → promoted@08\); served 4 steps/);
   assert.match(text, /07: 67%, kept yes, holds 1, stale served 1/);
   assert.match(text, /07 change .*path=workflow correction=message\+kept/);
   assert.match(text, /SERIES STOPPED: starting the run: 409/);

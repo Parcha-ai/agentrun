@@ -39,7 +39,8 @@ Two grader names carry meaning:
 2. **Run the series.** It starts its own server (accounts on, learning on, a runner beside it) and runs one series per
    job, harness and arm (`--concurrency` of them at once, each with its own agents):
    - **on:** one agent applied from the package with learning on, the steps in order, each step's learning settled
-     before the next. A teach or change step's run is then graded with its correction (`PUT /runs/{id}/grade`, the
+     before the next: merged or dropped, and `GET /runs/{id}`'s `learning_work` no longer `running` (a run reads
+     `completed` while its end-of-run compile turn still runs, its learning read null until that turn writes). A teach or change step's run is then graded with its correction (`PUT /runs/{id}/grade`, the
      words as `label`, `correct` the graders' verdict), which appends them to `corrections.md`; a run its learned
      workflow answered alone opens no round on a grade, so the words go as a follow-up message instead. A check the
      step's run started (the replay of a new workflow revision) is waited for, reading its replay
@@ -59,8 +60,9 @@ Two grader names carry meaning:
      learning's work; off: its runs);
    - learning's own spend: compile turns, check replays, audit shadows and correction rounds;
    - the follow rate on `repeat` steps after the teach step;
-   - the workflow: the step it compiled at, whether its draft passed, the check's decision (promoted or held) and its
-     numbers, the step it could first serve from, the served share after that, served runs' cost against the agent's,
+   - the workflow: the step it compiled at, whether its draft passed, the current revision's decision (promoted or
+     held) and its check's numbers, every decision in order at the step it came in (`held@05 → promoted@07` for a
+     revision held and one compiled after it), the step it could first serve from, the served share after that, served runs' cost against the agent's,
      handed-back runs, holds and audit rows (agreed, disagreed, no verdict, or why audits are off);
    - staleness after a `change` step: whether the correction was kept and how, the `change-*` graders' pass rate, holds
      recorded after it (a promoted workflow the correction held), and served runs that still failed the new rule;
@@ -86,6 +88,25 @@ model on every harness; or the providers' own keys (`ANTHROPIC_API_KEY` for clau
 or one gateway at `AGENT_MODEL_BASE_URL` with `AGENT_MODEL_API_KEY`. `AGENT_MODEL` is the default model, the llm
 graders' (unless `--eval-grader-model`) and a workflow's fast tier (unless `AGENT_MODEL_FAST`). `--faux MODULE` answers
 every request with a faux model module: the whole path at $0, on pi alone (graders fail, drafts do not compile).
+
+Through an OpenAI-compatible gateway at `AGENT_MODEL_BASE_URL` that names its models without a provider
+(`claude-haiku-5.5`, not `anthropic/claude-haiku-5.5`):
+
+- Set `AGENT_MODEL_GATEWAY_IDS=bare`, and give `--model` as `provider/id`: the server sends the part after the
+  provider, and prices it from that provider's catalog entry.
+- `AGENT_MODEL` must then be the bare id itself (`AGENT_MODEL=claude-haiku-5.5`). The host's own configured ids are sent
+  exactly as written, so an `AGENT_MODEL` of `anthropic/claude-haiku-5.5` goes to the gateway whole and is refused as
+  an unknown model.
+- claude-agent needs `ANTHROPIC_BASE_URL` set to a gateway that serves Anthropic's Messages API, with
+  `ANTHROPIC_API_KEY` set to its key or, if the gateway adds its own, any placeholder.
+- codex runs only OpenAI's models (`--model codex=openai/gpt-5-mini`).
+
+```
+AGENT_MODEL_BASE_URL=<gateway> AGENT_MODEL_API_KEY=<key> AGENT_MODEL_GATEWAY_IDS=bare AGENT_MODEL=claude-haiku-5.5 \
+ANTHROPIC_BASE_URL=<gateway> ANTHROPIC_API_KEY=<key> \
+node packages/serve/scripts/learn-bench.mjs --out DIR --model pi=anthropic/claude-haiku-5.5 \
+  --model claude-agent=anthropic/claude-haiku-5.5 --model codex=openai/gpt-5-mini
+```
 
 ## In CI
 
