@@ -1460,7 +1460,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const words = message(seen.error);
     if (seen.kind === "fatal") {
       emit({ type: "error", runId: claim.runId, step: "store fault", message: `the store failed the run's step with a fault no retry mends, so the run ends: ${words}` });
-      return { end: { state: "failed", error: { code: STORE_FAULT, message: storeRefused(words) } }, threw: true };
+      return { end: { state: "failed", error: { code: STORE_FAULT, message: storeRefused(words), cause: "platform" } }, threw: true };
     }
     if (loopThrew && claim.from === "parked") return { end, threw };
     const count = turnCount(claim.storeFaults, storeFaults.died(claim.runId));
@@ -1470,7 +1470,7 @@ export function startRunner(options: RunnerOptions): Runner {
       return { end: { state: "interrupted" }, threw: false };
     }
     emit({ type: "error", runId: claim.runId, step: "store fault", message: `the turn's store fault ${count}, past its ${RUN_STORE_FAULT_RESUMES} resumes, so the run ends: ${words}` });
-    return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES) } }, threw: true };
+    return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES), cause: "platform" } }, threw: true };
   };
 
   /** A loop's end, after storeFaulted, as a Session that closed itself makes it: interrupted on its own, with no stop asked

@@ -125,7 +125,8 @@ test("a store that fails every step ends the run in words once its budget is spe
   const { row, handedBack, said, ended, error } = await faulted(t, () => new StoreDeadline(8_000), { every: true });
   assert.equal(row.state, "failed");
   assert.equal(ended.cause, "platform", "the store's failure is the platform's, on the run's end line");
-  assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
+  // Its journal takes no write here (every commit throws), so no end entry keeps the class for its error: the row alone.
+  assert.equal(error.details, undefined, JSON.stringify(error));
   assert.equal(handedBack, RUN_STORE_FAULT_RESUMES, `handed back ${RUN_STORE_FAULT_RESUMES} times, to resume, before its budget was spent`);
   assert.match(row.summary, new RegExp(`^the store failed this run's step ${RUN_STORE_FAULT_RESUMES + 1} times in this turn, the last: the store's transaction was still open after 8000 ms`), "the end names the store's fault and how many times it was tried");
   assert.ok(!row.summary.includes(SESSION_FAILED), "in the store's words, not pi's");
