@@ -122,6 +122,17 @@ for (const [who, seen] of [["the run's process", report.run], ["a program the ru
   const read = Object.entries(seen.files).filter(([, how]) => how === "read").map(([name]) => name);
   if (read.length) fail(`${who} reads ${read.join(", ")}`);
   if (seen.memory.length) fail(`${who} opens the memory of ${seen.memory.join("; ")}`);
+  // A run never makes the OOM kill take the server before it (runner/oom-score.ts): it scores no lower than the
+  // container's own, and can't take its score under it (that needs CAP_SYS_RESOURCE). It scores higher where its process
+  // can write its own score; the image's node starts non-dumpable, whose /proc files are root's, so there it can't, and
+  // the score is said, not held to.
+  const { own, base, below } = seen.oom ?? {};
+  if (!Number.isInteger(own) || !Number.isInteger(base)) fail(`${who}'s oom_score_adj was not read: ${JSON.stringify(seen.oom)}`);
+  else {
+    console.log(`REPORT ${who}: oom_score_adj ${own}, the container's ${base}`);
+    if (own < base) fail(`${who} scores ${own} for the OOM kill, under the container's ${base}`);
+    if (base > -1000 && below !== "EACCES") fail(`${who} took its oom_score_adj under the container's ${base} (${below}), not refused`);
+  }
 }
 // A program the run starts (a tool's command) runs as the run's uid, as a child of the run's process, which holds the run's
 // keys. It must not read that process's environment, descriptors, maps or memory: the run's process starts non-dumpable.
@@ -131,6 +142,7 @@ if (!report.child.error) {
   if (Object.keys(report.child.parent ?? {}).length !== 4) fail(`a program the run starts did not report its parent's environ, fd, maps and mem (${JSON.stringify(report.child.parent)})`);
   for (const [what, how] of given) fail(`a program the run starts gets its run's process's ${what} (${how}), not EACCES`);
 }
+if (report.run.oom && report.child.oom && report.child.oom.own !== report.run.oom.own) fail(`a program the run starts scores ${report.child.oom.own} for the OOM kill, not its run's ${report.run.oom.own}`);
 
 // 2. Two live runs. A socket of the group the container gives this user (compose's Docker socket group): this user
 // connects to it, a run's process must not.

@@ -1153,3 +1153,141 @@ test("the shim in front of a run's process: prctl by its number on x64 and arm64
   assert.equal(subreaperPrefix({ platform: "linux", arch: "x64", runnable: () => { throw new Error("ENOENT"); } }), undefined, "no perl: none");
   assert.equal(SUBREAPER_PERL, "/usr/bin/perl");
 });
+
+// A burst (several runs' CLIs starting at once) grows on past one end: once the reads after an end saw its memory freed,
+// the next end comes at the next check, not a minute on, when the OOM kill would have come first.
+test("an end whose memory the reads after it saw freed ends the pace: a burst still over 92% gets its next end at the next check", async () => {
+  const { MEMORY_WATCH_PCT, MEMORY_WATCH_EVERY_MS, MEMORY_END_EVERY_MS } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(MEMORY_WATCH_PCT, 75);
+  assert.equal(MEMORY_WATCH_EVERY_MS, 250);
+  assert.equal(MEMORY_END_EVERY_MS, 5_000);
+  const ended = [];
+  const clock = { now: 0 };
+  let used = 990;
+  const gone = (runId) => ended.some((one) => one.runId === runId);
+  const { it, lines } = ender({
+    memory: () => ({ usedBytes: used * MIB, limitBytes: 1000 * MIB }),
+    runs: [run("run-a", 10, ended), run("run-b", 20, ended), run("run-c", 30, ended)],
+    rows: () => procs([11, 10, 120], [21, 20, 100], [31, 30, 50])().filter((one) => !gone(`run-${String.fromCharCode(96 + one.pgid / 10)}`)),
+    clock,
+  });
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a"]);
+  // run-a's 120 MiB freed (990 to 870), and the burst grows back to 960 a quarter second later.
+  used = 870;
+  clock.now += 250;
+  await it.check();
+  assert.equal(ended.length, 1, "the first read after it: one read of the two");
+  used = 960;
+  clock.now += 250;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"], "seen freed (870 is 120 under 990): the pace is over, and 96% gets the next end now");
+  assert.equal(it.last().usedBytes, 960 * MIB, "the ender's last read");
+  // run-b's end freed nothing in its two reads: the minute's pace holds, then the end is held until below 92%.
+  clock.now += 250;
+  await it.check();
+  clock.now += 250;
+  await it.check();
+  assert.equal(ended.length, 2, "an end not seen freed keeps its minute");
+  clock.now += 60_000;
+  await it.check();
+  assert.equal(ended.length, 2, "and then nothing that is not the runs'");
+  assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
+});
+
+test("startMemoryEnder reads every everyMs below 75% of the limit, every watchMs from it, and at once when the kernel changes a memory.events file it watches", async () => {
+  const { startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
+  let pct = 50;
+  let reads = 0;
+  let poke;
+  const watched = [];
+  const running = startMemoryEnder({
+    read: () => (reads++, at(pct)),
+    runs: () => [],
+    write: () => {},
+    runner: "runner-1",
+    everyMs: 400,
+    watchMs: 20,
+    events: ["/cg/memory.events"],
+    watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
+  });
+  try {
+    assert.deepEqual(watched, ["/cg/memory.events"]);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const slow = reads;
+    assert.ok(slow >= 1 && slow <= 3, `below 75%: about one read each 400 ms, ${slow} in 900`);
+    pct = 80;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const fast = reads - slow;
+    assert.ok(fast >= 8, `from 75%: a read each 20 ms once the next 400 ms read saw it, ${fast} in 500`);
+    pct = 50;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const before = reads;
+    poke();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(reads, before + 1, "a memory.events change reads at once");
+    poke();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(reads, before + 1, "a second change within 100 ms reads nothing more");
+  } finally {
+    running.stop();
+  }
+  assert.deepEqual(watched, [], "stopped: the watch is closed");
+  // The files watched: the runner's own cgroup's memory.events, and each parent's with a limit; none under cgroup v1.
+  const files = { "/cg/a/b/memory.events": "max 0\noom_kill 0\n", "/cg/a/b/memory.max": "max\n", "/cg/a/memory.events": "max 3\n", "/cg/a/memory.max": `${1024 * MIB}\n`, "/cg/memory.events": "max 0\n", "/cg/memory.max": "max\n" };
+  const read = (path) => {
+    if (!(path in files)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+    return files[path];
+  };
+  assert.deepEqual(memoryEventFiles("/cg", read, () => "0::/a/b\n"), ["/cg/a/b/memory.events", "/cg/a/memory.events"]);
+  assert.deepEqual(memoryEventFiles("/cg", read, () => "4:memory:/a/b\n"), []);
+});
+
+test("the OOM kills of the runner's cgroup (memory.events oom_kill, else cgroup v1's memory.oom_control), and whether its OOM kill takes every process at once (memory.oom.group)", async () => {
+  const { oomKills, oomGroup } = await import("../dist/runner/memory-pressure.js");
+  const reader = (files) => (path) => {
+    if (!(path in files)) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+    return files[path];
+  };
+  const v2 = reader({ "/cg/pod/c/memory.events": "low 0\nhigh 0\nmax 12\noom 2\noom_kill 2\noom_group_kill 0\n", "/cg/pod/c/memory.oom.group": "0\n", "/cg/pod/memory.oom.group": "1\n" });
+  assert.equal(oomKills("/cg", v2, () => "0::/pod/c\n"), 2);
+  assert.equal(oomGroup("/cg", v2, () => "0::/pod/c\n"), true, "a parent's group kill takes the runner too");
+  assert.equal(oomGroup("/cg", reader({ "/cg/memory.oom.group": "0\n" }), () => "0::/\n"), false);
+  assert.equal(oomGroup("/cg", reader({}), () => "0::/\n"), undefined);
+  const v1 = reader({ "/cg/memory/kube/memory.oom_control": "oom_kill_disable 0\nunder_oom 0\noom_kill 5\n" });
+  assert.equal(oomKills("/cg", v1, () => "5:memory:/kube\n"), 5);
+  assert.equal(oomKills("/cg", reader({}), () => "0::/\n"), undefined);
+});
+
+test("each OOM kill counted since the last read is said once as runner_oom_kill, at each read of the ender's, polled with no file watched", async () => {
+  const { oomKillTeller, startMemoryEnder } = await import("../dist/runner/memory-pressure.js");
+  let count = 3;
+  const lines = [];
+  const tell = oomKillTeller({ runner: "runner-1", write: (line) => lines.push(line), read: () => at(95), count: () => count });
+  tell();
+  assert.deepEqual(lines, [], "the kills before it started are not said");
+  count = 5;
+  tell();
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /runner_oom_kill/);
+  assert.match(lines[0], /oom_kills=5/);
+  assert.match(lines[0], /killed=2/);
+  assert.match(lines[0], /mem_pct=95/);
+  tell();
+  assert.equal(lines.length, 1, "a kill is said once");
+  count = undefined;
+  tell();
+  count = 6;
+  tell();
+  assert.equal(lines.length, 2, "a count that could not be read once loses no kill after it");
+  assert.match(lines[1], /killed=1/);
+  // Through the ender with no file watched (cgroup v1, no inotify): each poll reads it.
+  let reads = 0;
+  const running = startMemoryEnder({ read: () => at(50), runs: () => [], write: () => {}, runner: "runner-1", everyMs: 20, onRead: () => reads++ });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  } finally {
+    running.stop();
+  }
+  assert.ok(reads >= 4, `each poll calls onRead: ${reads} in 200 ms`);
+});

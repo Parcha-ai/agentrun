@@ -361,6 +361,8 @@ __all__ = [
     "EnsureWorkspaceDiskResponse",
     "EnsureWorkspaceDiskResponseWorkspaceDisk",
     "EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem",
+    "ExecHeldComputerBody",
+    "ExecHeldComputerResponse",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -1183,6 +1185,18 @@ __all__ = [
     "RunFileList",
     "RunImportedFrom",
     "RunLearning",
+    "RunLearningReceipt",
+    "RunLearningReceiptItemsItem1",
+    "RunLearningReceiptItemsItem10",
+    "RunLearningReceiptItemsItem11",
+    "RunLearningReceiptItemsItem2",
+    "RunLearningReceiptItemsItem3",
+    "RunLearningReceiptItemsItem4",
+    "RunLearningReceiptItemsItem5",
+    "RunLearningReceiptItemsItem6",
+    "RunLearningReceiptItemsItem7",
+    "RunLearningReceiptItemsItem8",
+    "RunLearningReceiptItemsItem9",
     "RunLearningWork",
     "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
@@ -3794,6 +3808,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class RunSummarySdk(TypedDict):
@@ -4527,6 +4542,21 @@ class CallHeldComputerResponseObject2(TypedDict):
 class CallHeldComputerResponseObject2Error(TypedDict):
     code: str
     message: str
+
+
+class _ExecHeldComputerBodyRequired(TypedDict):
+    argv: list[str]
+
+
+class ExecHeldComputerBody(_ExecHeldComputerBodyRequired, total=False):
+    cwd: str
+    env: dict[str, str]
+
+
+class ExecHeldComputerResponse(TypedDict):
+    id: Id
+    process_id: str
+    pid: int | None
 
 
 GetHeldComputerResponse: TypeAlias = "GetHeldComputerResponseObject1 | GetHeldComputerResponseObject2"
@@ -6640,6 +6670,7 @@ class Run(_RunRequired, total=False):
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
+    learning_receipt: RunLearningReceipt | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
@@ -6859,6 +6890,7 @@ class _RunComputerHeldRequired(TypedDict):
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class _RunLearningRequired(TypedDict):
@@ -6984,6 +7016,81 @@ class RunLearningWorkDroppedItem(TypedDict):
     reason: Literal["no_budget"]
     at: str
     detail: str
+
+
+class RunLearningReceipt(TypedDict):
+    text: str
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11]
+
+
+class RunLearningReceiptItemsItem1(TypedDict):
+    kind: Literal["off"]
+    why: Literal["agent", "server", "use", "other_disk"]
+
+
+class RunLearningReceiptItemsItem2(TypedDict):
+    kind: Literal["dropped"]
+    reason: Literal["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+
+
+class RunLearningReceiptItemsItem3(TypedDict):
+    kind: Literal["corrections_added"]
+    count: int
+
+
+class RunLearningReceiptItemsItem4(TypedDict):
+    kind: Literal["workflow_compiled"]
+    workflow: str | None
+    kept: bool
+
+
+class RunLearningReceiptItemsItem5(TypedDict):
+    kind: Literal["workflow_served"]
+    workflow: str
+    served_usd: float | None
+    by_hand_usd: float | None
+
+
+class RunLearningReceiptItemsItem6(TypedDict):
+    kind: Literal["workflow_handed_back"]
+    workflow: str
+
+
+class RunLearningReceiptItemsItem7(TypedDict):
+    kind: Literal["workflow_called"]
+    workflow: str
+    checked: bool
+
+
+class RunLearningReceiptItemsItem8(TypedDict):
+    kind: Literal["workflow_checking"]
+    workflow: str
+
+
+class _RunLearningReceiptItemsItem9Required(TypedDict):
+    kind: Literal["workflow_held"]
+    workflow: str
+    reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
+    recompiling: bool
+
+
+class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=False):
+    agreed: int
+    disagreed: int
+    of: int
+    served_usd: float
+    by_hand_usd: float
+
+
+class RunLearningReceiptItemsItem10(TypedDict):
+    kind: Literal["runs_until"]
+    what: Literal["compile"]
+    n: int
+
+
+class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["learning_cost_usd"]
+    usd: float | None
 
 
 class RunWorkflow(TypedDict):
@@ -13658,6 +13765,7 @@ OPERATIONS: dict[str, Operation] = {
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14028,6 +14136,10 @@ class ComputersResource(Group):
     def call(self, id: str, body: CallHeldComputerBody, *, timeout: float | None = None) -> CallHeldComputerResponse:
         """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
         return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
+
+    def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
+        """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
+        return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
 
     def get(self, id: str, *, timeout: float | None = None) -> GetHeldComputerResponse:
         """A held computer: where its start is, or the computer (GET /computers/held/{id})."""

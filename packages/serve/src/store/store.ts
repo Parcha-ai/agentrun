@@ -13,19 +13,20 @@ import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
  *  failed are final. A running run whose runner died is claimable once its claim runs out. */
 export type RunState = "queued" | "running" | "parked" | "ended" | "stopped" | "failed";
-export const FINAL_STATES: readonly RunState[] = ["ended", "stopped", "failed"];
+export const FINAL_STATES: readonly RunState[] = FINAL_RUN_STATES;
 /** A state a release may leave a run in: never a final one (Store.release). */
-export type ReleasedState = Exclude<RunState, "ended" | "stopped" | "failed">;
+export type ReleasedState = Exclude<RunState, FinalRunState>;
 
 /** Why a command row still untaken when its run went final is refused: the write that makes a run final refuses each
  *  such row with these words, in that same transaction (a final run takes no new row, so none is left for good). */
-export function endedReason(state: "ended" | "stopped" | "failed"): string {
+export function endedReason(state: FinalRunState): string {
   const how = state === "ended" ? "ended" : state === "stopped" ? "was stopped" : "failed";
   return `the run ${how} before this command was taken`;
 }
@@ -454,7 +455,7 @@ export interface ImportRunInput {
   readonly importedFrom: ImportedFrom;
   readonly launch: RunLaunchInput;
   /** How the imported run ended (default 'ended'); `outcome` an ended run's (completed is the default). */
-  readonly state?: "ended" | "failed" | "stopped";
+  readonly state?: FinalRunState;
   readonly outcome?: RunOutcome | null;
   readonly costUsd?: number | null;
   readonly summary?: string | null;
@@ -2338,11 +2339,12 @@ export interface Store {
   claim(runId: string, runner: string, options?: { leaseMs?: number }): Promise<Claim | null>;
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
-  /** Renews every claim in one transaction, each to now + `leaseMs`: a runner's renew of all it holds. Each answer is the
-   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). A claim whose lease
-   *  ran out is Fenced too, unless `revive`: then it is renewed while its epoch and runner still hold the run and the run is
-   *  running (fence.ts "revive"), the renew a runner sends once when its loss deadline fired late (runner.ts). */
-  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean }): Promise<(Claim | Fenced)[]>;
+  /** Renews available claims together, answering in input order. A normal Postgres renew retries skipped rows up to
+   *  three times within the first second. Each retry runs in its own transaction after the first pass commits.
+   *  Busy leaves a row still locked alone. Fenced marks a claim that no longer holds the run. With `revive`, an
+   *  expired lease can renew while its epoch and runner still hold a running run. `deadlineMs` can further bound
+   *  this call during a late revival. */
+  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). `died`, with `cut` "retry": the claim lets
@@ -2373,8 +2375,10 @@ export interface Store {
    *  leaves nothing. StoreConstraint on a duplicate run id or import (source, session). */
   importRun(run: ImportRunInput): Promise<RunRow>;
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
-   *  not run twice, at a run's end and when a claim is released. */
-  flush(): Promise<void>;
+   *  not run twice, at a run's end and when a claim is released. With `claim`, a run's loop's own flush: it also proves
+   *  that the store holds every commit that claim's journal was told it stored (a journal's lazy commit, RunStorage.landed),
+   *  and is Fenced when a crash of the database lost one. */
+  flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void>;
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
@@ -2403,10 +2407,16 @@ export interface Store {
   close(): Promise<void>;
 }
 
+export type Renewed = Claim & { readonly kind: "renewed" };
+/** A Postgres run row was skipped while another transaction held its lock. SQLite never returns Busy. */
+export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
+export type RenewResult = Renewed | Fenced | Busy;
+
 /** A write under a claim whose epoch is no longer the run's: refused, and nothing written. */
 export class Fenced extends Error {
   readonly runId: string;
   readonly epoch: number;
+  get kind(): "fenced" { return "fenced"; }
   constructor(runId: string, epoch: number) {
     super(`run ${runId}: the claim at epoch ${epoch} is no longer the run's, so nothing was written`);
     this.name = "Fenced";

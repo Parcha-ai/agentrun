@@ -21,7 +21,7 @@ const PROBE = new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname;
 const FAKE = new URL("./fixtures/fake-docker.mjs", import.meta.url).pathname;
 const DOCKER = { mode: "sandbox", box: "docker" };
 const RUNNER = { mode: "runner" };
-/** What a new agent in the box that names no tools gets: bash, and the background tools (background.ts). */
+/** What a new agent in the box that names no tools gets: bash and the background tools. */
 const SHELL = ["bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"];
 
 /** A fake docker first on PATH and docker listed in AGENTRUN_BOXES, with the state files `marks` names (build-hold,
@@ -106,7 +106,7 @@ const NAME_A_BOX = "name a box: this server has no Docker box for a new agent. S
 
 // A run in the Docker box starts a computer: computerDocker gives it a fake computerd, so its bash and background tools run.
 test("a new agent on a server with docker can start a command in the background and read its output, with no tools named", { timeout: 120_000, skip: NO_DAEMON }, async (t) => {
-  const [{ NEW_AGENT_TOOLS }, { SHELL_TOOLS }] = await Promise.all([import("../dist/place.js"), import("../dist/background.js")]);
+  const [{ NEW_AGENT_TOOLS }, { SHELL_TOOLS }] = await Promise.all([import("../dist/place.js"), import("@parcha/agentrun-kernel/kernel")]);
   assert.deepEqual([...NEW_AGENT_TOOLS], [...SHELL_TOOLS], "a new agent's tools are the shell tools, bash and the background tools");
   await computerDocker(t);
   const { api, data } = await serve(t, { faux: PROBE });

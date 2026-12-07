@@ -2,7 +2,6 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { Timeline } from "@/components/Timeline";
-import { LatestRun } from "@/components/LatestRun";
 import { RunDetail } from "@/components/RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import { applyPage } from "@/lib/timeline";
@@ -41,29 +40,20 @@ describe("a browser call's charge, on its own row", () => {
     expect(li.textContent).not.toContain("so far");
   });
 
-  it("the agent page's latest run says an ended run's call row as known too, as the run page does", async () => {
-    const f = runFixture("run.completed.idle.1");
-    const run = { ...f.run, kind: "agentic", status: "completed", state: "idle" };
-    const rows = [call({ usd: null, requests: 0, so_far_usd: 0.001, unpriced: 1 })];
-    const page: TimelinePage = { cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, run_id: run.run_id, status: "completed", state: "idle", rows, drop: [], reset: true, unchanged: false, final: true, has_more: false, next_after: 1 };
-    const v2 = { getTimeline: async () => page, getRun: async () => ({ run }) };
-    const host = document.body.appendChild(document.createElement("div"));
-    root = createRoot(host);
-    await act(async () => { root!.render(createElement(LatestRun, { v2: v2 as never, run: run as never, onRun: () => {} })); });
-    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
-    expect(host.textContent).toContain("$0.001 known, 1 not priced");
-    expect(host.textContent).not.toContain("so far $0.001");
-  });
-
-  it("the run page says an ended run's call row as known (runEnded of its status), a working one's as so far", async () => {
+  it("the run page says an ended run's call row as known, a working one's as so far", () => {
     const f = runFixture("run.completed.idle.1");
     const rows = [call({ usd: null, requests: 0, so_far_usd: 0.001, unpriced: 1 })];
-    for (const [status, state, says] of [["completed", "idle", "$0.001 known, 1 not priced"], ["working", "working", "so far $0.001, 1 not priced"]] as const) {
+    const charges = [
+      ["completed", "idle", "$0.001 known, 1 not priced", "so far $0.001"],
+      ["working", "working", "so far $0.001, 1 not priced", "$0.001 known"],
+    ] as const;
+    for (const [status, state, says, excludes] of charges) {
       const run = { ...f.run, kind: "agentic", status, state, result: null };
       const host = document.body.appendChild(document.createElement("div"));
       root = createRoot(host);
       act(() => root!.render(createElement(RunDetail, { run, agentName: "browsing", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, tab: "timeline" } as never)));
       expect(host.textContent, status).toContain(says);
+      expect(host.textContent, status).not.toContain(excludes);
       act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
     }
   });

@@ -72,3 +72,180 @@ test("Postgres migration 0041 reads no row of run_attempts in its transaction: i
   assert.deepEqual(await validated(), [true], "the server's open validated it, after the migration's transaction");
   assert.deepEqual((await sql.query("SELECT died FROM run_attempts")).rows, [{ died: "signal" }]);
 });
+
+// Who validates 0041's check, and with what. In production the server migrates at its open as the store's role, which owns
+// the schema and every table in it; runners reach the store as a role of their own with row writes only and a statement
+// timeout. VALIDATE CONSTRAINT needs the table's owner, so it runs on the server's own migrating connection, never a
+// runner's; and a refusal (its lock not granted in time, its role not the owner) is one warning naming the check, never a
+// refused open. Only the checks a migration names for it (VALIDATED_AT_OPEN) are validated: one left NOT VALID on purpose
+// is never validated or warned on.
+const { validateChecks, VALIDATED_AT_OPEN } = await import("../dist/store/postgres/migrate.js");
+const pgModule = PG_URL ? (await import("pg")).default : undefined;
+
+/** A test's cleanups, undone last first at its end: its stores and clients closed before its schema and roles go. */
+function undoing(t) {
+  const steps = [];
+  t.after(async () => {
+    for (const step of steps.reverse()) await step();
+  });
+  return steps;
+}
+
+/** A login role of this test's own (cluster-wide, so its name is unique), dropped at the test's end. */
+async function roleFor(undo, admin, kind) {
+  const name = `ar_${kind}_${process.pid}_${Math.floor(Math.random() * 1e9)}`;
+  await admin.query(`CREATE ROLE ${name} LOGIN PASSWORD 'pw'`);
+  const url = new URL(PG_URL);
+  url.username = name;
+  url.password = "pw";
+  undo.push(async () => {
+    await admin.query(`DROP OWNED BY ${name}`).catch(() => undefined);
+    await admin.query(`DROP ROLE IF EXISTS ${name}`).catch(() => undefined);
+  });
+  return { name, url: url.toString() };
+}
+
+/** A client on `url` with `schema` as its search_path, ended at the test's end. */
+async function clientAs(undo, url, schema) {
+  const c = new pgModule.Client({ connectionString: url, application_name: `agentrun-test-role:${schema}`, options: `-c search_path=${schema}` });
+  c.on("error", () => undefined);
+  await c.connect();
+  undo.push(() => c.end().catch(() => undefined));
+  return c;
+}
+
+/** Every statement sent by a node-postgres client of this process from now to the test's end: its text, its first value,
+ *  the backend that ran it (processID) and the role it ran as (user). */
+function statementsSent(t) {
+  const sent = [];
+  const query = pgModule.Client.prototype.query;
+  pgModule.Client.prototype.query = function (config, values, callback) {
+    const text = typeof config === "string" ? config : config?.text;
+    const first = (Array.isArray(values) ? values : config?.values)?.[0];
+    if (typeof text === "string") sent.push({ text, first, pid: this.processID, user: this.user ?? this.connectionParameters?.user });
+    return query.call(this, config, values, callback);
+  };
+  t.after(() => void (pgModule.Client.prototype.query = query));
+  return sent;
+}
+
+const checkValidated = async (sql, name = "run_attempts_died_check") => (await sql.query("SELECT convalidated FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = current_schema() AND c.conname = $1", [name])).rows.map((row) => row.convalidated);
+
+test("the server validates only the checks a migration names (VALIDATED_AT_OPEN, 0041's run_attempts_died_check): a constraint left NOT VALID on purpose is never validated or warned on", postgresOnly("validateChecks"), async (t) => {
+  assert.deepEqual(VALIDATED_AT_OPEN, [{ table: "run_attempts", name: "run_attempts_died_check" }]);
+  const schema = await freshSchema();
+  const sql = await client(schema);
+  t.after(async () => {
+    await sql.end();
+    await dropSchema(schema);
+  });
+  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  await sql.query("ALTER TABLE runs ADD CONSTRAINT runs_kept_not_valid CHECK (epoch >= 0) NOT VALID");
+  const warned = [];
+  const store = await openPostgresStore({ url: PG_URL, schema, warn: (words) => void warned.push(words) });
+  t.after(() => store.close());
+  assert.deepEqual(await checkValidated(sql), [true], "0041's check, named, is validated at the open");
+  assert.deepEqual(await checkValidated(sql, "runs_kept_not_valid"), [false], "a constraint no migration names stays as it was left");
+  assert.deepEqual(warned.filter((words) => /NOT VALID|runs_kept_not_valid/.test(words)), [], "and nothing is said of it");
+  assert.deepEqual(await validateChecks(sql, schema), [], "validateChecks on its own: nothing named is left, nothing else is touched");
+  assert.deepEqual(await checkValidated(sql, "runs_kept_not_valid"), [false]);
+});
+
+test("0041's check is validated on the server's own migrating connection, as the schema's owner, and never on a runner's (row writes only, a statement timeout)", postgresOnly("who validates"), async (t) => {
+  const schema = await freshSchema();
+  const undo = undoing(t);
+  const admin = await client();
+  undo.push(() => admin.end());
+  undo.push(() => dropSchema(schema));
+  const owner = await roleFor(undo, admin, "own");
+  const runtime = await roleFor(undo, admin, "rt");
+  // As production has it: the store's role owns the schema and migrates it (the server at its open); the runners' role
+  // has row writes only and a 30 s statement timeout.
+  await admin.query(`CREATE SCHEMA ${schema} AUTHORIZATION ${owner.name}`);
+  const asOwner = await clientAs(undo, owner.url, schema);
+  await migrate(asOwner, schema, Date.now(), migrationsIn().filter((m) => m.version <= 40));
+  await admin.query(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime.name}`);
+  await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${schema} TO ${runtime.name}`);
+  await admin.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${schema} TO ${runtime.name}`);
+  await admin.query(`ALTER ROLE ${runtime.name} SET statement_timeout = '30s'`);
+
+  const sent = statementsSent(t);
+  const server = await openPostgresStore({ url: owner.url, schema });
+  undo.push(() => server.close());
+  const migrated = sent.filter((one) => one.text.startsWith("INSERT INTO schema_migrations") && one.first === 41);
+  const validated = sent.filter((one) => /VALIDATE CONSTRAINT "run_attempts_died_check"/.test(one.text));
+  assert.equal(migrated.length, 1, "the server's open applied 0041");
+  assert.equal(validated.length, 1, "and validated its check once");
+  assert.deepEqual([validated[0].pid, validated[0].user], [migrated[0].pid, owner.name], "on the very connection that migrated, as the store's role");
+  assert.deepEqual((await asOwner.query("SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = 'run_attempts'::regclass")).rows, [{ owner: owner.name }], "which owns run_attempts");
+  assert.deepEqual(await checkValidated(asOwner), [true]);
+
+  // A runner opens on the runners' role and validates nothing, even with the check left NOT VALID.
+  await asOwner.query("ALTER TABLE run_attempts DROP CONSTRAINT run_attempts_died_check");
+  await asOwner.query("ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_died_check CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')) NOT VALID");
+  const before = sent.length;
+  const runner = await openPostgresStore({ url: runtime.url, schema, role: "runner" });
+  undo.push(() => runner.close());
+  assert.deepEqual(sent.slice(before).filter((one) => /VALIDATE/.test(one.text)), [], "no runner's connection sends a VALIDATE");
+  assert.ok(sent.slice(before).some((one) => one.user === runtime.name), "the runner's statements ran as the runners' role");
+  assert.deepEqual(await checkValidated(asOwner), [false]);
+
+  // Were it ever sent there, the runners' role is refused (42501): one warning naming the check, never a throw.
+  const asRuntime = await clientAs(undo, runtime.url, schema);
+  const words = await validateChecks(asRuntime, schema);
+  assert.equal(words.length, 1, JSON.stringify(words));
+  assert.match(words[0], /run_attempts\.run_attempts_died_check stays NOT VALID until the server's next open .*the server's role does not own run_attempts, and only its owner may validate it/);
+  assert.deepEqual(await checkValidated(asOwner), [false]);
+});
+
+test("a server whose role does not own run_attempts (42501) opens: 0041's check stays NOT VALID, said in one warning that names it", postgresOnly("validate refused"), async (t) => {
+  const schema = await freshSchema();
+  const undo = undoing(t);
+  const admin = await client();
+  undo.push(() => admin.end());
+  undo.push(() => dropSchema(schema));
+  const owner = await roleFor(undo, admin, "own");
+  const other = await roleFor(undo, admin, "oth");
+  await admin.query(`CREATE SCHEMA ${schema} AUTHORIZATION ${owner.name}`);
+  const asOwner = await clientAs(undo, owner.url, schema);
+  await migrate(asOwner, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  // run_attempts handed to another role; the server's keeps its row writes on it.
+  await admin.query(`ALTER TABLE ${schema}.run_attempts OWNER TO ${other.name}`);
+  await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.run_attempts TO ${owner.name}`);
+  const warned = [];
+  const store = await openPostgresStore({ url: owner.url, schema, warn: (words) => void warned.push(words) });
+  undo.push(() => store.close());
+  const about = warned.filter((words) => /run_attempts_died_check/.test(words));
+  assert.equal(about.length, 1, JSON.stringify(warned));
+  assert.match(about[0], /run_attempts\.run_attempts_died_check stays NOT VALID until the server's next open \(it binds every write still\): the server's role does not own run_attempts/);
+  assert.match(about[0], /VALIDATE CONSTRAINT "run_attempts_died_check"/, "with the one statement its owner can run");
+  assert.deepEqual(await checkValidated(asOwner), [false]);
+});
+
+test("a VALIDATE whose lock is not granted within lock_timeout is one warning naming the check: the server opens, and validates it at its next open", postgresOnly("validate's lock"), async (t) => {
+  const schema = await freshSchema();
+  const sql = await client(schema);
+  const holder = await client(schema);
+  t.after(async () => {
+    await holder.end();
+    await sql.end();
+    await dropSchema(schema);
+  });
+  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  // SHARE UPDATE EXCLUSIVE, VALIDATE's own lock, which no row write waits on, held by another session.
+  await holder.query("BEGIN");
+  await holder.query("LOCK TABLE run_attempts IN SHARE UPDATE EXCLUSIVE MODE");
+  const warned = [];
+  const first = await openPostgresStore({ url: PG_URL, schema, busyTimeoutMs: 300, warn: (words) => void warned.push(words) });
+  const about = warned.filter((words) => /run_attempts_died_check/.test(words));
+  assert.equal(about.length, 1, JSON.stringify(warned));
+  assert.match(about[0], /run_attempts\.run_attempts_died_check stays NOT VALID until the server's next open \(it binds every write still\): its lock was not granted within lock_timeout/);
+  assert.deepEqual(await checkValidated(sql), [false]);
+  await first.close();
+  await holder.query("ROLLBACK");
+  const again = [];
+  const second = await openPostgresStore({ url: PG_URL, schema, warn: (words) => void again.push(words) });
+  t.after(() => second.close());
+  assert.deepEqual(again.filter((words) => /run_attempts_died_check/.test(words)), []);
+  assert.deepEqual(await checkValidated(sql), [true]);
+});

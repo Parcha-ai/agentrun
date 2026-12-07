@@ -4,10 +4,10 @@
 // RUN_DEATH_RESUMES times a turn of the run, counted in the store across every runner (each death's hand-back says so on
 // its claim's attempt, run_attempts.died, and each claim counts its turn's: Claim.deaths), so a run whose process dies
 // every time can't hop the fleet or outlive a runner's restart. The death after those ends the run failed for good, in
-// words that name the cause (RunProcessDied), so such a run ends, never loops. Per turn, so a long conversation that met
+// words that name the cause (RunProcessDied; an OOM kill's in the machine's words, run-child-host.ts OOM_KILLED), so such
+// a run ends, never loops. Its OOM-kill count is memory-pressure.ts oomKills. Per turn, so a long conversation that met
 // deaths weeks ago is not ended by one now: each new turn is a person's new ask.
 import { readdirSync, readFileSync } from "node:fs";
-import { CGROUP_ROOT, cgroupDirs, cgroupPaths, SELF_CGROUP } from "./memory-pressure.js";
 
 /** How many times in one turn a run whose process died is handed back to resume from its journal, across every runner,
  *  before the turn's next death ends it failed. */
@@ -38,30 +38,14 @@ export type RunDeath =
   | { readonly kind: "hung"; readonly ms: number }
   | { readonly kind: "gone" };
 
-/** How many of its processes the kernel's OOM kill has ended in the runner's cgroup and below: cgroup v2's memory.events
- *  oom_kill at the runner's own cgroup (its count takes in every cgroup under it), else cgroup v1's memory.oom_control.
- *  Undefined where neither can be read. */
-export function oomKillCount(root: string = CGROUP_ROOT, read: (path: string) => string = (path) => readFileSync(path, "utf8"), membership: () => string = () => readFileSync(SELF_CGROUP, "utf8")): number | undefined {
-  let paths: { v2?: string; v1?: string } = {};
-  try {
-    paths = cgroupPaths(membership());
-  } catch {
-    // No membership: the mount alone.
-  }
-  const field = (file: string): number | undefined => {
-    try {
-      const value = /^oom_kill (\d+)$/m.exec(read(file))?.[1];
-      return value === undefined ? undefined : Number(value);
-    } catch {
-      return undefined;
-    }
-  };
-  if (paths.v2 !== undefined || paths.v1 === undefined) {
-    const v2 = field(`${root}${cgroupDirs(paths.v2)[0]}/memory.events`);
-    if (v2 !== undefined) return v2;
-  }
-  return field(`${root}/memory${cgroupDirs(paths.v1)[0]}/memory.oom_control`);
-}
+/** The signals a machine's stop sends every process in the container (a runtime that signals them all, the run's beside
+ *  its runner's), before any SIGKILL, which by then takes the runner too. */
+const STOP_SIGNALS: ReadonlySet<string> = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+
+/** Whether `death` is one a machine's stop makes (STOP_SIGNALS): one while the run's runner closes is the close's, handed
+ *  back cut drain and counted as no death of the run's (runner.ts closesUnder). A SIGKILL, an OOM kill, a crash or a hang
+ *  is never a stop's: it stays counted, whenever it comes. */
+export const stopDeath = (death: RunDeath): boolean => death.kind === "signal" && STOP_SIGNALS.has(death.signal);
 
 /** What a run's process's exit (`how`, undefined when none was seen) says of its death: hung when its runner killed it
  *  for that (`hungMs`); an OOM kill when it ended on SIGKILL while the cgroup's count of OOM kills rose past the one at its

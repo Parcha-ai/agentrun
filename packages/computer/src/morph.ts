@@ -148,7 +148,7 @@ function machineOf(instance: MorphInstance): Machine {
 	};
 }
 
-/** Morph's instances as a MachineHost (../host.ts). */
+/** Morph's instances as a MachineHost (./host.ts). */
 class MorphHost implements MachineHost {
 	readonly descriptor = MORPH;
 	readonly facts: HostFacts = {

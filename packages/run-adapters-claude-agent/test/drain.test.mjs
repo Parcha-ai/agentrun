@@ -193,7 +193,9 @@ test('a call that outlives the drain is cut at the bound: the pause ends, and th
 });
 
 test('a call a pause cut off leaves nothing to wait for: the next pause, with nothing in flight, returns at once', async (t) => {
-  const wait = hanging('wait', 'safe');
+  // A call that may not run twice: the resume answers it interrupted and runs it no more. (A replay-safe one the pause cut
+  // runs again on the resume, resumeUnstartedCalls, and this one never ends: it would be in flight again.)
+  const wait = hanging('wait', 'never');
   const store = memorySessionStore();
   const { adapter } = await claude(t, { script: ['call wait {}', 'just say hello'], sessionsDir: join(scratch(), 'sessions') });
   const spec = { key: 'step:twice', label: 'task', system: [], tools: [wait.tool], context: 'fresh' };

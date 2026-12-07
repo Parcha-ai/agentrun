@@ -22,6 +22,7 @@ import { DaemonClient } from "./client.js";
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
 import { PHONE_GROUPS, PHONE_HARNESS } from "./descriptors/phone-harness.js";
 import { httpsBase, type Rest, rest } from "./hosted/rest.js";
+import { RUN_SERVER_LABEL, serverRequestId } from "./labels.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type HelloResult, helloProblem } from "./protocol.js";
 import {
 	type AttachedComputer,
@@ -36,6 +37,7 @@ import {
 	type CreatedComputer,
 	checkGpu,
 	checkTenure,
+	computerNameFor,
 	type NetworkPolicy,
 	type NetworkSpec,
 	type Refusal,
@@ -566,6 +568,7 @@ export class PhoneHarnessProvider implements ComputerProvider {
 			os: "android",
 			daemon: "none",
 			lifetime: "vendor",
+			listing: "bulk",
 			network: [...PHONE_HARNESS.network],
 			isolation: "vm",
 			groups: [...PHONE_GROUPS],
@@ -699,14 +702,29 @@ export class PhoneHarnessProvider implements ComputerProvider {
 	 * released is refused exists; a create of a request in flight here waits for the first (CreateRequests).
 	 */
 	create(spec: ComputerSpec, context: CreateContext): Promise<Result<CreatedComputer>> {
-		const refusals = this.check(spec);
-		return ledgerSafe(() =>
-			this.#requests.create(spec, context, {
+		return ledgerSafe(async () => {
+			const request = context?.requestId;
+			const scoped = serverRequestId(request, spec.labels?.[RUN_SERVER_LABEL]);
+			if (scoped !== request) {
+				// A recorded legacy create must keep its key and its original labels, even if its POST never landed.
+				const key = requestKeyOf(request);
+				const name = computerNameFor(request);
+				const legacy = this.#requests.ended(name) ||
+					(await this.#ledger.list()).some((one) => one.id === pendingId(key) || (one.request === undefined && one.name === name));
+				if (legacy) {
+					const { [RUN_SERVER_LABEL]: _, ...labels } = spec.labels!;
+					spec = { ...spec, labels };
+				} else {
+					context = { ...context, requestId: scoped };
+				}
+			}
+			const refusals = this.check(spec);
+			return this.#requests.create(spec, context, {
 				refuse: fail,
 				...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
 				make: (name) => this.#create(spec, name, requestKeyOf(context.requestId), context.signal),
-			}),
-		);
+			});
+		});
 	}
 
 	/**

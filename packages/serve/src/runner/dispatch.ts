@@ -223,6 +223,11 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     killNow() {
       inner?.killNow?.();
     },
+    // The chosen loop's process, read by the claim reserve as the run starts (memory-pressure.ts claimReserve): none before
+    // it is chosen, or from a loop in the runner's own process, and the run reserves its whole weight.
+    processRoot() {
+      return inner?.processRoot?.();
+    },
     // Not chosen yet: the inner loop reads LoopDeps.releaseBy when its release begins.
     closing() {
       inner?.closing?.();

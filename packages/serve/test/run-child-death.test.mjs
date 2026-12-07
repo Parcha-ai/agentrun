@@ -10,7 +10,8 @@ import { ended, model, scratchDir, sleep, started } from "./run-death-support.mj
 import { serve } from "./support.mjs";
 
 // Read apart from the runs below, so a build without it still runs them (each unit test below fails on its own then).
-const { deathOf, deathWords, killTreeNow, oomKillCount, RunDeaths, treeNow } = await import("../dist/runner/run-death.js").catch(() => ({}));
+const { stopDeath, deathOf, deathWords, killTreeNow, RunDeaths, treeNow } = await import("../dist/runner/run-death.js").catch(() => ({}));
+const { OOM_KILLED } = await import("../dist/runner/run-child-host.js").catch(() => ({}));
 
 
 test("a run whose process is SIGKILLed after its tool call is resumed from its journal and completes; the call is never made again", { timeout: 180_000 }, async (t) => {
@@ -46,15 +47,34 @@ test("a run whose process crashes every time ends failed after its runner's two 
   assert.equal(lines.filter((line) => /handed back to resume from its journal/.test(line)).length, 2, lines.join("\n").slice(-3000));
 });
 
-test("a run whose process the OOM kill ends is said so: SIGKILL while the cgroup's count of OOM kills rose", { timeout: 180_000 }, async (t) => {
+// An OOM kill is a death like any other under the turn's budget: handed back while the turn has resumes left, and only
+// the death past them ends the run, in the machine's words (run-child-host.ts OOM_KILLED, a PlatformEnded).
+test("a run whose process the OOM kill ends once is handed back under the turn's death budget, resumed from its journal, and completes", { timeout: 180_000 }, async (t) => {
+  const dir = scratchDir("child-death-oom-once-");
+  const faux = model(dir, { death: "kill", at: "first", times: 1 });
+  const lines = [];
+  // The cgroup's count of OOM kills, as memory.events would say it: one more for each process the model killed.
+  const server = await serve(t, { faux: faux.file, childRuns: { log: (line) => void lines.push(line), oomKills: () => faux.marked().length } });
+  const runId = await started(server.api, "oom-once");
+  const view = await ended(server.api, runId);
+  assert.equal(view.status, "completed", `${JSON.stringify(view)}\n${lines.join("\n").slice(-3000)}`);
+  assert.ok(lines.some((line) => /its process died \(an OOM kill: .*handed back to resume from its journal \(resume 1 of 2\)/.test(line)), lines.join("\n").slice(-3000));
+  assert.equal(faux.marked().length, 1, "one process killed");
+});
+
+test("a run whose process the OOM kill ends every time is handed back twice, and the turn's third death ends it in the machine's OOM words", { timeout: 180_000 }, async (t) => {
   const dir = scratchDir("child-death-oom-");
   const faux = model(dir, { death: "kill", at: "first", times: 99 });
-  // The cgroup's count of OOM kills, as memory.events would say it: one more for each process the model killed.
-  const server = await serve(t, { faux: faux.file, childRuns: { deathResumes: 0, oomKills: () => faux.marked().length } });
+  const lines = [];
+  const server = await serve(t, { faux: faux.file, childRuns: { log: (line) => void lines.push(line), oomKills: () => faux.marked().length } });
   const runId = await started(server.api, "oom");
   const view = await ended(server.api, runId);
   assert.equal(view.status, "failed", JSON.stringify(view));
-  assert.match(view.error?.message ?? "", /the run's process died once in this turn, the last by an OOM kill: its machine ran out of memory/, JSON.stringify(view));
+  assert.ok(OOM_KILLED, "the build says its OOM words");
+  assert.equal(view.error?.message, OOM_KILLED, JSON.stringify(view));
+  assert.equal(faux.marked().length, 3, "three processes, then no more");
+  assert.equal(lines.filter((line) => /its process died \(an OOM kill: .*handed back to resume from its journal/.test(line)).length, 2, lines.join("\n").slice(-3000));
+  assert.ok(lines.some((line) => /its process died \(an OOM kill: .*the turn's death 3, past its 2 resumes: the run ends/.test(line)), lines.join("\n").slice(-3000));
 });
 
 test("a run whose process stops answering is held hung, killed, and resumed from its journal", { timeout: 180_000 }, async (t) => {
@@ -132,18 +152,12 @@ test("RunDeaths counts each run's deaths, starts over when a claim lived to its 
   assert.equal(deaths.of("run-1499"), 1);
 });
 
-test("oomKillCount reads memory.events' oom_kill at the runner's own cgroup (v2), else memory.oom_control (v1)", () => {
-  const files = {
-    "/cg/runner/memory.events": "low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n",
-    "/cg/memory/pod/memory.oom_control": "oom_kill_disable 0\nunder_oom 0\noom_kill 5\n",
-  };
-  const read = (path) => {
-    if (path in files) return files[path];
-    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-  };
-  assert.equal(oomKillCount("/cg", read, () => "0::/runner\n"), 2);
-  assert.equal(oomKillCount("/cg", read, () => "4:memory:/pod\n"), 5);
-  assert.equal(oomKillCount("/cg", read, () => "0::/elsewhere\n"), undefined);
+test("stopDeath: a SIGTERM, SIGINT or SIGHUP may be a machine's stop; a SIGKILL, an OOM kill, a crash, a hang or a lost process never is", () => {
+  const deaths = [
+    { kind: "signal", signal: "SIGTERM" }, { kind: "signal", signal: "SIGINT" }, { kind: "signal", signal: "SIGHUP" },
+    { kind: "signal", signal: "SIGKILL" }, { kind: "oom-kill" }, { kind: "crash", code: 1 }, { kind: "hung", ms: 60_000 }, { kind: "gone" },
+  ];
+  assert.deepEqual(deaths.map((death) => stopDeath(death)), [true, true, true, false, false, false, false, false]);
 });
 
 test("treeNow reads a process's tree by parent, and killTreeNow kills each group and process of it, never its own", () => {

@@ -9,9 +9,10 @@
 import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
-import { CAP_TOLERANCE, FIT_TOLERANCE, money, type RefusalFigures, roomRefusal } from "./cap.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal } from "./cap.js";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
+import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
@@ -163,7 +164,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
 // the status and the pending card a person or a model sees stay byte-identical. The functions move here unchanged: the
 // extraction is what the existing status, stop-position and view tests already pin. ---
 
-export type Status = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+export type Status = RunStatus;
 export type State = "working" | "waiting" | "idle";
 
 /** A tool call that waited for a person's approval, as the run's store has it (tool-gate.ts): `resolved` once the run's
@@ -375,21 +376,16 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   return { kind: "budget", cap_usd: cap, ...figures, ...allowance, said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt, ...(mark.node !== undefined ? { node: mark.node } : {}) };
 }
 
-/** The run's meta the status and pending views read: a structural subset of RunMeta, so the server passes its live
- *  run.meta and the store-backed view a value built from the run's row. */
+/** The metadata the status and pending views read from the store projection. */
 export type RunViewMeta = {
   max_cost_usd?: number;
   /** The budgets `max_cost_usd` is split into, as they stand (run-limits.ts limitsNowOf); absent for a run without. */
   limits?: RunLimits;
-  cap_raised?: { from: number; to: number; at: string; pause?: string }[];
-  cap_continue?: { pause: string; message_id: string; sent: boolean; tries: number; error?: string; paused?: string };
   approvals?: Record<string, ApprovalAnswer>;
-  stopped_at?: string;
   stopped_after?: number;
 };
 
-/** The run fields the status, pending and moment views read (statusOf, the predicates, momentOf): a structural subset of
- *  Run, so the server passes its live Run and the store-backed view a value built from a row and the journal. */
+/** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
   id: string;
   agentId: string;
@@ -400,8 +396,6 @@ export interface RunView {
   kind: RevisionKind;
   outcome?: Status;
   finishing?: Status;
-  /** A raised workflow run waiting for a place to open again (only its truthiness is read). */
-  placeWait?: unknown;
   cancel: boolean;
   working: boolean;
   submitted: number;
@@ -409,11 +403,7 @@ export interface RunView {
   rows: readonly TimelineEvent[];
   turns: Pick<Turns, "end" | "open">;
   approvals?: ReadonlyMap<string, Approval>;
-  capMark?: number;
-  capRefusal?: RefusalFigures;
-  /** The words of the cap pause the run stands at, when the view knows them apart from a turn's refusal (the store-backed
-   *  view, from the cap park entry): the moment reads them when `pausedAt` finds no turn refusal, so a run parked at its cap
-   *  reads paused either way. The file-backed view leaves this unset and the moment reads `pausedAt`. */
+  /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
   pausedWords?: string;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
   pause?: string;
@@ -426,10 +416,7 @@ export interface RunView {
   meta: RunViewMeta;
 }
 
-/** The facts statusOf reads from a run's files (its directory): a workflow paused at its cap, a workflow paused in its
- *  process, and the browser ask it waits on. The server computes them from the run's files as before; the store-backed
- *  view builds them from the run's row and journal. They are thunks so each is read only where statusOf reaches it, so
- *  the hot path (an ended or stopped run) touches no file, exactly as it did when the reads lived inside statusOf. */
+/** Facts read from the run's row and journal when statusOf reaches the branch that needs them. */
 export interface RunFacts {
   /** A workflow run paused at its cap, as its process wrote it (budgetWaiting). */
   budgetWaiting(): boolean;
@@ -450,17 +437,7 @@ export const meaningful = (rows: readonly TimelineEvent[]) => rows.findLast((r) 
 
 // A run's messages are its message rows (isMessageRow): a person's, and those the server wrote, the message its turn took.
 export const usersOf = (rows: readonly TimelineEvent[]) => rows.filter(isMessageRow).length;
-// A row's place in the store: its entry's id. The store mints conversation and entry ids from one counter, so entry ids
-// order rows across conversations and the conversation is no part of the order.
-const placeOf = (id: string) => Number(id.slice(id.lastIndexOf(":") + 1));
-/** Whether the turn a stop ended is still where the run stands: no message shown is newer than the stop's. By order,
- *  never by a count or by the stopped message itself, which a compaction can take off the rows. */
-export const stoppedAt = (meta: { stopped_at?: string; stopped_after?: number }, rows: readonly TimelineEvent[]): boolean => {
-  if (meta.stopped_at === undefined) return meta.stopped_after !== undefined && meta.stopped_after === usersOf(rows);
-  const at = placeOf(meta.stopped_at);
-  return !rows.some((r) => isMessageRow(r) && placeOf(r.id) > at);
-};
-export const stopped = (run: Pick<RunView, "meta" | "rows">) => stoppedAt(run.meta, run.rows);
+export const stopped = (run: Pick<RunView, "meta" | "rows">) => run.meta.stopped_after !== undefined && run.meta.stopped_after === usersOf(run.rows);
 /** A turn a person's stop ended, where the run still stands: statusOf's stop read (input_required and idle, by the stop
  *  mark, stopped). The run read, the run list and the run.needs_input webhook all say `pending` kind stopped by this
  *  one test, so they never disagree. A turn its harness ended on its own reads the same pair with no stop mark, and is
@@ -532,43 +509,16 @@ export const suggestedCap = (cap: number, spentUsd: number, needsUsd: number): n
   return up > cap + CAP_TOLERANCE ? up : Math.floor(cap + CAP_TOLERANCE) + 1;
 };
 
-/** The words of the cap's refusal for room an agentic run stands paused at: its newest message's turn ended on it (cap.ts
- *  roomRefusal: what is left of its cap cannot buy the next request's least, which a higher cap would send), and nothing
- *  came since. The run then waits for its cap to be raised (input_required, `pending.kind` budget), never failed; a
- *  refusal no cap fixes (an unknown spend, no price) still fails it (decide). Undefined for any other run. */
-const refusedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean } = {}): string | undefined => {
+/** The refusal words when the newest turn ended because its remaining cap could not pay for the next request.
+ *  The run stays open and waits for a raise (`input_required`, with a budget card when the journal has a park).
+ *  A refusal no cap can fix, such as unknown spend or a missing price, still fails the run (`parkOf`). */
+export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean } = {}): string | undefined => {
   // `inFlight: false`: a message counted but not yet shown does not move the run past its refusal (one that may not
   // answer its person reads the pause through it).
   if (run.kind !== "agentic" || run.cancel || (inFlight && run.submitted > 0) || run.turns.open > 0 || stopped(run)) return undefined;
   const end = run.turns.end();
   return end?.status === "failed" ? roomRefusal(end.error) : undefined;
 };
-/** The pause a run stands at, by its refusal's own start mark (its entry), so no row shown after it moves it; a store
- *  with no such mark keys it to the refusal's row. Undefined when it stands at no refusal for room. */
-export const pauseOf = (run: RunView, read: { inFlight?: boolean } = {}): string | undefined => {
-  if (refusedAt(run, read) === undefined) return undefined;
-  if (run.capMark !== undefined) return `mark:${run.capMark}`;
-  const row = meaningful(run.rows)?.id;
-  return row === undefined ? undefined : `row:${row}`;
-};
-/** Its cap was raised since the refusal it stands at (a raise names that pause): it waits for its follow-up then, not
- *  for a raise (input_required, idle). */
-const raisedSince = (run: RunView, read: { inFlight?: boolean } = {}): boolean => {
-  const pause = pauseOf(run, read);
-  return pause !== undefined && run.meta.cap_raised?.some((raise) => raise.pause === pause) === true;
-};
-/** The follow-up a raise of the pause it stands at asked for and that has not gone yet: one per pause. */
-export const continuationOf = (run: RunView): NonNullable<RunViewMeta["cap_continue"]> | undefined => {
-  // A run that has ended, or is ending (its follow-up's tries spent: failRaised, a cancel), sends none any more.
-  if (run.outcome || run.finishing || run.cancel) return undefined;
-  const pause = pauseOf(run);
-  const next = run.meta.cap_continue;
-  return pause !== undefined && next?.pause === pause && !next.sent ? next : undefined;
-};
-export const pausedAt = (run: RunView, read: { inFlight?: boolean } = {}): string | undefined => (raisedSince(run, read) ? undefined : refusedAt(run, read));
-/** Raised at the pause it stands at, and that raise's follow-up still to go (continuationOf): the run goes on without a
- *  person, once the follow-up opens its next process (resumeRaised). */
-export const raisedToGo = (run: RunView): boolean => raisedSince(run) && continuationOf(run) !== undefined;
 
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
@@ -610,8 +560,7 @@ export const browserPending = (ask: PendingAsk | undefined, redact: (text: strin
 export const computerPending = (ask: ComputerAsk | undefined, redact: (text: string) => string): Pending | undefined =>
   ask && { kind: "computer", computer: ask.computer ?? "desktop", instruction: redact(ask.instruction), completion_condition: redact(ask.completion_condition), asked_at: ask.asked_at, expires_at: ask.expires_at };
 
-/** A run's status and state, by the contract's table. `facts` carries the run's file-backed reads (a workflow's pause,
- *  the browser ask); every other read is over the run's rows, its turns and its store entries. */
+/** A run's status and state, by the contract's table. */
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
@@ -619,11 +568,7 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
   // runner's claim, queued.
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
-  // A paused workflow run finishes what it has in flight and starts nothing new until it is resumed (pause.ts). A held run
-  // read without its directory (a view built for a count) has no mark to read.
-  // One paused at its cap waits for a raise (budget.ts): input_required and waiting, with or without its process.
-  // Raised, it waits for a place to open again in (finishRaise): queued, as a run not yet started is.
-  if (run.kind === "workflow" && run.placeWait && !run.cancel) return { status: "queued", state: "working" };
+  // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
   if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
@@ -637,17 +582,13 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
     if (waitingApproval(run)) return { status: "input_required", state: "waiting" };
     if (actingOn(run)) return { status: "working", state: "working" };
   }
-  // Parked at its cap, as the store-backed view's fact says it (an active agentrun.budget park, no raise since): it waits
-  // for the cap to be raised. The file-backed view reads an agentic run's pause from the turn's refusal (refusedAt, below),
-  // where this fact is always false, so this is a no-op there; a workflow run reads it through the facts above.
+  // An active agentrun.budget park makes the run wait for a raise.
   if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
   // harness ended it on its own): the run waits for the person, as after a stop, never working for good.
   if (run.kind === "agentic" && run.submitted === 0 && run.turns.end()?.status === "interrupted") return { status: "input_required", state: "idle" };
-  // Paused at its cap: it waits for the cap to be raised. Raised, it is queued while the raise's follow-up is still to go
-  // (raisedToGo: from the moment the raise is taken, through its paused process's let-go and the follow-up's tries), since
-  // nothing waits on a person; for a message only if that follow-up will not go.
-  if (refusedAt(run) !== undefined) return pausedAt(run) !== undefined ? { status: "input_required", state: "waiting" } : raisedToGo(run) ? { status: "queued", state: "working" } : { status: "input_required", state: "idle" };
+  // A cap refusal recorded only in the turn's end also makes the run wait for a raise.
+  if (pausedAt(run) !== undefined) return { status: "input_required", state: "waiting" };
   // Its agent asked for the person in its browser (browser-person.ts): its turn is still open, the tool call waiting for
   // the hand-back, and the run waits on the person until they answer or the ask expires.
   if (facts.browserAsk()) return { status: "input_required", state: "waiting" };
@@ -657,9 +598,6 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (meaningful(run.rows)?.kind === "waiting") return { status: "input_required", state: "waiting" };
   return { status: "working", state: "idle" };
 }
-
-/** A run has reached a last state. */
-const TERMINAL = new Set<Status>(["completed", "failed", "cancelled"]);
 
 /** How a tool call's approval was answered, as the run view folds the journal and the command rows: a person's allow or
  *  deny, a withdrawal when the run was stopped, or a cancel with the run. */
@@ -684,7 +622,7 @@ export interface RunMoment {
   /** The run has reached a last state (statusOf: completed, failed or cancelled). */
   readonly terminal: boolean;
   /** Which last state, for the refusal's words (completed, failed or cancelled). */
-  readonly terminalKind?: "completed" | "failed" | "cancelled";
+  readonly terminalKind?: TerminalStatus;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -740,15 +678,11 @@ function cardDigestOf(one: Approval): string {
   return approvalCardDigest(one.tool, args);
 }
 
-/** A run's live moment (RunMoment), computed from the same status table and predicates a person's view reads, plus whether
- *  a runner holds its claim now (`live`). The server passes its live Run with `live = this.live(run)`; the store-backed
- *  view passes a value built from the run's row and journal, so an act's acceptance is decided the same way either path. */
+/** A run's live moment, using the same status as its view and whether a runner holds its claim now. */
 export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMoment {
   const { status, state } = statusOf(run, facts);
-  const terminal = TERMINAL.has(status);
+  const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
-  // The pause words from the turn's refusal (the file-backed view), else the cap park the store-backed view carries, so a
-  // run parked at its cap reads paused and raiseCap resumes it either way.
   const pausedWords = pausedAt(run) ?? run.pausedWords;
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
@@ -763,7 +697,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,
-    ...(terminal ? { terminalKind: status as "completed" | "failed" | "cancelled" } : {}),
+    ...(terminal ? { terminalKind: status } : {}),
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
