@@ -9,10 +9,16 @@
 // after adding this server still sees them. Any holder of a token gets a computer on the providers whose keys this server
 // has; with none ready, computers_providers says why for each and computers_start is refused computer_unavailable with
 // what it skipped. A server whose token holders must not spend those accounts saves no provider keys.
+//
+// computers_exec is POST /v2/computers/held/{id}/exec, a command in the background. A client that takes MCP tasks
+// (mcp-tasks.ts) gets it as a task, `exec:<computer id>:<process id>`, followed below (EXEC_TASKS); any other gets the
+// process's id with a poll line whose waits stay under the 60 s a stock Claude Code cuts a silent tool call at.
 import { ISOLATION_NEEDS } from "@parcha/agentrun-computer";
 import { CALL_GRACE_MS, CALL_MAX_MS } from "./computer-channel.js";
+import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS } from "./computers-held.js";
+import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { ArgumentError, type Call, type Context, id, json, MAX_TEXT, ownResult, pick, READ, resultOf, routed, RUN_ID, text, type Tool } from "./mcp-tool.js";
 import { isObject, type Json } from "./validate.js";
 
@@ -22,7 +28,7 @@ export const EXEC_MS = 120_000;
 export const EXEC_MAX_MS = CALL_MAX_MS - CALL_GRACE_MS;
 
 export const COMPUTER_INSTRUCTIONS =
-  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_release lets it go. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
+  "For a computer of your own (a sandbox, a desktop or a phone): computers_providers says which providers can give one here, best first; computers_start gets one and waits until it is up; computers_call sends it protocol calls (exec.run, files.*, screen.shot, input.*); computers_exec runs a long command in the background, the computer held while it runs; computers_release lets it go. Release every computer you start once you are done: it is billed while it is held. computers_list shows the ones still held.";
 
 const KIND = { type: "string", enum: [...HELD_KINDS], description: "sandbox (a Linux machine with a shell and files), desktop (a screen, a pointer and keys) or phone." };
 const PREFER = { type: "string", enum: [...PREFERS], description: "fast (default): least boot time, then least round trip. cheap: least price an hour, then least boot time." };
@@ -154,6 +160,124 @@ async function wholeShot(context: Context, runId: string, body: Json): Promise<J
   return callResult("screen.shot", { ...body, value: { ...value, data: Buffer.concat(parts).toString("base64"), eof: true } });
 }
 
+// A command in the background as a task (computers_exec): `exec:<computer id>:<process id>`. The process is read on the
+// computer through POST /computers/held/{id}/call with the caller's token, by computer-exec.ts: working while it runs,
+// its output's ends as statusMessage; completed with its exit and the last EXEC_TAIL bytes of each stream once it ends.
+// tasks/cancel kills it (process.signal KILL); a process killed reads completed, its signal saying so (the extension's
+// cancel need not end in cancelled). Each read is a call of the computer, so a client that follows the task keeps it
+// held; once the computer is let go, the task is over and forgotten (-32602).
+
+/** How often a client is asked to read an exec task again. */
+const TASK_POLL_MS = 5_000;
+
+/** The route's words in a refusal it answered. */
+const routeWords = (answer: { bytes: Buffer }): string => {
+  try {
+    const error = (JSON.parse(answer.bytes.toString("utf8")) as { error?: { message?: unknown } }).error;
+    return String(error?.message ?? "no message");
+  } catch {
+    return "no message";
+  }
+};
+
+/** Protocol calls on held computer `computerId` (POST /computers/held/{id}/call), with the caller's token: a computer or
+ *  a process it does not have is not_found; a computer let go is gone; any other refusal failed. */
+const processCall = (context: Context, computerId: string): ProcessCall => async (method, params) => {
+  const answer = await context.call(callOf(computerId, { method, params }));
+  if (answer.status === 404) throw new ExecError("not_found", routeWords(answer));
+  if (answer.status === 409) throw new ExecError("gone", `its computer was let go (${routeWords(answer)})`);
+  if (answer.status >= 400 || answer.tooBig) throw new ExecError("failed", `${method} on ${computerId}: ${routeWords(answer)}`);
+  const body = json(answer);
+  const error = isObject(body.error) ? body.error : {};
+  if (body.ok === false && error.code === "not_found") throw new ExecError("not_found", String(error.message ?? ""));
+  if (body.ok === false) throw new ExecError("failed", `${method} on ${computerId}: ${String(error.code ?? "refused")}: ${String(error.message ?? "")}`);
+  return isObject(body.value) ? body.value : {};
+};
+
+/** `work`, its ExecError said as task `taskId`'s: not found, over, or the task's error. */
+async function asTask<T>(taskId: string, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (!(error instanceof ExecError)) throw error;
+    if (error.kind === "not_found") throw notFound(taskId);
+    if (error.kind === "gone") throw gone(taskId, error.message);
+    throw new TaskError(INTERNAL, error.message);
+  }
+}
+
+/** An exec task's id parts: the task id, the computer's id and the process's. */
+function execParts(rest: string): [string, string, string] {
+  const at = rest.indexOf(":");
+  if (at <= 0 || at === rest.length - 1) throw notFound(`exec:${rest}`);
+  return [`exec:${rest}`, rest.slice(0, at), rest.slice(at + 1)];
+}
+
+/** An ended exec's result: its exit, and each stream's last bytes (EXEC_TAIL at most), as text when both streams' are
+ *  UTF-8 from their first whole character, else as base64 of the bytes as they are, each one kept. A tail is cut further
+ *  from its start, the longest first, until the answer fits MAX_TEXT whole (base64 and JSON escapes grow it), and the
+ *  note names the first byte shown of each stream not shown whole. */
+function endedValue(read: ExecRead, processId: string): Json {
+  const names = ["stdout", "stderr"] as const;
+  const asText = names.every((name) => textOf(read[name]) !== undefined);
+  // The last `keep` bytes of a stream's tail, as text from its first whole character.
+  const shownOf = (stream: StreamTail, keep: number): { from: number; bytes: Buffer } => {
+    const start = stream.tail.length - Math.min(keep, stream.tail.length);
+    const bytes = stream.tail.subarray(start);
+    const at = asText ? splitAt(bytes, stream.from + start) : 0;
+    return { from: stream.from + start + at, bytes: bytes.subarray(at) };
+  };
+  const keep = { stdout: read.stdout.tail.length, stderr: read.stderr.tail.length };
+  for (;;) {
+    const shown = { stdout: shownOf(read.stdout, keep.stdout), stderr: shownOf(read.stderr, keep.stderr) };
+    const field = (name: (typeof names)[number]) => shown[name].bytes.toString(asText ? "utf8" : "base64");
+    const left = names.filter((name) => shown[name].from > 0);
+    const value = {
+      process: processId, exitCode: read.exitCode, signal: read.signal,
+      stdout: field("stdout"), stderr: field("stderr"), stdout_bytes: read.stdout.size, stderr_bytes: read.stderr.size, encoding: asText ? "utf8" : "base64",
+      ...(left.length ? { note: `${left.map((name) => `${name} shown from byte ${shown[name].from} of ${read[name].size}`).join(" and ")}: read the rest with computers_call process.read {id: "${processId}", stream, offset}` } : {}),
+    };
+    const over = Buffer.byteLength(JSON.stringify({ ok: true, value })) - MAX_TEXT;
+    if (over <= 0) return value;
+    // The longest as it is written gives up bytes in proportion to what each of its bytes costs written, with room for
+    // the note's longer numbers.
+    const longest = names.reduce((a, b) => (JSON.stringify(value[a]).length >= JSON.stringify(value[b]).length ? a : b));
+    const written = JSON.stringify(value[longest]).length;
+    const bytes = shown[longest].bytes.length;
+    if (bytes === 0) return value;
+    keep[longest] = Math.max(0, bytes - Math.ceil(((over + 64) * bytes) / written));
+  }
+}
+
+/** The `exec:` kind of task (mcp.ts gives it to the Tasks extension). */
+export const EXEC_TASKS: TaskKind = {
+  async get(rest, context) {
+    const [taskId, computerId, processId] = execParts(rest);
+    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId));
+    // Kept as long as its computer is held: no ttl of its own.
+    const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
+    if (read.running) {
+      // A running stream's end may be a character still being written: shown as near as it reads.
+      const said = (name: string, stream: StreamTail) => (stream.size === 0 ? `no ${name}` : `${name} (${stream.size} bytes) ends: ${(textOf(stream) ?? new TextDecoder().decode(stream.tail)).trim()}`);
+      return { ...task, status: "working", statusMessage: `Running for ${Math.round((Date.now() - read.startedAt) / 1000)} s: ${read.argv.join(" ")}. ${said("stdout", read.stdout)}. ${said("stderr", read.stderr)}.` };
+    }
+    return { ...task, status: "completed", result: ownResult({ ok: true, value: endedValue(read, processId) }) };
+  },
+  // A process takes no input here: a response is to no request of its, and is ignored.
+  async update(rest, _responses, context) {
+    const [taskId, computerId, processId] = execParts(rest);
+    await asTask(taskId, () => processOf(processCall(context, computerId), processId));
+  },
+  async cancel(rest, context) {
+    const [taskId, computerId, processId] = execParts(rest);
+    await asTask(taskId, () => killExec(processCall(context, computerId), processId));
+  },
+};
+
+/** How a client without tasks follows process `processId` on computer `computerId`: computers_exec's plain answer. */
+const execPoll = (computerId: string, processId: string): string =>
+  `It runs in the background, and the computer stays held while it does. Wait for its end with computers_call {id: "${computerId}", method: "process.wait", params: {id: "${processId}", timeoutMs: ${WAIT_MS}}}, again while it answers running: true; exitCode and signal once it ended. Keep timeoutMs under your client's cut for a tool call that answers nothing meanwhile (Claude Code's is 60 s unless MCP_TOOL_TIMEOUT raises it). Read its output with process.read {id: "${processId}", stream: "stdout" or "stderr", offset} from offset 0, then each answer's nextOffset. Stop it with process.signal {id: "${processId}", signal: "TERM" or "KILL"}.`;
+
 /** The computer tools, each over its held computers' route. */
 export function computerTools(): Tool[] {
   return [
@@ -183,7 +307,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}: longer work is process.start); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out, at most ${EXEC_MAX_MS}: longer work is computers_exec); files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {
@@ -204,6 +328,32 @@ export function computerTools(): Tool[] {
         const body = json(answer);
         if (method === "screen.shot" && body.ok !== false && isObject(body.value) && body.value.eof === false) return wholeShot(context, runId, body);
         return callResult(method, body);
+      },
+    },
+    {
+      name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      inputSchema: {
+        type: "object", required: ["id", "argv"],
+        properties: {
+          id: { type: "string", description: "The computer's id, from computers_start." },
+          argv: { type: "array", items: { type: "string" }, minItems: 1, description: "The program and its arguments, never a shell string: [\"sh\", \"-c\", \"...\"] for a shell." },
+          cwd: { type: "string", description: "Optional: where it runs, absolute or from the user's home." },
+          env: { type: "object", additionalProperties: { type: "string" }, description: "Optional: variables added to its environment." },
+        },
+      },
+      run: async (args, context) => {
+        const computerId = text(args, "id");
+        const answer = await context.call({ method: "POST", path: `/computers/held/${id(computerId)}/exec`, body: pick(args, ["argv", "cwd", "env"]) });
+        if (answer.status >= 400 || answer.tooBig) return resultOf(answer);
+        const body = json(answer);
+        const processId = body.process_id;
+        if (typeof processId !== "string") return resultOf(answer);
+        if (!declaresTasks(context.client)) return ownResult({ ...body, poll: execPoll(computerId, processId) });
+        const taskId = `exec:${computerId}:${processId}`;
+        const info = await asTask(taskId, () => processOf(processCall(context, computerId), processId));
+        const createdAt = new Date(Number(info.startedAt)).toISOString();
+        return { resultType: "task", taskId, status: "working", createdAt, lastUpdatedAt: createdAt, ttlMs: null, pollIntervalMs: TASK_POLL_MS };
       },
     },
     {
