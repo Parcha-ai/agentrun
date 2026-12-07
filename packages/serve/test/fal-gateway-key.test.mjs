@@ -17,6 +17,7 @@ import { isAskable, isHostTool, isTableTool, isWebHostTool, replayOf } from "../
 import { canonicalToolSettings, settingsIssues } from "../dist/tool-plane.js";
 import { webHostTools } from "../dist/runner/adapter-run-spec.js";
 import { serve, withEnv } from "./support.mjs";
+import { forRun, runEnv } from "../dist/runner/run-env.js";
 
 const KEY = "sk-run-key-1";
 const held = (origin, key = KEY) => ({ origin, key: () => key });
@@ -136,4 +137,10 @@ test("a gateway server with no operator prices says at its start that every fal 
   assert.equal(falStartWords({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0.003}' }), undefined);
   assert.equal(falStartWords({ FAL_KEY: "fal-server-key-1" }), undefined, "direct: fal's own prices");
   assert.equal(falStartWords({}), undefined);
+});
+
+test("a run's process is started with the operator's fal prices: without them its fal tool refuses every job", () => {
+  const prices = '{"fal-ai/flux/schnell": 0.003}';
+  assert.equal(forRun("AGENT_FAL_PRICES", prices), true);
+  assert.equal(runEnv({ AGENT_MODEL_BASE_URL: "https://gw.example", AGENT_FAL_PRICES: prices, PATH: "/usr/bin" }).AGENT_FAL_PRICES, prices);
 });

@@ -577,3 +577,10 @@ test("gateway: a model the agent does not list is refused unsent, whatever the o
   assert.match(answer.refused, /^refused: fal-ai\/flux\/schnell is not one of this agent's fal models: fal-ai\/flux\/dev\. Nothing was sent\.$/);
   assert.equal(gw.calls.length + book.admits.length, 0);
 });
+
+test("gateway: a job made before is collected by its request_id with no operator price for its model: collecting submits and charges nothing", async () => {
+  const { answer, book, gw } = await boundJob([MODEL], {}, { model: MODEL, request_id: REQ });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(book.admits.length, 0, "nothing booked");
+  assert.ok(gw.calls.every((call) => call.method === "GET"), "polled and read, never submitted");
+});

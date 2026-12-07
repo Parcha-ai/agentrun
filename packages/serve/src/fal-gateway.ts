@@ -327,9 +327,6 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (!list.includes(model)) {
     return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
   }
-  // On the gateway, the operator's price for the model, and none is no job; direct, fal's list price (directQuote, below).
-  const price = deps.route === "direct" ? 0 : operatorPrice(deps.prices, model);
-  if (typeof price !== "number") return { ok: false, model, refused: price.refused };
   if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL) a run's key may go to, which fal runs through. Nothing was sent." };
   const key = deps.key?.();
   if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: deps.route === "direct" ? falNoServerKey : falNoRunKey };
@@ -340,6 +337,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   }
   const input = given.input;
   if (input === null || typeof input !== "object" || Array.isArray(input)) return { ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` };
+  // A new job only (collecting one made before submits nothing and charges nothing): on the gateway, the operator's price
+  // for the model, and none is no job; direct, fal's list price for its input (directQuote, below).
+  const price = deps.route === "direct" ? 0 : operatorPrice(deps.prices, model);
+  if (typeof price !== "number") return { ok: false, model, refused: price.refused };
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
