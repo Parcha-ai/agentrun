@@ -113,17 +113,18 @@ test("a journaled run renews across short commits on consecutive ticks", postgre
   const chatty = await runner.claim("chatty", "runner-a");
   const peer = await runner.claim("peer", "runner-a");
   const journal = runner.journal(chatty);
-  const writer = await client(schemaOf(file));
+  const schema = schemaOf(file);
+  const writer = await client(schema);
   try {
     await writer.query(`CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN PERFORM pg_advisory_xact_lock(73190); RETURN NEW; END $$;
+      BEGIN PERFORM pg_advisory_xact_lock(hashtext(TG_TABLE_SCHEMA), 73190); RETURN NEW; END $$;
       CREATE TRIGGER hold_commit AFTER UPDATE OF list_mark ON runs
       FOR EACH ROW EXECUTE FUNCTION hold_commit()`);
     const { rows: [{ pid }] } = await writer.query("SELECT pg_backend_pid() AS pid");
     for (let tick = 1; tick <= 4; tick++) {
       const id = await journal.mintId();
       const entry = { type: "entry", value: { id, conversationId: 1, kind: "message" } };
-      await writer.query("SELECT pg_advisory_lock(73190)");
+      await writer.query("SELECT pg_advisory_lock(hashtext($1), 73190)", [schema]);
       const commit = commitWrites(journal, tick === 1 ? [{ type: "conversation", value: { id: 1 } }, entry] : [entry], BACKGROUND_CONTEXT);
       commit.catch(() => undefined);
       await until(async () => (await writer.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid])).rowCount, "the journal holds the run row");
@@ -132,7 +133,7 @@ test("a journaled run renews across short commits on consecutive ticks", postgre
       const batch = runner.renewMany([chatty, peer], { leaseMs: 30_000 });
       batch.catch(() => undefined);
       await until(async () => (await store.runs.get(peer.runId)).claimedUntil === untilAt, "the unlocked peer renews before the commit");
-      await writer.query("SELECT pg_advisory_unlock(73190)");
+      await writer.query("SELECT pg_advisory_unlock(hashtext($1), 73190)", [schema]);
       await commit;
       assert.deepEqual((await batch).map(({ kind, until }) => [kind, until]), [["renewed", untilAt], ["renewed", untilAt]], `tick ${tick}: both leases move`);
       assert.equal((await store.runs.get(chatty.runId)).epoch, chatty.epoch);

@@ -48,6 +48,11 @@ export interface Claim {
   readonly attempt?: number;
 }
 
+export type Renewed = Claim & { readonly kind: "renewed" };
+/** A Postgres run row was skipped while another transaction held its lock. SQLite never returns Busy. */
+export type Busy = Pick<Claim, "runId" | "epoch"> & { readonly kind: "busy" };
+export type RenewResult = Renewed | Fenced | Busy;
+
 /** Why a claim let its run go while the run was still at work, so another claim does that work again: `drain`, its
  *  runner closed (a deploy, a scale-down) and handed the run back; `retry`, its loop ended interrupted on its own (or its
  *  end was refused) and the run was released to be tried again; `lease_lapse`, its runner was there but could not renew
@@ -2328,11 +2333,11 @@ export interface Store {
   claim(runId: string, runner: string, options?: { leaseMs?: number }): Promise<Claim | null>;
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
-  /** Renews every claim in one transaction, each to now + `leaseMs`: a runner's renew of all it holds. Each answer is the
-   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). A claim whose lease
-   *  ran out is Fenced too, unless `revive`: then it is renewed while its epoch and runner still hold the run and the run is
-   *  running (fence.ts "revive"), the renew a runner sends once when its loss deadline fired late (runner.ts). */
-  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean }): Promise<(Claim | Fenced)[]>;
+  /** Renews available claims together, answering in input order. A normal renew briefly retries rows skipped by
+   *  Postgres. Busy leaves a row still locked alone. Fenced marks a
+   *  claim that no longer holds the run. With `revive`, an expired lease can renew while its epoch and runner still
+   *  hold a running run. `deadlineMs` can further bound this call during a late revival. */
+  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). */
@@ -2395,6 +2400,7 @@ export interface Store {
 export class Fenced extends Error {
   readonly runId: string;
   readonly epoch: number;
+  get kind(): "fenced" { return "fenced"; }
   constructor(runId: string, epoch: number) {
     super(`run ${runId}: the claim at epoch ${epoch} is no longer the run's, so nothing was written`);
     this.name = "Fenced";

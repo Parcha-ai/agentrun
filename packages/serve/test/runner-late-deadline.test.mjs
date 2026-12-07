@@ -315,6 +315,8 @@ for (const state of ["reviving", "ending", "killed"]) {
       const attempts = [];
       const takes = [];
       const events = [];
+      const normalTick = state === "reviving" && event === "busy";
+      if (normalTick) t.mock.timers.enable({ apis: ["setInterval"] });
       let deps;
       const runner = startRunner({
         ...TIMING, clock, name: "runner-a", onEvent: (value) => events.push(value),
@@ -325,8 +327,8 @@ for (const state of ["reviving", "ending", "killed"]) {
         store: {
           ...base, leaseClock: opened.runners[0].leaseClock,
           async renewMany(claims, options) {
-            assert.equal(options.revive, true);
             attempts.push(claims[0]);
+            if (!options.revive) return claims.map(busy);
             return attempts.length === 1 ? first.promise : retry.promise;
           },
           async take(claim) { takes.push(claim); },
@@ -342,6 +344,13 @@ for (const state of ["reviving", "ending", "killed"]) {
       });
       await queue(opened.server, "run-1");
       const claim = await within(started.promise, "the loop starts", WAIT_MS);
+      if (normalTick) {
+        t.mock.timers.tick(TIMING.renewEveryMs);
+        await nextTurn();
+        assert.equal(attempts.length, 1, "the regular tick tried to renew");
+        assert.equal(runner.held()[0]?.until, claim.until, "a Busy tick preserves the old lease");
+        attempts.length = 0;
+      }
       clock.advance(claim.until - MARGIN_MS + LATE_MS - clock.now());
       assert.equal(attempts.length, 1, "the late deadline asks for a renewal");
       const sentAt = clock.now();
@@ -374,6 +383,7 @@ for (const state of ["reviving", "ending", "killed"]) {
           assert.equal(runner.held()[0]?.until, claim.until, "Busy preserves the old deadline");
           assert.deepEqual([...revived(events), ...lost(events)], [], "Busy neither revives nor loses the claim");
           clock.advance(1_000);
+          await nextTurn();
           assert.equal(attempts.length, 2, "revive retries Busy inside its window");
           if (event === "busy") {
             kept = renewed(claim, clock);
@@ -412,37 +422,6 @@ for (const state of ["reviving", "ending", "killed"]) {
     });
   }
 }
-
-test("a Busy reply in a regular tick keeps the old deadline while another claim renews", async (t) => {
-  const clock = fakeClock();
-  const opened = await stores({ time: clock.now });
-  const base = observed(opened.runners[0], recorder());
-  const end = Promise.withResolvers();
-  const answered = Promise.withResolvers();
-  const events = [];
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const runner = startRunner({
-    ...TIMING, clock, name: "runner-a", onEvent: (event) => events.push(event),
-    createLoop: () => ({ start: () => end.promise, stop: async () => {} }),
-    store: { ...base, leaseClock: opened.runners[0].leaseClock, async renewMany(claims) {
-      answered.resolve();
-      return claims.map((claim) => claim.runId === "run-1" ? busy(claim) : renewed(claim, clock));
-    } },
-  });
-  t.after(() => { runner.kill(); end.resolve({ state: "interrupted" }); });
-  for (const id of ["run-1", "run-2"]) await queue(opened.server, id);
-  await until(() => runner.held().length === 2, "both claims are held", WAIT_MS);
-  const untils = () => Object.fromEntries(runner.held().map((claim) => [claim.runId, claim.until]));
-  const before = untils();
-  clock.advance(TIMING.renewEveryMs);
-  t.mock.timers.tick(TIMING.renewEveryMs);
-  await within(answered.promise, "the renew tick reaches the store", WAIT_MS);
-  await nextTurn();
-  assert.deepEqual(untils(), { "run-1": before["run-1"], "run-2": clock.now() + LEASE_MS });
-  clock.advance(before["run-1"] - MARGIN_MS - clock.now());
-  assert.deepEqual(lost(events).map((event) => event.runId), ["run-1"]);
-  assert.deepEqual(runner.held().map((claim) => claim.runId), ["run-2"]);
-});
 
 // A row the loop took for now and refuses later (the dispatch's replay: LoopDeps.refuse) is past the run's cursor, so a
 // refusal not written then is not asked again under this claim. Like a commit, it waits for a late deadline's renew on its

@@ -43,8 +43,7 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
     insertedRow: "NULL",
     claimLock: " FOR UPDATE SKIP LOCKED",
     claimOneLock: " FOR UPDATE",
-    // FOR KEY SHARE: conflicts only with FOR UPDATE (an epoch's move: lockRow "update", a claim), never with a renew's
-    // FOR NO KEY UPDATE, so a renew never waits behind a journal commit or a command in flight.
+    // FOR KEY SHARE can coexist with a lease renew's FOR NO KEY UPDATE. A journal commit can also update the run row.
     shareLock: " FOR KEY SHARE",
     // `table` and `column` are the store's own names, never input. FOR NO KEY UPDATE: as an UPDATE of the row's other
     // columns locks it, so a row hanging off it (a command, a firing) is still written meanwhile. FOR UPDATE ("update"): a
@@ -53,8 +52,18 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
       await tx.run(`SELECT 1 FROM ${table} WHERE ${column} = ? FOR ${mode === "update" ? "UPDATE" : "NO KEY UPDATE"}`, value);
     },
     lockRows: async (tx: LockExecutor, table: string, column: string, values: readonly string[]) => {
-      if (values.length === 0) return;
-      await tx.run(`SELECT 1 FROM ${table} WHERE ${column} IN (${values.map(() => "?").join(", ")}) ORDER BY ${column} FOR NO KEY UPDATE`, ...values);
+      if (values.length === 0) return new Map();
+      const keys = values.map(() => "?").join(", ");
+      const rows = await tx.all<{ id: string; held: boolean }>(
+        `WITH locked AS MATERIALIZED (
+          SELECT ${column} AS id FROM ${table} WHERE ${column} IN (${keys}) ORDER BY ${column} FOR NO KEY UPDATE SKIP LOCKED
+        )
+        SELECT candidate.${column} AS id, locked.id IS NOT NULL AS held
+        FROM ${table} AS candidate LEFT JOIN locked ON locked.id = candidate.${column}
+        WHERE candidate.${column} IN (${keys})`,
+        ...values, ...values,
+      );
+      return new Map(rows.map(({ id, held }) => [id, held]));
     },
     lockKey: async (tx: LockExecutor, key: string) => {
       await tx.run("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", schema, key);
