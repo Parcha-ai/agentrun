@@ -58,7 +58,6 @@ export const FAL_FEATURED: readonly Omit<FalCatalogModel, "featured">[] = [
   { id: "fal-ai/nano-banana-2/edit", name: "Nano Banana 2", category: "image-to-image" },
   { id: "fal-ai/veo3.1/fast", name: "Veo 3.1 Fast", category: "text-to-video" },
   { id: "fal-ai/kling-video/v3/pro/image-to-video", name: "Kling Video v3 Image to Video [Pro]", category: "image-to-video" },
-  { id: "fal-ai/stable-audio-25/text-to-audio", name: "Stable Audio 2.5", category: "text-to-audio" },
   { id: "fal-ai/elevenlabs/music", name: "Elevenlabs Music", category: "text-to-audio" },
   { id: "fal-ai/elevenlabs/tts/eleven-v3", name: "Elevenlabs Tts Eleven V3", category: "text-to-audio" },
 ];
