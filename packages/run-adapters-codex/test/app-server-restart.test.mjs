@@ -21,7 +21,7 @@ const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
 
 /** A session on the stand-in whose turns do `script`'s steps in order across its app-servers, and the count of turns it
  *  started (the script's place, kept beside it). */
-async function session(t, script, tools = []) {
+async function session(t, script, tools = [], wrap = (writer) => writer) {
   const dir = mkdtempSync(join(ROOT, 's-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
@@ -36,7 +36,7 @@ async function session(t, script, tools = []) {
   const spec = { key: 's1', label: 'root', system: [], tools, context: 'fresh' };
   const store = memorySessionStore();
   const events = [];
-  const s = await codex.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const s = await codex.open(spec, { writer: wrap(await store.open(spec.key), logs), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   t.after(() => s.close());
   const started = () => (existsSync(`${file}.at`) ? Number(readFileSync(`${file}.at`, 'utf8')) : 0);
   return { s, events, logs, started };
@@ -72,4 +72,50 @@ test("app-server that dies every time: restarted twice, then the turn fails nami
   assert.equal(end.status, 'failed', JSON.stringify(end));
   assert.match(end.error ?? '', /codex app-server exited \(SIGKILL\)/);
   assert.equal(started(), 3, 'the first app-server and two restarts, no more');
+});
+
+test("each turn has its own restarts: a turn after one that used both still restarts its app-server twice", async (t) => {
+  const { s, started } = await session(t, ['die', 'die', 'turn one done', 'die', 'die', 'turn two done']);
+  await s.send('One.');
+  assert.equal((await s.turnEnd()).status, 'completed');
+  await s.send('Two.');
+  const end = await s.turnEnd();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.equal(started(), 6);
+});
+
+/** A writer whose reads once its app-server died (the rebuild's read of the log) wait for `gate`, or fail with `fail`. */
+const heldAfterDeath = (gate, fail) => (writer, logs) => ({
+  ...writer,
+  read: async () => {
+    if (logs.some((line) => /app-server exited mid-drive/.test(line))) {
+      await gate;
+      if (fail) throw new Error(fail);
+    }
+    return writer.read();
+  },
+});
+
+test("an interrupt that lands while a dead app-server's drive is rebuilt stops the turn: no new app-server turn starts", async (t) => {
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  const { s, logs, started } = await session(t, ['die', 'all done'], [], heldAfterDeath(gate));
+  await s.send('Work.');
+  for (const end = Date.now() + 20_000; !logs.some((line) => /app-server exited mid-drive/.test(line)); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < end, logs.join('\n'));
+  const stopping = s.interrupt();
+  open();
+  await stopping;
+  const end = await s.turnEnd();
+  assert.equal(end.status, 'interrupted', JSON.stringify(end));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(started(), 1, 'only the turn that died: none on the rebuilt drive');
+});
+
+test("a rebuild whose read of the log fails ends the turn failed, saying so: never a rejection its host does not catch", async (t) => {
+  const { s, events } = await session(t, ['die', 'all done'], [], heldAfterDeath(Promise.resolve(), 'the store is gone'));
+  await s.send('Work.');
+  const end = await s.turnEnd();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error ?? '', /could not be rebuilt: the store is gone/);
+  assert.deepEqual(events.filter((e) => e.type === 'turn_end').map((e) => e.status), ['failed']);
 });

@@ -249,8 +249,8 @@ const COMMAND_MARGIN_MS = 25_000;
 const DEFAULT_INVOCATION_MS = 10 * 60_000;
 /** Re-attaches after a lost link within one invocation (the session factory has its own bound too). */
 const MAX_RELINKS = 3;
-/** How often one session rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run
- *  whose own process died (serve's run-death.ts RUN_DEATH_RESUMES): the same two. */
+/** How often one turn rebuilds a drive whose app-server died mid-drive (`Restart`), as a run's runner resumes a run whose
+ *  own process died (serve's run-death.ts RUN_DEATH_RESUMES): the same two. Counted by the adapter, per turn. */
 export const APP_SERVER_RESTARTS = 2;
 /** The outcome of a command the invocation's deadline stopped. */
 export const TIMEOUT_TEXT = 'The command ran out of time in this invocation and was stopped: it may have partly taken effect. Check the state it left before running it again.';
@@ -1150,10 +1150,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       rpc = early ? early.take(handlers) : new AppServer(child, handlers);
       // app-server died under the drive (killed, the kernel's OOM kill, a crash), never ended by it: the drive is rebuilt
       // from the log in this process (`Restart`: a new app-server resumes the thread, and the turn resumes with its
-      // recovery note, a call with an intent and no outcome never run again), as the Claude harness restarts its CLI. At
-      // most APP_SERVER_RESTARTS times a session; past that, the turn fails naming the exit.
+      // recovery note, a call with an intent and no outcome never run again), as the Claude harness restarts its CLI. Its
+      // driver counts the rebuilds, APP_SERVER_RESTARTS a turn at most (adapter.ts); past that, the turn fails naming the exit.
       const died = rpc.closed.then((err) => {
-        if (!finishing && !ctx.signal.aborted && !machine.signal.aborted && ctx.attempt < APP_SERVER_RESTARTS) {
+        if (!finishing && !ctx.signal.aborted && !machine.signal.aborted) {
           log('codex: app-server exited mid-drive; the drive is rebuilt from the log', { why: err.message.slice(0, 200), attempt: ctx.attempt });
           throw new Restart(err.message);
         }

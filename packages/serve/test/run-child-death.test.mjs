@@ -169,7 +169,9 @@ test("at the end of its runner's close, a run's process that never stopped (SIGS
   let state = procStateOf(pid);
   for (const end = Date.now() + 2_000; state !== undefined && state !== "Z" && Date.now() < end; state = procStateOf(pid)) await sleep(50);
   assert.ok(state === undefined || state === "Z", `the stopped process is left behind the runner's close (state ${state}, close ${took} ms): ${lines.filter((line) => !line.includes("event=step")).join("\n").slice(-2000)}`);
-  assert.ok(lines.some((line) => /was still alive at the end of its runner's close: killed with every process under it/.test(line)), lines.join("\n").slice(-2000));
+  // Killed by its shutdown stop's grace, which now ends inside the close's window, or else by the close's last SIGKILL
+  // (Loop.killNow) at the window's end: whichever comes first on the machine, never neither.
+  assert.ok(lines.some((line) => /did not stop within its stop's grace: killed|was still alive at the end of its runner's close: killed/.test(line)), lines.join("\n").slice(-2000));
 });
 
 test("deathOf names the cause: an OOM kill (SIGKILL while the count rose), a signal, a crash, a hang, a lost process", () => {

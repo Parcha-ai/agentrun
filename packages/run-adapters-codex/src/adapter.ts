@@ -344,6 +344,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
       let closed = false;
+      // Each interrupt or close, counted: a turn whose drive is rebuilt reads whether one landed meanwhile.
+      let halts = 0;
       // The session's one close, which every caller waits for: a second close returns when the first is done.
       let closing: Promise<void> | undefined;
       const run = () => {
@@ -370,8 +372,23 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
                 state = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
               // app-server died mid-turn (harness.ts `Restart`): the drive is rebuilt from the log and the turn resumes on a
-              // new app-server, as the Claude adapter restarts its CLI, APP_SERVER_RESTARTS times at most.
-              else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) drive = await open(attempt + 1);
+              // new app-server, as the Claude adapter restarts its CLI, APP_SERVER_RESTARTS times a turn at most (counted
+              // here, so each turn has its own). A stop that lands while the drive is rebuilt (interrupt, close: it halted
+              // the dead drive) halts the new one before it runs, and a rebuild that fails fails the turn.
+              else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) {
+                const seen = halts;
+                try {
+                  drive = await open(attempt + 1);
+                } catch (rebuild) {
+                  outcome = { status: "failed", error: `the turn's app-server died, and its drive could not be rebuilt: ${String((rebuild as Error)?.message ?? rebuild)}`.slice(0, 500) };
+                  continue;
+                }
+                if (halts !== seen || closed) {
+                  drive.halt?.(new SessionHalt(closed ? "closed" : "interrupted"));
+                  outcome = abortedOutcome(drive.signal, io.signal);
+                  state = holdsTurn(drive.state()) ? "open_turn" : "idle";
+                }
+              }
               // Halted by anything else: failed, naming why.
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
@@ -455,6 +472,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return running;
         },
         async interrupt() {
+          halts += 1;
           drive.halt?.(new SessionHalt("interrupted"));
           await running?.catch(() => {});
           // The turn it stopped is still open in the session (an interrupt writes no end, and a prompt it stopped before
@@ -463,6 +481,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         close() {
           closed = true;
+          halts += 1;
           closing ??= (async () => {
             drive.halt?.(new SessionHalt("closed"));
             await running?.catch(() => {});

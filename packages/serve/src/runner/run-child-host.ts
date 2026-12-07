@@ -2251,7 +2251,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       cutGrace = undefined;
       // A loop that did not stop in its grace: its process ends now (its group, or every process of its slot's uid), and
       // the run's start ends as its process's exit says.
-      if (late) await kill();
+      if (!late) return;
+      log(`run ${claimed ?? "?"}: its process did not stop within its stop's grace: killed with every process under it`);
+      await kill();
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
