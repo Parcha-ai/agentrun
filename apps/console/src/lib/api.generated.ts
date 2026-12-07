@@ -1260,6 +1260,28 @@ export interface components {
         what: "compile" | "draft" | "check";
         n: number;
       } | {
+        kind: "compile";
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        kind: "compile";
+        outcome: "kept_nothing";
+        drafts: number;
+      } | {
+        kind: "compile";
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+      } | {
+        kind: "compile";
+        outcome: "errored";
+      } | {
+        kind: "compile";
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | {
         kind: "learning_cost_usd";
         usd: number | null;
       } | {
@@ -4034,6 +4056,26 @@ export interface operations {
         promoted: boolean | null;
       } | null;
       draft_errors: string[];
+      compile: {
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        outcome: "kept_nothing";
+        drafts: number;
+        first_error: string | null;
+      } | {
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+      } | {
+        outcome: "errored";
+        reason: string;
+      } | {
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | null;
       used: {
         workflows: {
           name: string;

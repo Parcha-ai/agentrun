@@ -46,7 +46,7 @@ import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
 import { LEARNED_WORKFLOW_TOOL } from "../learned-workflow.js";
 import { META_TOOLS } from "../meta-tool-names.js";
-import { holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";
+import { type CompileSkip, holdsSecret, LEARNING_LABEL, secretsShown } from "../learning.js";
 import type { RunPath } from "../learning-cost.js";
 import { type CorrectionApplies, said, seedStopped } from "../learning-words.js";
 import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
@@ -132,6 +132,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
   const env = deps.env ?? process.env;
   const hookFor = (seed: string, round: number, mustHold: string | undefined) => createReflectHook({
     round,
+    ...(deps.log ? { log: deps.log } : {}),
     // A run its cap stopped has no room left, and one whose spend is unknown under a cap cannot be kept within it. The cap
     // is the run's now (capNowOf: its newest raise's, else its launch's), the one its requests were admitted under. Its
     // spend under that cap is what the run's own gates read (capSpendOf: a request with no price of its own at the figure
@@ -168,7 +169,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     correctionRefused: async ({ text, refuse }) => correctionRefused(text, refuse),
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
-      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
+      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string; skipped?: (why: CompileSkip) => void }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
       compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
@@ -752,14 +753,15 @@ export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, 
  *  in-session compile reads them in its session; its held workflow is the one its task fits (`sdkTask`: sdkTakes, as its
  *  start reserves a check). Every compile carries the correction its round takes (`correction`, a grade's words, say:
  *  checked already) as their next line, since no session was laid with it. Undefined when it compiles nothing, or when
- *  the folder can't be read. */
-export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; caller?: string; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string }): Promise<CompileAsk | undefined> {
+ *  the folder can't be read, each said through `skipped` (learning.ts CompileSkip: not due and why, refused, errored). */
+export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; caller?: string; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string; skipped?: (why: CompileSkip) => void }): Promise<CompileAsk | undefined> {
   const { agentId, caller } = input;
+  const skip = (why: CompileSkip): undefined => void input.skipped?.(why);
   // Every run it reads is one started for the same caller as this one (run-caller.ts): its traces, the runs it counts
   // and the disagreements a revise is told. A run no caller started reads none, and compiles nothing.
   if (caller === undefined) {
     deps.log?.(`learning: run ${input.runId}: no workflow is compiled: the run names no caller, so no earlier run is its own`);
-    return undefined;
+    return skip({ outcome: "not_due", reason: "no_caller" });
   }
   // A revision is asked only of a workflow its promotion holds, once per hold. The workflows whose newest revision other
   // than their champion (learn/promote.ts championOf: it serves while that one is held) is held: the run's own may be one.
@@ -784,6 +786,9 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // Due on the agent's own completed runs, the ending one counted.
   const ending = input.outcome === "completed" ? 1 : 0;
   const dueWith = (workflows: number) => compileDue({ completed: ending === 1, runs: own.length + ending, workflows, compileAfter: draftAfter });
+  // Why a run not due by `workflows` is not (compileDue's three facts), or a stopped compile.
+  const notDue = (workflows: number): CompileSkip =>
+    stopped ? { outcome: "not_due", reason: "stopped" } : ending === 0 ? { outcome: "not_due", reason: "run_failed" } : workflows > 0 ? { outcome: "not_due", reason: "has_workflow" } : { outcome: "not_due", reason: "runs", runs: own.length + ending, compile_after: draftAfter };
   // A stop restarts on new evidence after it: compile_after own completed runs started after it (the ending one counted),
   // or a correction merged after it (correctedSince). The restart is a first compile again: its revise (or a new compile)
   // is attempt 1 (runner/promotion.ts reviseAttemptOf, newCompileAttempt), its one recompile attempt 2, which stops
@@ -810,7 +815,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   const stopped = compileStoppedOf(records) && !restarted.has(records.at(-1)!.workflow);
   // First by what the run started from (the workflows it was offered): a run not due by them opens no folder, unless one
   // of its workflows is held. Main is read below for the turn itself, and decides again.
-  if (!heldNames.size && (stopped || !dueWith(input.seedWorkflows ?? 0))) return undefined;
+  if (!heldNames.size && (stopped || !dueWith(input.seedWorkflows ?? 0))) return skip(notDue(input.seedWorkflows ?? 0));
   // A workflow the launch hook's host withheld from this run, at any of its claims (runner/learning-served.ts, read back
   // from the run's learningLaid entries, which its runner reads as the run's own process wrote them), is never asked its
   // revise here: its text would reach the run's model at its end. When the entries can't be read, nothing is asked.
@@ -819,7 +824,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     try {
       withheld = withheldWorkflowsOf(await runEntries(deps.store, input.runId, BACKGROUND_CONTEXT));
     } catch {
-      return undefined;
+      return skip({ outcome: "errored", reason: "what the launch hook's host withheld from the run could not be read" });
     }
   }
   const dsl = await import("@parcha/agentrun-dsl");
@@ -862,8 +867,8 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     const own = await runMergeOf(learning, input.runId, input.round);
     const before = own ? (own.parent ? await readAt(learning, own.parent) : readOf(undefined)) : undefined;
     read = before ? await readFrom(before) : await readLearning(learning, readFrom);
-  } catch {
-    return undefined;
+  } catch (error) {
+    return skip({ outcome: "errored", reason: `the agent's learning could not be read: ${error instanceof Error ? error.message : String(error)}` });
   }
   // What it left out, by name and count: said once the facts are gathered, or now when it asks nothing.
   const sayLeftOut = () => {
@@ -871,12 +876,13 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     if (parts.length) deps.log?.(`learning: run ${input.runId}: the compile turn left out what holds a secret: ${parts.join(", ")}`);
   };
   let held: HeldAsk | undefined;
+  let hookWithheld = false;
   if (read.held) {
     // A give-back hold revises at a first compile's cadence: compile_after own completed runs started after the hold (the turn that wrote it is not one).
     const heldAt = Date.parse(read.held.at);
     const after = (run: { readonly startedAt: number } | undefined) => run !== undefined && run.startedAt > heldAt;
     const sinceHold = own.filter(after).length + (after(listed[at]) ? ending : 0);
-    if (heldOnGiveBacks(read.held.check) && !(ending === 1 && sinceHold >= compileAfter)) return sayLeftOut(), undefined;
+    if (heldOnGiveBacks(read.held.check) && !(ending === 1 && sinceHold >= compileAfter)) return sayLeftOut(), skip(ending === 0 ? { outcome: "not_due", reason: "run_failed" } : { outcome: "not_due", reason: "runs", runs: sinceHold, compile_after: compileAfter });
     // Once per hold: a run since it that was asked this hold's revise (its compile record names the held digest) asked
     // already, whatever came of it (its revision is on its way to a replay, or its draft failed its checks), however many
     // runs ago. A new compile asked before the hold (in flight as it was decided) that drafted the same workflow and ended
@@ -886,7 +892,8 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     // at the run's end) not counted.
     // A restarted stop counts from that stop (its restart's revise is asked once), not from the hold it stopped.
     const from = restarted.has(read.held.workflow) ? stops.get(read.held.workflow)!.at : read.held.at;
-    if ((await reviseAskedOf(deps.store, agentId, records, read.held, from)) !== false) return sayLeftOut(), undefined;
+    const asked = await reviseAskedOf(deps.store, agentId, records, read.held, from);
+    if (asked !== false) return sayLeftOut(), skip(asked ? { outcome: "not_due", reason: "revise_asked" } : { outcome: "errored", reason: "the agent's kept learning could not be read" });
     const { workflow, digest, reason, check, audit } = read.held;
     // A check's or an audit's disagreements are the agent's own inputs and answers: only those of runs started for this
     // run's caller (sameCallerRuns; the held revision serves every caller, and its check or audit may have read another's),
@@ -903,9 +910,13 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     const run = await deps.store.runs.get(input.runId).catch(() => undefined);
     const why = run ? await revisionWithheld(deps.served ?? servedCheckOf(deps.store.settings, deps.data), { agentId, runId: input.runId, labels: run.labels ?? {} }, { name: workflow, description: read.description ?? "", workflow: read.current! }) : "unjudged";
     if (why === undefined) held = { workflow, digest, reason, ...(checked ? { check: checked } : {}), ...(audited ? { audit: audited } : {}) };
-    else deps.log?.(`learning: run ${input.runId}: workflow \`${shown.name(workflow)}\` is not asked its revise: the launch hook's host did not keep its held text (${why})`);
+    else {
+      hookWithheld = true;
+      deps.log?.(`learning: run ${input.runId}: workflow \`${shown.name(workflow)}\` is not asked its revise: the launch hook's host did not keep its held text (${why})`);
+    }
   }
-  if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), undefined;
+  // A revise the host did not keep asks nothing else: refused, said so.
+  if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
   const traces = (await Promise.all(done.slice(0, COMPILE_TRACES).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
@@ -938,7 +949,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // still holds a secret asks nothing.
   if (holds(compilePrompt(ask))) {
     deps.log?.(`learning: run ${input.runId}: the compile turn asked nothing: its prompt holds a secret`);
-    return undefined;
+    return skip({ outcome: "refused", reason: "secret_in_prompt" });
   }
   return ask;
 }
