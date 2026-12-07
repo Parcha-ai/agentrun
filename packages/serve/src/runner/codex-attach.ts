@@ -153,9 +153,9 @@ export const BAKED_CODEX = "/opt/agentrun-codex";
  *  in the script, so it holds no single quote. */
 const NPM_REASON = String.raw`let r = ""; try { const e = JSON.parse(require("fs").readFileSync("pack.json", "utf8")).error || {}; r = [e.code, e.summary].filter((x) => typeof x === "string" && x).join(": "); } catch {} r = (r || "no reason given").replace(/\s+/g, " ").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]*@/gi, "$1***@").replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/npm_[A-Za-z0-9]{20,}/g, "***").replace(/(_auth[A-Za-z]*\s*[=:]\s*)[^\s)]+/gi, "$1***").slice(0, 300); process.stdout.write("npm could not fetch the pinned Codex: " + r + "\n");`;
 
-/** One rename, `from` to `to`, that does nothing when `to` is already there: rename(2) refuses a folder that is not empty,
+/** One rename, `$FROM` to `$TO`, that does nothing when `$TO` is already there: rename(2) refuses a folder that is not empty,
  *  so of fetches at once the first to rename puts its package in place and the rest use it. */
-const RENAME = String.raw`try { require("fs").renameSync(process.argv[1], process.argv[2]); } catch {}`;
+const RENAME = String.raw`try { require("fs").renameSync(process.env.FROM, process.env.TO); } catch {}`;
 
 /** The pinned Codex's platform package: the image's own copy under `baked` when it has this version, else fetched once
  *  per machine (a box, or the runner) with npm into `root` and checked against the pinned integrity before it is
@@ -191,8 +191,8 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
     '  if [ -z "$I" ] || [ "$GOT" != "$I" ]; then echo "the Codex package fetched is not the pinned one ($GOT)" >&2; exit 4; fi',
     "  tar -xzf ./*.tgz",
     // A package left half unpacked by an older fetch is moved aside (into this fetch's folder, removed with it).
-    `  if [ -e "$D/package" ] && [ ! -x "$B" ]; then node -e '${RENAME}' "$D/package" "$W/stale"; fi`,
-    `  node -e '${RENAME}' "$W/package" "$D/package"`,
+    `  if [ -e "$D/package" ] && [ ! -x "$B" ]; then FROM="$D/package" TO="$W/stale" node -e '${RENAME}'; fi`,
+    `  FROM="$W/package" TO="$D/package" node -e '${RENAME}'`,
     '  if [ ! -x "$B" ]; then echo "the pinned Codex could not be put in place at $D" >&2; exit 6; fi',
     "fi",
     'printf %s "$B"',
