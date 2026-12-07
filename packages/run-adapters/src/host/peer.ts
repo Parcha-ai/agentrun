@@ -271,6 +271,9 @@ function holdsIn(dir: string, link: string): boolean | undefined | null {
  *  on the read that finds `link`, in the same synchronous step, before anything else can run: a holder is judged as it
  *  was read, not after an await that lets it close the socket first. */
 async function holdsInSliced(dir: string, link: string, turn: () => Promise<void> | undefined, held: () => void): Promise<boolean | undefined | null> {
+  // Before each table too: a process of hundreds of threads has as many short tables, read one after another.
+  const due = turn();
+  if (due) await due;
   let fds: string[];
   try {
     fds = readdirSync(dir);
@@ -350,6 +353,9 @@ async function treeOf(roots: readonly number[], turn: () => Promise<void> | unde
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
+      // Between threads too: a process of hundreds of threads is as many reads.
+      const next = turn();
+      if (next) await next;
       try {
         for (const child of readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").split(" ")) {
           if (/^\d+$/.test(child)) queue.push(Number(child));
