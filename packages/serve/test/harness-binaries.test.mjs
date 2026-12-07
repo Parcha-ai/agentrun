@@ -29,7 +29,7 @@ test("the start's probe of the harnesses, a save and a run check of a codex revi
   ];
   // Another install can change a shared binary's ctime by adding or removing a hardlink. Give this test its own inodes.
   for (const platform of packages) {
-    if (!platform || !fs.existsSync(platform)) continue;
+    if (!platform || !fs.lstatSync(platform, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
     const source = await realpath(platform);
     await unlink(platform);
     await cp(source, platform, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
