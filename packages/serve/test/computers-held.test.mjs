@@ -342,7 +342,7 @@ test("GET /computers/providers with needs: only the providers that give them are
   assert.equal(offers.modal.gpu.max, 8);
   assert.ok(offers.modal.gpu.types.includes("A100-80GB") && offers.modal.gpu.types.includes("H100"), JSON.stringify(offers.modal));
   assert.equal(offers.modal.gpu.isolation, "gvisor", "a GPU computer's own isolation");
-  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1 });
+  assert.deepEqual(offers.daytona.gpu, { types: ["H100"], max: 1, images: ["daytona-gpu", "default"] });
   assert.deepEqual([offers.daytona.isolation, offers.e2b.isolation, offers.e2b.gpu, offers.e2b.images], ["container", "microvm", null, []]);
 
   const h100 = await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "2" });
@@ -410,8 +410,10 @@ const namedHere = async () => (await registryHere({ PROVIDERS }, async (name) =>
 test("an image the operator names here (E2B's template, Daytona's snapshot) is offered first, routed by and started, as a run's start takes it", async () => {
   const routes = fakeRoutes({ script: { e2b: [UP], daytona: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: namedHere, table: [] });
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
-  const images = Object.fromEntries((await ask({ kind: "sandbox" })).picks.map((one) => [one.provider, one.images]));
+  const plain = await ask({ kind: "sandbox" });
+  const images = Object.fromEntries(plain.picks.map((one) => [one.provider, one.images]));
   assert.deepEqual([images.e2b, images.daytona, images.modal], [["my-template"], ["my-snapshot"], []], JSON.stringify(images));
+  assert.deepEqual(plain.picks.find((one) => one.provider === "daytona").gpu.images, ["daytona-gpu", "default"], "the images its GPU computers start from");
   const template = await ask({ kind: "sandbox", image: "my-template" });
   assert.deepEqual(template.picks.map((one) => [one.provider, one.isolation, one.images]), [["e2b", "microvm", ["my-template"]]], JSON.stringify(template));
   assert.equal(template.skipped.find((one) => one.provider === "daytona").reason, 'Daytona has no sandbox image "my-template": its sandbox images are my-snapshot');
@@ -420,8 +422,26 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   const named = (await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b", needs: { image: "my-template" } } })).body;
   assert.deepEqual([named.provider, named.image, named.why], ["e2b", "my-template", "named"], JSON.stringify(named));
   assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "e2b", image: "my-template" }, "the run's setting names it, as an agent's may");
-  const auto = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "my-snapshot", gpu: { type: "H100", count: 1 } } } })).body;
-  assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", "my-snapshot", { type: "H100", count: 1 }], "the snapshot selects the default configuration, its GPUs with it");
+  const auto = (await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "my-snapshot" } } })).body;
+  assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", "my-snapshot", null], "the snapshot selects the default configuration");
+
+  // Daytona's GPU computers start from its GPU snapshot or its default alone (its check()), and every Daytona computer
+  // here starts from the operator's snapshot: an H100 from it, or from no image named, is no Daytona's.
+  const made = routes.bodies.length;
+  const h100 = { type: "H100", count: 1 };
+  const alone = 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"';
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "my-snapshot", gpu: h100 } } }), (error) => {
+    assert.equal(error.code, "computer_unavailable");
+    assert.equal(error.extra.details.skipped.find((one) => one.provider === "daytona").reason, alone);
+    return true;
+  });
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { gpu: h100 } } }), (error) => {
+    assert.equal(error.code, "computer_unavailable");
+    assert.equal(error.message, `daytona can't give a sandbox computer with 1 H100: ${alone}`);
+    return true;
+  });
+  assert.equal(routes.bodies.length, made, "no run made for either");
+  assert.deepEqual((await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1" })).picks.map((one) => one.provider), ["modal"]);
 
   // On the descriptors alone, neither is an image of theirs: the raw view refused what a run here takes.
   const raw = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] });

@@ -5348,6 +5348,7 @@ export interface operations {
           types: string[];
           max: number;
           isolation?: string;
+          images?: string[];
         } | null;
         images: string[];
       }[];
@@ -5373,6 +5374,7 @@ export interface operations {
             types: string[];
             max: number;
             isolation?: string;
+            images?: string[];
           } | null;
           images: string[];
         }[];
@@ -5463,6 +5465,7 @@ export interface operations {
               diskMb: number;
             };
             mounts?: string[];
+            images?: string[];
             fence?: "netns" | "userns-netns";
             why?: string;
           };
@@ -7637,6 +7640,7 @@ export interface operations {
           diskMb: number;
         };
         mounts?: string[];
+        images?: string[];
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -8149,6 +8153,7 @@ export interface operations {
           types: string[];
           max: number;
           isolation?: string;
+          images?: string[];
         } | null;
         images: string[];
       } | "named" | "replayed";

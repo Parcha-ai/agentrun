@@ -181,6 +181,7 @@ export {
 	selectingImage,
 	serves,
 	servingRefusals,
+	startingImage,
 	type TestConnection,
 	type TestConnectionOptions,
 } from "./kinds.js";

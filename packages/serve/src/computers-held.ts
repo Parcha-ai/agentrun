@@ -206,8 +206,9 @@ function startAsk(body: Json): StartAsk {
 // ---- Ranking ----
 
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
- *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has; null
- *  for none) and the images `image` may name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
+ *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may
+ *  name (imageChoicesOf: the operator's here first; none, the kind's default alone).
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
@@ -215,7 +216,7 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   const gpu = configuration?.gpu;
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
-    gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }) },
+    gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
   };
 }

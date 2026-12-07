@@ -90,6 +90,12 @@ export interface GpuCapability {
 	region?: string;
 	/** The size a GPU computer gets for each GPU (the vendor's defaults). */
 	perGpu?: { cpus: number; memoryMb: number; diskMb: number };
+	/**
+	 * The images a GPU computer starts from, where the provider makes them from these alone and its check() refuses any
+	 * other with GPUs (Daytona: its GPU snapshot, or its default). Absent: any image the configuration takes. The router
+	 * reads it (route.ts offerRefusal), so it never offers GPUs from an image the provider would refuse.
+	 */
+	images?: string[];
 	/** The mount kinds a GPU computer takes, where fewer than capabilities().mount: a synced folder, which needs no FUSE. */
 	mounts?: MountKind[];
 	/**

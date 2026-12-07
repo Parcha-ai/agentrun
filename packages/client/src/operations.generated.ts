@@ -2958,6 +2958,7 @@ export type ListComputerProvidersResponse = {
       types: Array<string>;
       max: number;
       isolation?: string;
+      images?: Array<string>;
     } | null;
     images: Array<string>;
   }>;
@@ -2983,6 +2984,7 @@ export type ListComputerProvidersResponse = {
         types: Array<string>;
         max: number;
         isolation?: string;
+        images?: Array<string>;
       } | null;
       images: Array<string>;
     }>;
@@ -3046,6 +3048,7 @@ export type StartHeldComputerResponse = {
       types: Array<string>;
       max: number;
       isolation?: string;
+      images?: Array<string>;
     } | null;
     images: Array<string>;
   } | "named" | "replayed";
@@ -4383,6 +4386,7 @@ export type ListComputersResponse = {
           diskMb: number;
         };
         mounts?: Array<string>;
+        images?: Array<string>;
         fence?: "netns" | "userns-netns";
         why?: string;
       };
@@ -4868,6 +4872,7 @@ export type SaveComputerKeysResponse = {
       diskMb: number;
     };
     mounts?: Array<string>;
+    images?: Array<string>;
     fence?: "netns" | "userns-netns";
     why?: string;
   };
