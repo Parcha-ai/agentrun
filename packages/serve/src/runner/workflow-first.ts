@@ -467,7 +467,7 @@ export function servedOf(entries: readonly { readonly kind: string; readonly dat
  *  (runPathOverStore): the path it took, the learned revision it ran on, the learned workflow it ran (served first, or
  *  called by its agent) and, for one served first, its digest and the promotion it served under (`workflow_promotion`,
  *  which its grade keeps), `workflow_cut` on a hand-back a restart cut (servedOf `cut`: the workflow handed nothing back
- *  itself), and `not_auditable` when a trigger started it (never audited); and from its root `entries`,
+ *  itself), and `not_auditable` when it can't be audited (auditableLaunch); and from its root `entries`,
  *  each loop's exit (`loops`, loopsOf: a quote re-pick is a loop's second pass), when one ran, and every learned
  *  workflow call it made, the platform's and the agent's (`workflow_calls`, runner/workflow-calls.ts workflowCallsOf:
  *  what the money rule and the ledger count; none on a replay or a shadow, which serve no one). `choice`: why its
@@ -498,7 +498,8 @@ export function pathMetrics(launch: RunLaunch, classified: { path: RunPath; work
     const outcome = skipped ? "skipped_write" : path === "workflow" && workflow === name ? "answered" : path === "handed_back" && workflow === name && endedIn(entries, name) === "escalated" ? "handed_back" : "failed";
     return { path: "replay", ...(launch.learning.seed ? { learned_revision: launch.learning.seed } : {}), workflow: name, workflow_digest: at, ...rows, ...chose, replay: { of, ...(paidBy ? { paid_by: paidBy } : {}), outcome, ...(skipped ? { skipped } : {}), ...verdict } };
   }
-  // A served run a trigger started (learn/audit.ts auditableLaunch) is never audited: counted on the promotions read.
+  // A served run its shadow can't run again (learn/audit.ts auditableLaunch: a trigger whose context is more than its
+  // input started it, or it was handed files) is never audited: counted on the promotions read.
   const notAuditable = SERVED_PATHS.includes(path) && !auditableLaunch(launch);
   // The money rule stopped its workflow from running first (its WORKFLOW_FIRST entry asks for a revision): why it was not
   // served, the ledger's (learn/ledger.ts record).
