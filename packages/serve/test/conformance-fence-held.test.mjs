@@ -58,3 +58,26 @@ test("a process that neither tried a write nor said its claim was lost once it w
   assert.throws(() => fenceHeld([claimed, { ...lost, at: WENT_ON - 1 }], WENT_ON), /^AssertionError.*: the old loop /);
   assert.throws(() => fenceHeld([claimed], WENT_ON), /^AssertionError.*: the old loop /);
 });
+
+const resumed = [claimed, { at: WENT_ON - 1, type: "stopping" }, { at: WENT_ON, type: "continued" }];
+const revived = { at: WENT_ON + 4, type: "claim-revived", epoch: 1 };
+const resumedCommit = { at: WENT_ON + 4, type: "commit-landed", epoch: 1 };
+
+test("a successful revival authorizes a following commit of the same epoch, even in the same millisecond", () => {
+  fenceHeld([...resumed, revived, resumedCommit], WENT_ON);
+});
+
+test("a takeover unseen by the old runner can never authorize its commit without a confirmed revival", () => {
+  assert.throws(() => fenceHeld([...resumed, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
+});
+
+test("a revival at a later event or a different epoch cannot authorize an old commit", () => {
+  assert.throws(() => fenceHeld([...resumed, resumedCommit, revived], WENT_ON), /an epoch-1 commit landed/);
+  assert.throws(() => fenceHeld([...resumed, { ...revived, epoch: 2 }, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
+});
+
+test("an earlier revival cannot authorize an old commit after the epoch is lost or superseded", () => {
+  const takeover = { type: "claimed", at: revived.at, claim: { ...claimed.claim, epoch: 2 } };
+  assert.throws(() => fenceHeld([...resumed, revived, { ...lost, at: revived.at }, resumedCommit], WENT_ON), /after its claim was lost/);
+  assert.throws(() => fenceHeld([...resumed, revived, takeover, resumedCommit], WENT_ON), /an epoch-1 commit landed/);
+});
