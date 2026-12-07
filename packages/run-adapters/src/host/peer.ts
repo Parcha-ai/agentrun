@@ -490,7 +490,18 @@ const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.
 // The first five settle waits total 43 ms.
 const SAME_PROGRAM_RESCANS = 5;
 
-/** Check the executable and process name, then confirm the child and its parent are still the same processes. */
+const LAYOUT_FIELDS = [26, 27, 28, 48, 49, 50, 51];
+
+function processLayout(pid: number): { ppid?: string; start?: string; layout: string } | undefined {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  // Code, stack, argument and environment addresses carry across fork. The kernel masks them when read access is denied.
+  const addresses = LAYOUT_FIELDS.map((field) => fields[field - 3]);
+  if (addresses.some((address) => address === undefined || !/^[1-9]\d*$/.test(address))) return undefined;
+  return { ppid: fields[1], start: fields[19], layout: addresses.join(" ") };
+}
+
+/** Check the program and its layout on the same child and pinned parent. */
 function sameProgram(child: ProcessPin, parent: ProcessPin): boolean {
   const childProc = `/proc/${child.pid}`;
   const parentProc = `/proc/${parent.pid}`;
@@ -500,8 +511,10 @@ function sameProgram(child: ProcessPin, parent: ProcessPin): boolean {
     const parentExe = statSync(`${parentProc}/exe`, { bigint: true });
     if (childExe.dev !== parentExe.dev || childExe.ino !== parentExe.ino) return false;
     if (readFileSync(`${childProc}/comm`, "latin1") !== readFileSync(`${parentProc}/comm`, "latin1")) return false;
-    const now = statNow(child.pid);
-    return now?.ppid === parent.pid && now.start === child.start && statNow(parent.pid)?.start === parent.start;
+    const now = processLayout(child.pid);
+    const pinned = processLayout(parent.pid);
+    return now?.ppid === String(parent.pid) && now.start === child.start
+      && pinned?.start === parent.start && now.layout === pinned.layout;
   } catch {
     return false;
   }
@@ -530,11 +543,16 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
   let rescanLimit = SETTLE_MS.length;
-  const sameProgramChild = (child: ProcessPin, parent: ProcessPin): boolean => {
+  const shortSettle = new Map<number, string>();
+  const canSettle = (child: ProcessPin, parent: ProcessPin, sameImage: boolean): boolean => {
+    if (sameImage && shortSettle.get(child.pid) !== child.start) return true;
     if (!sameProgram(child, parent)) return false;
+    shortSettle.set(child.pid, child.start);
     rescanLimit = SAME_PROGRAM_RESCANS;
     return true;
   };
+  const mayBeExecuting = (pid: number, start: string): boolean =>
+    shortSettle.get(pid) !== start && midExec(execProbe(pid, `socket:[${inode}]`));
   /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
    *  exec'd yet: only the pin's code has run in it), is in the middle of its exec (midExec), or has let go of the socket
    *  since, or is gone. A child that runs another program and still holds the socket kept it across exec: it is refused
@@ -548,10 +566,10 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       const parent = live.find((own) => own.pid === stat.ppid);
       if (!parent) return false;
       const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
-      if ((its !== undefined && its === parents) || sameProgramChild({ pid, start: stat.start }, parent)) continue;
+      if (canSettle({ pid, start: stat.start }, parent, its !== undefined && its === parents)) continue;
       let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       if (holds === true) {
-        if (midExec(execProbe(pid, `socket:[${inode}]`))) continue;
+        if (mayBeExecuting(pid, stat.start)) continue;
         // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
         // socket, and closed it. It is read again, as it is now.
         holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
@@ -571,8 +589,8 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const parent = live.find((own) => own.pid === stat.ppid);
     if (!parent) return false;
     const its = imageNow(pid);
-    if ((its !== undefined && its === imageNow(stat.ppid)) || sameProgramChild({ pid, start: stat.start }, parent)) return false;
-    if (midExec(execProbe(pid, `socket:[${inode}]`))) return false;
+    if (canSettle({ pid, start: stat.start }, parent, its !== undefined && its === imageNow(stat.ppid))) return false;
+    if (mayBeExecuting(pid, stat.start)) return false;
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
     return holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
   };
