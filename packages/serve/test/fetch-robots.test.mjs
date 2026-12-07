@@ -17,6 +17,7 @@ import { fetchFor } from "../dist/web-fetch.js";
 import { FAUX_WEB_ENV } from "../dist/web-run.js";
 import { dials } from "./fixtures/faux-web-robots.mjs";
 import { FAUX } from "./support.mjs";
+import { localWorkspace } from "../dist/workspace/index.js";
 
 const FAUX_WEB_ROBOTS = new URL("./fixtures/faux-web-robots.mjs", import.meta.url).pathname;
 /** The User-Agent serve's fetches of a run's URLs send: `AgentRun/<serve's version> (+<the public repository>)`. */
@@ -138,7 +139,7 @@ test("web_save: past a run's first 10 files of a host, a URL its robots.txt disa
   dials.length = 0;
   const work = await mkdtemp(join(tmpdir(), "robots-save-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  const host = { where: { root: work, work, ref: { id: "run-1" } }, env: { AGENTRUN_SERVE_FAUX: "1", [FAUX_WEB_ENV]: FAUX_WEB_ROBOTS }, install() {} };
+  const host = { where: { root: work, work, ref: { id: "run-1" } }, workspace: localWorkspace(work), env: { AGENTRUN_SERVE_FAUX: "1", [FAUX_WEB_ENV]: FAUX_WEB_ROBOTS }, install() {} };
   const { tools: [save] } = await TOOLS.web_save.bind(host);
   const saved = async (url, path) => JSON.parse((await save.execute({ url, path }, {}, undefined)).output[0].text);
   for (let n = 1; n <= 10; n++) assert.equal((await saved(`https://robots.example/files/${n}.png`, `media/${n}.png`)).ok, true, `file ${n}`);

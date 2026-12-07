@@ -57,6 +57,10 @@ test("the server in Mode 2 by saved settings: a disk-free runner claims with no 
 });
 
 test("a runner on the server's disk, on SQLite, or beside a server older than this claims in either mode, whatever its environment", async (t) => {
+  // A server that is not API-only, as its start says it (local-run-folders.ts): its runners on its disk keep Mode 1.
+  assert.equal(await diskFreeRefusal(storeWith({ "server.api_only": { v: 1, api_only: false } }), dataDir(t, true), {}, "postgres"), undefined);
+  // On Postgres, a store no server has said whether it is API-only in (one older than this) is no refusal: the runner
+  // pauses on it instead (local-run-folders.ts unstampedPause), so the runs queued wait.
   assert.equal(await diskFreeRefusal(storeWith(), dataDir(t, true), {}, "postgres"), undefined);
   assert.equal(await diskFreeRefusal(storeWith(), dataDir(t, true), ARCHIL_ENV, "postgres"), undefined);
   assert.equal(await diskFreeRefusal(storeWith(), dataDir(t), ARCHIL_ENV, "sqlite"), undefined);

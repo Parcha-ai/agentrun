@@ -621,6 +621,20 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
 });
 
+test("a pane on an API-only server's store, with no Archil settings, is refused in words before its agent's workspace is made on this machine", { timeout: 60_000 }, async (t) => {
+  // An API-only server's start says so in the store (runner/local-run-folders.ts API_ONLY_KEY): its runs' files are on
+  // Archil alone, never a folder of this machine.
+  const { server, sandbox, logged, dir } = await paneRun(t, { setup: (store) => store.settings.put("server.api_only", { v: 1, api_only: true }) });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["failed", "ended", "stopped"].includes(now.state) && now.runner === null && now;
+  }, `the claim ends: ${logged.join("\n")}`);
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.match(JSON.stringify(row), /API-only/);
+  assert.equal(existsSync(join(dir, "disk", "agents", agentDirName("agent-1"), "workspace")), false, "no agent workspace on this machine");
+  assert.equal(sandbox.made.count, 0, "no sandbox asked for");
+});
+
 test("a pane on a host where the jail can't hold (neither tier) runs its CLI without it, logging pane_isolation: none and the jail's words; a jail that fails otherwise fails the pane; where it holds, pane_isolation: its tier", { timeout: 60_000 }, async (t) => {
   const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex", jail: REFUSING_JAIL } } });
   const said = () => logged.join("\n");

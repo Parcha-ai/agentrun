@@ -35,6 +35,7 @@ import { fileURLToPath } from "node:url";
 import { dockerHost } from "./docker-host-fake.mjs";
 import { migrate, migrationsIn, openPostgresStore, openSqliteStore, PgConnection } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
+import { recordApiOnly } from "../dist/runner/local-run-folders.js";
 import { until } from "./runner-support.mjs";
 import { dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -106,6 +107,9 @@ async function serverData(t, runs = [], dir = scratch(t, "agentrun-runner-start-
 async function storePlant(t, { agent = { instructions: "Answer.", tools: ["bash"] }, runs = [] } = {}) {
   const dir = scratch(t, "agentrun-runner-start-");
   const setUp = async (server) => {
+    // The server's start says it is not API-only (server.ts recordApiOnly): a runner's claim keeps the run's local
+    // folder, and on Postgres a store no server stamped refuses it (local-run-folders.ts).
+    await recordApiOnly(server, false);
     await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: agent });
     for (const [id, title, place] of runs) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title, place, harness: "pi", model: MODEL } });
     await server.close();

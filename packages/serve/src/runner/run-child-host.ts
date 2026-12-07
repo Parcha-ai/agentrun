@@ -33,7 +33,8 @@ import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
 import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { API_ONLY_KEY, runArchilSettings } from "./local-run-folders.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
@@ -348,16 +349,17 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
 };
 
 /** Before the run's process starts on `slot`: its parents traverse-only, the folders its process opens first made (its
- *  folder, its recordings and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
- *  slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier claim's slot left,
- *  and what the server's user placed at this claim, is the slot's with the rest. */
-async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
+ *  folder in Mode 1 alone, its recordings and its temporary folder, its TMPDIR), and its top folders with everything in
+ *  them given to the slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier
+ *  claim's slot left, and what the server's user placed at this claim, is the slot's with the rest. `mode`: the claim's
+ *  (runArchilSettings), read once before; in Mode 2 the run's folder is on its disk, and none is made here. */
+async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number, mode: 1 | 2): Promise<void> {
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });
     await chmod(parent, 0o711);
   }
   const tops = runTops(data, agentId, runId);
-  for (const folder of [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")]) await mkdir(folder, { recursive: true });
+  for (const folder of [...tops, ...(mode === 1 ? [runFolder(data, agentId, runId)] : []), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")]) await mkdir(folder, { recursive: true });
   const given = await execText(isolation.helper, ["own", String(slot), ...tops], 120_000);
   if (given.code !== 0) throw new Error(`the run's folders could not be given to its slot: ${given.stderr.trim() || `${isolation.helper} own exited ${given.code}`}`);
 }
@@ -526,8 +528,9 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
 }
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
- *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
-const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
+ *  its Archil settings (no credential), whether its server is API-only (local-run-folders.ts, read
+ *  where the run's mode is picked), its MCP hosts and server names, its Claude-login mode and its approvers. */
+const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", API_ONLY_KEY, "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
 
 /** The rows of the claim's own run that its process writes, and removes, itself, each with its string fields (beside the
  *  claim's epoch): its browser's wait that ended (browser-wait-ended.ts) and its browser's take (browser-hold.ts), each
@@ -960,7 +963,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const archilOf = () =>
     (archil ??= (async () => {
       const at = stepNow();
-      const settings = await loadArchilSettings(store, deps.env);
+      // Mode 1 only where the server is not API-only (local-run-folders.ts): refused in words otherwise.
+      const settings = await runArchilSettings(store, deps.env);
       stepMarks(claim.runId, log)("claim.archil.settings", at);
       if (settings === undefined) return undefined;
       const minted = stepNow();
@@ -1821,8 +1825,17 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const claimDeps = await gatewayRead;
         const claimEnv = claimDeps.env ?? {};
         mark("runner.gateway", at);
+        // The run's mode, before a slot is taken or any folder laid: Mode 1 (a local run folder) only where the server
+        // is not API-only (local-run-folders.ts runArchilSettings), refused in words otherwise.
+        let archilNow: Awaited<ReturnType<typeof runArchilSettings>>;
+        try {
+          archilNow = await runArchilSettings(deps.store, claimEnv);
+        } catch (error) {
+          ready();
+          throw error;
+        }
         // Refuse before taking a slot: even a slot's final reap normalizes modes in its run folders.
-        if (launch.sourceProject && isolation.kind === "uid" && !await loadArchilSettings(deps.store, claimEnv)) {
+        if (launch.sourceProject && isolation.kind === "uid" && !archilNow) {
           ready();
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
@@ -1934,7 +1947,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           mark("runner.inputs", at);
           if (isolation.kind === "uid" && slot !== undefined) {
             at = stepNow();
-            await layRunFolders(isolation, deps.data, runRow.agentId, claim.runId, slot);
+            await layRunFolders(isolation, deps.data, runRow.agentId, claim.runId, slot, archilNow === undefined ? 1 : 2);
             mark("runner.own", at);
             const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
             const tmp = join(scratch, "tmp");

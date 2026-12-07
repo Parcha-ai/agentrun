@@ -5,6 +5,7 @@
 // (runCap over a memory session store, as paid-calls-run-ledger.test.mjs opens it), recorded as it is called; the
 // browser runs on a pi-durable Harness with a faux model that opens a session (snapshot), on the faux browser.
 import assert from "node:assert/strict";
+import { localWorkspace } from "../dist/workspace/index.js";
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -64,7 +65,7 @@ async function browse(t, { ledger, env = {} }) {
   const registry = createRegistry();
   const hostEnv = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }), ...env };
   // The runner's one redactor, as the run's spec hands its ToolHost (run.redact): held, over the env's secrets.
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, workspace: localWorkspace(join(root, "work")), env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];

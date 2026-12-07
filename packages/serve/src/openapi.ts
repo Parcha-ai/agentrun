@@ -239,6 +239,7 @@ const HEALTH = {
       description: "The read-aheads of a run's view that went wrong since the server started, counts alone (absent while it is warming). `missed`: a read the read-ahead did not make, so the view was built again inside one store transaction; any is a bug. `failed`: a read-ahead the store failed, tried once more, then answered as an error.",
       properties: { missed: { type: "integer", minimum: 0 }, failed: { type: "integer", minimum: 0 } },
     },
+    run_folders: { enum: ["local"], description: "Present only on a server that serves others (a public URL, a listener past loopback, more than one token, or a store in Postgres) while its runs' files are on its own disk, with no Archil settings set: its start warned of it. An API-only server never keeps them there.", "x-agentrun-serve": "run-folders/1" },
   },
 };
 /** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */

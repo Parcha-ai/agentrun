@@ -138,7 +138,10 @@ export const webhookLookup = async (host) => {
 export const NO_SLACK = "http://127.0.0.1:9";
 /** The window a test reads /usage over (its `from` and `to`): every run a test starts. */
 export const WINDOW = "from=2026-01-01T00:00:00Z&to=2030-01-01T00:00:00Z";
-export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, ...options }));
+// apiOnlyLocalRunFoldersForTests: a test's API-only server starts without the Archil settings and keeps its runs' folders
+// on its own disk, as a server that is not API-only does (server.ts; never the CLI's or the environment's). A test of the
+// API-only refusal passes false (run-folder-serves-others.test.mjs).
+export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, apiOnlyLocalRunFoldersForTests: true, ...options }));
 
 export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathname;
 

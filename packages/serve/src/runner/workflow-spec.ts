@@ -29,7 +29,8 @@ import { codeRunner } from "./code-wasm.js";
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { loadArchilSettings } from "../archil-settings.js";
+import type { ArchilSettings } from "../archil-settings.js";
+import { runArchilSettings } from "./local-run-folders.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { COMPUTER_ROOT, runFolder, runTempFolder } from "../workspace/paths.js";
@@ -1492,11 +1493,11 @@ type WorkFolder = { readonly workRoot: string; readonly markOwnFolder: boolean; 
  * (markedOnDisk) is its own, and this claim marks it. A run neither marked nor begun gets its folder, and this claim
  * marks it before its workflow begins.
  */
-async function workFolderOf(deps: WorkflowSpecDeps, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<WorkFolder> {
+async function workFolderOf(deps: WorkflowSpecDeps, settings: ArchilSettings | undefined, agentId: string, runId: string, launch: RunLaunch | undefined, documents: string | undefined): Promise<WorkFolder> {
   const before = documents ?? deps.oldWorkRoot ?? "/tmp";
   if (deps.buildBefore) return { workRoot: before, markOwnFolder: false };
   const { begun, marked } = await readOwnFolderMark(deps.store, runId);
-  const data = deps.data !== undefined && (await loadArchilSettings(deps.store, deps.env)) === undefined ? deps.data : undefined;
+  const data = deps.data !== undefined && settings === undefined ? deps.data : undefined;
   if (begun && !marked && !(await markedOnDisk(deps, data, agentId, runId, documents))) return { workRoot: before, markOwnFolder: false };
   const markOwnFolder = !marked;
   if (data === undefined) {
@@ -1581,11 +1582,14 @@ type ClaimFolderKeys = "workRoot" | "work" | "onDisk" | "markOwnFolder" | "tempF
 type ClaimFolder = Pick<Claimed, ClaimFolderKeys>;
 
 /** The run's work folder for this claim: its folder on the run's Archil disk (diskFolderOf), else the one workFolderOf
- *  gives on this machine, as a Workspace of that folder. */
+ *  gives on this machine, as a Workspace of that folder. The run's mode is read once, first: Mode 1 (a folder of this
+ *  machine) only where the server is not API-only (local-run-folders.ts runArchilSettings), refused in words otherwise,
+ *  before any folder is made. */
 async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
-  const disk = await diskFolderOf(deps, claim, read, holds, signal, log);
+  const settings = await runArchilSettings(deps.store, deps.env);
+  const disk = await diskFolderOf(deps, settings, claim, read, holds, signal, log);
   if (disk !== undefined) return disk;
-  const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
+  const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, settings, read.agentId, claim.runId, read.launch, read.documents);
   return { workRoot, work: localWorkspace(workRoot), markOwnFolder, ...(tempFolder !== undefined ? { tempFolder } : {}) };
 }
 
@@ -1606,10 +1610,8 @@ async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read:
  * the disk (in the documents folder or under the machine's temporary folder, as runs on Archil did before). It keeps that
  * folder (workFolderOf).
  */
-async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
-  if (deps.data === undefined || deps.buildBefore) return undefined;
-  const settings = await loadArchilSettings(deps.store, deps.env);
-  if (settings === undefined) return undefined;
+async function diskFolderOf(deps: WorkflowSpecDeps, settings: ArchilSettings | undefined, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
+  if (deps.data === undefined || deps.buildBefore || settings === undefined) return undefined;
   const { runId } = claim;
   const { agentId, launch } = read;
   const { begun, onDisk } = await readOwnFolderMark(deps.store, runId);

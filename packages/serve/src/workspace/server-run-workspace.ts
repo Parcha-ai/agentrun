@@ -12,7 +12,8 @@
 // call that would change the folder, run something in it, or put it in a computer is refused with REFUSED in plain words:
 // only the run's runner writes its folder.
 import { lstat } from "node:fs/promises";
-import { agentDiskOf, loadArchilSettings } from "../archil-settings.js";
+import { agentDiskOf, type ArchilSettings, loadArchilSettings } from "../archil-settings.js";
+import { LocalRunFolderRefused, runArchilSettings } from "../runner/local-run-folders.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Store, StoreLaunchMissing } from "../store/index.js";
 import type { KeyEnv } from "../key-meta.js";
@@ -83,7 +84,11 @@ async function runDiskIdOf(store: Pick<Store, "runs" | "settings">, runId: strin
 export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions): Promise<Workspace | null> {
   const run = await store.runs.get(runId);
   if (run === undefined) return null;
-  const settings = await loadArchilSettings(store, options.env);
+  // Mode 1 (the run's folder on this machine) only where the server is not API-only (local-run-folders.ts):
+  // UNAVAILABLE in its words otherwise, never a read of a local folder.
+  const settings = await runArchilSettings(store, options.env).catch((error: unknown) => {
+    throw error instanceof LocalRunFolderRefused ? new WorkspaceError("UNAVAILABLE", error.message, { cause: error }) : error;
+  });
   // The run's disk (Mode 2): the one its launch record names, else its agent's; none yet when its agent has no disk (its
   // first run was not claimed), so it has no folder.
   const diskId = settings === undefined ? undefined : await runDiskIdOf(store, runId, run.agentId);
@@ -111,7 +116,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
  *  (archil-key.ts), the disk made with it as the claim makes it, with no exec image (the server's view runs nothing), and
  *  where Archil's words go, cut of the key. A key not saved, or no seal key, is UNAVAILABLE in words naming what to save. */
-async function serverDiskOf(store: Pick<Store, "sealedKeys">, runId: string, diskId: string, settings: NonNullable<Awaited<ReturnType<typeof loadArchilSettings>>>, options: ServerRunWorkspaceOptions): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
+async function serverDiskOf(store: Pick<Store, "sealedKeys">, runId: string, diskId: string, settings: ArchilSettings, options: ServerRunWorkspaceOptions): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
   try {
     const { value } = await archilApiKey({ env: options.env ?? {}, keys: store.sealedKeys, sealKey: options.sealKey });
     const disk = (options.makeDisk ?? archilDisk)({ disk: diskId, region: settings.region, s3BaseUrl: settings.s3Url, key: () => value });

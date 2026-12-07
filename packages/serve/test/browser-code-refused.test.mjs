@@ -16,6 +16,7 @@ import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durab
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { fakeAxPage } from "../../pi-browser/test/fixtures/fake-ax-page.mjs";
 import { scratch } from "./support.mjs";
+import { localWorkspace } from "../dist/workspace/index.js";
 
 const { TOOLS, FAUX_BROWSER_ENV } = await import("../dist/tools.js");
 const { FAUX_ENV } = await import("../dist/model.js");
@@ -58,7 +59,7 @@ async function codeCall(t, config, env) {
     ? { browserComputer: claimBrowser(config.computer, page) }
     : { planeBrowsers: { held: { browserbase: true, kernel: true }, open: async (vendor) => (opened.push(vendor), claimBrowser(vendor, page)) } };
   const hostEnv = { ...(config.plane ? { [TOOL_PLANE_ENV]: JSON.stringify({ browser: config.plane }) } : {}), ...env };
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor((text) => text), install: (extension) => registry.install(extension), ...lifecycle.register, ledger: await runLedger(), ...where };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, workspace: localWorkspace(join(root, "work")), env: hostEnv, redact: heldRedactor((text) => text), install: (extension) => registry.install(extension), ...lifecycle.register, ledger: await runLedger(), ...where };
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];

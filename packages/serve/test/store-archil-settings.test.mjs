@@ -1,5 +1,6 @@
 // Archil mode's configuration as a store row (archil-settings.ts over store.settings): the account key's region, its S3
-// URL and an optional image. Present = Mode 2; absent or not the expected shape = Mode 1. There is no server-wide disk:
+// URL and an optional image. Present = Mode 2; absent = Mode 1; there but not the expected shape = an error, never Mode 1
+// (ArchilSettingsRowInvalid, naming what is wrong). There is no server-wide disk:
 // an old row's diskId is dropped on read. The server's environment can set the same settings instead
 // (archilSettingsFromEnv), over the row and never written to it. The account key is a sealed key
 // (store-server-keys.test.mjs), not here.
@@ -35,12 +36,12 @@ test("an old row's server-wide diskId is dropped on read: no agent uses it", asy
   assert.deepEqual(await loadArchilSettings(store), { region: "us-east-1", s3Url: "https://s3.example/us" });
 });
 
-test("a row that is not the expected shape reads as Mode 1 (never a half-configured Mode 2)", async (t) => {
+test("a row that is not the expected shape is an error naming what is wrong: never Mode 1, never a half-configured Mode 2", async (t) => {
   const { store } = await storeOn(t);
   await store.settings.put(ARCHIL_SETTINGS_KEY, { diskId: "only-this" });
-  assert.equal(await loadArchilSettings(store), undefined, "missing region/s3Url: Mode 1");
+  await assert.rejects(loadArchilSettings(store), (error) => error.name === "ArchilSettingsRowInvalid" && /region is not a non-empty string; s3Url is not a non-empty string/.test(error.message), "missing region/s3Url");
   await store.settings.put(ARCHIL_SETTINGS_KEY, "not-an-object");
-  assert.equal(await loadArchilSettings(store), undefined, "not an object: Mode 1");
+  await assert.rejects(loadArchilSettings(store), (error) => error.name === "ArchilSettingsRowInvalid" && /the row is a string, not an object/.test(error.message), "not an object");
 });
 
 // The same settings from the server's environment (ARCHIL_SETTINGS_ENV), for a server whose operator sets them where it is
