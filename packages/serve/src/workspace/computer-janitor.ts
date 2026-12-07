@@ -48,7 +48,7 @@ import { deleteUnderHold, ownerGoneOf, serverIdOf, wantsOn } from "./agent-compu
 import { archilApiKey } from "./archil-key.js";
 import { removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { endingKeptMachine, finishedKept, type Kept, type KeptHolder, type KeptMountRevoke, type KeptSweep, readKept, sweepKept } from "./computer-kept.js";
+import { endingKeptMachine, finishedKept, type Kept, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
@@ -205,10 +205,10 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], by
   // The agents' own computers the list kept, by id: their delete goes under the agent's hold (deleteUnderHold), which
   // also clears the agent's record of it, so its view no longer shows it deleting.
   const ownedBy = new Map<string, string>();
-  // The machines the list kept that their run's park row keeps, by id, each that run: the row is marked ending before
+  // The machines the list kept that their run's park row keeps, by id: the row is marked ending before
   // the delete (endingKeptMachine), and a row a claim has is left with its machine. A machine whose run's row could not
   // be read is left too, in the store's words: it may be kept, and a delete unmarked could go under a claim's attach.
-  const keptRun = new Map<string, string>();
+  const keptRun = new Map<string, { runId: string; value: unknown }>();
   const unread = new Map<string, string>();
   const { settings, agents } = store;
   const leftovers = provider.sweepLeftovers?.bind(provider);
@@ -216,8 +216,9 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], by
   const rememberKept = async (info: ComputerInfo, runId: string) => {
     if (!keeps) return;
     try {
-      const row = await readKept(keeps.settings, runId);
-      if (row && !row.ended && row.provider === keeps.entry && row.id === info.ref.id) keptRun.set(info.ref.id, runId);
+      const value = await keeps.settings.get(keptKeyOf(runId));
+      const row = keptOf(value);
+      if (row && !row.ended && row.provider === keeps.entry && row.id === info.ref.id) keptRun.set(info.ref.id, { runId, value });
     } catch (error) {
       unread.set(info.ref.id, error instanceof Error ? error.message : String(error));
     }
@@ -249,22 +250,26 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], by
     async release(ref, how, context) {
       const why = how === "delete" ? unread.get(ref.id) : undefined;
       if (why !== undefined) return fail("refused", `its run's kept row could not be read (${why}), so it was left`);
-      const run = how === "delete" ? keptRun.get(ref.id) : undefined;
+      const keep = how === "delete" ? keptRun.get(ref.id) : undefined;
+      const recovering = terminalRecovery && how === "delete";
+      const candidate = recovering ? candidates.get(ref.id) : undefined;
+      if (recovering && candidate === undefined) return fail("refused", "its run was not verified for recovery, so it was left");
       /** The machine's row as marked ending here: ended once the delete took it, a credential on Archil removed first
        *  (finishedKept). */
       let finished: (() => Promise<unknown>) | undefined;
-      if (run !== undefined && keeps) {
-        const marked = await endingKeptMachine(keeps.settings, run, { provider: keeps.entry, id: ref.id });
-        if (marked.kind === "left") return fail("refused", `it is kept at run ${run}'s park and a claim is taking it back or has it, so it was left`);
-        if (marked.kind === "unmarked") return fail("refused", `it is kept at run ${run}'s park and its row could not be marked ending (${marked.why}), so it was left for the row's time`);
+      if (keep && keeps) {
+        const { runId, value } = keep;
+        if (candidate && !(await stillTerminal(store, candidate))) return fail("refused", "its run could no longer be confirmed terminal and unheld, so the keep was left");
+        const marked = await endingKeptMachine(keeps.settings, runId, { provider: keeps.entry, id: ref.id }, recovering ? value : undefined);
+        if (marked.kind === "left") return fail("refused", `it is kept at run ${runId}'s park and a claim is taking it back or has it, so it was left`);
+        if (marked.kind === "unmarked") return fail("refused", `it is kept at run ${runId}'s park and its row could not be marked ending (${marked.why}), so it was left for the row's time`);
         const kept = marked.kept;
-        if (kept && kept.provider === keeps.entry && kept.id === ref.id) finished = () => finishedKept(keeps.settings, run, kept, keeps.revokeMount);
+        if (kept && kept.provider === keeps.entry && kept.id === ref.id) finished = () => finishedKept(keeps.settings, runId, kept, keeps.revokeMount);
       }
       const agent = ownedBy.get(ref.id);
       if (how !== "delete" || agent === undefined || settings === undefined) {
-        if (terminalRecovery && how === "delete") {
-          const candidate = candidates.get(ref.id);
-          if (candidate === undefined || !(await stillTerminal(store, candidate))) return fail("refused", "its run could no longer be confirmed terminal and unheld, so it was left");
+        if (candidate) {
+          if (!(await stillTerminal(store, candidate))) return fail("refused", "its run could no longer be confirmed terminal and unheld, so it was left");
           if (context?.signal?.aborted) return fail("aborted", "the sweep was cut before the delete");
         }
         const released = await provider.release(ref, how, context);

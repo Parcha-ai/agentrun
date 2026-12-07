@@ -221,7 +221,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       (error: unknown) => ({ why: error instanceof Error ? error.message : String(error) }),
     );
     if ("why" in read) {
-      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or the computer janitor (on ${VENDOR_ENDS_ITS_OWN} it ends only a machine a park kept while the run cannot be verified; other machines may run until the vendor's own lifetime ends them)`);
+      log(`run ${runId}'s end at claim ${epoch} lets no computer go: the run could not be read (${read.why}) to tell whether a later claim holds one of them, so they are left for that claim, the run's next end or the computer janitor (on ${VENDOR_ENDS_ITS_OWN} it ends only a machine a park kept: any other there runs until the vendor's own lifetime ends it)`);
       return true;
     }
     if (read.run.epoch <= epoch + 1) {
