@@ -163,6 +163,47 @@ test("what a synced folder's sync lands on the disk is cut the same way: text cu
   assert.deepEqual(keysHolding(disk), []);
 });
 
+test("a file the sync streams in pieces (too large to hand whole) is checked as it streams through the store's own pieces: a held value in a piece or across two is refused and nothing lands; one that holds none lands as sent", async () => {
+  const { disk, ws, file } = await opened();
+  const store = ws.syncStore();
+  assert.equal(typeof store.putStream, "function", "the store's own pieces are kept, so a large file is never held whole");
+  const pieces = (parts) => (async function* () { for (const part of parts) yield Buffer.from(part); })();
+  const sizeOf = (parts) => parts.reduce((sum, part) => sum + Buffer.byteLength(part), 0);
+  const filler = "a line of plain words\n".repeat(200);
+  for (const [name, parts] of Object.entries({
+    "in a piece": [filler, `x ${CANARY} y\n`, filler],
+    "across two pieces": [`${filler}${CANARY.slice(0, 12)}`, `${CANARY.slice(12)}\n${filler}`],
+    "its base64": [filler, `b64 ${FORMS.base64}\n`],
+  })) {
+    const got = await store.putStream("synced/big.log", sizeOf(parts), pieces(parts));
+    assert.equal(got.ok, false, `${name}: landed`);
+    assert.equal(got.error.code, "refused", name);
+    assert.match(got.error.message, /^the file being written is too large to cut where it stands and holds a value the runner keeps secret/, name);
+    assert.equal(file("synced/big.log"), undefined, `${name}: nothing landed`);
+  }
+  const path = await store.putStream(`synced/${CANARY}.log`, 4, pieces(["fine"]));
+  assert.equal(path.ok, false);
+  assert.ok(!path.error.message.includes(CANARY), path.error.message);
+  const clean = [filler, "the last line\n", filler];
+  assert.deepEqual(await store.putStream("synced/clean.log", sizeOf(clean), pieces(clean)), { ok: true, value: undefined });
+  assert.equal(Buffer.from(file("synced/clean.log")).toString("utf8"), clean.join(""));
+  assert.deepEqual(keysHolding(disk), []);
+});
+
+test("writes to one file started together run one at a time: a held value split between two appends, or a write and an append, started at once never lands whole", async () => {
+  const { ws, file } = await opened();
+  const appends = await Promise.allSettled([ws.append("c/race.txt", CANARY.slice(0, 14)), ws.append("c/race.txt", CANARY.slice(14))]);
+  assert.deepEqual(appends.map((one) => one.status), ["fulfilled", "rejected"], "the second append reads the first's bytes");
+  assert.equal(appends[1].reason.code, "REFUSED");
+  const pair = await Promise.allSettled([ws.write("c/pair.txt", `x ${CANARY.slice(0, 10)}`), ws.append("c/pair.txt", `${CANARY.slice(10)} y`)]);
+  assert.deepEqual(pair.map((one) => one.status), ["fulfilled", "rejected"], "the append reads the write's bytes");
+  for (const path of ["c/race.txt", "c/pair.txt"]) assert.ok(!Buffer.from(file(path) ?? []).toString("latin1").includes(CANARY), `${path} holds the value`);
+  // A refused call lets the next one run; other files are not held up.
+  await ws.append("c/race.txt", " more\n");
+  await Promise.all([ws.append("c/a.txt", "a\n"), ws.append("c/b.txt", "b\n")]);
+  assert.equal(Buffer.from(file("c/race.txt")).toString("utf8"), `${CANARY.slice(0, 14)} more\n`);
+});
+
 test("a Mode 2 Workspace opened with no redactor is refused in words", async () => {
   await assert.rejects(openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(new FakeArchilDisk()), log: () => {} }), /opened with its claim's redactor/);
 });

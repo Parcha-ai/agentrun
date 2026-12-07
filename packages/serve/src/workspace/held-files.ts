@@ -10,7 +10,11 @@
 //   writing it would send the value.
 // - A refusal names the file by position ("the file being written"), never by its path.
 // - An append is read joined to the last bytes sent to its file (by a write, a create or an append, through this
-//   Workspace): one that completes a held value split across them is refused, so the file never holds it.
+//   Workspace): one that completes a held value split across them is refused, so the file never holds it. Each file's
+//   writes, creates, appends and removes run one at a time, so two appends started together read each other's bytes.
+// - A synced folder's file too large for the sync to hand whole (it streams it, SyncSink.putStream) is checked as it
+//   streams, each piece read joined to the last bytes before it, and refused when it holds a held value, text or not: it
+//   is never held whole to be cut in place. Nothing lands at its path from a refused stream.
 // - Text that still holds a held value after those cuts, in a form no cut in place covers (some of its letters
 //   percent-encoded), is refused as such a file is, never written as "[redacted]" whole.
 // - A path that holds a held value is refused before anything is sent, in words that do not repeat it.
@@ -34,6 +38,8 @@ export const REFUSED_FILE = "the file being written";
 export const HELD_BINARY_WORDS = "is not UTF-8 text and holds a value the runner keeps secret, so it was not written to the run's folder";
 /** What a write of text that holds a held value no cut in place covers is refused in, after REFUSED_FILE. */
 export const HELD_LEFT_WORDS = "holds a value the runner keeps secret in a form that can't be cut where it stands, so it was not written to the run's folder";
+/** What a synced file streamed in pieces that holds a held value is refused in, after REFUSED_FILE. */
+export const HELD_STREAM_WORDS = "is too large to cut where it stands and holds a value the runner keeps secret, so it was not written to the run's folder";
 /** What an append that completes a held value with the bytes before it in its file is refused in, after REFUSED_FILE. */
 export const HELD_JOIN_WORDS = "would hold a value the runner keeps secret, split between this append and what was written before it, so it was not appended";
 
@@ -73,6 +79,8 @@ function heldCuts(redact: Redact) {
     }
   };
   return {
+    /** True when bytes read one to a character hold a held value (bytesHold). */
+    holds: (latin1: string): boolean => !none() && bytes(latin1),
     /** True when `path` holds a held value. */
     path: (path: string): boolean => !none() && cutOr(text, path) !== path,
     /** `data` cut, or the words it is refused in. */
@@ -133,30 +141,41 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
     }
     return sent;
   };
+  /** The last call to change each file, so the next waits for it: a file's check, its send and its tail's update run one
+   *  at a time, and two appends started together each read the other's bytes. A failed call lets the next run. */
+  const turns = new Map<string, Promise<unknown>>();
+  const inTurn = <T>(path: string, call: () => Promise<T>): Promise<T> => {
+    const before = turns.get(path);
+    const mine = before === undefined ? call() : before.then(call, call);
+    turns.set(path, mine);
+    const done = (): void => void (turns.get(path) === mine && turns.delete(path));
+    mine.then(done, done);
+    return mine;
+  };
   const writeNew = ws.writeNew?.bind(ws);
   const syncStore = ws.syncStore?.bind(ws);
   return {
     read: (path, range) => ws.read(path, range),
-    write: async (path, data) => {
+    write: (path, data) => inTurn(path, async () => {
       const sent = cutFor(path, data);
       await ws.write(path, sent);
       keepTail(path, bytesOf(sent));
-    },
+    }),
     ...(writeNew
       ? {
-          writeNew: async (path: string, data: Uint8Array | string) => {
+          writeNew: (path: string, data: Uint8Array | string) => inTurn(path, async () => {
             const sent = cutFor(path, data);
             const made = await writeNew(path, sent);
             if (made) keepTail(path, bytesOf(sent));
             return made;
-          },
+          }),
         }
       : {}),
-    append: async (path, data) => {
+    append: (path, data) => inTurn(path, async () => {
       const sent = appendFor(path, data);
       await ws.append(path, sent);
       keepTail(path, Buffer.concat([tails.get(path) ?? Buffer.alloc(0), sent]));
-    },
+    }),
     stat: (path) => ws.stat(path),
     list: (dir) => ws.list(dir),
     mkdir: async (dir) => {
@@ -164,11 +183,11 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
       return ws.mkdir(dir);
     },
     grep: (pattern, options) => ws.grep(pattern, options),
-    remove: async (path, options) => {
+    remove: (path, options) => inTurn(path, async () => {
       const removed = await ws.remove(path, options);
       for (const kept of [...tails.keys()]) if (kept === path || kept.startsWith(`${path}/`)) tails.delete(kept);
       return removed;
-    },
+    }),
     exec: (argv, options) => ws.exec(argv, options),
     get process() {
       return ws.process;
@@ -180,13 +199,15 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
 }
 
 /** `store` with what a sync lands cut as heldFilesWorkspace cuts a write: a put of text cut, one of a file that is not
- *  text and holds a held value refused, a path or a link that holds one refused, each refusal a Result in words, which
- *  the sync reports and sends again at the next (synced-folder.ts). */
+ *  text and holds a held value refused, a file streamed in pieces that holds one refused (the store's own putStream
+ *  kept, so a large file is never held whole), a path or a link that holds one refused, each refusal a Result in words,
+ *  which the sync reports and sends again at the next (synced-folder.ts). */
 export function heldFolderStore(store: FolderStore, redact: Redact): FolderStore {
   const cuts = heldCuts(redact);
   const refused = (): Result<void> => fail("refused", HELD_PATH_WORDS);
   const metaHolds = (meta: FolderMeta): boolean =>
     Object.keys(meta.modes).some(cuts.path) || Object.entries(meta.links).some(([path, target]) => cuts.path(path) || cuts.path(target));
+  const { putStream } = store;
   return {
     put: async (path, body) => {
       if (cuts.path(path)) return refused();
@@ -194,10 +215,40 @@ export function heldFolderStore(store: FolderStore, redact: Redact): FolderStore
       if ("refused" in got) return fail("refused", `${REFUSED_FILE} ${got.refused}`);
       return store.put(path, typeof got.data === "string" ? Buffer.from(got.data, "utf8") : got.data);
     },
+    // A file the sync streams (one larger than it hands whole): each piece read joined to the last bytes before it
+    // (tailOf), so a value across two pieces is found; one that holds a value ends the stream, and nothing lands.
+    ...(putStream === undefined
+      ? {}
+      : {
+          putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<Result<void>> => {
+            if (cuts.path(path)) return refused();
+            let held = false;
+            async function* checked(): AsyncGenerator<Uint8Array> {
+              let tail = Buffer.alloc(0);
+              for await (const chunk of chunks) {
+                const joined = Buffer.concat([tail, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
+                if (cuts.holds(joined.toString("latin1"))) {
+                  held = true;
+                  throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`, { words: HELD_STREAM_WORDS });
+                }
+                tail = Buffer.from(joined.subarray(Math.max(0, joined.length - tailOf(redact))));
+                yield chunk;
+              }
+            }
+            const streamRefused = (): Result<void> => fail("refused", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`);
+            try {
+              const got = await putStream.call(store, path, size, checked());
+              return held ? streamRefused() : got;
+            } catch (error) {
+              if (held) return streamRefused();
+              throw error;
+            }
+          },
+        }),
     mkdir: async (path) => (cuts.path(path) ? refused() : store.mkdir(path)),
     remove: (path, type) => store.remove(path, type),
     meta: async (meta) => (metaHolds(meta) ? refused() : store.meta(meta)),
-    entries: () => store.entries(),
+    entries: (onPage) => store.entries(onPage),
     read: (path, size) => store.read(path, size),
     readMeta: () => store.readMeta(),
   };
