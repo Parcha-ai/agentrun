@@ -8,6 +8,7 @@
 // While it runs, the hold keeps its computer, and keeps it the hold's minutes after it ends (runner/held-run.ts): its
 // process.start goes through the computer's call channel as the owner's, as every call of the held computer does.
 
+import { isUtf8 } from "node:buffer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { ApiError, invalid } from "./errors.js";
 import { isObject, type Json } from "./validate.js";
@@ -102,15 +103,23 @@ export async function tailOf(call: ProcessCall, processId: string, stream: strin
   return read(Math.max(0, head.size - most));
 }
 
-/** Bytes that start at `from` with the rest of a character cut in two dropped, so they read as text. */
-export const whole = ({ bytes, from }: { bytes: Buffer; from: number }): Buffer => {
+/** How many bytes at the start of `bytes`, read from offset `from` of a stream, may be the rest of a character cut in
+ *  two: the continuation bytes there, up to 3; none at offset 0. Only text drops them: in other bytes they are bytes. */
+export const splitAt = (bytes: Buffer, from: number): number => {
   let at = 0;
   while (from > 0 && at < 3 && at < bytes.length && (bytes[at]! & 0xc0) === 0x80) at++;
-  return bytes.subarray(at);
+  return at;
 };
 
-/** A stream as a read gives it: its size, and its last bytes (from a whole character). */
-export type StreamTail = { readonly size: number; readonly tail: Buffer; readonly cut: boolean };
+/** A stream as a read gives it: its size, and its last bytes as they are, from offset `from`. */
+export type StreamTail = { readonly size: number; readonly from: number; readonly tail: Buffer };
+
+/** A stream's tail as text, from its first whole character, when those bytes are UTF-8; undefined when they are not,
+ *  and the tail is then its bytes, each one kept. */
+export function textOf({ tail, from }: StreamTail): string | undefined {
+  const rest = tail.subarray(splitAt(tail, from));
+  return isUtf8(rest) ? rest.toString("utf8") : undefined;
+}
 
 /** Where a background process is: running, its streams' ends (STATUS_TAIL); or ended, its exit and its streams' last
  *  `tail` bytes (EXEC_TAIL by default). */
@@ -127,7 +136,7 @@ export async function readExec(call: ProcessCall, processId: string, { tail = EX
   const most = running ? STATUS_TAIL : tail;
   const stream = async (name: string): Promise<StreamTail> => {
     const read = await tailOf(call, processId, name, most);
-    return { size: read.size, tail: whole(read), cut: read.from > 0 };
+    return { size: read.size, from: read.from, tail: read.bytes };
   };
   return {
     id: processId, argv: Array.isArray(info.argv) ? info.argv.map(String) : [], startedAt: Number(info.startedAt),

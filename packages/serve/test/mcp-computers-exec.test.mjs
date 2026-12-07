@@ -17,6 +17,7 @@ import { scratch } from "./support.mjs";
 const { computerTools, EXEC_TASKS } = await import("../dist/mcp-computers.js");
 const { EXEC_TAIL, WAIT_MS } = await import("../dist/computer-exec.js");
 const { tasksExtension } = await import("../dist/mcp-tasks.js");
+const { MAX_TEXT } = await import("../dist/mcp-tool.js");
 
 const TASKS = "io.modelcontextprotocol/tasks";
 const DECLARES = { extensions: { [TASKS]: {} } };
@@ -190,7 +191,7 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   const { value } = ended.result.structuredContent;
   assert.deepEqual([value.exitCode, value.signal, value.stdout_bytes, value.stderr, value.encoding], [2, null, big.length, "warning: slow\n", "utf8"]);
   assert.equal(value.stdout, big.subarray(cutAt + 1).toString("utf8"), "the tail from the first whole character");
-  assert.match(value.note, /^stdout shown from its last 24 KiB: read the rest with computers_call process\.read \{id: "p1", stream, offset\}$/);
+  assert.match(value.note, new RegExp(`^stdout shown from byte ${cutAt + 1} of ${big.length}: read the rest with computers_call process\\.read \\{id: "p1", stream, offset\\}$`));
   assert.equal(ended.lastUpdatedAt, new Date(state.startedAt + 5_000).toISOString());
 
   assert.deepEqual(await extension.answer("tasks/cancel", { taskId: "exec:run-1:p1" }, server.context, DECLARES), { result: {} });
@@ -202,4 +203,58 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   const over = await get();
   assert.equal(over.error?.code, -32602);
   assert.match(over.error.message, /exec:run-1:p1 is over: its computer was let go/);
+});
+
+/** The completed exec task's result for a process that ended with `stdout` and `stderr`, checked whole: structured
+ *  content, and the same as its text, which fits MAX_TEXT. */
+async function endedResult(stdout, stderr) {
+  const state = { listed: true, running: false, startedAt: Date.now() - 10_000, stdout, stderr };
+  const server = execServer(state);
+  const answered = await tasksExtension(new Map([["exec", EXEC_TASKS]])).answer("tasks/get", { taskId: "exec:run-1:p1" }, server.context, DECLARES);
+  holds("GetTaskResult", { resultType: "complete", ...answered.result });
+  const { result } = answered.result;
+  assert.ok(result.structuredContent, `the result whole: ${JSON.stringify(result).slice(0, 300)}`);
+  const text = result.content[0].text;
+  assert.ok(Buffer.byteLength(text) <= MAX_TEXT, `${Buffer.byteLength(text)} bytes, over ${MAX_TEXT}`);
+  assert.deepEqual(JSON.parse(text), result.structuredContent);
+  return result.structuredContent.value;
+}
+
+/** `shown` is the end of `stream`, and the note names the byte it starts at, or nothing was left out. */
+function isTail(value, name, stream, shown) {
+  assert.ok(shown.length > 0, `${name} shows something`);
+  assert.ok(shown.equals(stream.subarray(stream.length - shown.length)), `${name} is the stream's own last ${shown.length} bytes`);
+  const from = stream.length - shown.length;
+  if (from > 0) assert.ok(value.note?.includes(`${name} shown from byte ${from} of ${stream.length}`), `the note names ${name}'s first byte shown: ${value.note}`);
+}
+
+test("an exec task's result stays whole whatever its output: two binary tails, as base64, are cut to fit the answer with every field kept, each a true tail named by the note; so is text whose escapes outgrow it", async () => {
+  // Every byte a continuation byte: not UTF-8, so each tail goes as base64, 4/3 its size.
+  const binary = (n, salt) => Buffer.from(Array.from({ length: n }, (_, i) => 0x80 | ((i + salt) % 64)));
+  const stdout = binary(EXEC_TAIL + 100, 0);
+  const stderr = binary(EXEC_TAIL + 200, 7);
+  const both = await endedResult(stdout, stderr);
+  assert.deepEqual([both.encoding, both.exitCode, both.stdout_bytes, both.stderr_bytes], ["base64", 2, stdout.length, stderr.length]);
+  isTail(both, "stdout", stdout, Buffer.from(both.stdout, "base64"));
+  isTail(both, "stderr", stderr, Buffer.from(both.stderr, "base64"));
+
+  // UTF-8 whose every character JSON writes as \u0001: six bytes each.
+  const controls = Buffer.alloc(EXEC_TAIL * 2, 1);
+  const escaped = await endedResult(controls, Buffer.from("done\n"));
+  assert.deepEqual([escaped.encoding, escaped.stderr], ["utf8", "done\n"]);
+  isTail(escaped, "stdout", controls, Buffer.from(escaped.stdout, "utf8"));
+});
+
+test("an exec task's binary tail keeps every byte: a tail that starts with bytes like a character's middle is not trimmed when the stream is not UTF-8, nor a UTF-8 tail sent as base64 beside a binary one", async () => {
+  // A binary stream whose last EXEC_TAIL bytes start with three continuation bytes.
+  const binary = Buffer.concat([Buffer.from("head"), Buffer.from([0x80, 0x81, 0x82]), Buffer.alloc(EXEC_TAIL - 3, 0xff)]);
+  const alone = await endedResult(binary, Buffer.from("warn\n"));
+  assert.equal(alone.encoding, "base64");
+  assert.ok(Buffer.from(alone.stdout, "base64").equals(binary.subarray(binary.length - EXEC_TAIL)), "the last EXEC_TAIL bytes, each one");
+
+  // A UTF-8 stdout cut inside é, beside a binary stderr: both go as base64, stdout's from its cut, é's last byte kept.
+  const text = Buffer.concat([Buffer.alloc(10, "a"), Buffer.from("é"), Buffer.alloc(EXEC_TAIL - 15, "b"), Buffer.from("\nend of build\n")]);
+  const mixed = await endedResult(text, Buffer.from([0xff, 0x0a]));
+  assert.equal(mixed.encoding, "base64");
+  assert.ok(Buffer.from(mixed.stdout, "base64").equals(text.subarray(text.length - EXEC_TAIL)), "stdout's last EXEC_TAIL bytes, each one");
 });
