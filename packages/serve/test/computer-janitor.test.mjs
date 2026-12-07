@@ -140,6 +140,32 @@ test("server-scoped janitor leaves the other store's expired computer on a share
   assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
 });
 
+for (const hasAgents of [false, true]) {
+  test(`server-scoped janitor's agent cleanup ${hasAgents ? "uses the agents store" : "requires an agents store"}`, async (t) => {
+    const server = await sweptStore(t);
+    await server.settings.put("server_id", { v: 1, id: HERE });
+    const owner = { "agentrun.owner": "agent:agent-1", "agentrun.owner-server": HERE, "agentrun.idle-ttl-ms": "1000" };
+    const account = provider("orgo", [{ name: "owned", labels: owner, deadline: PAST }]);
+    const capabilities = account.made.capabilities;
+    account.made.capabilities = () => ({ ...capabilities(), persistence: { keepsState: true, resume: false } });
+    const list = account.made.list;
+    account.made.list = async () => {
+      const found = await list();
+      // The case without agents has passed its idle TTL. With agents the ownerGone check alone makes it due.
+      return { ok: true, value: found.value.map((one) => hasAgents ? one : { ...one, detachedAt: PAST }) };
+    };
+    account.made.sweepLeftovers = async ({ mine }) => ({ ok: true, value: (await mine(owner)) ? ["owner-part"] : [] });
+    const [result] = await sweepServerComputers({
+      store: hasAgents ? server : over(server, { agents: undefined }),
+      computers: computers([account], { ORGO_KEY: "k" }),
+      now: () => NOW,
+    });
+    assert.equal(result.swept.ok, true, JSON.stringify(result));
+    assert.deepEqual(account.released, hasAgents ? [["owned", "delete"]] : []);
+    assert.deepEqual(result.swept.value.leftovers, hasAgents ? ["owner-part"] : []);
+  });
+}
+
 test("server-scoped janitor leaves the other store's leftover parts", async () => {
   const { account, configured, here } = sharedAccount("orgo");
   const parts = account.computers.splice(0);
