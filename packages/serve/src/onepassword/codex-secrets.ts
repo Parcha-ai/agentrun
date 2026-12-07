@@ -1,0 +1,116 @@
+// What a Codex pane's commands print, cut of the values granted to its agent (pane-secrets.ts shown: every one prime read
+// at the claim's start, and every one a command was given). Codex runs every command in the sandbox: the model's through
+// `codex exec-server` there, whose stdio the runner relays line by line (runner/codex-attach.ts bridgeConnection), and a
+// person's own (a `!command`, a view's `command/exec`) through the session's front (runner/codex-front.ts `run`). Each
+// chunk of a command's output is put as `*`s of each value's length (screen-mask.ts byteMask) on its way back, so Codex,
+// its model, its rollout and a person's TUI never get the value, as the pane's tool bridge cuts what the other CLIs are
+// shown (pane-bridge.ts).
+//
+// A file Codex reads itself through exec-server (`fs/readFile`: an @-mentioned file, a patch's read) gets the file as it
+// is, so a patch never writes `*`s over a key.
+import type { FrontRun } from "../runner/codex-front.js";
+import type { PaneSecrets } from "./pane-secrets.js";
+import { byteMask } from "./screen-mask.js";
+
+/** The most chunks of one process's stream kept as they were cut, so a read answering chunks Codex was already sent
+ *  answers them as sent. */
+const KEPT = 4096;
+
+/** How long a process's cut chunks are kept after it closes: Codex may still read them. */
+const KEPT_MS = 60_000;
+
+type Json = Record<string, unknown>;
+const objectOf = (value: unknown): Json | undefined => (value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : undefined);
+const parse = (frame: string): Json | undefined => {
+  try {
+    return objectOf(JSON.parse(frame));
+  } catch {
+    return undefined;
+  }
+};
+
+/** The relay's two directions between Codex and its exec-server (runner/codex-attach.ts bridgeConnection). */
+export type CodexRelay = {
+  /** A frame from Codex, as it goes on to exec-server: a `process/read`'s id is noted, since its answer names no
+   *  process. */
+  inbound(frame: string): string;
+  /** A frame from exec-server, as it goes on to Codex: each chunk of a process's output, in a `process/output` or a
+   *  `process/read` answer, cut of every value granted to the agent. */
+  outbound(frame: string): string;
+};
+
+export function codexRelay(secrets: PaneSecrets | undefined): CodexRelay {
+  const values = () => secrets?.shown() ?? [];
+  // A read's request id, to its process.
+  const reads = new Map<string, string>();
+  // Each process's stream: its mask (a value split across chunks is caught in order) and its chunks as they were cut, by
+  // seq, since exec-server sends each chunk twice (a notification, and in a read's answer).
+  const streams = new Map<string, { mask: (chunk: Buffer) => Buffer; last: number; cut: Map<number, string> }>();
+  const cut = (processId: string, stream: unknown, seq: unknown, chunk: string): string => {
+    const key = `${processId}\0${String(stream)}`;
+    let held = streams.get(key);
+    if (!held) streams.set(key, (held = { mask: byteMask(values), last: -Infinity, cut: new Map() }));
+    const at = typeof seq === "number" ? seq : Number.NaN;
+    const kept = held.cut.get(at);
+    if (kept !== undefined) return kept;
+    // A chunk older than one already cut (its kept form long gone) is cut alone.
+    const inOrder = at > held.last;
+    if (inOrder) held.last = at;
+    const out = (inOrder ? held.mask : byteMask(values))(Buffer.from(chunk, "base64")).toString("base64");
+    held.cut.set(at, out);
+    if (held.cut.size > KEPT) held.cut.delete(held.cut.keys().next().value!);
+    return out;
+  };
+  const closed = (processId: string) => {
+    setTimeout(() => {
+      for (const key of streams.keys()) if (key.startsWith(`${processId}\0`)) streams.delete(key);
+    }, KEPT_MS).unref();
+  };
+  return {
+    inbound(frame) {
+      if (!secrets || !frame.includes('"process/read"')) return frame;
+      const message = parse(frame);
+      const params = objectOf(message?.params);
+      if (message?.method === "process/read" && message.id !== undefined && typeof params?.processId === "string") reads.set(JSON.stringify(message.id), params.processId);
+      return frame;
+    },
+    outbound(frame) {
+      if (!secrets) return frame;
+      const message = parse(frame);
+      if (!message) return frame;
+      const params = objectOf(message.params);
+      if (message.method === "process/closed" && typeof params?.processId === "string") closed(params.processId);
+      if (message.method === "process/output" && params && typeof params.processId === "string" && typeof params.chunk === "string") {
+        if (!values().length) return frame;
+        const chunk = cut(params.processId, params.stream, params.seq, params.chunk);
+        return chunk === params.chunk ? frame : JSON.stringify({ ...message, params: { ...params, chunk } });
+      }
+      if (message.method !== undefined || message.id === undefined) return frame;
+      const read = JSON.stringify(message.id);
+      const processId = reads.get(read);
+      reads.delete(read);
+      const result = objectOf(message.result);
+      if (processId === undefined || !result || !Array.isArray(result.chunks) || !values().length) return frame;
+      let changed = false;
+      const chunks = result.chunks.map((item) => {
+        const one = objectOf(item);
+        if (!one || typeof one.chunk !== "string") return item;
+        const chunk = cut(processId, one.stream, one.seq, one.chunk);
+        if (chunk !== one.chunk) changed = true;
+        return { ...one, chunk };
+      });
+      return changed ? JSON.stringify({ ...message, result: { ...result, chunks } }) : frame;
+    },
+  };
+}
+
+/** The front's `run` (a person's `!command`, a view's `command/exec`), with every value granted to the agent cut from
+ *  both of its streams. */
+export function secretRun(run: FrontRun, secrets: PaneSecrets | undefined): FrontRun {
+  return async (command) => {
+    const ran = await run(command);
+    if (!secrets?.shown().length) return ran;
+    const shown = (text: string) => byteMask(() => secrets.shown())(Buffer.from(text, "utf8")).toString("utf8");
+    return { ...ran, stdout: shown(ran.stdout), stderr: shown(ran.stderr) };
+  };
+}

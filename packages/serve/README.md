@@ -3433,7 +3433,11 @@ what commands were given. The bridge puts each value as `*`s of its own length i
 output and a file the CLI reads to show its model. So neither the CLI nor its model gets it. A read the CLI makes to edit
 or write a file gets the file as it is, so an edit never writes `*`s over a key. A terminal pane's screen (Claude Code,
 agy) and pi's lines to a person's pi are cut the same way before any viewer, or the screen kept for the next viewer,
-gets them, and a dialog a person answers is answered with what it hid. That cut also finds a value the CLI colours,
+gets them, and a dialog a person answers is answered with what it hid. A Codex pane's commands are cut the same way on
+their way back: each chunk of what a command prints through Codex's exec-server relay, and a person's `!command` or a
+view's command run by the session's front, so Codex's model, its rollout and the TUI never get the value. A file Codex
+reads itself (an @-mentioned file, a patch's read) gets the file as it is, so a patch never writes `*`s over a key. That
+cut also finds a value the CLI colours,
 wraps or indents, or puts in a terminal link. The value stays as it is in the sandbox: a file a command writes holds it,
 and the next command that asks for the key gets it again.
 
