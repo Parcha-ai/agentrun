@@ -81,7 +81,7 @@ export interface ArchilClaimOptions {
    *  runner's stderr. */
   readonly log?: (line: string) => void;
   /** The claim's redactor's hold (runner/redact.ts HeldRedact.hold): the account key once it is opened, and each mount
-   *  credential once it is minted, before any computer is handed it, so nothing the runner writes or sends for the run
+   *  credential (the workspace view's read-only one too) once it is minted, before any computer is handed it, so nothing the runner writes or sends for the run
    *  shows either. A runner's claim always passes it. */
   readonly hold?: (values: string[]) => void;
 }
@@ -352,6 +352,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       mintedView ??= mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch, true), ttlMs: mount.ttlMs, readOnly: true, signal: options.signal }).then(
         (credential) => {
           held.add(credential.token);
+          options.hold?.([credential.token]);
           liveView = credential;
           return credential;
         },

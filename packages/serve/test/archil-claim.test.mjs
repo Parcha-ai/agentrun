@@ -52,7 +52,7 @@ const rowsOf = (key = KEY, values = { [ARCHIL_API_KEY_ROW]: API }) =>
 /** A claim over `rows`, with the disk it makes captured instead of made (no call leaves the process). The claim reads its
  *  disk at the control plane once (run-disk.ts); that read is checked here and left out of the fake's record, so a test
  *  counts the mount credential's requests alone. */
-async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk } = {}) {
+async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, hold } = {}) {
   const asked = [];
   const made = [];
   const { fake = await shared(), ...run } = mount ?? {};
@@ -67,6 +67,7 @@ async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, si
     control: { baseUrl: fake.baseUrl },
     ...(mount ? { mount: run } : {}),
     ...(env ? { env } : {}),
+    ...(hold ? { hold } : {}),
   });
   assert.deepEqual(fake.requests.slice(from).map((one) => [one.method, one.path]), [["GET", `/api/disks/${DISK}`]], "the claim reads its disk once");
   fake.requests.splice(from);
@@ -220,9 +221,12 @@ test("archil claim: a reclaim removes the run's token users of an earlier epoch 
 
 test("archil claim: the workspace view mounts with a read-only disk user of its own: minted read-only with the run's ttl, never the run's token, refused a checkout by Archil, and removed at the revoke", async (t) => {
   const { fake, mount } = await controlOn(t);
-  const { claim } = await claimOf({ mount });
+  // The claim's redactor's hold: what it is handed as the claim opens and mints.
+  const held = [];
+  const { claim } = await claimOf({ mount, hold: (values) => held.push(...values) });
   const token = await claim.token();
   const view = await claim.viewToken();
+  assert.ok(held.includes(token) && held.includes(view), "the run's token and the view's join the claim's redactor as they are minted");
   assert.equal(await claim.viewToken(), view, "minted once per claim");
   assert.notEqual(view, token, "the view never mounts with the run's own token");
   const mints = fake.requests.filter((one) => one.method === "POST");
