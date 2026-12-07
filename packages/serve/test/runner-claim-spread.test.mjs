@@ -87,7 +87,8 @@ test("pollWait is random around pollMs, longer under load; wakeWait grows with l
   assert.equal(pollWait(1_000, 0, () => 0.5), 1_000);
   assert.equal(pollWait(1_000, 1, () => 0.5), 1_500);
   assert.equal(wakeWait(0, () => 0), 0);
-  assert.ok(wakeWait(0.25, () => 0.99) < wakeWait(0.5, () => 0), "a wake's random part never reorders runners a slot apart (of 4)");
+  assert.ok(wakeWait(0.25, () => 0.99) <= wakeWait(0.5, () => 0), "a wake's random part never reorders runners a slot apart (of 4)");
+  assert.ok(wakeWait(0, () => 0.99) <= wakeWait(0.5, () => 0), "nor two slots apart");
 });
 
 const TIMING = { ...STEADY_LEASE, pollMs: 60_000, commandPollMs: 20 };

@@ -99,8 +99,9 @@ export const RUNNER_RENEW_EVERY_MS = 10_000;
 export const RUNNER_POLL_MS = 1_000;
 /** What a woken runner waits per share of its capacity held (wakeWait): with 4 loops, 50 ms a run. */
 export const RUNNER_WAKE_SPREAD_MS = 200;
-/** The random part of a woken runner's wait (wakeWait), below a loop's share of the spread at 4 loops. */
-export const RUNNER_WAKE_JITTER_MS = 25;
+/** The random part of a woken runner's wait (wakeWait): a loop's share of the spread at 4 loops, well above the few ms
+ *  by which one runner's path to the store is shorter than another's, so equally loaded runners win about equally. */
+export const RUNNER_WAKE_JITTER_MS = 50;
 
 /** The wait before a runner's next poll, `load` its share of its capacity held (0 to 1): pollMs times a random factor
  *  from 0.5 to 1.5, plus up to half a pollMs more as it fills. Never a fixed period: runners that started at different
