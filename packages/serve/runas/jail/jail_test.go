@@ -108,6 +108,28 @@ func TestHelper(t *testing.T) {
 		}
 		said, _ := json.Marshal(out)
 		fmt.Printf("%s\n", said)
+	case "data":
+		// Its RLIMIT_DATA and RLIMIT_AS, soft and hard; then a reservation of args[1] bytes no one may touch (PROT_NONE),
+		// that reservation made writable (mprotect), and a writable mapping of as many: "ok", or the kernel's answer.
+		size, _ := strconv.ParseUint(args[1], 10, 64)
+		var data, as syscall.Rlimit
+		_ = syscall.Getrlimit(syscall.RLIMIT_DATA, &data)
+		_ = syscall.Getrlimit(syscall.RLIMIT_AS, &as)
+		answer := func(err error) string {
+			if err != nil {
+				return err.Error()
+			}
+			return "ok"
+		}
+		reserved, err := syscall.Mmap(-1, 0, int(size), syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+		out := map[string]any{"data": [2]uint64{data.Cur, data.Max}, "as": [2]uint64{as.Cur, as.Max}, "reserve": answer(err)}
+		if err == nil {
+			out["protect"] = answer(syscall.Mprotect(reserved, syscall.PROT_READ|syscall.PROT_WRITE))
+		}
+		_, err = syscall.Mmap(-1, 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+		out["write"] = answer(err)
+		said, _ := json.Marshal(out)
+		fmt.Printf("%s\n", said)
 	case "mlock":
 		// Locks 1 MiB of its memory in RAM: "locked", or the kernel's answer.
 		buf := make([]byte, 1<<20)
@@ -728,7 +750,7 @@ func TestProbeReportsEveryLayerAndEveryRowBlocked(t *testing.T) {
 		}
 		// The limits the jail pins whatever its caller had, as it says it set them: where a caller's limit is 0
 		// already, the program's own reading (TestTheProgramInheritsNoLockedMemoryOrPriority) can't tell a pin from it.
-		for _, pinned := range []string{"MEMLOCK 0", "RTPRIO 0", "NICE 0", "MSGQUEUE 0"} {
+		for _, pinned := range []string{"MEMLOCK 0", "RTPRIO 0", "NICE 0", "MSGQUEUE 0", fmt.Sprintf("DATA %d", uint64(defaultData)), fmt.Sprintf("AS %d", uint64(defaultMemory))} {
 			if l.Layer == "limits" && !strings.Contains(l.Detail, pinned) {
 				t.Errorf("limits: %s, want %s", l.Detail, pinned)
 			}
@@ -967,6 +989,43 @@ func TestTheProgramInheritsNoLockedMemoryOrPriority(t *testing.T) {
 	}
 }
 
+// The program's writable memory is bounded (RLIMIT_DATA, 4 GiB by default, --data to set it) and its address space
+// capped well above it (RLIMIT_AS, 16 GiB): a reservation no one may touch costs nothing against the first, so V8's
+// reservations fit, while a mapping it may write, or a reservation it makes writable, counts as it is made.
+func TestTheProgramsWritableMemoryIsBoundedNotItsReservations(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(extra ...string) map[string]any {
+		t.Helper()
+		argv := append([]string{"exec", "--parent", caller, "--read", self}, extra...)
+		argv = append(argv, "--", self, "-test.run=^TestHelper$", "--", "data", strconv.Itoa(512<<20))
+		out, err := exec.Command(jailBinary(t), argv...).Output()
+		var got map[string]any
+		if jerr := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil || jerr != nil {
+			t.Fatalf("data in the jail %v: %v %v %q", extra, err, jerr, out)
+		}
+		return got
+	}
+	pair := func(n uint64) []any { return []any{float64(n), float64(n)} }
+	got := read()
+	if fmt.Sprint(got["data"]) != fmt.Sprint(pair(defaultData)) || fmt.Sprint(got["as"]) != fmt.Sprint(pair(defaultMemory)) {
+		t.Errorf("limits by default: RLIMIT_DATA %v, RLIMIT_AS %v, want %d and %d", got["data"], got["as"], uint64(defaultData), uint64(defaultMemory))
+	}
+	if got["reserve"] != "ok" || got["protect"] != "ok" || got["write"] != "ok" {
+		t.Errorf("512 MiB under the defaults: %v, want each ok", got)
+	}
+	enomem := syscall.ENOMEM.Error()
+	got = read("--data", strconv.Itoa(256<<20))
+	if fmt.Sprint(got["data"]) != fmt.Sprint(pair(256<<20)) {
+		t.Errorf("RLIMIT_DATA with --data 256 MiB: %v", got["data"])
+	}
+	if got["reserve"] != "ok" || got["protect"] != enomem || got["write"] != enomem {
+		t.Errorf("512 MiB under --data 256 MiB: %v, want the reservation ok, and made writable or mapped writable %q", got, enomem)
+	}
+}
+
 // Inside its read set the program can open files and folders its uid owns, but takes no lease on a file (a read lease
 // holds back another process that opens the file to write it, for up to the kernel's lease-break time) and watches no
 // folder through dnotify (fcntl F_NOTIFY), as it watches none through inotify.
@@ -1142,6 +1201,8 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"exec", "--parent", caller, "--cpu", "86401", "--", "/bin/true"}, exitRefused, "limits: --cpu 86401 is above 86400, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--cpu", "9999999999999999999", "--", "/bin/true"}, exitRefused, "limits: --cpu 9999999999999999999 is above 86400, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--memory", "68719476737", "--", "/bin/true"}, exitRefused, "limits: --memory 68719476737 is above 68719476736, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--data", "68719476737", "--", "/bin/true"}, exitRefused, "limits: --data 68719476737 is above 68719476736, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--data", "0", "--", "/bin/true"}, exitRefused, "limits: --data 0 would leave the program no writable memory; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--files", "65537", "--", "/bin/true"}, exitRefused, "limits: --files 65537 is above 65536, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--read", "/nonexistent-agentrun-jail", "--", "/bin/true"}, exitRefused, "landlock: /nonexistent-agentrun-jail: no such file or directory; nothing ran"},
 		// The caller names itself: a jail that can't tell its caller is still there runs nothing.
