@@ -106,10 +106,10 @@ function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors"> {
   const out: Pick<Learning, "compiled" | "draft_errors"> = errors.length ? { draft_errors: errors } : {};
   const record = row.compiled;
   if (record && typeof record === "object" && typeof (record as { workflow?: unknown }).workflow === "string") {
-    const { workflow, attempts, digest } = record as { workflow: string; attempts?: unknown; digest?: unknown };
+    const { workflow, attempts, digest, stopped } = record as { workflow: string; attempts?: unknown; digest?: unknown; stopped?: unknown };
     const tries = Array.isArray(attempts) ? attempts.filter((one) => one && typeof one === "object" && typeof (one as { ok?: unknown }).ok === "boolean").map((one) => ({ ok: (one as { ok: boolean }).ok, errors: texts((one as { errors?: unknown }).errors) })) : [];
     // `promoted` is never kept: runLearningOverStore reads it from the agent's promotion records (promotedOf).
-    out.compiled = { workflow, attempts: tries, ...(typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { digest } : {}) };
+    out.compiled = { workflow, attempts: tries, ...(typeof digest === "string" && /^[0-9a-f]{16}$/.test(digest) ? { digest } : {}), ...(stopped === "learning_bound" ? { stopped } : {}) };
   }
   return out;
 }

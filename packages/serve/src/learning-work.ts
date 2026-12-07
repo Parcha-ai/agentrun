@@ -3,13 +3,15 @@
 //
 // A run's claim writes one settings row per run (learningWorkKey), appending each child it starts BEFORE the child is
 // created: its learned workflow's check replay runs (runner/promotion.ts) and its audit's shadow run (runner/audit.ts), so
-// no child exists that its run does not name. A child that drops before it starts (a check or a shadow its run's cap
-// leaves no room for) is appended as dropped, so the run reads `ended`, never `none`, once it ends. The row holds run ids,
+// no child exists that its run does not name. A child that drops before it starts (a check or a shadow its run's
+// learning bound leaves no room for, `learning_bound`; `no_budget` on a row written before a run's cap stopped bounding
+// its learning) is appended as dropped, so the run reads `ended`, never `none`, once it ends. The row holds run ids,
 // kinds and times, nothing of a run's text or secrets, and goes with the run's purge (server.ts forgetRun).
 //
 // A child that spends on its run's own model key (`keyed`, resealed into its launch from the claiming run's) counts against
-// that run's cap beside its own spend (keyedBesideOf, learning-end.ts capSpendOf): at its cost once it ended, at its own
-// cap while it has not, so the run, its compile turn and its children never spend past the cap together.
+// that run's spend beside its own (keyedBesideOf, learning-end.ts capSpendOf): at its cost once it ended, at its own
+// cap while it has not, so the run, its compile turn and its children never spend past its learning ceiling together
+// (learningCeilingOf). What they spend past the run's cap is the server's (the run read's `cost.learning_spend`).
 //
 // The row also keeps the run's learning deadline (`deadline`, ms): the latest instant any learning work it started may
 // still spend, its caller's key-expiry backstop for a lost signal (the view's `deadline_at`). Each started child moves it
@@ -20,8 +22,27 @@ import { FINAL_STATES, type RunRow, type Settings, type Store } from "./store/st
 import { readLaunchBody } from "./run-launch.js";
 import { said } from "./learning-words.js";
 
-/** The smallest cap a run is started with: a child its run's cap leaves less than this for is dropped (`no_budget`). */
+/** The smallest cap a run is started with: a child its run's learning bound leaves less than this for is dropped
+ *  (`learning_bound`). */
 export const RUN_CAP_MIN_USD = 0.01;
+
+/** How far past its cap a run's learning may take its spend: LEARNING_OVER_CAP_USD dollars, or LEARNING_OVER_CAP_TIMES
+ *  the cap where that is more (learningOverCapOf). The run's cap bounds the agent's work, never its learning: its compile
+ *  turn, its own-key check's replays and its audit's shadow run whatever the job left of the cap, and what they spend
+ *  past it is the server's to absorb (the run read's `cost.learning_spend`, `absorbed_usd`), never its owner's bill. This
+ *  is the runaway bound that stays: the largest piece of learning is an audit's shadow, which runs the agent once more on
+ *  the job's input (a job its cap bounded, so at most the cap); a compile turn is a handful of model turns and a check's
+ *  replays run a learned workflow, cheaper than the agent. Twice the cap holds a shadow and the rest; the floor holds a
+ *  compile turn on a large model under a small cap. Learning that reaches it is a visible outcome (`learning_bound`),
+ *  never a silent drop. A tuning parameter: these two names set it. */
+export const LEARNING_OVER_CAP_USD = 2;
+export const LEARNING_OVER_CAP_TIMES = 2;
+
+/** What a run's learning may spend past cap `capUsd`: its runaway bound (LEARNING_OVER_CAP_USD). */
+export const learningOverCapOf = (capUsd: number): number => Math.max(LEARNING_OVER_CAP_USD, LEARNING_OVER_CAP_TIMES * capUsd);
+
+/** The most a run's spend may reach while it learns, under cap `capUsd`: the cap and its learning's runaway bound. */
+export const learningCeilingOf = (capUsd: number): number => capUsd + learningOverCapOf(capUsd);
 
 /** The most a learning child (a check's replay run, an audit's shadow run) may take from its start: its runner cancels one
  *  still at work then. A replay runs one learned workflow on one input and a shadow one agent turn, minutes at most;
@@ -31,7 +52,7 @@ export const LEARNING_CHILD_MS = 30 * 60_000;
 
 /** Work a claim holding its run's own key starts at its run's end instead of its start (a learned workflow's check):
  *  queued by its claim (`later`), run by its end-of-run step after the step and before its audit (runner/audit.ts
- *  withAudit), when what the run's cap leaves is known. A claim cut short, or lost, runs none: the next claim decides
+ *  withAudit), when what the run's job spent is known (what learning's bound leaves). A claim cut short, or lost, runs none: the next claim decides
  *  again. */
 export type AtRunEnd = {
   readonly later: (start: () => Promise<void>) => void;
@@ -62,14 +83,20 @@ export type LearningChild = {
   readonly kind: "replay" | "shadow";
   readonly at: number;
   readonly keyed?: true;
-  readonly dropped?: "no_budget";
+  readonly dropped?: ChildDropped;
 };
 
+/** Why a piece of learning work dropped before it started: `learning_bound`, its run's learning bound (its cap and
+ *  learningOverCapOf past it) left less than a run's smallest cap for it, as every drop says it now; `no_budget`, its
+ *  run's cap left too little, as a drop written before a run's cap stopped bounding its learning says it. */
+export const CHILD_DROPPED = ["learning_bound", "no_budget"] as const;
+export type ChildDropped = (typeof CHILD_DROPPED)[number];
+
 /** A piece of learning work that dropped before it started, as a run's view and its timeline say it: its kind, why
- *  (`no_budget`: its run's cap left too little for it), when, and the reason in words. */
+ *  (CHILD_DROPPED), when, and the reason in words. */
 export type DroppedWork = {
   readonly kind: "replay" | "shadow";
-  readonly reason: "no_budget";
+  readonly reason: ChildDropped;
   readonly at: string;
   readonly detail: string;
 };
@@ -86,13 +113,13 @@ export type LearningWork = {
 
 /** Each piece of learning work in `children` that dropped before it started, in words. */
 export const droppedWorkOf = (children: readonly LearningChild[]): DroppedWork[] =>
-  children.flatMap((child) => (child.dropped ? [{ kind: child.kind, reason: child.dropped, at: new Date(child.at).toISOString(), detail: said.childDropped(child.kind) }] : []));
+  children.flatMap((child) => (child.dropped ? [{ kind: child.kind, reason: child.dropped, at: new Date(child.at).toISOString(), detail: said.childDropped(child.kind, child.dropped) }] : []));
 
 const childOf = (value: unknown): LearningChild | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
   const one = value as Record<string, unknown>;
   if (!(typeof one.run === "string" || one.run === null) || (one.kind !== "replay" && one.kind !== "shadow") || typeof one.at !== "number") return undefined;
-  return { run: one.run, kind: one.kind, at: one.at, ...(one.keyed === true ? { keyed: true as const } : {}), ...(one.dropped === "no_budget" ? { dropped: "no_budget" as const } : {}) };
+  return { run: one.run, kind: one.kind, at: one.at, ...(one.keyed === true ? { keyed: true as const } : {}), ...(CHILD_DROPPED.includes(one.dropped as ChildDropped) ? { dropped: one.dropped as ChildDropped } : {}) };
 };
 
 /** The learning work run `runId` started, in the order it started it; none for a run that started none. */

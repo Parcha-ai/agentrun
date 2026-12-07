@@ -19,7 +19,9 @@ import type { LearnedFile } from "../learning.js";
 import { type CorrectionApplies, correctionsCapOf, said, STOPPED } from "../learning-words.js";
 import type { AlsoRow, EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 
-/** A turn the spend cap refused (the cap's refusal words, cap.ts CAP_REFUSAL_PREFIX). */
+/** A turn the run's cap rule refused while it learned (the cap's refusal words, cap.ts CAP_REFUSAL_PREFIX): its admissions
+ *  then read learning's ceiling (learning-work.ts learningCeilingOf), never the run's cap, so this is learning's runaway
+ *  bound, the run's model key or its free-request limit, kept as `learning_bound`. */
 export const CAP_REFUSAL = /^spend_cap_reached(?: \([^)]*\))?: /;
 
 /** A draft the checks passed, as it is committed: its files whole, the README held for its owner's OK when it calls an
@@ -44,9 +46,11 @@ export interface ReflectDeps {
    *  with nothing said after its first message. Such a run compiles nothing unless a compile is due, and its learning is
    *  dropped `empty` in said.onlyWorkflow's words. Absent, or a read that throws: none. */
   readonly nothingNew?: (runId: string) => Promise<boolean>;
-  /** The run's facts: whether it learns, a person's cancel, its cap reached, its cap, its cost so far as a person is shown
-   *  it (`costUsd`, kept as the job's), and under a cap its spend as the cap's gates read it (`spentUsd`; null: unknown). */
-  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; capReached?: boolean; costUsd: number | null } & ({ capUsd?: undefined } | { capUsd: number; spentUsd: number | null })>;
+  /** The run's facts: whether it learns, a person's cancel, and its cost so far as a person is shown it (`costUsd`, kept
+   *  as the job's). Never its cap: the cap bounds the agent's work, not its learning, so a run that spent its whole cap
+   *  is asked its compile turn all the same, its requests held only by learning's runaway bound (learning-work.ts
+   *  learningCeilingOf, read where they are admitted). */
+  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; costUsd: number | null }>;
   /** What the run's owner said of it: a grade's words, and each message they sent after its first, in order. */
   readonly feedback: (runId: string) => Promise<readonly string[]>;
   /** Why the owner's words would be refused as a line of corrections.md (learn/commit.ts correctionRefused: the line
@@ -148,12 +152,11 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     const correction = words.length ? words.join(" ") : undefined;
     const refusedCorrection = correction === undefined ? [] : await deps.correctionRefused({ runId: input.runId, agentId: input.agentId, round, text: correction, refuse }).catch((): Problem[] => [{ rule: "encoding", detail: "the owner's correction could not be checked" }]);
     const taken = correction !== undefined && !refusedCorrection.length ? correction : undefined;
-    // The compile turn, when one is due and the run's cap has room: a cap it reached, or a spend under it that is unknown,
-    // asks no model turn (the cap keeps no reserve). It is told the correction this round takes (a grade's words, say),
-    // never one refused.
-    const noRoom = facts.capReached ? "no_budget" : facts.capUsd !== undefined && facts.spentUsd === null ? "unknown_cost" : undefined;
+    // The compile turn, when one is due, whatever the job left of the run's cap: the cap bounds the agent's work, not its
+    // learning (a run that spent its whole cap, or whose spend under it is unknown, is asked it all the same). It is told
+    // the correction this round takes (a grade's words, say), never one refused.
     const workflowOnly = input.outcome === "completed" && deps.nothingNew !== undefined && (await deps.nothingNew(input.runId).catch(() => false));
-    const compile = !noRoom && deps.compileFacts ? await deps.compileFacts({ runId: input.runId, agentId: input.agentId, outcome: input.outcome, refuse, round, ...(taken !== undefined ? { correction: taken } : {}) }).catch(() => undefined) : undefined;
+    const compile = deps.compileFacts ? await deps.compileFacts({ runId: input.runId, agentId: input.agentId, outcome: input.outcome, refuse, round, ...(taken !== undefined ? { correction: taken } : {}) }).catch(() => undefined) : undefined;
     let draft: DraftCommit | undefined;
     let compiled: { record: CompiledRecord; draft_errors?: string[] } | undefined;
     // A draft the checks refused: their problems by rule (a draft never answered refused nothing).
@@ -163,14 +166,16 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
       // an earlier claim asked answers with that claim's commit, never the one this claim read (main may have moved
       // since), and it is the revised workflow's conflict base in every check of the turn.
       let revised = compile.mode === "revise" && compile.base ? { workflow: compile.workflow, base: compile.base } : undefined;
-      let capped = false;
+      // The words of a request of the turn refused while the run learned: its learning's runaway bound reached (its cap
+      // and learningOverCapOf past it), the run's model key full, or its free-request limit reached.
+      let capped: string | undefined;
       await deps.compileStarts?.({ runId: input.runId, until: now() + (deps.compileDeadlineMs ?? COMPILE_TIMEOUT_MS) });
       const result = await compileTurn<DraftCommit>({
         ask: async (prompt, attempt, left) => {
           asked = true;
           const keep: Record<string, string | number | null> = { answered_at: answeredAt, job_cost_usd: job, ...(revised ? { compile_base: revised.base } : {}) };
           const answer = await input.ask(prompt, { origin: "reflect", ...(round > 1 ? { round } : {}), deadlineMs: left, step: `compile-${attempt}`, keep });
-          if ("failed" in answer && CAP_REFUSAL.test(answer.failed.message)) capped = true;
+          if ("failed" in answer && CAP_REFUSAL.test(answer.failed.message)) capped = answer.failed.message.replace(CAP_REFUSAL, "");
           firstAsk(answer.kept);
           const base = answer.kept?.compile_base;
           if (revised && typeof base === "string") revised = { ...revised, base };
@@ -182,8 +187,13 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         ...(deps.compileDeadlineMs !== undefined ? { deadlineMs: deps.compileDeadlineMs } : {}),
         now,
       });
-      if (capped && !result.kept) {
-        if (!taken) return close(dropped("no_budget", said.noBudget));
+      if (capped !== undefined && !result.kept) {
+        // Refused at learning's runaway bound: a visible outcome, never a silent drop. Its record keeps every attempt, the
+        // last one's error in the bound's words; with the owner's correction, that merges as ever and says it too.
+        const bound = said.learningBound(capped);
+        const record: CompiledRecord | undefined = result.record ? { ...result.record, attempts: [...result.record.attempts.slice(0, -1), { ok: false, errors: [bound] }], stopped: "learning_bound" } : undefined;
+        if (!taken) return close(dropped("learning_bound", bound, record ? { compiled: record } : {}));
+        if (record) compiled = { record };
       } else if (result.kept) {
         draft = result.kept;
         compiled = { record: result.record! };
@@ -213,8 +223,8 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         // How many of corrections.md's oldest lines the kept correction pushed out to fit the cap.
         const dropped = corrections && done.droppedLines ? done.droppedLines : 0;
         const problems = [...refusedCorrection, ...(left ?? []), ...draftProblems];
-        // What this round's compile turn did: kept a draft, or asked a revise under the run's cap and kept none (one the cap
-        // refused keeps no record: never asked).
+        // What this round's compile turn did: kept a draft, or asked a revise and kept none (one learning's bound refused
+        // keeps its record, every attempt, its last in the bound's words).
         const turned = draft ? "kept" as const : compile?.mode === "revise" && compiled ? "revise_unkept" as const : undefined;
         const applies = corrections && deps.correctionApplies ? await deps.correctionApplies({ runId: input.runId, agentId: input.agentId, refuse, ...(turned ? { compiled: turned } : {}) }).catch(() => undefined) : undefined;
         return close(keptRow({ state: "merged", reason: null, merged: done.commit, ...(workflows.length ? { workflows } : {}), ...(corrections ? { corrections, correction: taken } : {}), ...(dropped ? { dropped_lines: dropped } : {}), ...(applies ? { correction_applies: applies } : {}), ...(problems.length ? { problems } : {}), ...compiledFields, detail: said.merged(workflows, corrections, problems, dropped, applies) }));
@@ -228,7 +238,6 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     if (draftProblems.length) return close(dropped("checker", said.checker(draftProblems), { problems: draftProblems, ...compiledFields }));
     // A compile turn that never answered refused nothing: it failed, its attempts kept.
     if (compiled && !draft && compiled.draft_errors?.length) return close(dropped("reflect_failed", said.stopped(STOPPED.unanswered), compiledFields));
-    if (noRoom && compile === undefined && deps.compileFacts) return close(dropped(noRoom, noRoom === "no_budget" ? said.noBudget : said.unknownCost));
     return close(dropped("empty", workflowOnly ? said.onlyWorkflow : said.empty, compiledFields));
   };
   return async (input) => roundOf(await hook(input), round);

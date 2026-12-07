@@ -131,6 +131,8 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostLearningSpend",
+    "CostLearningSpendLinesItem",
     "CostLimits",
     "CostLimitsAllowancesItem",
     "CostPlan",
@@ -1191,6 +1193,7 @@ __all__ = [
     "RunLearningReceiptItemsItem10",
     "RunLearningReceiptItemsItem11",
     "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem13",
     "RunLearningReceiptItemsItem2",
     "RunLearningReceiptItemsItem3",
     "RunLearningReceiptItemsItem4",
@@ -2983,7 +2986,7 @@ class _ListLearningAuditsResponseAuditsItemRequired(TypedDict):
 
 class ListLearningAuditsResponseAuditsItem(_ListLearningAuditsResponseAuditsItemRequired, total=False):
     turn: str
-    skipped: Literal["no allowance"]
+    skipped: Literal["learning_bound", "no allowance"]
     parked: Literal[True]
 
 
@@ -3758,6 +3761,7 @@ class Cost(_CostRequired, total=False):
     shadow_usd: float | None
     check_usd: float | None
     share_usd: float | None
+    learning_spend: CostLearningSpend
     plan: CostPlan
 
 
@@ -3786,6 +3790,20 @@ class _CostTokensRequired(TypedDict):
 class CostTokens(_CostTokensRequired, total=False):
     requests: int
     unmetered: int
+
+
+class CostLearningSpend(TypedDict):
+    room_usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
+    lines: list[CostLearningSpendLinesItem]
+
+
+class CostLearningSpendLinesItem(TypedDict):
+    kind: Literal["compile", "followup", "check", "shadow"]
+    usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
 
 
 class CostPlan(TypedDict):
@@ -4002,7 +4020,7 @@ class RunErrorDetails(TypedDict):
 
 class _RunSummaryLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 
@@ -6911,7 +6929,7 @@ class RunComputerHeld(_RunComputerHeldRequired, total=False):
 
 class _RunLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
 
@@ -7029,14 +7047,14 @@ class RunLearningWork(_RunLearningWorkRequired, total=False):
 
 class RunLearningWorkDroppedItem(TypedDict):
     kind: Literal["replay", "shadow"]
-    reason: Literal["no_budget"]
+    reason: Literal["learning_bound", "no_budget"]
     at: str
     detail: str
 
 
 class RunLearningReceipt(TypedDict):
     text: str
-    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12]
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13]
 
 
 class RunLearningReceiptItemsItem1(TypedDict):
@@ -7046,55 +7064,59 @@ class RunLearningReceiptItemsItem1(TypedDict):
 
 class RunLearningReceiptItemsItem2(TypedDict):
     kind: Literal["dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
 
 
 class RunLearningReceiptItemsItem3(TypedDict):
+    kind: Literal["learning_bound"]
+
+
+class RunLearningReceiptItemsItem4(TypedDict):
     kind: Literal["corrections_added"]
     count: int
 
 
-class _RunLearningReceiptItemsItem4Required(TypedDict):
+class _RunLearningReceiptItemsItem5Required(TypedDict):
     kind: Literal["workflow_compiled"]
     workflow: str | None
     kept: bool
 
 
-class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
+class RunLearningReceiptItemsItem5(_RunLearningReceiptItemsItem5Required, total=False):
     draft: Literal[True]
 
 
-class RunLearningReceiptItemsItem5(TypedDict):
+class RunLearningReceiptItemsItem6(TypedDict):
     kind: Literal["workflow_served"]
     workflow: str
     served_usd: float | None
     by_hand_usd: float | None
 
 
-class RunLearningReceiptItemsItem6(TypedDict):
+class RunLearningReceiptItemsItem7(TypedDict):
     kind: Literal["workflow_handed_back"]
     workflow: str
 
 
-class RunLearningReceiptItemsItem7(TypedDict):
+class RunLearningReceiptItemsItem8(TypedDict):
     kind: Literal["workflow_called"]
     workflow: str
     checked: bool
 
 
-class RunLearningReceiptItemsItem8(TypedDict):
+class RunLearningReceiptItemsItem9(TypedDict):
     kind: Literal["workflow_checking"]
     workflow: str
 
 
-class _RunLearningReceiptItemsItem9Required(TypedDict):
+class _RunLearningReceiptItemsItem10Required(TypedDict):
     kind: Literal["workflow_held"]
     workflow: str
     reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
     recompiling: bool
 
 
-class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=False):
+class RunLearningReceiptItemsItem10(_RunLearningReceiptItemsItem10Required, total=False):
     agreed: int
     disagreed: int
     of: int
@@ -7102,18 +7124,18 @@ class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=
     by_hand_usd: float
 
 
-class RunLearningReceiptItemsItem10(TypedDict):
+class RunLearningReceiptItemsItem11(TypedDict):
     kind: Literal["runs_until"]
     what: Literal["compile", "draft", "check"]
     n: int
 
 
-class RunLearningReceiptItemsItem11(TypedDict):
+class RunLearningReceiptItemsItem12(TypedDict):
     kind: Literal["learning_cost_usd"]
     usd: float | None
 
 
-class RunLearningReceiptItemsItem12(TypedDict):
+class RunLearningReceiptItemsItem13(TypedDict):
     kind: Literal["answer_step_down"]
     workflow: str
     state: Literal["served", "checking", "fell_back"]
@@ -9181,7 +9203,7 @@ GetRunLearningResponse: TypeAlias = "GetRunLearningResponseObject | None"
 class _GetRunLearningResponseObjectRequired(TypedDict):
     run: str
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
     seed: str | None
@@ -9227,11 +9249,15 @@ class GetRunLearningResponseObjectProblemsItem(_GetRunLearningResponseObjectProb
     path: str
 
 
-class GetRunLearningResponseObjectCompiled(TypedDict):
+class _GetRunLearningResponseObjectCompiledRequired(TypedDict):
     workflow: str
     attempts: list[GetRunLearningResponseObjectCompiledAttemptsItem]
     digest: str | None
     promoted: bool | None
+
+
+class GetRunLearningResponseObjectCompiled(_GetRunLearningResponseObjectCompiledRequired, total=False):
+    stopped: Literal["learning_bound"]
 
 
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
@@ -9639,7 +9665,7 @@ class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemSteps
 
 class TimelineRowLearning(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 

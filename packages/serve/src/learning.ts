@@ -29,9 +29,12 @@ export function learningOf(env: NodeJS.ProcessEnv, given?: string): LearningMode
 /** Where a run's learning stands (its `learning`, runs.ts): `seeded` once it starts from what its agent learned,
  *  `reflecting` while its end-of-run step runs (its compile turn, its owner's correction), `merged` once what it learned
  *  is on main, or `dropped` with a reason from the closed list. A learning fault never refuses a run: it starts with
- *  nothing learned, `seed_failed`. */
+ *  nothing learned, `seed_failed`. `learning_bound`: its compile turn was refused at learning's runaway bound
+ *  (learning-work.ts learningCeilingOf), its model key or its free-request limit, never at its cap, which bounds the
+ *  agent's work and not its learning. `no_budget` and `unknown_cost` are read on runs that ended before that (their cap,
+ *  or a spend under it unknown, stopped their compile turn) and written no more. */
 export const LEARNING_STATES = ["seeded", "reflecting", "merged", "dropped"] as const;
-export const LEARNING_REASONS = ["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] as const;
+export const LEARNING_REASONS = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] as const;
 /** A run's own `learning` on its start (POST /agents/{agent_id}/runs): it starts from what its agent learned, as a run that
  *  learns does, and keeps nothing (no compile, no correction, at any end), so runs of one agent read one learned state
  *  however many run at once. Its learning ends `dropped`, reason `use`. */
@@ -66,8 +69,9 @@ export type Learning = {
   draft_errors?: string[];
 };
 /** A compile turn's record (learn/compile.ts CompiledRecord): `digest`, the kept draft's; `promoted`, read from the agent's
- *  promotion records when the run's learning is read, absent while undecided. */
-export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean };
+ *  promotion records when the run's learning is read, absent while undecided. `stopped`: `learning_bound`, refused at
+ *  learning's runaway bound (learn/compile.ts CompiledRecord). */
+export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean; stopped?: "learning_bound" };
 /** A workflow draft a merge added or changed. */
 export type LearnedFile = { file: string; name: string; pending?: true };
 

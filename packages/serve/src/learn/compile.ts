@@ -139,8 +139,10 @@ export type CompileAttempt = { readonly ok: boolean; readonly errors: readonly s
  *  kept draft's digest (workflowDigest of its workflow.json: what a run serving it records). `held`: a revise's, the digest
  *  of the held revision it was asked to revise (runner/learning-end.ts compileAskOf counts it as that hold's one revise; a
  *  new compile, whatever it drafted, is none). `promoted` is read from the agent's promotion records when the run's
- *  learning is read (promotedOf), never kept. */
-export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean };
+ *  learning is read (promotedOf), never kept. `stopped`: `learning_bound`, a request of the turn was refused at learning's
+ *  runaway bound (runner/reflect-hook.ts; its last attempt's error says it in the refusal's words), never at the run's
+ *  cap, which bounds its agent's work and not its learning. */
+export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean; readonly stopped?: "learning_bound" };
 
 /** Whether the draft a compile kept at `digest` serves (learn/promote.ts records, newest wins): true once promoted, false
  *  while held; undefined while its check runs, or before its first claim decides it. */
