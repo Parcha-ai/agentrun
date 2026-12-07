@@ -81,3 +81,27 @@ test("a closed runner claims nothing on a wake", { timeout: 30_000 }, async () =
     await release(opened);
   }
 });
+
+test("a storm of queued runs while a poll is in flight costs one more poll, not one per wake", { timeout: 30_000 }, async () => {
+  const faux = fauxLoops({ turns: 1, turnMs: 5 });
+  const opened = await stores();
+  const { store, seen } = counted(opened.runners[0]);
+  let open = () => {};
+  seen.gate = new Promise((resolve) => (open = resolve));
+  const claimed = [];
+  const runner = startRunner({ store, createLoop: faux.createLoop, name: "runner-a", onEvent: (event) => event.type === "claimed" && claimed.push(event.claim), ...TIMING });
+  try {
+    await until(() => seen.claimMany === 1, "the start's poll reading the runs");
+    for (let i = 0; i < 40; i++) await queue(opened.server, `run-${i}`);
+    seen.gate = undefined;
+    open();
+    await until(() => claimed.length > 0, "a run claimed once the poll ended", 5_000);
+    await sleep(100);
+    // On Postgres a NOTIFY lands a little after its commit, so a few wakes arrive after the poll ended: a handful of polls,
+    // each one at most as often as the last ended, never one per wake.
+    assert.ok(seen.claimMany >= 2 && seen.claimMany <= 6, `forty wakes, ${seen.claimMany} polls`);
+  } finally {
+    await runner.close();
+    await release(opened);
+  }
+});
