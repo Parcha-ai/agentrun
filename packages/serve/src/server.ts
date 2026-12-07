@@ -8279,9 +8279,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts). Its computer tools
   // (mcp-computers.ts) are always there, ranking the providers Settings → Computers lists (--faux's under --faux) on the
-  // measured table, a conformance pass's age read on this server's clock; with no provider ready, they say why for each.
-  // Each provider as a run's start reads it (registryHere, by the runner's keys): an image its operator names here is one
-  // the tools offer and route by.
+  // measured table, a conformance pass's age judged against the table's newest row (this server's clock only shows each
+  // pick's age_days); with no provider ready, they say why for each. Each provider as a run's start reads it
+  // (registryHere, by the runner's keys): an image its operator names here is one the tools offer and route by.
   const mcpComputers = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date() };
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, computers: mcpComputers });
 

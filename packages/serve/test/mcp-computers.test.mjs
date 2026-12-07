@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { PROVIDERS, readBackOf } from "@parcha/agentrun-computer";
+import { PROVIDERS, readBackOf, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -117,13 +117,34 @@ test("the five tools are listed with their hints, and computers_providers ranks 
   assert.equal(refused.structuredContent.error.fields[0].field, "kind");
 });
 
-test("a conformance pass older than 14 days drops its provider", async (t) => {
+test("a conformance pass more than 14 days before the table's newest row drops its provider; a row with no pass is offered last, demoted saying why", async (t) => {
   const old = new Date(Date.now() - 20 * DAY_MS).toISOString();
   const table = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: old } : row));
   const { mcp } = await onServer(t, { table });
   const desktop = (await mcp.tool("computers_providers", { kind: "desktop" })).structuredContent;
   assert.deepEqual(desktop.picks.map((one) => one.provider), ["faux-desktop"]);
-  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*more than 14/);
+  assert.match(desktop.skipped.find((one) => one.provider === "faux-dial").reason, /last passed conformance on .*days before the table's newest measurement .*more than 14/);
+  assert.equal(desktop.picks[0].demoted, null);
+
+  const unpassed = tableNow().map((row) => (row.provider === "faux-dial" ? { ...row, conformancePassedAt: undefined } : row));
+  const demoted = (await (await onServer(t, { table: unpassed })).mcp.tool("computers_providers", { kind: "desktop" })).structuredContent;
+  assert.deepEqual(demoted.picks.map((one) => [one.provider, one.demoted]), [["faux-desktop", null], ["faux-dial", "its desktop has no conformance pass on record"]], JSON.stringify(demoted));
+  assert.deepEqual(demoted.skipped.filter((one) => one.provider === "faux-dial"), []);
+});
+
+test("computers_providers on a server whose clock is past the shipped table's date: modal and daytona still lead, and each pick shows its age_days", async () => {
+  const later = new Date("2027-06-01T00:00:00Z");
+  const server = needsServer({}, undefined, undefined, { table: ROUTE_TABLE, now: () => later });
+  const sandbox = (await server.tool("computers_providers").run({ kind: "sandbox" }, server.context)).structuredContent;
+  assert.deepEqual(sandbox.picks.map((one) => [one.provider, one.unmeasured, one.age_days]), [["modal", false, 177], ["daytona", false, 177], ["e2b", true, null]], JSON.stringify(sandbox));
+  assert.deepEqual(sandbox.skipped.filter((one) => /conformance/.test(one.reason)), [], "no provider is skipped for its pass's age");
+  const modal = ROUTE_TABLE.find((row) => row.provider === "modal");
+  assert.deepEqual([sandbox.picks[0].measured_at, sandbox.picks[0].conformance_passed_at, sandbox.picks[0].demoted], [modal.measuredAt, modal.conformancePassedAt, null]);
+  // The same answer at the table's own date, but for age_days.
+  const fresh = needsServer({}, undefined, undefined, { table: ROUTE_TABLE, now: () => new Date("2026-12-06T00:00:00Z") });
+  const then = (await fresh.tool("computers_providers").run({ kind: "sandbox" }, fresh.context)).structuredContent;
+  assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
+  assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), sandbox.picks.map(({ age_days, ...rest }) => rest));
 });
 
 test("computers_start takes the first pick, and when it is at capacity lets its run go and takes the next; then computers_call runs on it, computers_list shows it, and computers_release lets it go", { timeout: 240_000 }, async (t) => {
@@ -307,7 +328,7 @@ test("computers_start: a run whose end could not be read stops the fallback: no 
 /** The tools over the computer package's own providers (their descriptors' GPUs and isolation; `providers`, as a server
  *  has them), with a scripted server whose Settings view says each of `ready` is ready for a sandbox, and whose runs read
  *  `script[provider]` in turn. */
-function needsServer(script, ready = ["daytona", "e2b", "modal"], providers = async () => PROVIDERS) {
+function needsServer(script, ready = ["daytona", "e2b", "modal"], providers = async () => PROVIDERS, { table = [], now = () => new Date() } = {}) {
   const calls = [];
   const bodies = [];
   const runs = new Map();
@@ -327,7 +348,7 @@ function needsServer(script, ready = ["daytona", "e2b", "modal"], providers = as
     const read = reads[Math.min(run.reads++, reads.length - 1)];
     return answer(200, { run_id: runId, ...read, computer: { ...run.computer, ...read.computer } });
   };
-  const tools = computerTools({ providers, table: [], now: () => new Date(), timing: { pollMs: 5, startMs: 1_000 } });
+  const tools = computerTools({ providers, table, now, timing: { pollMs: 5, startMs: 1_000 } });
   const tool = (name) => tools.find((one) => one.name === name);
   return { calls, bodies, tool, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
 }
