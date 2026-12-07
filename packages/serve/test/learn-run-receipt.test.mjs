@@ -32,10 +32,11 @@ const ROOT = 1;
 
 /** A server with no runner and agent `source` (its definition's `learning`), each run ended in the store as a runner ends
  *  it: its cost, its record's metrics, and the learning its end kept (`kept`, a learning_proposals row). */
-async function world(t, learning, options = {}) {
+async function world(t, learning, { definition = {}, ...options } = {}) {
   const server = await serve(t, { learning: "on", runner: false, ...options });
   const { api, store, baseUrl } = server;
-  assert.equal((await api("POST", "/agents", agent("source", learning === undefined ? {} : { learning }))).status, 201);
+  const made = await api("POST", "/agents", agent("source", { ...(learning === undefined ? {} : { learning }), ...definition }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
   const revisionId = (await store.agents.get("source")).currentRevision;
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, state = "ended", entries = [] } = {}) => {
@@ -122,7 +123,7 @@ test("a draft not checked yet counts toward its check: the run that wrote it, an
   const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", digest: DRAFT } };
   await end("wrote-1", { kept: wrote });
   assert.deepEqual(await receipt("wrote-1"), {
-    text: "Wrote my draft workflow `answer`; I can call it from my next run, and it runs first once its check passes. 3 more runs until I check my workflow to run it first.",
+    text: "Wrote my draft workflow `answer`; it serves once its check passes. 3 more runs until I check my workflow to run it first.",
     items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }, { kind: "runs_until", what: "check", n: 3 }],
   });
   // Offered the draft, served none (no promotion: not_promoted), no record names it: its check waits, nothing is checked.
@@ -138,6 +139,16 @@ test("a draft not checked yet counts toward its check: the run that wrote it, an
   // It handed back and the agent went on: the agent's own run, counted.
   await end("called-2", { body: learns(["answer"]), metrics: { path: "handed_back", workflow: "answer", workflow_digest: DRAFT, workflow_calls: [{ ...call("agent", DRAFT), outcome: "handed_back" }], first_choice: "not_promoted" }, kept: null });
   assert.equal((await receipt("called-2")).text, "Called my draft workflow `answer` (not checked yet). 1 more run until I check my workflow to run it first.");
+});
+
+// Review on #5182: a connected SDK agent's starts are given promoted workflows alone, and its draft is checked on its
+// native turns' shadow checks, never on this count: its receipt promises no call and counts toward no check.
+test("a connected SDK agent's draft: said written, it serves once its check passes; no count toward its check", async (t) => {
+  const { end, receipt } = await world(t, { draft_after: 2, serve_after: 5 }, { definition: { sdk: { runtime: "eve" } } });
+  await end("sdk-before-1");
+  const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", digest: DRAFT } };
+  await end("sdk-wrote-1", { kept: wrote });
+  assert.deepEqual(await receipt("sdk-wrote-1"), { text: "Wrote my draft workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] });
 });
 
 test("a purged run's words never come back through a receipt: its own read is gone, and a later run's receipt holds none of them", async (t) => {
@@ -217,7 +228,7 @@ test("a compiled draft is said written only when its round saved it; one whose s
   const compiled = { workflow: "answer", digest: DIGEST };
   const wrote = { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled };
   await end("wrote-1", { kept: wrote });
-  const written = { text: "Wrote my draft workflow `answer`; I can call it from my next run, and it runs first once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] };
+  const written = { text: "Wrote my draft workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }] };
   assert.deepEqual(await receipt("wrote-1"), written);
   // A follow-up's round drafted a revision that passed its checks, and its save was refused: the first round's workflow
   // is still the one written, and the run did keep something.
