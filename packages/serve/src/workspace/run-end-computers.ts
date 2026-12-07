@@ -63,7 +63,7 @@ import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, SERV
 import { providerSettingsNow } from "../archil-settings.js";
 import { KEY_TABLE, providerOptions } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type Store, StoreLaunchMissing } from "../store/index.js";
+import { type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { serverIdOf } from "./agent-computer.js";
 import { settingOf } from "./computer-for-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
@@ -88,7 +88,7 @@ const VENDOR_ENDS_ITS_OWN = "E2B, Daytona, Modal, Morph, Render, Vercel Sandbox,
 /** Why a run's end can't have its provider here, which no later try changes: its keys or options. */
 class NoProviderHere extends Error {}
 
-type EndingRun = Pick<NonNullable<Awaited<ReturnType<Store["runs"]["get"]>>>, "revisionId" | "epoch" | "startedAt">;
+type EndingRun = Pick<RunRow, "revisionId" | "epoch" | "startedAt">;
 
 /** A releaseOlder answer no later try changes: fenced by a later claim's computer (refused), asked wrongly, or cut. */
 const FINAL_CODES: ReadonlySet<string> = new Set(["refused", "invalid", "aborted"]);
