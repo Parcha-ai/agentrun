@@ -104,26 +104,12 @@ export interface JanitorDeps {
 /** One provider's sweep: what it ended, or why it could not sweep, in words. */
 export type ProviderSweep = { readonly provider: string; readonly swept: Result<Swept>; readonly terminalRecovery?: true };
 
+/** This store's runs by their hash (runHash), read once per sweep and only when a provider lists a hash. */
 type RunsByHash = () => Promise<ReadonlyMap<string, string>>;
-
-/** One lazy store read for hash ownership and providers' recovery filters. Deletes still check the run directly. */
-function sweepRunHashes(store: JanitorDeps["store"]) {
-  let listed: Promise<{ ids: ReadonlyMap<string, string>; terminal: ReadonlySet<string> }> | undefined;
-  const read = () => (listed ??= store.runs.list({}).then((runs) => {
-    const ids = new Map<string, string>();
-    const terminal = new Set<string>();
-    for (const run of runs) {
-      const hash = runHash(run.id);
-      ids.set(hash, run.id);
-      if (terminalRun(run)) terminal.add(hash);
-    }
-    return { ids, terminal };
-  }));
-  return {
-    byHash: async () => (await read()).ids,
-    recoveryRunHashes: async () => (await read()).terminal,
-  };
-}
+const runsByHash = (store: JanitorDeps["store"]): RunsByHash => {
+  let read: Promise<ReadonlyMap<string, string>> | undefined;
+  return () => (read ??= store.runs.list({}).then((rows) => new Map(rows.map((row) => [runHash(row.id), row.id]))));
+};
 
 /** The run a computer's labels name: by its run label, or its hash; undefined for none of this store's. */
 async function runOf(labels: ComputerInfo["labels"], byHash: RunsByHash): Promise<string | undefined> {
@@ -132,7 +118,11 @@ async function runOf(labels: ComputerInfo["labels"], byHash: RunsByHash): Promis
   return typeof named === "string" && named !== "" ? named : typeof hash === "string" && hash !== "" ? (await byHash()).get(hash) : undefined;
 }
 
-type SweepIdentity = { readonly matchesRunServer: (labels: ComputerInfo["labels"]) => Promise<boolean>; readonly ownerServer: string | undefined };
+type SweepIdentity = {
+  readonly matchesRunServer: (labels: ComputerInfo["labels"]) => Promise<boolean>;
+  readonly runServerOwns: (labels: ComputerInfo["labels"]) => Promise<boolean>;
+  readonly ownerServer: string | undefined;
+};
 
 /** Whether a listed computer is this server's and no claim holds it: its run (by its label, or its hash's) is in this
  *  store, and no claim holds the run now (by the store's clock), or one holds it at a later epoch than the computer's.
@@ -228,8 +218,8 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], by
     const owner = ownerOf(info.labels);
     const epoch = epochOf(info.labels);
     if (info.owned || info.owner || !owner.ok || owner.value !== undefined || !epoch.ok) return false;
-    const runId = await runOf(info.labels, byHash);
-    if (runId === undefined) return false;
+    const runId = info.labels[RUN_LABEL];
+    if (!runId || !(await identity.runServerOwns(info.labels))) return false;
     const hash = info.labels[RUN_HASH_LABEL];
     if (hash !== undefined && hash !== runHash(runId)) return false;
     const candidate = { runId, epoch: epoch.value };
@@ -332,7 +322,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   const writes = intervalWrites(store, deps.log, deps.now);
   const at = (deps.now ?? Date.now)();
   const keysOf = providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined));
-  const { byHash, recoveryRunHashes } = sweepRunHashes(store);
+  const byHash = runsByHash(store);
   // This server's id and its agents: its agents' own computers are swept by their owner (ownerGoneOf).
   const { settings, agents } = store;
   // A kept machine on Archil this sweep deletes has its park's mount credential removed before its row is marked ended,
@@ -342,9 +332,15 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   let identity: Promise<string> | undefined;
   const serverId = () => settings?.putIfAbsent ? (identity ??= serverIdOf({ settings })) : undefined;
   const ownerServer = agents ? await serverId() : undefined;
+  const readServerId = async () => serverId()?.catch(() => undefined);
   // The legacy path needs no store identity. A failed read cannot authorize a marked computer.
   const matchesRunServer: SweepIdentity["matchesRunServer"] = async (labels) =>
-    runServerMatches(labels, undefined) || runServerMatches(labels, await serverId()?.catch(() => undefined));
+    runServerMatches(labels, undefined) || runServerMatches(labels, await readServerId());
+  const runServerOwns: SweepIdentity["runServerOwns"] = async (labels) => {
+    // Only an unmarked machine matches without an identity. Recovery requires a present, matching marker.
+    if (runServerMatches(labels, undefined)) return false;
+    return runServerMatches(labels, await readServerId());
+  };
   // Archil's sandboxes in Mode 2's region, as the claim that made them had it.
   const providerSettings = await providerSettingsNow(computers.settings, store, deps.env);
   const out: ProviderSweep[] = [];
@@ -357,13 +353,13 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
       // failure alone.
       const options = providerOptions(entry.id, await keysOf(entry.id), providerSettings, computers.keyTable ?? KEY_TABLE);
       if (!options.ok) continue;
-      const provider = await make({ ...options.options, recoveryRunHashes }, { ledger: storeLedger(store.computerLedger, entry.id) });
+      const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
       const { lifetime, listing } = provider.capabilities();
       const terminalRecovery = lifetime === "vendor" && listing === "bulk";
       if (lifetime !== "janitor" && !terminalRecovery) continue;
       const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, entry.id) : undefined;
       const keeps = settings ? { settings, entry: entry.id, ...(revokeMount ? { revokeMount } : {}) } : undefined;
-      const { scoped, recoverTerminal } = thisServers(provider, store, byHash, { matchesRunServer, ownerServer }, at, (id) => writes.ended(entry.id, id), keeps, terminalRecovery);
+      const { scoped, recoverTerminal } = thisServers(provider, store, byHash, { matchesRunServer, runServerOwns, ownerServer }, at, (id) => writes.ended(entry.id, id), keeps, terminalRecovery);
       const swept = await bounded(deps.providerMs ?? JANITOR_PROVIDER_MS, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
       out.push({ provider: entry.id, swept, ...(terminalRecovery ? { terminalRecovery: true } : {}) });
     } catch (error) {

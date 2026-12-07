@@ -115,8 +115,6 @@ export interface RenderProviderOptions extends Omit<HostedOptions, "desktop" | "
 	/** The longest lifetime check takes, in ms: at most a day, the default. */
 	maxLifetimeMs?: number;
 	timeouts?: Partial<HostedTimeouts>;
-	/** For a provider made for terminal recovery: the run hashes whose guests its bulk listing may read. */
-	recoveryRunHashes?: () => Promise<ReadonlySet<string>>;
 }
 
 const API_URL = "https://api.render.com";
@@ -361,19 +359,17 @@ class RenderHost implements MachineHost {
 	readonly #owner: string;
 	readonly #fetch: typeof fetch;
 	readonly #pollMs: number;
-	readonly #recoveryRunHashes: RenderProviderOptions["recoveryRunHashes"];
 	/** What this process keeps of the workspace's sandboxes (KEPT): every provider of the workspace shares it. */
 	readonly #labels: Kept["labels"];
 	readonly #ending: Kept["ending"];
 	/** The box build's name once Render read it succeeded: prepareImage asks no more. */
 	#built: string | undefined;
 
-	constructor(options: { apiKey: string; ownerId: string; fetch: typeof fetch; pollMs: number; recoveryRunHashes: RenderProviderOptions["recoveryRunHashes"] }) {
+	constructor(options: { apiKey: string; ownerId: string; fetch: typeof fetch; pollMs: number }) {
 		this.#apiKey = options.apiKey;
 		this.#owner = options.ownerId;
 		this.#fetch = options.fetch;
 		this.#pollMs = options.pollMs;
-		this.#recoveryRunHashes = options.recoveryRunHashes;
 		this.#api = this.#client(API_URL, () => this.#apiKey);
 		({ labels: this.#labels, ending: this.#ending } = keptOf(this.#owner));
 	}
@@ -600,8 +596,6 @@ class RenderHost implements MachineHost {
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
 		const end = Date.now() + ctx.timeoutMs;
 		const whole = wholeName(labels);
-		const recoveryHashes = whole === undefined ? await this.#recoveryRunHashes?.() : undefined;
-		if (recoveryHashes?.size === 0) return [];
 		// Only what was kept before the listing began is let go: a sandbox made while it ran may not be on its pages.
 		const kept = [...new Set([...this.#labels.keys(), ...this.#ending])];
 		const listed = orThrow(
@@ -627,7 +621,7 @@ class RenderHost implements MachineHost {
 		}
 		const ours = live.filter((found) => {
 			const parts = nameParts(found.name);
-			return parts !== undefined && mayCarry(parts, labels) && (recoveryHashes === undefined || (parts.run !== undefined && recoveryHashes.has(parts.run)));
+			return parts !== undefined && mayCarry(parts, labels);
 		});
 		const read = await eachAtMost(ours, LABEL_READS, async (found) => ({ found, ...(await this.#labelsOf(found, ctx, end, labels, whole !== undefined)) }));
 		const unread = read.flatMap(({ found, unread: why }) => (why === undefined ? [] : [`${found.id}: ${why}`]));
@@ -818,10 +812,10 @@ export class RenderProvider extends HostedProvider {
 	}
 
 	constructor(options: RenderProviderOptions) {
-		const { apiKey, ownerId, fetch: fetcher = globalThis.fetch, timeouts = {}, recoveryRunHashes, ...rest } = options ?? ({} as RenderProviderOptions);
+		const { apiKey, ownerId, fetch: fetcher = globalThis.fetch, timeouts = {}, ...rest } = options ?? ({} as RenderProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, a Render API key, is required: the provider reads no environment, so the caller passes it");
 		if (typeof ownerId !== "string" || !OWNER_ID.test(ownerId)) throw new Error(`options.ownerId is the Render workspace its sandboxes live in (tea-… for a team, usr-… for a person), not ${JSON.stringify(ownerId)}`);
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
-		super(new RenderHost({ apiKey, ownerId, fetch: fetcher, pollMs: timeoutsOf(timeouts).pollMs, recoveryRunHashes }), { ...rest, timeouts });
+		super(new RenderHost({ apiKey, ownerId, fetch: fetcher, pollMs: timeoutsOf(timeouts).pollMs }), { ...rest, timeouts });
 	}
 }

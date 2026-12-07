@@ -517,19 +517,6 @@ test("a listing reads labels files a few at a time, all within its bound, and on
 	assert.deepEqual((await host.get(runId(3), CTX)).labels, own, "get keeps the name's labels");
 });
 
-test("a recovery listing reads labels only for the requested run hashes", async () => {
-	const { render, ids } = wedgedRender(1, { wedged: new Map([[runId(1), "exits"]]) });
-	const name = "computer-000000000001";
-	plant(render, runId(1), `${name}-r${runHash("run-2")}-e1`, { labels: {
-		"agentrun.computer": "1", "agentrun.computer.name": name, "agentrun.run": "run-2", "agentrun.epoch": "1",
-	} });
-	const listed = await provider(render, { recoveryRunHashes: async () => new Set([runHash("run-1")]) }).list({});
-	assert.equal(listed.ok, true, listed.error?.message);
-	assert.deepEqual(listed.value.map(({ ref }) => ref.id), ids);
-	assert.ok(render.runs().length > 0);
-	assert.ok(render.runs().every(({ url }) => url.hostname.startsWith(`${ids[0]}.`)));
-});
-
 test("a listing with an unreadable sandbox this host terminated, which Render still reads running, succeeds: its guest is never read", async () => {
 	const { render, ids } = wedgedRender(3, { wedged: new Map([[runId(1), "exits"]]) });
 	const { host } = provider(render);

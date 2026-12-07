@@ -81,6 +81,7 @@ function computers(providers, keys, unreadable = []) {
 const HERE = "0123456789ab";
 const THERE = "fedcba987654";
 const stamped = (run, epoch, server) => ({ ...labels(run, epoch), "agentrun.run.server": server });
+const settingsFor = (server) => ({ get: async () => undefined, putIfAbsent: async () => ({ v: 1, id: server }) });
 
 function sharedAccount(id, foreignEpoch = 1, options) {
   const run = "run-mine";
@@ -88,7 +89,7 @@ function sharedAccount(id, foreignEpoch = 1, options) {
     const base = store({ [run]: row });
     return {
       ...base,
-      settings: { get: async () => undefined, putIfAbsent: async () => ({ v: 1, id: server }) },
+      settings: settingsFor(server),
       runs: { ...base.runs, launch: async () => ({ body: {} }) },
       agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: id } } }) },
     };
@@ -272,10 +273,10 @@ test("closing the janitor never waits on a stuck vendor call past its bound (rev
 test("vendor recovery uses listing capabilities and keeps providers without keys or bulk listing out", async () => {
   const keyless = provider("orgo", theThree());
   const scoped = provider("daytona", theThree(), { lifetime: "vendor", listing: "scoped" });
-  const bulk = provider("bulk-vendor", theThree(), { lifetime: "vendor", listing: "bulk" });
+  const bulk = provider("bulk-vendor", [{ name: "mine-late", labels: stamped("run-mine", 1, HERE), deadline: PAST }], { lifetime: "vendor", listing: "bulk" });
   const unknown = provider("browserbase", theThree(), { lifetime: "vendor" });
   const configured = computers([keyless, scoped, bulk, unknown], { DAYTONA_KEY: "k", "BULK-VENDOR_KEY": "k", BROWSERBASE_KEY: "k" });
-  const swept = await sweepServerComputers({ store: store(), computers: configured, now: () => NOW });
+  const swept = await sweepServerComputers({ store: { ...store(), settings: settingsFor(HERE) }, computers: configured, now: () => NOW });
   assert.deepEqual(swept.map(({ provider }) => provider), ["bulk-vendor"]);
   assert.deepEqual(bulk.released, [["mine-late", "delete"]]);
   assert.deepEqual([keyless.released, scoped.released, unknown.released], [[], [], []]);
@@ -299,24 +300,26 @@ test("vendor recovery leaves all computers when the store identity is unreadable
 });
 
 test("the vendor sweep recovers a terminal run's computer after its end could not release it", async () => {
-  const daytona = provider("daytona", [{ name: "ended", labels: labels("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
+  const stamp = (run, epoch) => stamped(run, epoch, HERE);
+  const daytona = provider("daytona", [{ name: "ended", labels: stamp("run-mine", 1), deadline: new Date(NOW + 60_000) }], { lifetime: "vendor", listing: "bulk" });
   const release = daytona.made.release;
   let attempts = 0;
   daytona.made.release = async () => ({ ok: false, error: { code: ++attempts < 3 ? "unreachable" : "refused", message: "the vendor did not release the computer" } });
   assert.equal((await daytona.made.release({ id: "ended", name: "ended" }, "delete")).ok, false);
+  const testStore = store({
+    ...RUNS,
+    "run-mine": { ...RUNS["run-mine"], revisionId: "rev" },
+    "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW },
+    "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
+  });
   const deps = {
-    store: store({
-      ...RUNS,
-      "run-mine": { ...RUNS["run-mine"], revisionId: "rev" },
-      "run-purged": { ...RUNS["run-mine"], id: "run-purged", purgedAt: NOW },
-      "run-held": { ...RUNS["run-mine"], id: "run-held", held: 1 },
-    }),
+    store: { ...testStore, settings: settingsFor(HERE) },
     computers: computers([daytona], { DAYTONA_KEY: "k" }),
     now: () => NOW,
   };
   const log = [];
   await runEndComputers({
-    store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, settings: { get: async () => undefined }, agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "daytona" } } }) } },
+    store: { ...deps.store, runs: { ...deps.store.runs, launch: async () => ({ body: {} }) }, agents: { revision: async () => ({ body: { computer: { kind: "desktop", provider: "daytona" } } }) } },
     computers: { ...deps.computers, launch() {}, launches: () => false },
     log: (line) => log.push(line), retryMs: 1,
   })({ runId: "run-mine", epoch: 1 });
@@ -326,13 +329,14 @@ test("the vendor sweep recovers a terminal run's computer after its end could no
 
   daytona.made.release = release;
   const controls = [
-    { name: "live", labels: labels("run-live", 2), deadline: PAST },
-    { name: "parked", labels: labels("run-parked", 2) },
-    { name: "foreign", labels: labels("run-elsewhere", 1), deadline: PAST },
-    { name: "newer", labels: labels("run-mine", 2) },
-    { name: "unknown-epoch", labels: { "agentrun.run": "run-mine" }, deadline: PAST },
-    { name: "purged", labels: labels("run-purged", 1), deadline: PAST },
-    { name: "held", labels: labels("run-held", 1), deadline: PAST },
+    { name: "live", labels: stamp("run-live", 2), deadline: PAST },
+    { name: "parked", labels: stamp("run-parked", 2) },
+    { name: "unknown-run", labels: stamp("run-elsewhere", 1), deadline: PAST },
+    { name: "newer", labels: stamp("run-mine", 2) },
+    { name: "unknown-epoch", labels: { "agentrun.run": "run-mine", "agentrun.run.server": HERE }, deadline: PAST },
+    { name: "hash-only", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.run.server": HERE, "agentrun.epoch": "1" }, deadline: PAST },
+    { name: "purged", labels: stamp("run-purged", 1), deadline: PAST },
+    { name: "held", labels: stamp("run-held", 1), deadline: PAST },
   ];
   daytona.computers.push(...controls);
   await sweepServerComputers(deps);
@@ -346,7 +350,8 @@ test("the vendor sweep rechecks the terminal run after marking a kept computer",
   t.after(() => real.close());
   const kept = { provider: "daytona", kind: "sandbox", id: "kept", name: "kept", epoch: 1, until: NOW + 60_000 };
   await real.settings.put(keptKeyOf("run-mine"), kept);
-  const daytona = provider("daytona", [{ name: "kept", labels: labels("run-mine", 1) }], { lifetime: "vendor", listing: "bulk" });
+  await real.settings.put(SERVER_ID_KEY, { v: 1, id: HERE });
+  const daytona = provider("daytona", [{ name: "kept", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing: "bulk" });
   const db = store();
   const get = db.runs.get;
   db.runs.get = async (id) => (await readKept(real.settings, id))?.ending ? { ...await get(id), purgedAt: NOW } : get(id);
@@ -363,6 +368,7 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
   const replacement = { ...kept, epoch: 2, until: NOW + 120_000 };
   const key = keptKeyOf("run-mine");
   await real.settings.put(key, kept);
+  await real.settings.put(SERVER_ID_KEY, { v: 1, id: HERE });
   let replaced = false;
   const settings = {
     ...real.settings,
@@ -374,7 +380,7 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
       return real.settings.replaceIf(key, was, value);
     },
   };
-  const daytona = provider("daytona", [{ name: "kept", labels: labels("run-mine", 1) }], { lifetime: "vendor", listing: "bulk" });
+  const daytona = provider("daytona", [{ name: "kept", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing: "bulk" });
   const db = store();
   db.runs.get = async (id) => replaced ? { ...RUNS[id], state: "parked", epoch: replacement.epoch } : RUNS[id];
 
@@ -383,32 +389,6 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
   assert.equal(one.swept.ok, false);
   assert.deepEqual(daytona.released, []);
   assert.deepEqual(await real.settings.get(key), replacement);
-});
-
-test("hash ownership and recovery filters share one run listing per sweep", async () => {
-  const orgo = provider("orgo", [{ name: "mine-by-hash", labels: { "agentrun.run.hash": runHash("run-mine"), "agentrun.epoch": "1" }, deadline: PAST }]);
-  const vendor = provider("bulk-vendor", [], { lifetime: "vendor", listing: "bulk" });
-  const configured = computers([orgo, vendor], { ORGO_KEY: "k", "BULK-VENDOR_KEY": "k" });
-  let hashes;
-  configured.providers["bulk-vendor"] = async (options) => {
-    vendor.made.list = async () => {
-      hashes = await options.recoveryRunHashes();
-      return { ok: true, value: [] };
-    };
-    return vendor.made;
-  };
-  const db = store();
-  const list = db.runs.list;
-  let reads = 0;
-  db.runs.list = async () => {
-    reads++;
-    return list();
-  };
-
-  await sweepServerComputers({ store: db, computers: configured, now: () => NOW });
-  assert.deepEqual(orgo.released, [["mine-by-hash", "delete"]]);
-  assert.deepEqual(hashes, new Set([runHash("run-mine")]));
-  assert.equal(reads, 1);
 });
 
 test("the janitor sweeps at its start and then on its interval; a failing provider is said once and the others are swept", async (t) => {
