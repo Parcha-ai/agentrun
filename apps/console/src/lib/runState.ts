@@ -1,3 +1,4 @@
+import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
@@ -30,8 +31,6 @@ export type RunView = {
   messageMode: MessageMode | null;
 };
 
-const FINAL = new Set<RunStatus>(["completed", "failed", "cancelled"]);
-
 /** The mode `POST /v2/runs/{id}/messages` takes for a run, by the contract's table: `steer` while queued or working with a
  *  live turn, `answer` when it waits on a question, `follow_up` after a stop, while parked (working, idle) or once
  *  completed; none once failed or cancelled. A mode the server turned off is not offered; a workflow run only steers,
@@ -63,7 +62,7 @@ export const needsReview = (status: RunStatus, review?: unknown) => status === "
  *  An agentic run working with no live turn (working, idle) reads Between turns, never Working: nothing runs until its
  *  next turn. */
 export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null): RunView {
-  const final = FINAL.has(status);
+  const final = isTerminalStatus(status);
   const agentic = kind === "agentic";
   const escalated = isEscalated(status, error);
   const reviewing = needsReview(status, review);
@@ -80,12 +79,12 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
   const tone: Tone =
     escalated || reviewing ? "warning"
     : status === "completed" ? "success" : status === "failed" ? "error" : status === "cancelled" ? "muted"
-    : status === "input_required" || status === "paused" ? "warning" : "active";
+    : isPersonWaitStatus(status) ? "warning" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);
   return {
     label,
     tone,
-    live: status === "queued" || status === "working",
+    live: isQueuedOrWorking(status),
     needsYou: status === "input_required",
     final,
     canStop: agentic && status === "working" && state === "working",
