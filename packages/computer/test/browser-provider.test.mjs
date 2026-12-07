@@ -194,6 +194,25 @@ for (const [id, vendor] of Object.entries(VENDORS)) {
 		assert.equal(empty.error.code, "invalid");
 	});
 
+	test(`${id}: a server marker and a long run label round trip through browser metadata`, async () => {
+		const fake = vendor.fake();
+		const provider = await vendor.make(fake);
+		const run = "r".repeat(128);
+		const server = "0123456789ab";
+		const scope = { "agentrun.run": run, "agentrun.epoch": "2" };
+		const labels = { ...scope, "agentrun.run.server": server, "agentrun.session": "session-1" };
+		const marked = spec({ labels });
+		assert.deepEqual(provider.check(marked), []);
+		const created = value(await provider.create(marked, newRequest()), "create and read back");
+		const { body } = vendor.creates(fake)[0];
+		const sent = body.userMetadata ?? body.tags;
+		assert.equal(sent[id === "browserbase" ? "agentrun_run_server" : "agentrun.run.server"], server);
+		assert.equal(Object.keys(sent).length, 6, "four caller labels plus the create and attempt labels");
+		const listed = value(await provider.list(scope), "list by run and epoch");
+		assert.deepEqual(listed.map((info) => ({ ref: info.ref, labels: info.labels })), [{ ref: created, labels }]);
+		assert.equal(value(await provider.attach({ labels: scope }), "attach by run and epoch").id, created.id);
+	});
+
 	test(`${id}: connect hands over the vendor's signed CDP URL, and a client that answers hello and ping from the vendor`, async () => {
 		const fake = vendor.fake();
 		const provider = await vendor.make(fake);
