@@ -3,7 +3,7 @@
 // (the computer module's reference behaviour), refused in words with none; and a registry that lacks an executor for a
 // tool the model sees is refused when it is built.
 import assert from "node:assert/strict";
-import { readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -224,6 +224,28 @@ test("closing a terminal's input after an earlier partial line ends the input: i
   assert.equal(closed.text, "Wrote 0 bytes to background process 1's stdin, then closed it. Read what it answers with bash_output.");
   await until(async () => /exited with code 0/.test((await r.invoke("bash_output", { id: "1" }, { hands })).text), "cat to end on the end of its input");
   assert.match((await r.invoke("bash_output", { id: "1" }, { hands })).text, /\n\nhello$/);
+});
+
+test("a computer that cannot allocate a terminal refuses tty without starting a process, and plain stdin still works", async (t) => {
+  const { root, hands } = localHands({ processes: true });
+  t.after(() => hands.processes.reap());
+  const start = hands.processes.start.bind(hands.processes);
+  hands.processes.start = (spec) => {
+    if (spec.pty) throw Object.assign(new Error("cannot open /dev/ptmx"), { code: "unsupported" });
+    return start(spec);
+  };
+  const call = (name, args) => registry().invoke(name, args, { hands });
+  const refused = await call("bash_background", { command: "true", tty: true });
+  assert.equal(refused.error, "the run's box did not start the process: cannot open /dev/ptmx");
+  assert.equal(hands.processes.starts, 0);
+  assert.equal(existsSync(join(root, "background", "1", "output.log")), false);
+  assert.equal((await call("bash_list", {})).text, "No background processes in this run's box: bash_background starts one.");
+
+  const plain = await call("bash_background", { command: "read line; echo $line; sleep 30" });
+  assert.equal(plain.details.id, "1");
+  assert.equal((await call("bash_input", { id: "1", text: "plain\n" })).error, undefined);
+  await until(async () => /\n\nplain\n$/.test((await call("bash_output", { id: "1" })).text), "the plain process's output");
+  assert.match((await call("bash_signal", { id: "1", signal: "KILL" })).text, /ended by signal KILL/);
 });
 
 test("with no shell, bash is not listed, and a call of it anyway is refused in words that say how to get one, its executor never run", async () => {
