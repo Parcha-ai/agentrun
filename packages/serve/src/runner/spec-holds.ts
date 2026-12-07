@@ -157,7 +157,10 @@ export class SpecHolds {
     // removed here, with no tools' end).
     if (kept) await (this.#checkoutEnded ?? this.#held.checkout?.end())?.catch((error: unknown) => log(words(error)));
     else await this.endCheckout();
-    const failed = await computer?.release().catch((error: unknown) => ({ kind: "failed", reason: words(error) } as const));
+    const failed = await computer?.release().then(
+      () => undefined,
+      (error: unknown) => ({ kind: "failed", reason: words(error) } as const),
+    );
     if (!kept) {
       await archil?.revoke().catch(async (error: unknown) => {
         log(`the run's Archil mount credential could not be revoked: ${words(error)} (its remove is left for the janitor's next pass)`);
