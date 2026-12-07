@@ -684,17 +684,37 @@ export async function sealBake(entry: HarnessInstallEntry, at: string, pins: Har
 
 /** The seal at `path` when it is a file held alone (heldBy, no group or world write, no link) of the seal's shape. */
 function readSealSync(path: string): BakeSeal | undefined {
-  let seal: Partial<BakeSeal> | undefined;
   try {
     const st = lstatSync(path);
     if (!st.isFile() || !heldBy(st) || (st.mode & 0o022) !== 0) return undefined;
-    seal = JSON.parse(readFileSync(path, "utf8")) as Partial<BakeSeal>;
+    return sealIn(readFileSync(path, "utf8"));
   } catch {
     // A seal that can't be read or isn't JSON (cut short) is no seal: undefined, so the caller says why the install can't
     // be used, never throws.
     return undefined;
   }
+}
+
+/** The seal a seal file's text holds (its tree and lock), else undefined. */
+function sealIn(text: string): BakeSeal | undefined {
+  const seal = JSON.parse(text) as Partial<BakeSeal> | undefined;
   return typeof seal?.tree === "string" && typeof seal.lock === "string" ? { tree: seal.tree, lock: seal.lock } : undefined;
+}
+
+/** The seal at `path` read where its owner can't be seen (a run's process holding an install to its runner's look
+ *  without owners): read only when its stat line, every field but the owner, is `line`, the one its runner's look found,
+ *  before the read and again after it; else undefined. A seal chowned, chmod'ed, rewritten or replaced since that look has
+ *  another line. */
+function heldSealSync(path: string, line: string): BakeSeal | undefined {
+  try {
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isFile() || statLine(before) !== line) return undefined;
+    const seal = sealIn(readFileSync(path, "utf8"));
+    const after = lstatSync(path, { bigint: true });
+    return statLine(after) === line ? seal : undefined;
+  } catch {
+    return undefined;
+  }
 }
 const readSeal = async (path: string): Promise<BakeSeal | undefined> => readSealSync(path);
 
@@ -926,7 +946,13 @@ export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: strin
   // look.ts): the runner made every check here in the host's view, and this process can make none of them by owner.
   const namedRoot = rootNamedIn();
   const heldAt = namedRoot === undefined ? undefined : bakedDirOf(namedRoot, id, { version, platform });
-  if (heldAt !== undefined && heldLookAt(heldAt)) return readSealSync(bakedSealOf(heldAt))?.lock === archive ? { at: heldAt } : { why: "it was not laid from the archive this server pins" };
+  const looked = heldAt === undefined ? undefined : heldLookAt(heldAt);
+  if (heldAt !== undefined && looked) {
+    // Its seal is root's, which this process sees as the overflow uid: read by the look's line, never by owner.
+    const seal = typeof looked.seen.seal === "string" ? heldSealSync(bakedSealOf(heldAt), looked.seen.seal) : undefined;
+    if (!seal) return { why: "its seal is not the one its runner looked at" };
+    return seal.lock === archive ? { at: heldAt } : { why: "it was not laid from the archive this server pins" };
+  }
   const named = bakedRootOf(env);
   if (named && "why" in named) return named;
   const root = named?.root;
