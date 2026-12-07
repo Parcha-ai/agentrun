@@ -662,6 +662,55 @@ test("a death's hand-back is counted on the run's attempts: each claim reads the
   await a.release(next, {});
 });
 
+// A store fault's hand-back (runner.ts storeFaulted) is said on its claim's attempt in the release's own write
+// (run_attempts.fault), and each claim counts its turn's (Claim.storeFaults) in the statement that counts its deaths:
+// separate causes, separate counts; a death given with it is the cause; a fenced release counts none; a new turn starts
+// at none.
+test("a store fault's hand-back is counted on the run's attempts, per turn, apart from its deaths: a death given with it wins, and a fenced release counts none", async (t) => {
+  const { server, runners: [a, b] } = await stores({ runners: 2 });
+  await queue(server, RUN);
+  const claimed = async (store, runner) => {
+    const [claim] = await store.runs.claimMany(runner, 1, { leaseMs: 60_000 });
+    assert.equal(claim?.runId, RUN);
+    return claim;
+  };
+  const counts = [];
+  let claim = await claimed(a, "runner-a");
+  counts.push([claim.turn, claim.deaths, claim.storeFaults]);
+  await a.release(claim, { cut: "retry", fault: "store" });
+  claim = await claimed(b, "runner-b");
+  counts.push([claim.turn, claim.deaths, claim.storeFaults]);
+  await b.release(claim, { cut: "retry", died: "signal" });
+  claim = await claimed(a, "runner-a");
+  counts.push([claim.turn, claim.deaths, claim.storeFaults]);
+  // One hand-back carries one cause: a death given with a fault is the death.
+  await a.release(claim, { cut: "retry", died: "crash", fault: "store" });
+  claim = await claimed(b, "runner-b");
+  counts.push([claim.turn, claim.deaths, claim.storeFaults]);
+  await b.release(claim, { cut: "retry", fault: "store" });
+  claim = await claimed(a, "runner-a");
+  counts.push([claim.turn, claim.deaths, claim.storeFaults]);
+  assert.deepEqual(counts, [[1, 0, 0], [1, 0, 1], [1, 1, 1], [1, 2, 1], [1, 2, 2]], "each claim counts the turn's deaths and store faults before it, on either runner, apart");
+  // Released with nothing cut (the turn ended: a park, a person's next message), the next claim starts a turn at none.
+  await a.release(claim, {});
+  claim = await claimed(b, "runner-b");
+  assert.deepEqual([claim.turn, claim.deaths, claim.storeFaults], [2, 0, 0], "a new turn starts at none");
+  await b.release(claim, { state: "parked" });
+
+  // A claim another runner took over once its lease ran out releases with a fault: Fenced, and nothing of it counts.
+  await queue(server, "run-2");
+  const [stale] = await a.runs.claimMany("runner-x", 1, { leaseMs: 1 });
+  assert.equal(stale?.runId, "run-2");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const [taker] = await b.runs.claimMany("runner-y", 1, { leaseMs: 60_000 });
+  assert.equal(taker?.runId, "run-2", "the lapsed claim's run taken over");
+  await assert.rejects(a.release(stale, { cut: "retry", fault: "store" }), (error) => error instanceof Fenced);
+  await b.release(taker, { cut: "retry" });
+  const [next] = await a.runs.claimMany("runner-x", 1, { leaseMs: 60_000 });
+  assert.equal(next?.storeFaults, 0, "the fenced release counted no store fault");
+  await a.release(next, {});
+});
+
 test("lostInARow counts the claims, ending with the claim's own, that took its turn over from a lost runner (crash or lease_lapse)", () => {
   const row = (epoch, turn, cause) => ({ runId: RUN, epoch, turn, attempt: 1, cause, cut: null, runner: "r", from: "running", journalFrom: 1, claimedAt: 0 });
   const rows = [row(1, 1, null), row(2, 1, "crash"), row(3, 1, "lease_lapse"), row(4, 1, "crash")];
@@ -709,5 +758,22 @@ test("a claim given back before its loop starts keeps its turn's deaths: the nex
   assert.deepEqual([next.turn, next.deaths], [1, 2], "the same turn, its two deaths counted");
   const rows = (await server.runAttempts.forRun(RUN)).sort((x, y) => x.epoch - y.epoch);
   assert.deepEqual(rows.map((row) => [row.runner, row.turn, row.cut]), [["runner-x", 1, "retry"], ["runner-y", 1, "retry"], ["runner-gated", 1, "drain"], ["runner-z", 1, null]]);
+  await a.release(next, {});
+});
+
+test("a claim given back before its loop starts keeps its turn's store faults too: the next claim works the same turn and counts them", async (t) => {
+  const { server, runners: [a] } = await stores({ runners: 1 });
+  await queue(server, RUN);
+  const [first] = await a.runs.claimMany("runner-x", 1, { leaseMs: 60_000 });
+  assert.equal(first?.runId, RUN);
+  await a.release(first, { cut: "retry", fault: "store" });
+  const asked = [];
+  const createLoop = () => ({ start: async () => ({ state: "interrupted" }), command: async () => ({ taken: true }), stop: async () => {} });
+  const gated = runnerOn(t, a, { createLoop }, "runner-gated", { claimGate: async (fresh) => (asked.push(fresh), fresh ? "closed for a test" : undefined) });
+  await until(() => asked.includes(true), "the gate asked fresh after a claim");
+  await gated.close();
+  const [next] = await a.runs.claimMany("runner-z", 1, { leaseMs: 60_000 });
+  const rows = (await server.runAttempts.forRun(RUN)).sort((x, y) => x.epoch - y.epoch);
+  assert.deepEqual([next?.runId, next?.turn, next?.storeFaults], [RUN, 1, 1], `the same turn, its store fault counted: ${JSON.stringify(rows)}`);
   await a.release(next, {});
 });
