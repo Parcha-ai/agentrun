@@ -1,0 +1,148 @@
+import { act, createElement, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import { ClientError } from "@/lib/clientError";
+import type { FalModelsPage, FalModelsQuery, ToolSettings } from "@/lib/v2";
+import { FalModels, falIdsOf, falPricedBefore, withFalIds } from "./FalModels";
+
+// The Tools step's fal models: the agent's own list (tool_settings.fal.models, ids alone) and the priced models to pick
+// from (GET /v2/settings/fal/models). A pick adds an id; a price is the server's, shown read-only, never typed.
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: ReturnType<typeof createRoot> | undefined;
+afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; });
+
+const PRICING_GATEWAY = "each job is held and booked at the operator's price for its model (AGENT_FAL_PRICES, this server's config), the model gateway's price for its route";
+const GATEWAY: FalModelsPage = {
+  route: "gateway", pricing: PRICING_GATEWAY,
+  models: [{ id: "fal-ai/flux/schnell", price_usd: 0.003 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }],
+};
+const DIRECT: FalModelsPage = {
+  route: "direct", pricing: "each job is priced at fal's list price for its input",
+  models: [
+    { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image", featured: true },
+    { id: "fal-ai/old-thing", name: "Old Thing", category: "image-to-video", retires_at: "2026-12-31T08:00:00.000Z", replacement: "fal-ai/new-thing" },
+  ],
+  next_cursor: "Mg",
+};
+
+const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+const type = async (input: HTMLInputElement, value: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+const click = async (el: Element) => act(async () => { (el as HTMLElement).click(); });
+
+/** The section with its settings kept as an editor keeps them; `pages` answers each search in turn. */
+async function render(initial: ToolSettings, pages: (FalModelsPage | Error | ((signal?: AbortSignal) => Promise<FalModelsPage>))[] = [GATEWAY]) {
+  const asked: FalModelsQuery[] = [];
+  const seen: ToolSettings[] = [];
+  const search = async (query: FalModelsQuery, signal?: AbortSignal) => {
+    asked.push(query);
+    const next = pages.shift() ?? { route: "none" as const, models: [] };
+    if (typeof next === "function") return next(signal);
+    if (next instanceof Error) throw next;
+    return next;
+  };
+  function Host() {
+    const [settings, setSettings] = useState(initial);
+    return createElement(FalModels, { settings, search, onChange: (next: ToolSettings) => { seen.push(next); setSettings(next); } });
+  }
+  const host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  act(() => root!.render(createElement(Host)));
+  await flush();
+  const listed = (id: string) => host.querySelector(`[data-listed="${id}"]`) as HTMLElement | null;
+  const row = (id: string) => host.querySelector(`[data-model="${id}"]`) as HTMLElement | null;
+  const button = (label: string) => host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+  const byText = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text);
+  return { host, asked, seen, listed, row, button, byText, last: () => seen.at(-1)! };
+}
+
+describe("FalModels", () => {
+  it("takes no price anywhere: the section has no input but its search", async () => {
+    const page = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings);
+    const inputs = [...page.host.querySelectorAll("input")];
+    expect(inputs.map((i) => i.getAttribute("aria-label"))).toEqual(["Search fal models"]);
+  });
+
+  it("on the gateway, lists the operator's priced models, read-only, and adds a pick as an id; fal's other settings are kept", async () => {
+    const page = await render({ fal: { permission: "ask" }, web_search: { provider: "firecrawl" } } as ToolSettings);
+    expect(page.asked).toEqual([{}]);
+    expect(page.row("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    expect(page.host.textContent).toContain("the operator's price for its model");
+    expect(page.host.querySelector('[aria-label="Category"]')).toBeNull();
+    await click(page.button("Add fal-ai/flux/schnell"));
+    expect(page.last()).toEqual({ fal: { permission: "ask", models: ["fal-ai/flux/schnell"] }, web_search: { provider: "firecrawl" } });
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    expect(page.button("fal-ai/flux/schnell is listed").disabled).toBe(true);
+  });
+
+  it("on the gateway, marks a listed model the operator does not price: its jobs are refused", async () => {
+    const page = await render({ fal: { models: ["fal-ai/flux/schnell", "fal-ai/unpriced"] } } as ToolSettings);
+    expect(page.listed("fal-ai/unpriced")!.textContent).toContain("no operator price: refused");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).not.toContain("refused");
+  });
+
+  it("reads the shape before as its ids, uses none of its prices, and writes the ids alone when asked", async () => {
+    const before = { fal: { permission: "allow", models: { "fal-ai/flux/schnell": 0, "fal-ai/recraft/v3/text-to-image": 9 } } } as unknown as ToolSettings;
+    expect(falIdsOf(before)).toEqual(["fal-ai/flux/schnell", "fal-ai/recraft/v3/text-to-image"]);
+    expect(falPricedBefore(before)).toBe(true);
+    const page = await render(before);
+    expect(page.host.textContent).toContain("Those prices are not used");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
+    expect(page.listed("fal-ai/recraft/v3/text-to-image")!.textContent).toContain("$0.04 a job");
+    expect(page.host.textContent).not.toContain("$9");
+    await click(page.byText("Keep the ids alone")!);
+    expect(page.last()).toEqual({ fal: { permission: "allow", models: ["fal-ai/flux/schnell", "fal-ai/recraft/v3/text-to-image"] } });
+    expect(page.host.textContent).not.toContain("Those prices are not used");
+  });
+
+  it("removing the last model drops the models key alone", async () => {
+    const page = await render({ fal: { permission: "allow", models: ["fal-ai/flux/schnell"] } } as ToolSettings);
+    await click(page.button("Remove fal-ai/flux/schnell"));
+    expect(page.last()).toEqual({ fal: { permission: "allow" } });
+    expect(withFalIds({ fal: { models: ["a"] } } as ToolSettings, [])).toEqual({});
+    expect(falIdsOf({})).toEqual([]);
+  });
+
+  it("says the server's note when nothing can be offered", async () => {
+    const note = "fal: no operator prices (AGENT_FAL_PRICES is not set); every fal job on the model gateway is refused unsent until AGENT_FAL_PRICES names each model's price";
+    const page = await render({}, [{ route: "gateway", pricing: PRICING_GATEWAY, models: [], note }]);
+    expect(page.host.textContent).toContain(note);
+    expect(page.host.querySelector('[data-model]')).toBeNull();
+  });
+
+  it("on a server's own fal key, fal's priced catalog: featured, a category, a retiring model, fal's list price, more pages", async () => {
+    const busy = new ClientError(424, "upstream_failed", "fal's model catalog is busy (it limits listings without a key): try again in 55 s. Nothing was listed.");
+    const page = await render({ fal: { models: ["fal-ai/flux/schnell"] } } as ToolSettings, [DIRECT, { route: "direct", pricing: DIRECT.pricing, models: [{ id: "fal-ai/more", name: "More", category: "text-to-image" }] }, busy]);
+    expect(page.row("fal-ai/flux/schnell")!.textContent).toContain("featured");
+    expect(page.row("fal-ai/old-thing")!.textContent).toContain("retires 2026-12-31");
+    expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("fal's list price");
+    expect(page.host.textContent).not.toMatch(/\$[\d.]+ a job/);
+    await click(page.byText("More models")!);
+    await flush();
+    expect(page.asked[1]).toEqual({ cursor: "Mg" });
+    expect(page.row("fal-ai/more")).toBeTruthy();
+    await type(page.host.querySelector('input[aria-label="Search fal models"]') as HTMLInputElement, "kling");
+    await act(async () => { (page.host.querySelector("form[role=search]") as HTMLFormElement).requestSubmit(); });
+    await flush();
+    expect(page.asked[2]).toEqual({ q: "kling" });
+    expect(page.host.querySelector('[role="alert"]')?.textContent).toBe("fal's model catalog is busy (it limits listings without a key): try again in 55 s. Nothing was listed.");
+  });
+
+  it("a page still being read when the search changes never lands on the new one", async () => {
+    let release: (page: FalModelsPage) => void = () => {};
+    const slow = (signal?: AbortSignal) => new Promise<FalModelsPage>((resolve, reject) => { release = resolve; signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))); });
+    const page = await render({}, [DIRECT, slow, { route: "direct", pricing: DIRECT.pricing, models: [{ id: "fal-ai/kling", name: "Kling", category: "text-to-video" }] }]);
+    await click(page.byText("More models")!);
+    await type(page.host.querySelector('input[aria-label="Search fal models"]') as HTMLInputElement, "kling");
+    await act(async () => { (page.host.querySelector("form[role=search]") as HTMLFormElement).requestSubmit(); });
+    await flush();
+    await act(async () => { release({ route: "direct", pricing: DIRECT.pricing, models: [{ id: "fal-ai/stale", name: "Stale", category: "text-to-image" }], next_cursor: "OLD" }); });
+    await flush();
+    expect(page.row("fal-ai/kling")).toBeTruthy();
+    expect(page.row("fal-ai/stale")).toBeNull();
+    expect(page.byText("More models")).toBeUndefined();
+  });
+});
