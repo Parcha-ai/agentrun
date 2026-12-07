@@ -194,7 +194,7 @@ function machineOf(machine: BoxdMachine): Machine {
 	};
 }
 
-/** boxd's machines as a MachineHost (../host.ts). */
+/** boxd's machines as a MachineHost (./host.ts). */
 class BoxdHost implements MachineHost {
 	readonly descriptor = BOXD;
 	readonly facts: HostFacts = {
