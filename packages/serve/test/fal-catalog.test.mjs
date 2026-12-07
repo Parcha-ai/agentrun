@@ -176,10 +176,11 @@ test("no answer of the listing carries a field that takes or suggests a price bu
   assert.ok(direct.models.every((model) => !("price_usd" in model)), "fal's list price is read when a job is made, never listed");
 });
 
-/** The unit fal bills each featured model outside serve's table in (fal's pricing: FLUX.1 [schnell] $0.003 a megapixel,
- *  ElevenLabs Eleven v3 TTS $0.10 a 1000 characters). A featured model in the table is billed in the unit the table
- *  decided (falTable), which the weekly freshness check holds against fal's pricing API. */
-const FEATURED_UNITS = { "fal-ai/flux/schnell": "megapixels", "fal-ai/elevenlabs/tts/eleven-v3": "1000 characters" };
+/** The unit fal's pricing bills a model in, as last read: FLUX.1 [schnell] $0.003 a megapixel, ElevenLabs Eleven v3 TTS
+ *  $0.10 a 1000 characters (fal's pricing), Stable Audio 2.5 per audio (the weekly freshness check's keyed run on main,
+ *  2026-12-07, against serve's table deciding it per second). A featured model in serve's table is billed in the unit the
+ *  table decided (falTable), which that check holds against fal's pricing API. */
+const FEATURED_UNITS = { "fal-ai/flux/schnell": "megapixels", "fal-ai/elevenlabs/tts/eleven-v3": "1000 characters", "fal-ai/stable-audio-25/text-to-audio": "audios" };
 /** A minimal job of each kind, as a user of the fal tool would send it. */
 const MINIMAL = {
   image: { prompt: "a lighthouse", image_size: { width: 1024, height: 1024 }, num_images: 1 },
@@ -193,7 +194,10 @@ const kindOf = (category) => (category === "image-to-image" ? "image-edit" : cat
 test("every featured model is priced end to end on a server's own fal key: a known unit, and a hold for a minimal job", async () => {
   const table = new Map(falTable().endpoints.map((entry) => [entry.endpoint, entry]));
   for (const model of FAL_FEATURED) {
-    const unit = table.get(model.id)?.units?.[0] ?? FEATURED_UNITS[model.id];
+    const decided = table.get(model.id)?.units;
+    const read = FEATURED_UNITS[model.id];
+    if (decided && read) assert.ok(decided.includes(read), `${model.id}: fal prices it per ${read}, and serve's table decides it per ${decided.join(" or ")}: a featured model's unit agrees with fal's`);
+    const unit = read ?? decided?.[0];
     assert.ok(unit, `${model.id}: fal's unit for it is neither decided in serve's table nor read here`);
     const pricing = async (_tool, args) => ({ structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price: 0.05, currency: "USD" }] } });
     const quote = await falMeter({ onlyFalMedia: true }).quote("run_model", { endpoint_id: model.id, input: MINIMAL[kindOf(model.category)] }, pricing, AbortSignal.timeout(10_000));
