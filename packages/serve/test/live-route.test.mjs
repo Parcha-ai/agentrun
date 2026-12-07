@@ -4,6 +4,7 @@
 // connection of their own (Store.readiness), so it still answers 200 within its budget while the pool is full, and that
 // connection is closed with the server.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,10 +102,13 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   // The server's own store, through a double that passes every call through until `broken`, then throws on any: a call of
   // the store's own (claim, close) or of one of its parts (agents.get, runs.list).
   let broken = false;
-  const calls = [];
+  const requestCalls = new AsyncLocalStorage();
+  const liveCalls = [];
+  const healthCalls = [];
+  const callsByPath = new Map([["/v2/live", liveCalls], ["/v2/health", healthCalls]]);
   const { promise: feedRead, resolve: feedReadStarted } = Promise.withResolvers();
   const deny = (what) => {
-    calls.push(what);
+    requestCalls.getStore()?.push(what);
     if (what === "runs.changedSince") feedReadStarted();
     throw new Error(`the store was called: ${what}`);
   };
@@ -137,22 +141,23 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   const [handle] = listener.listeners("request");
   listener.off("request", handle);
   listener.on("request", (req, res) => {
-    if (req.url !== "/v2/live") return handle(req, res);
+    const dispatch = () => requestCalls.run(callsByPath.get(req.url), () => handle(req, res));
+    if (req.url !== "/v2/live") return dispatch();
     // Hold the live request while the run-change feed reads the broken store.
     broken = true;
-    void feedRead.then(() => handle(req, res));
+    void feedRead.then(dispatch);
   });
   assert.equal((await get(server, "/v2/health")).status, 200, "health reads the store while it works");
   try {
     const live = await get(server, "/v2/live");
     assert.equal(live.status, 200, JSON.stringify(live.body));
     assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
-    assert.deepEqual(calls, [], "live called nothing of the store");
+    assert.deepEqual(liveCalls, [], "live called nothing of the store");
     // The same double is the server's store: health, which reads it, fails.
     const health = await get(server, "/v2/health");
     assert.equal(health.status, 503, `health reads the double, and fails: ${JSON.stringify(health.body)}`);
     assert.equal(health.body.checks.store, "does_not_open");
-    assert.ok(calls.length > 0, "the double was called by health");
+    assert.ok(healthCalls.length > 0, "the double was called by health");
   } finally {
     // The server's stop closes the real store.
     broken = false;
