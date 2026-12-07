@@ -7,7 +7,9 @@
 // each folder above it, and its pass of the harness's binary there (claude-agent's CLI: its sha256 and `--version`). The
 // process reads no file of the install: it walks it once by stat and holds it to that look (bakedHolds), and keeps the
 // binary's pass while the binary is the file the runner checked. A process handed no look, or a look for another claim,
-// is refused.
+// is refused. Where the runner saw the install root's alone (rootAlone, with its seal's stat line), a process whose user
+// namespace maps no id onto root's (a run sandboxed in a user namespace of its own uid) holds it by every line but the owner, which it can't
+// see (harness-install.ts heldWithoutOwners).
 import type { Claim } from "../store/store.js";
 import { type BakedFound, type BakedSeen, bakedCheck, bakedHolds, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "../harness-install.js";
 import { type HarnessEntry, harnessOf } from "../harness-table.js";
@@ -31,7 +33,8 @@ export async function runnerHarnessLook(entry: Pick<HarnessEntry, "installs" | "
   if (!found) return look;
   if ("why" in found) return { ...look, baked: { why: found.why } };
   const vouch = await entry.vouch?.(found.at).catch(() => undefined);
-  return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId }, ...(vouch ? { vouch } : {}) };
+  const rootAlone = found.rootAlone === true && found.seal !== undefined ? { rootAlone: true as const, seal: found.seal } : {};
+  return { ...look, baked: { at: found.at, tree: found.tree, stat: found.stat, rootId: found.rootId, ...rootAlone }, ...(vouch ? { vouch } : {}) };
 }
 
 /** A runner's start: the image's installs of the harnesses that install on first use checked against their seals, and
