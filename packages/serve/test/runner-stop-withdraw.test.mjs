@@ -82,8 +82,9 @@ async function upon(check, what) {
 }
 
 /** `store` with each journal's commit that carries the run's end passed through `onEnd` first (a hold, or a refusal),
- *  and each scan of its conversations through `onRead` (a read that throws). */
-function watched(store, { onEnd = async () => {}, onRead = () => {} }) {
+ *  each scan of its conversations through `onRead` (a read that throws), each batch claim through `onClaim` first (a
+ *  hold), and each count of a row's tries (store.retry) said to `onRetry` once it has landed. */
+function watched(store, { onEnd = async () => {}, onRead = () => {}, onClaim = async () => {}, onRetry = () => {} }) {
   const journalOf = (journal) =>
     new Proxy(journal, {
       get(target, prop) {
@@ -100,6 +101,20 @@ function watched(store, { onEnd = async () => {}, onRead = () => {} }) {
     get(target, prop) {
       const value = Reflect.get(target, prop, target);
       if (prop === "journal") return (...args) => journalOf(value.apply(target, args));
+      if (prop === "retry") return async (...args) => {
+        const tries = await value.apply(target, args);
+        onRetry(tries);
+        return tries;
+      };
+      if (prop === "runs") {
+        return new Proxy(value, {
+          get(runs, key) {
+            const one = Reflect.get(runs, key, runs);
+            if (key === "claimMany") return async (...args) => (await onClaim(), one.apply(runs, args));
+            return typeof one === "function" ? one.bind(runs) : one;
+          },
+        });
+      }
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
@@ -272,10 +287,19 @@ async function staysWithdrawn(server, sent) {
 async function releasedAfter(server, tries) {
   return upon(async () => {
     holds(await read(server));
-    const row = await server.runs.get("run-1");
-    const stop = (await server.commands("run-1", 0)).find((one) => one.kind === "stop");
-    return row.runner === null && row.backoffUntil !== null && stop.tries === tries && row;
+    return releasedAt(server, tries);
   }, `the run released after refused end ${tries}`);
+}
+
+/** One read of whether the run's row is the release after refused end `tries` (that row, or false). The stop row first:
+ *  a claim counts its try (runner.ts endRefused, store.retry) before it releases, so a row read after that count with no
+ *  runner on it is that claim's release. Read the other way round, the row could be the release before (its backoff
+ *  past, the next claim not landed yet) and the tries the next claim's: the release not yet written, and a test that then
+ *  moves the clock moves it under that release, whose backoff then never runs out. */
+async function releasedAt(server, tries) {
+  const stop = (await server.commands("run-1", 0)).find((one) => one.kind === "stop");
+  const row = await server.runs.get("run-1");
+  return row.runner === null && row.backoffUntil !== null && stop.tries === tries && row;
 }
 
 /** The waits the runner said it retries in, by the run's name, in order. */
@@ -388,6 +412,44 @@ test("a stop whose end the journal refuses never leaves the run stopped with its
   await staysWithdrawn(server, sent);
   assert.equal(requests.length, asked, "the retried claim made no model request");
   assert.equal(starts.length, loops, "the retried claim started no loop");
+});
+
+test("a wait on a refused end's release never takes the next claim's try for that release: a claim and its refusal that land between the wait's reads leave it waiting for the release they make", { timeout: LONG_TEST_MS }, async (t) => {
+  let holdClaims = null;
+  let counted = () => {};
+  const { server, clock, now, events } = await runOf(t, {
+    onEnd: async () => {
+      throw new Error("the journal refused the end (a test's refusal)");
+    },
+    onClaim: () => holdClaims,
+    onRetry: (tries) => counted(tries),
+  });
+  await server.command("run-1", { kind: "stop" });
+  await releasedAfter(server, 1);
+  // The runner's next claim is held until the read below reads the stop row, and that read waits until the claim's try is
+  // counted: the claim and its refusal land between the read's two reads, as a loaded box made them land in CI.
+  let letClaim;
+  holdClaims = new Promise((resolve) => (letClaim = resolve));
+  const second = new Promise((resolve) => (counted = (tries) => tries === 2 && resolve()));
+  let raced = false;
+  const racing = new Proxy(server, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop !== "commands" || raced) return typeof value === "function" ? value.bind(target) : value;
+      return async (...args) => {
+        raced = true;
+        letClaim();
+        await second;
+        return value.apply(target, args);
+      };
+    },
+  });
+  clock.skewMs += BACKOFF_MS;
+  const seen = await releasedAt(racing, 2);
+  assert.ok(seen === false || seen.backoffUntil === now() + 2 * BACKOFF_MS, `the release before read as the second try's: ${JSON.stringify(seen)}`);
+  const released = await releasedAfter(server, 2);
+  assert.equal(released.backoffUntil, now() + 2 * BACKOFF_MS, "released with the second try's wait, on the clock it was claimed at");
+  assert.deepEqual(waitsSaid(events), [BACKOFF_MS, 2 * BACKOFF_MS]);
 });
 
 test("a journal that never takes the stopped end: the backoff doubles from 5 s to its 5 min cap, each try said by name, and after 11 tries at the cap the run ends stopped on its row alone with one error naming it", { timeout: LONG_TEST_MS }, async (t) => {
