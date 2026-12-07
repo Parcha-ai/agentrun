@@ -328,6 +328,37 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
   return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE] };
 }
 
+/** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
+ *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
+ *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), and `named`, the tables that name it. */
+export type FalTableEntry = { endpoint: string; units?: readonly string[]; base?: number; named: readonly string[] };
+/** Every endpoint this file names, with the units it prices each in; `families`, those billed by their settings
+ *  (TIERED_FAMILIES); `countedBefore`, the units any other endpoint is priced in from its input alone (unitsBefore).
+ *  Read only: nothing here moves a price or a unit. */
+export function falTable(): { endpoints: FalTableEntry[]; families: string[]; countedBefore: string[] } {
+  const entries = new Map<string, { units?: string[]; base?: number; named: string[] }>();
+  const add = (endpoint: string, table: string, units?: readonly string[], base?: number) => {
+    const entry = entries.get(endpoint) ?? { named: [] };
+    if (units) entry.units = entry.units ? entry.units.filter((unit) => units.includes(unit)) : [...units];
+    if (base !== undefined) entry.base = base;
+    entry.named.push(table);
+    entries.set(endpoint, entry);
+  };
+  const length = ["seconds", "minutes"];
+  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", length);
+  for (const endpoint of BY_INPUT_MEDIA) add(endpoint, "BY_INPUT_MEDIA", length);
+  for (const endpoint of TALKING_HEADS) add(endpoint, "TALKING_HEADS", length);
+  for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
+  add(COMPOSE, "COMPOSE", length);
+  for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
+  for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
+  return {
+    endpoints: [...entries].map(([endpoint, entry]) => ({ endpoint, ...entry })),
+    families: [...TIERED_FAMILIES],
+    countedBefore: ["images", "megapixels", "audios", "1000 characters"],
+  };
+}
+
 /** The rate a job of `endpoint` is billed at, against get_pricing's (in `unit`): `ratio`, its tier's rate over the rate
  *  get_pricing states (RATE_TIERS), `perUnitUsd` a charge added to each unit's price, and `words` the settings they came from (none at
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
