@@ -1,0 +1,43 @@
+name: Model freshness weekly
+
+# Says when serve's model list falls behind (scripts/model-freshness.mjs): pi-ai's catalog against npm's latest, each
+# model vendor's own list where its key is a secret here, and the model gateway's list where its URL is. Report only: what
+# is behind goes in one issue, opened or rewritten each week and closed once nothing is, instead of a red run. A vendor
+# or gateway with no secret is skipped, and the issue says so.
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# One run at a time: each reads the open issue before it writes, so two at once could both open it.
+concurrency:
+  group: model-freshness
+  cancel-in-progress: false
+
+jobs:
+  model-freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: File what is behind in the one issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.MODEL_FRESHNESS_ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.MODEL_FRESHNESS_OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.MODEL_FRESHNESS_GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.MODEL_FRESHNESS_XAI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.MODEL_FRESHNESS_DEEPSEEK_API_KEY }}
+          MODEL_GATEWAY_URL: ${{ secrets.MODEL_FRESHNESS_GATEWAY_URL }}
+          MODEL_GATEWAY_KEY: ${{ secrets.MODEL_FRESHNESS_GATEWAY_KEY }}
+        run: node scripts/model-freshness.mjs --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
