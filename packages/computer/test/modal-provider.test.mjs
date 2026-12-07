@@ -124,6 +124,7 @@ test("capabilities: a linux VM whose lifetime Modal enforces up to 24 hours, ini
 	assert.deepEqual(provider.capabilities(), {
 		kind: "linux",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none", "open", "allow"],
 		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
 		networkReadBack: false,

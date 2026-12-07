@@ -78,6 +78,7 @@ test("capabilities come from the host's descriptor (network, mounts, the kind's 
 	assert.deepEqual(provider.capabilities(), {
 		kind: "desktop",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none"],
 		// The probe from inside is the network's truth: no hosted vendor's read-back is held.
 		networkReadBack: false,
