@@ -132,7 +132,7 @@ function statementsSent(t) {
 const checkValidated = async (sql, name = "run_attempts_died_check") => (await sql.query("SELECT convalidated FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = current_schema() AND c.conname = $1", [name])).rows.map((row) => row.convalidated);
 
 test("the server validates only the checks a migration names (VALIDATED_AT_OPEN, 0041's run_attempts_died_check): a constraint left NOT VALID on purpose is never validated or warned on", postgresOnly("validateChecks"), async (t) => {
-  assert.deepEqual(VALIDATED_AT_OPEN, [{ table: "run_attempts", name: "run_attempts_died_check" }]);
+  assert.deepEqual(VALIDATED_AT_OPEN, [{ table: "run_attempts", name: "run_attempts_died_check" }, { table: "run_attempts", name: "run_attempts_fault_check" }]);
   const schema = await freshSchema();
   const sql = await client(schema);
   t.after(async () => {
@@ -208,7 +208,9 @@ test("a server whose role does not own run_attempts (42501) opens: 0041's check 
   const other = await roleFor(undo, admin, "oth");
   await admin.query(`CREATE SCHEMA ${schema} AUTHORIZATION ${owner.name}`);
   const asOwner = await clientAs(undo, owner.url, schema);
-  await migrate(asOwner, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  // Every migration applied, 0041's check left NOT VALID by it: the server's open has nothing left to migrate (a later
+  // one's ALTER of run_attempts would need its owner too), only checks to validate.
+  await migrate(asOwner, schema, Date.now(), migrationsIn());
   // run_attempts handed to another role; the server's keeps its row writes on it.
   await admin.query(`ALTER TABLE ${schema}.run_attempts OWNER TO ${other.name}`);
   await admin.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${schema}.run_attempts TO ${owner.name}`);
@@ -231,7 +233,9 @@ test("a VALIDATE whose lock is not granted within lock_timeout is one warning na
     await sql.end();
     await dropSchema(schema);
   });
-  await migrate(sql, schema, Date.now(), migrationsIn().filter((m) => m.version <= 41));
+  // Every migration applied, 0041's check left NOT VALID by it: the server's open has nothing left to migrate (a later
+  // one's ALTER of run_attempts would wait on the lock below too), only checks to validate.
+  await migrate(sql, schema, Date.now(), migrationsIn());
   // SHARE UPDATE EXCLUSIVE, VALIDATE's own lock, which no row write waits on, held by another session.
   await holder.query("BEGIN");
   await holder.query("LOCK TABLE run_attempts IN SHARE UPDATE EXCLUSIVE MODE");

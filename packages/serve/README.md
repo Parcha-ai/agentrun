@@ -6764,6 +6764,21 @@ the migration's transaction scans no rows; the server validates the check after 
 which blocks no claim or release. A SQLite store gets the column at the server's open, and a runner waits for that
 server.
 
+A claim whose step the store failed is handled by what the store's own error says, read where the run's journal threw
+it. pi fails its Session on any storage error and says only "Session failed after a storage error", so the runner keeps
+the store's error as it passes. A fault a retry can mend hands the run back to resume from its journal, as a `retry`
+cut with `fault` set to `store`. Those faults are a deadline (a transaction or statement past it, a session the database
+ended, a connection not made or not free in time), a lock or conflict (lock timeout, deadlock, serialization failure,
+SQLite busy), a statement or commit left unanswered, a Postgres connection error (`08`, `53` such as too many clients,
+`57P01`-`57P03`), or a lost network connection. The `fault` rows of a turn are counted the same way as its `died` rows,
+in the same statement but apart: a turn is resumed after at most three store faults, and the fourth ends the run failed,
+in words that name the store's error and the count. A fault no retry mends ends the run at once, in the store's words: a
+row the store's constraints refuse, a schema this build does not know, a store this process can no longer reach, or any
+error the runner does not know. This holds whether the loop threw or pi's Session closed first; before, a Session that
+closed on a store fault was handed back for ever, fatal faults too. A hand-back carries one cause: when the run's process
+died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
+in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
+
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside
 this server through an upgrade, writes none. When the claim after it takes over, it starts a new turn, so no earlier
