@@ -22,9 +22,9 @@ ARG NODE_VERSION=26.13.0
 ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
-# Node 26's binary links libatomic, which Debian's slim base lacks. It travels with the Node (lands in /usr/local/lib), and each
-# stage that takes this Node runs ldconfig so the loader finds it.
-RUN cp -L /usr/lib/*-linux-gnu/libatomic.so.1 /opt/node/lib/
+# Node 26's binary links libatomic, which Debian's slim base lacks. Each stage that takes this Node also takes the library
+# from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes read
+# /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin.
 # npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
@@ -63,7 +63,7 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 # of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
-RUN ldconfig
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
 
 # The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
@@ -74,7 +74,7 @@ RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.m
 # does.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS computerd
 COPY --from=node /opt/node/ /usr/local/
-RUN ldconfig
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/computer
@@ -104,7 +104,7 @@ RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
 # stage), which stay here. Its dist ends a+rX,go-w too.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS phoned
 COPY --from=node /opt/node/ /usr/local/
-RUN ldconfig
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 COPY --from=android /opt/jdk-17 /opt/jdk-17
 COPY --from=android /opt/android-sdk /opt/android-sdk
 WORKDIR /src/packages/computer
@@ -125,7 +125,7 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 # again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and rebuilds those three.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
-RUN ldconfig
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 RUN [ "$(node --version)" = v26.13.0 ]
 COPY --from=inputs /out/pnpm-version /tmp/pnpm-version
 RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \
@@ -336,7 +336,7 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
-RUN ldconfig
+RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
 # The node user (1000:1000) the official node image has, which the server runs as and /data belongs to.
 RUN groupadd --gid 1000 node && useradd --uid 1000 --gid node --shell /bin/bash --create-home node
 # A run's process runs as a user of its own: slot s of a runner as uid and gid 1001 + s (s < 256, the helper's compiled
