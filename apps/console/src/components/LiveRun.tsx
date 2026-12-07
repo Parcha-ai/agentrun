@@ -14,6 +14,7 @@ import { type HarnessRead, type MessageCaps, messageOffer, readHarness } from "@
 import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
 import { latest } from "@/lib/viewing";
 import { useLearningSettle } from "@/lib/useLearningSettle";
+import { heldRereadIn } from "@/lib/runState";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
 
 // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
@@ -82,6 +83,16 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // A recording being written grows, and is finished a few seconds after the run's end (its encoder lets go of it after
   // the end is saved): while one is unfinished the run is read again, so Export comes once its file is done.
   const recording = run?.recordings?.some((r) => !r.finished) === true;
+  // A start the backend's usage limit holds is tried again at its `retry_at`, with the run still queued: it is read again
+  // then, and after each read that finds it held, so the time the page says is the hold's latest.
+  const [heldReads, setHeldReads] = useState(0);
+  const heldUntil = run?.status === "queued" ? run.queued_for?.retry_at : undefined;
+  useEffect(() => {
+    const wait = heldRereadIn(run, Date.now());
+    if (wait === null) return;
+    const timer = setTimeout(() => { void refresh().then(() => setHeldReads((n) => n + 1)); }, wait);
+    return () => clearTimeout(timer);
+  }, [heldUntil, heldReads, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!recording) return;
     const timer = setInterval(() => { void refresh(); }, RECORDING_REREAD_MS);

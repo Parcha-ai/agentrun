@@ -12,6 +12,24 @@ import { NO_MESSAGES } from "@/lib/runState";
 import { NO_ANSWER } from "@/lib/viewing";
 
 describe("StatusBadge", () => {
+  it("reads a queued run whose start the usage limit holds as Usage limit, in the list and the header", () => {
+    const queued = runFixture("run.queued.working.1").run;
+    expect(queued.status).toBe("queued");
+    const retryAt = "2026-12-07T08:12:00Z";
+    const run: Run = { ...queued, queued_for: { kind: "usage_limit", since: "2026-12-07T07:47:00Z", retry_at: retryAt } };
+    for (const html of [renderToStaticMarkup(createElement(StatusBadge, { run })), renderToStaticMarkup(createElement(RunsList, { runs: [run], agentName: (id: string) => id, onOpen: () => {} })), renderToStaticMarkup(createElement(RunHeader, { run, agentName: "Agent" }))]) {
+      expect(html).toContain("Usage limit");
+      expect(html).not.toContain(">Queued<");
+    }
+  });
+  it("reads a queued run nothing holds, and a run that started since, as before", () => {
+    const queued = runFixture("run.queued.working.1").run;
+    expect(renderToStaticMarkup(createElement(StatusBadge, { run: { ...queued, queued_for: null } }))).toContain("Queued");
+    const held = { kind: "usage_limit" as const, since: "2026-12-07T07:47:00Z", retry_at: "2026-12-07T08:12:00Z" };
+    const working = renderToStaticMarkup(createElement(StatusBadge, { run: { status: "working", state: "working", kind: "agentic", queued_for: held } }));
+    expect(working).toContain("Working");
+    expect(working).not.toContain("Usage limit");
+  });
   it("reads a paused workflow run as Paused", () => {
     expect(renderToStaticMarkup(createElement(StatusBadge, { run: { status: "paused", state: "idle", kind: "workflow" } }))).toContain("Paused");
   });
