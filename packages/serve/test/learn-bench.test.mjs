@@ -146,7 +146,9 @@ test("the metrics: follow on the repeat steps after the teach step, the cost's t
   assert.deepEqual([m.corrections_kept, m.corrections_given], [2, 2]);
   assert.deepEqual(m.workflow, {
     compiled_step: "04", workflow: "weekly", draft_passed: true, compile_attempts: 1,
-    decision: "promoted", check: { n: 4, agreed: 3, alone: 4 }, promoted_step: "06",
+    // The current revision's word (def, promoted at 08), with every decision in order and the step it came in.
+    decision: "promoted", check: { n: 4, agreed: 4, alone: 4 }, promoted_step: "06",
+    history: [{ digest: "abc", decided: "promoted", step: "05" }, { digest: "abc", decided: "held", step: "08" }, { digest: "def", decided: "promoted", step: "08" }],
     holds: 1, audit_holds: 0, state: "serving",
     // From 06 on: 06, 07, 09 and 10 served of five.
     served_share: 0.8, served_steps: 4, handed_back_steps: 0, served_pass_rate: 0.75,
@@ -155,6 +157,51 @@ test("the metrics: follow on the repeat steps after the teach step, the cost's t
     audits: { rows: 3, agreed: 1, disagreed: 1, no_verdict: 1, off: null },
   });
   assert.deepEqual(m.staleness, [{ change_step: "07", correction_kept: true, correction_via: "message", pass_rate_after: r6(2 / 3), change_graders_pass_rate: r6(2 / 3), holds_after: 1, served_after: 2, stale_served: 1 }]);
+});
+
+test("a workflow held and compiled again says its current revision's decision, the history kept: held@05 → promoted@07", () => {
+  // As seen live: revision 1 compiled at 04 and held by its check during 05; revision 2 compiled at 06, promoted during 07,
+  // served 08.
+  const steps = ["01", "02", "03", "04", "05", "06", "07", "08"].map((id) => step(id, id === "01" ? "teach" : "repeat", [["a.md", true]], {
+    ...(id === "04" ? { compiled: { workflow: "brief", digest: "d1", attempts: 1, promoted: null } } : {}),
+    ...(id === "06" ? { compiled: { workflow: "brief", digest: "d2", attempts: 2, promoted: null } } : {}),
+    ...(id === "08" ? { path: "workflow", digest: "d2" } : {}),
+  }));
+  const learning = {
+    runs: {}, booked_usd: 0.02, spend: { total_usd: 0.01, compile_usd: 0.004, check_usd: 0.006, shadow_usd: 0, followup_usd: 0, unattributed_usd: 0 }, unknown_cost_runs: 0, audits: [],
+    promotions: [
+      { workflow: "brief", digest: "d1", at: "2026-12-01T00:05:05.000Z", decided: "replaying", reason: "" },
+      { workflow: "brief", digest: "d1", at: "2026-12-01T00:05:25.000Z", decided: "hold", reason: "2 of 3 agreed", check: { n: 4, agreed: 2, alone: 3 } },
+      { workflow: "brief", digest: "d2", at: "2026-12-01T00:07:05.000Z", decided: "replaying", reason: "" },
+      { workflow: "brief", digest: "d2", at: "2026-12-01T00:07:25.000Z", decided: "promote", reason: "4 of 4 agreed", check: { n: 4, agreed: 4, alone: 4 } },
+    ],
+    serving: [{ workflow: "brief", digest: "d2", state: "serving", audits_off: null }],
+  };
+  const w = metricsOf(steps, true, learning).workflow;
+  assert.equal(w.decision, "promoted", "the revision serving now was promoted; the held one is history");
+  assert.deepEqual(w.check, { n: 4, agreed: 4, alone: 4 });
+  assert.deepEqual(w.history, [{ digest: "d1", decided: "held", step: "05" }, { digest: "d2", decided: "promoted", step: "07" }]);
+  assert.equal(w.promoted_step, "08");
+  const text = render({ schema: SCHEMA, bench: { sha: "abc" }, hard_stop: null, series: [{ job: "j", harness: "pi", arm: "on", steps, metrics: metricsOf(steps, true, learning) }] });
+  assert.match(text, /compiled@04, held@05 → promoted@07, serving/);
+  assert.doesNotMatch(text, /held@08/, "never a first decision beside a later promotion");
+});
+
+test("the bench's scratch folder is removed even with read-only folders in it (a harness install's), and a real failure still throws", () => {
+  assert.equal(typeof bench.removeScratch, "function");
+  const dir = scratch();
+  const ro = join(dir, "data", "harnesses", "codex", "node_modules", "pkg");
+  mkdirSync(ro, { recursive: true });
+  writeFileSync(join(ro, "index.js"), "");
+  for (const d of [ro, dirname(ro), dirname(dirname(ro))]) execFileSync("chmod", ["a-w", d]);
+  bench.removeScratch(dir);
+  assert.equal(existsSync(dir), false, "removed, read-only folders and all");
+  const busy = Object.assign(new Error("busy"), { code: "EBUSY" });
+  assert.throws(() => bench.removeScratch(scratch(), () => { throw busy; }), /busy/, "anything but a permission refusal is not swallowed");
+  const stuck = Object.assign(new Error("still refused"), { code: "EACCES" });
+  const dir2 = scratch();
+  assert.throws(() => bench.removeScratch(dir2, () => { throw stuck; }), /still refused/, "a refusal that making it writable does not cure throws");
+  rmSync(dir2, { recursive: true, force: true });
 });
 
 test("the off arm: its all in is its runs' own cost, and it has no learning, workflow or correction to say", () => {
@@ -234,7 +281,7 @@ test("the summary: on against off, one row per series, the workflow and learning
   assert.match(text, /^Learning bench \(learning-bench\/4\), build 0123456789, spent \$1\.2500/);
   assert.match(text, /\| expense \| pi \| \d+% \/ \d+% \| \$0\.0050 \/ \$\d\.\d{4} \| [+-]\d\.\d{4} \|/, "the on/off row");
   assert.equal(text.split("\n").filter((line) => line.startsWith("| expense |") && / \| (on|off) \| /.test(line)).length, 3);
-  assert.match(text, /compiled@04, promoted@06, serving/);
+  assert.match(text, /compiled@04, promoted@05 → held@08 → promoted@08, serving/);
   assert.match(text, /learning spend \$0\.0200: compile \$0\.0100, check replays \$0\.0040, audit shadows \$0\.0030, correction rounds \$0\.0030; all in \$0\.0500; corrections kept 2\/2/);
   assert.match(text, /workflow weekly: compiled at 04 \(1 attempts\), promoted on 3\/4 agreed of 4; served 4 steps/);
   assert.match(text, /07: 67%, kept yes, holds 1, stale served 1/);
