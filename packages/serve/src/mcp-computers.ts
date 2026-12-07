@@ -230,7 +230,8 @@ async function untilUp(context: Context, runId: string, pollMs: number, startMs:
     if ("refused" in run) return { up: false, outcome: run.refused };
     const held = run.computer?.held?.state;
     if (held === "waiting") return { up: true, run };
-    if (OVER.has(run.status) || held === "released") return { up: false, outcome: errorWords(run), ...(run.error?.code ? { code: run.error.code } : {}), ...(run.error?.details?.reason ? { reason: run.error.details.reason } : {}) };
+    // The hold can read released before the run read has its terminal status and error.
+    if (OVER.has(run.status)) return { up: false, outcome: errorWords(run), ...(run.error?.code ? { code: run.error.code } : {}), ...(run.error?.details?.reason ? { reason: run.error.details.reason } : {}) };
     if (Date.now() + pollMs > deadline) return { up: false, outcome: `its computer was not up within ${startMs / 1000} s` };
     await sleep(pollMs);
   }
