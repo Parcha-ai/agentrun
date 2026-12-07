@@ -17,7 +17,7 @@ test("released SQLite stores keep the same run API answers after upgrade", sqlit
   const expected = new Map();
   for (const version of versions) {
     const file = `answers-v${version}.json`;
-    expected.set(file, await readFile(new URL(file, fixtures), "utf8"));
+    expected.set(file, await readFile(new URL(file, fixtures)));
   }
 
   const output = await mkdtemp(join(tmpdir(), "store-release-api-"));
@@ -25,8 +25,8 @@ test("released SQLite stores keep the same run API answers after upgrade", sqlit
   await run(process.execPath, [recorder, output], { timeout: 90_000 });
 
   for (const [file, golden] of expected) {
-    const actual = await readFile(join(output, file), "utf8");
-    if (actual === golden) continue;
+    const actual = await readFile(join(output, file));
+    if (actual.equals(golden)) continue;
     const expectedRows = JSON.parse(golden);
     const actualRows = JSON.parse(actual);
     assert.deepEqual(actualRows.map(({ id }) => id), expectedRows.map(({ id }) => id), `${file}: seeded runs`);
