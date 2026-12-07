@@ -25,6 +25,12 @@ export class ChannelClosed extends Error {
   override name = "ChannelClosed";
 }
 
+/** The channel ended because a frame broke its protocol (past the cap, unreadable, not a message): the other side wrote
+ *  what no channel sends, never a socket that closed under it. */
+export class ChannelBroken extends ChannelClosed {
+  override name = "ChannelBroken";
+}
+
 /** A call the other side refused before running it: no such target or method. */
 export class ChannelRefused extends Error {
   override name = "ChannelRefused";
@@ -153,7 +159,14 @@ export class Channel {
     this.post(h, RELEASE, []);
   });
   readonly #targets = new Map<string, Dispatch>();
-  #buffer: Buffer = Buffer.alloc(0);
+  /** The next frame's four-byte head as it comes in, and how many of its bytes have come. */
+  readonly #head = Buffer.alloc(4);
+  #headHave = 0;
+  /** The body of a frame whose head has come and passed maxFrame, made at its length once, and how much of it has come:
+   *  each chunk's bytes are copied straight into it, so a frame costs one copy of its bytes and one buffer, however many
+   *  chunks it comes in. Undefined between frames. */
+  #body: Buffer | undefined;
+  #bodyHave = 0;
   #closed: Error | undefined;
 
   constructor(socket: Duplex, options: ChannelOptions = {}) {
@@ -229,6 +242,7 @@ export class Channel {
   close(why: Error = new ChannelClosed("the channel was closed")): void {
     if (this.#closed) return;
     this.#closed = why;
+    this.#body = undefined;
     for (const { reject } of this.#pending.values()) reject(why);
     this.#pending.clear();
     for (const ref of this.#signals.values()) {
@@ -274,23 +288,50 @@ export class Channel {
   }
 
   #read(chunk: Buffer): void {
-    if (this.#closed) return;
-    this.#buffer = this.#buffer.length ? Buffer.concat([this.#buffer, chunk]) : chunk;
-    while (this.#buffer.length >= 4) {
-      const length = this.#buffer.readUInt32BE(0);
-      if (length > this.#maxFrame) return this.close(new ChannelClosed(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
-      if (this.#buffer.length < 4 + length) return;
-      const body = this.#buffer.subarray(4, 4 + length);
-      this.#buffer = this.#buffer.subarray(4 + length);
-      let message: unknown;
-      try {
-        message = deserialize(body);
-      } catch (error) {
-        return this.close(new ChannelClosed(`a frame did not read: ${(error as Error).message}`));
+    let at = 0;
+    while (!this.#closed && at < chunk.length) {
+      if (!this.#body) {
+        // The head, gathered across chunks when it is split.
+        const headTake = Math.min(4 - this.#headHave, chunk.length - at);
+        chunk.copy(this.#head, this.#headHave, at, at + headTake);
+        this.#headHave += headTake;
+        at += headTake;
+        if (this.#headHave < 4) return;
+        const length = this.#head.readUInt32BE(0);
+        if (length > this.#maxFrame) return this.close(new ChannelBroken(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
+        this.#headHave = 0;
+        // A body the chunk holds whole is read where it is, with no copy.
+        if (chunk.length - at >= length) {
+          const body = chunk.subarray(at, at + length);
+          at += length;
+          this.#deliver(body);
+          continue;
+        }
+        this.#body = Buffer.allocUnsafe(length);
+        this.#bodyHave = 0;
       }
-      if (!this.#isMessage(message)) return this.close(new ChannelClosed("a frame is not a message of the channel"));
-      this.#handle(message);
+      const body = this.#body;
+      const bodyTake = Math.min(body.length - this.#bodyHave, chunk.length - at);
+      chunk.copy(body, this.#bodyHave, at, at + bodyTake);
+      this.#bodyHave += bodyTake;
+      at += bodyTake;
+      if (this.#bodyHave < body.length) return;
+      this.#body = undefined;
+      this.#bodyHave = 0;
+      this.#deliver(body);
     }
+  }
+
+  /** A whole frame's body, read as a message and handled; one that does not read as a message closes the channel. */
+  #deliver(body: Buffer): void {
+    let message: unknown;
+    try {
+      message = deserialize(body);
+    } catch (error) {
+      return this.close(new ChannelBroken(`a frame did not read: ${(error as Error).message}`));
+    }
+    if (!this.#isMessage(message)) return this.close(new ChannelBroken("a frame is not a message of the channel"));
+    this.#handle(message);
   }
 
   #isMessage(value: unknown): value is Message {

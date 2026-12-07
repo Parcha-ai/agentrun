@@ -55,7 +55,11 @@ export const LOCALE_ENV: readonly string[] = [
 /** agentrun's own settings that the code a run's process loads reads, each by name. */
 export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_1PASSWORD_FAKE", "AGENTRUN_ABSORBED_PROVIDERS", "AGENTRUN_API_ONLY", "AGENTRUN_API_ONLY_MCP_ORIGINS",
-  "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS", "AGENTRUN_ATTACH_EGRESS", "AGENTRUN_BAKED_HARNESSES",
+  "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS",
+  // The server's Archil settings (archil-settings.ts ARCHIL_SETTINGS_ENV): a run's process picks its folder's mode from
+  // them, as its runner does.
+  "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL",
+  "AGENTRUN_ATTACH_EGRESS", "AGENTRUN_BAKED_HARNESSES",
   "AGENTRUN_BOXES", "AGENTRUN_BOX_ALLOW", "AGENTRUN_BOX_CPUS", "AGENTRUN_BOX_MAX_TUNNELS", "AGENTRUN_BOX_MEMORY",
   "AGENTRUN_BOX_PIDS", "AGENTRUN_BROWSER_PERSON_WAIT_MIN", "AGENTRUN_CLAUDE_AGENT_EXECUTABLE",
   "AGENTRUN_CLAUDE_AGENT_STANDIN", "AGENTRUN_CLAUDE_CODE_LOGIN", "AGENTRUN_CODEX_STANDIN",
@@ -80,6 +84,9 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_CODEX", "AGENT_MODEL_CODEX_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE",
   "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
   "AGENT_THINKING",
+  // The operator's fal prices on the model gateway (fal-gateway-models.ts falOperatorPrices), which the run's fal tool
+  // holds and books each job at: without them every fal job of the run is refused.
+  "AGENT_FAL_PRICES",
   // The browser's rate, which the run reads before holding and booking session time.
   "AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE", "AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL", "AGENTRUN_BROWSER_USD_PER_HOUR_CDP",
   // The faux browser's switches a test sets for the run it starts.

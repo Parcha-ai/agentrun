@@ -22,6 +22,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./run-status": {
+      "types": "./dist/run-status.d.ts",
+      "default": "./dist/run-status.js"
+    },
     "./learning": {
       "types": "./dist/learning.d.ts",
       "default": "./dist/learning.js"

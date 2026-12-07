@@ -39,6 +39,70 @@ export const MAX_TYPE_CHARACTERS = 64 << 10;
 /** The actions whose ms is a duration, checked by shapeOf and summed toward MAX_BATCH_WAIT_MS. */
 const TIMED: ReadonlySet<InputAction["type"]> = new Set(["wait", "hold", "long_press", "swipe", "pinch"]);
 
+/** How long a long press, a swipe and a pinch take when they name no ms: phoned's LONG_PRESS_MS, SWIPE_MS and
+ *  PINCH_MS (daemon-android Actions.java). A test reads them there. */
+export const DEFAULT_ACTION_MS: Readonly<Record<"long_press" | "swipe" | "pinch", number>> = { long_press: 800, swipe: 300, pinch: 400 };
+/** The pause between the two taps of a double tap: phoned's TAP_GAP_MS (Actions.java). */
+export const TAP_GAP_MS = 60;
+/** How long a batch waits before an action that follows a key action: computerd's keySettle (daemon/internal/desktop
+ *  input.go). */
+export const KEY_SETTLE_MS = 100;
+/** How long a ui.act drag step takes when it names no ms: phoned's DRAG_MS (UiDriver.java); a Mac's takes 0. */
+export const DEFAULT_DRAG_MS = 300;
+/** How long a ui.act right click holds its touch on a phone, in the foreground (UiDriver.java). */
+export const UI_RIGHT_CLICK_MS = 800;
+/** The pause between the taps of a ui.act click with a count, on a phone, in the foreground (UiDriver.java). */
+export const UI_CLICK_GAP_MS = 60;
+/** The pause after each swipe of a ui.act scroll, on a phone, in the foreground (UiDriver.java). */
+export const UI_SCROLL_GAP_MS = 30;
+/** How long a phone reads its window back after a ui.act step for a sign it landed: phoned's Settle.SIGN_MS. */
+export const UI_SIGN_MS = 400;
+/** How long a phone's ui.act type step waits, in the foreground, for the field it types into to take the focus: 10
+ *  reads 50 ms apart (UiDriver.java). */
+export const UI_TYPE_FOCUS_MS = 500;
+
+/** How long a ui.act's steps hold a phone at least: after each step, UI_SIGN_MS waiting for a sign it landed (a scroll
+ *  that moves nothing waits for none); each drag's ms (DEFAULT_DRAG_MS when it names none); and, when the act allows the
+ *  foreground (where a phone touches instead of asking the app), a right click's UI_RIGHT_CLICK_MS, UI_CLICK_GAP_MS
+ *  between a click's taps, UI_TYPE_FOCUS_MS for a field typed into to take the focus, and a scroll's swipe: its larger of
+ *  |dx| and |dy| in ms, DEFAULT_DRAG_MS at least, then UI_SCROLL_GAP_MS. A phone's pixel density makes a scroll longer
+ *  (its swipes move device pixels), so a scroll counts at least this. Without the foreground those steps are the app's
+ *  own actions, which hold no touch. Not counted: the keystrokes of a typed text, and a step that brings another app in
+ *  front, which reads that app's window for up to MAX_SETTLE_MS instead. A step that is not an object counts 0. */
+export function actStepsMs(steps: unknown, foreground: boolean): number {
+	if (!Array.isArray(steps)) return 0;
+	return steps.reduce<number>((sum, step) => {
+		if (typeof step !== "object" || step === null) return sum;
+		const one = step as Record<string, unknown>;
+		if ("drag" in one) return sum + UI_SIGN_MS + (typeof one.ms === "number" ? one.ms : DEFAULT_DRAG_MS);
+		if ("scroll" in one) {
+			const move = Math.max(Math.abs(typeof one.dx === "number" ? one.dx : 0), Math.abs(typeof one.dy === "number" ? one.dy : 0));
+			return move === 0 ? sum : sum + UI_SIGN_MS + (foreground ? Math.max(DEFAULT_DRAG_MS, move) + UI_SCROLL_GAP_MS : 0);
+		}
+		if ("click" in one && foreground) return sum + UI_SIGN_MS + (one.button === "right" ? UI_RIGHT_CLICK_MS : typeof one.count === "number" && one.count > 1 ? (one.count - 1) * UI_CLICK_GAP_MS : 0);
+		if ("type" in one && foreground && one.into !== undefined) return sum + UI_SIGN_MS + UI_TYPE_FOCUS_MS;
+		return sum + UI_SIGN_MS;
+	}, 0);
+}
+
+/** How long a batch of input actions takes at least, the most any driver waits by its own count: each timed action's
+ *  ms, or DEFAULT_ACTION_MS when it names none (a wait or hold without one is refused), TAP_GAP_MS in a double tap,
+ *  and KEY_SETTLE_MS before each action that follows a key action. Not counted: the moves, presses and keystrokes
+ *  themselves, and the few ms a driver paces them by. An entry that is not an action counts 0. */
+export function batchMs(actions: unknown): number {
+	if (!Array.isArray(actions)) return 0;
+	return actions.reduce<number>((sum, action, index) => {
+		if (typeof action !== "object" || action === null) return sum;
+		const { type, ms, count } = action as Record<string, unknown>;
+		const before = actions[index - 1] as Record<string, unknown> | null | undefined;
+		const settle = typeof before === "object" && before?.type === "key" ? KEY_SETTLE_MS : 0;
+		const own = TIMED.has(type as InputAction["type"])
+			? typeof ms === "number" ? ms : (DEFAULT_ACTION_MS[type as keyof typeof DEFAULT_ACTION_MS] ?? 0)
+			: type === "tap" && count === 2 ? TAP_GAP_MS : 0;
+		return sum + settle + own;
+	}, 0);
+}
+
 /** Whether key is a name in KEYS or one printable ASCII character (0x21-0x7e). */
 export function isKey(key: unknown): boolean {
 	if (typeof key !== "string") return false;

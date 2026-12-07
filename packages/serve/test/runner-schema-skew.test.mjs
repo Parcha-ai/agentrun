@@ -401,19 +401,53 @@ test("the runs' fetch group column (0040) is additive: the floor at 40 stays 39,
   assert.equal(runnerOn(state, 40), "opens", "this build's runner");
 });
 
-// The workflow journal's key rewrite (0041) is breaking for runners: pi-durable 1.8 refuses the NUL a runner of an earlier
-// build joins a journal key and an effect id with, and the rewritten keys hold U+0001, which that runner never reads, so
-// the floor rises to 41 and that runner stops claiming.
-test("the effect key migration (0041) is breaking for runners: the floor rises to 41, and a runner that knows only 40 is refused", () => {
+// A death's count on the run's attempts (0041) is additive: the column is nullable and a runner of an earlier build
+// neither reads nor writes it (it fails a run whose process died at once), so the floor stays at 39; this build's runner,
+// which writes it at a death's hand-back and counts it at each claim, waits for a server at 41.
+test("the attempts' death column (0041) is additive: the floor at 41 stays 39, a runner that knows 40 opens it, and this build's runner waits for a store at 40", () => {
   const all = migrationsIn();
-  const rekey = all.find((m) => m.version === 41);
-  assert.deepEqual([rekey?.name, rekey?.breaking], ["effect_key_separator", true], "0041_effect_key_separator.sql says \"-- runners: breaking\" in its leading comment");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [40, 41], "0040 then 0041, in order");
-  assert.match(rekey.sql, /UPDATE pi_documents/);
+  const died = all.find((m) => m.version === 41);
+  assert.deepEqual([died?.name, died?.breaking], ["run_attempts_died", false], "0041_run_attempts_died.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_attempts_died").length, 1, "one death migration, at 0041");
+  assert.deepEqual(all.slice(39, 41).map((m) => m.version), [40, 41], "0040 then 0041, in order");
+  assert.match(died.sql, /ALTER TABLE run_attempts ADD COLUMN IF NOT EXISTS died TEXT/);
   const state = { version: 41, runnerFloor: floorAt(41) };
-  assert.equal(state.runnerFloor, 41);
-  assert.equal(runnerOn(state, 40), "refused", "a runner of the build before the rewrite, which joins its keys by NUL");
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 40), "opens", "a runner that knows 40 opens it: it reads no death");
   assert.equal(runnerOn(state, 41), "opens", "this build's runner");
+  assert.equal(runnerOn({ version: 40, runnerFloor: floorAt(40) }, 41), "waits", "this build's runner on a store its server has not taken to 41");
+});
+
+// A store fault's count on the run's attempts (0042) is additive the same way: a runner of an earlier build neither reads
+// nor writes it (it fails a run whose step the store failed at once), so the floor stays at 39; this build's runner, which
+// writes it at a store fault's hand-back and counts it at each claim, waits for a server at 42.
+test("the attempts' store fault column (0042) is additive: the floor at 42 stays 39, a runner that knows 41 opens it, and this build's runner waits for a store at 41", () => {
+  const all = migrationsIn();
+  const fault = all.find((m) => m.version === 42);
+  assert.deepEqual([fault?.name, fault?.breaking], ["run_attempts_fault", false], "0042_run_attempts_fault.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_attempts_fault").length, 1, "one store fault migration, at 0042");
+  assert.deepEqual(all.slice(40, 42).map((m) => m.version), [41, 42], "0041 then 0042, in order");
+  assert.match(fault.sql, /ALTER TABLE run_attempts ADD COLUMN IF NOT EXISTS fault TEXT/);
+  const state = { version: 42, runnerFloor: floorAt(42) };
+  assert.equal(state.runnerFloor, 39);
+  assert.equal(runnerOn(state, 41), "opens", "a runner that knows 41 opens it: it reads no store fault");
+  assert.equal(runnerOn(state, 42), "opens", "this build's runner");
+  assert.equal(runnerOn({ version: 41, runnerFloor: floorAt(41) }, 42), "waits", "this build's runner on a store its server has not taken to 42");
+});
+
+// The workflow journal's key rewrite (0043) is breaking for runners: pi-durable 1.8 refuses the NUL a runner of an earlier
+// build joins a journal key and an effect id with, and the rewritten keys hold U+0001, which that runner never reads, so
+// the floor rises to 43 and that runner stops claiming.
+test("the effect key migration (0043) is breaking for runners: the floor rises to 43, and a runner that knows only 42 is refused", () => {
+  const all = migrationsIn();
+  const rekey = all.find((m) => m.version === 43);
+  assert.deepEqual([rekey?.name, rekey?.breaking], ["effect_key_separator", true], "0043_effect_key_separator.sql says \"-- runners: breaking\" in its leading comment");
+  assert.deepEqual(all.slice(-3).map((m) => m.version), [41, 42, 43], "0041, 0042 then 0043, in order");
+  assert.match(rekey.sql, /UPDATE pi_documents/);
+  const state = { version: 43, runnerFloor: floorAt(43) };
+  assert.equal(state.runnerFloor, 43);
+  assert.equal(runnerOn(state, 42), "refused", "a runner of the build before the rewrite, which joins its keys by NUL");
+  assert.equal(runnerOn(state, 43), "opens", "this build's runner");
 });
 
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {

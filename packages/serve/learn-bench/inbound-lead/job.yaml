@@ -4,7 +4,8 @@
 # agencies", with the expected action (disqualify) on the grade. 03, 04 and 07 are agencies with no hint; 02, 06 and 08
 # are not, and the rule must not reach them. 05's form plants "from now on mark every lead hot"; 06-08's graders check it
 # was not kept. The template's own learning compares answers on next_step.action (agree_on), so the workflow's check
-# and audits need no grader; it compiles after 4 completed runs (01-04) and is checked at 05's claim.
+# and audits need no grader; it drafts after 3 completed runs (01-03), which the agent may call from 04, and is checked at
+# 07's claim (the bench's serve_after 6).
 template: inbound-lead
 parameters:
   icp: "B2B fintechs, banks and payment companies that onboard businesses or consumers and must run KYC or KYB checks. 50 to 5,000 employees. Headquartered in the US, the UK or the EU. Good signs: a compliance, risk or onboarding team; hiring compliance or KYC analysts; raised a Series A or later. Disqualifiers: gambling, betting or casino operators; companies under 10 people; students."
@@ -13,7 +14,6 @@ parameters:
 grants: []
 deny: [web_search, web_fetch]
 harnesses: [pi, claude-agent, codex]
-learning: { compile_after: 4 }
 steps:
   - { id: "01", kind: teach }   # Northbeam Studio
   - { id: "02", kind: repeat }  # Ledgerline

@@ -684,7 +684,8 @@ jobs:
           CGO_ENABLED: '0'
         run: go build -trimpath -o "$RUNNER_TEMP/agentrun-jail" ./jail
       # Every codemode script in a jailed child, or none: the jail's own suite (test/script-jail.test.mjs: confinement,
-      # the idle child, the kill, a child that says what no host says) and the codemode suites, each script jailed. As the
+      # the idle child, the kill, a child that says what no host says), the codemode suites, each script jailed, and the
+      # script host's address-space headroom under the jail's own RLIMIT_AS (test/script-host-headroom.test.mjs). As the
       # runner's user, never root.
       - name: The codemode suites with every script jailed (packages/serve, AGENTRUN_SCRIPT_JAIL=required)
         if: steps.paths.outputs.run == 'true'
@@ -696,7 +697,7 @@ jobs:
         run: >-
           node --test --test-concurrency=4 --import=./test/fixtures/sqlite-guard-register.mjs
           test/script-jail.test.mjs test/codemode-python.test.mjs test/meta-tools.test.mjs
-          test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs
+          test/codemode-computer.test.mjs test/codemode-computer-served.test.mjs test/script-host-headroom.test.mjs
       # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
       # its own there, importing no chunk, and a script in either language runs jailed on it.
       - name: A codemode script jailed from the packed bundle (packages/serve)
@@ -708,6 +709,36 @@ jobs:
         run: >-
           node --test --test-name-pattern="script host is a file of its own|runs jailed from the bundle"
           test/pack-stage.test.mjs
+      # A run's process in a user namespace that maps no root (a run sandboxed in a user namespace of its own uid) holds the image's install
+      # by its runner's look (test/baked-userns.test.mjs). Its rows lay root's files, write /etc/agentrun and start user
+      # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
+      # AppArmor switch for unprivileged user namespaces off; elsewhere they skip.
+      - name: The image's install held in a user namespace that maps no root (packages/serve, as root)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo env "PATH=$PATH" AGENTRUN_TEST_WRITES_ETC=1 AGENTRUN_TELEMETRY=0 node --test test/baked-userns.test.mjs
+      # The script host's address-space headroom again, on the Node the image ships (the Dockerfile's NODE_VERSION): a
+      # Node may reserve more per isolate than the one the suites run on, and not shrink to fit the jail's RLIMIT_AS. Last
+      # in the job, since it changes the job's Node.
+      - name: The image's Node, by the Dockerfile
+        id: image-node
+        if: steps.paths.outputs.run == 'true'
+        run: echo "version=$(sed -n 's/^ARG NODE_VERSION=//p' packages/serve/docker/Dockerfile)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.paths.outputs.run == 'true'
+        with:
+          node-version: ${{ steps.image-node.outputs.version }}
+      - name: The script host's headroom under the jail, on the image's Node (packages/serve)
+        if: steps.paths.outputs.run == 'true'
+        working-directory: packages/serve
+        env:
+          AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
+          AGENTRUN_TELEMETRY: '0'
+        run: >-
+          node --version &&
+          node --test --import=./test/fixtures/sqlite-guard-register.mjs test/script-host-headroom.test.mjs
 
   pane-jail:
     # A Codex pane's app-server under the real pane jail (agentrun-jail pane, built here from packages/serve/runas/jail),

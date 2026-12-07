@@ -31,8 +31,10 @@ export type WorkflowCallOutcome = (typeof WORKFLOW_CALL_OUTCOMES)[number];
 /** One call of a learned workflow in a run, as its record keeps it (runner/workflow-calls.ts workflowCallsOf, from the
  *  call's own journal entry): the workflow at its `digest`, who called it, how it ended, and what it booked (`usd`: the
  *  requests its nodes made, the run's one booking read; null when that can't be told apart from other work or is not
- *  known). A run's metrics keep each as `workflow_calls`, in call order; the ledger row and the money rule read them. */
-export type WorkflowCall = { readonly workflow: string; readonly digest: string; readonly caller: WorkflowCaller; readonly outcome: WorkflowCallOutcome; readonly usd: number | null };
+ *  known). `draft`: the agent's call ran an unchecked draft its tool offered (runner/promotion.ts toolFlowsFor), only
+ *  for an agent that drafts early; absent on any other. A run's metrics keep each as `workflow_calls`, in call order; the
+ *  ledger row and the money rule read them. */
+export type WorkflowCall = { readonly workflow: string; readonly digest: string; readonly caller: WorkflowCaller; readonly outcome: WorkflowCallOutcome; readonly usd: number | null; readonly draft?: true };
 
 /** The workflow calls a run's metrics keep (`workflow_calls`), each checked field by field: one off its shape is left
  *  out; none for a run that keeps none. */
@@ -43,7 +45,7 @@ export function workflowCallsIn(metrics: unknown): WorkflowCall[] {
     const c = (one ?? {}) as Record<string, unknown>;
     const usdOk = c.usd === null || (typeof c.usd === "number" && Number.isFinite(c.usd));
     if (typeof c.workflow !== "string" || typeof c.digest !== "string" || !WORKFLOW_CALLERS.includes(c.caller as WorkflowCaller) || !WORKFLOW_CALL_OUTCOMES.includes(c.outcome as WorkflowCallOutcome) || !usdOk) return [];
-    return [{ workflow: c.workflow, digest: c.digest, caller: c.caller as WorkflowCaller, outcome: c.outcome as WorkflowCallOutcome, usd: c.usd as number | null }];
+    return [{ workflow: c.workflow, digest: c.digest, caller: c.caller as WorkflowCaller, outcome: c.outcome as WorkflowCallOutcome, usd: c.usd as number | null, ...(c.draft === true ? { draft: true as const } : {}) }];
   });
 }
 

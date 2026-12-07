@@ -6,6 +6,7 @@
 // the store-backed take-over's computerHoldOf).
 import { type ComputerKind, type ComputerSetting, gpuOf } from "./computer-setting.js";
 import { COMPUTER_UNAVAILABLE } from "./computers.js";
+import { COMPUTER_TERMINAL } from "./run-status.js";
 
 /** What a computer is doing, as a run reads it. */
 export type ComputerState = "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
@@ -22,8 +23,6 @@ export type RunStateRead = { id: string; status: string; error?: { code: string;
 
 export type RunComputerField = { kind: ComputerKind; provider: string; image?: string; gpu?: { type: string; count: number }; state: ComputerState; why?: string };
 
-const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
-
 /** The run's `computer` field: absent for a run with none; failed with why when its computer could not be had; ended
  *  once the run is over; released while it waits with its computer let go; else starting (queued) or ready (going),
  *  taken_over while the owner holds it (`stateOf`). With the setting's image and a sandbox's GPUs where it names them:
@@ -34,7 +33,7 @@ export function runComputerField(setting: ComputerSetting, run: RunStateRead, st
   const gpu = gpuOf(setting);
   const base = { kind: setting.kind, provider: setting.provider, ...(setting.image === undefined ? {} : { image: setting.image }), ...(gpu === undefined ? {} : { gpu: { type: gpu.type, count: gpu.count } }) };
   if (run.error?.code === COMPUTER_UNAVAILABLE) return { ...base, state: "failed", why: run.error.message };
-  if (ENDED.has(run.status)) return { ...base, state: "ended" };
+  if (COMPUTER_TERMINAL.has(run.status)) return { ...base, state: "ended" };
   if (run.released) return { ...base, state: "released" };
   const state: ComputerState = run.status === "queued" ? "starting" : "ready";
   return { ...base, state: stateOf ? stateOf(run.id, state) : state };
