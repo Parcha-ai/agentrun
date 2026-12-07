@@ -69,13 +69,15 @@ export const SELF_HOST_FACTS = () => ({ apiOnly: false, host: "127.0.0.1", token
 export const SECRET_WRITE_PATHS = [
   { methods: ["PUT", "DELETE"], path: /^\/settings\/tool-keys\/[^/]+$/ },
   { methods: ["POST"], path: /^\/triggers$/ },
-  { methods: ["POST"], path: /^\/triggers\/[^/]+\/secret$/ },
+  { methods: ["POST", "PUT"], path: /^\/triggers\/[^/]+\/secret$/ },
   { methods: ["PUT"], path: /^\/settings\/webhook$/ },
   // MCP (mcp-secret-writes.ts): a saved server's PUT (a token or headers it carries, or one that drops its credential)
   // and DELETE, a sign-in's start, and the private-network OAuth hosts.
   { methods: ["PUT", "DELETE"], path: /^\/settings\/mcp-servers\/[^/]+$/ },
   { methods: ["POST"], path: /^\/settings\/mcp-servers\/[^/]+\/oauth\/start$/ },
   { methods: ["PUT"], path: /^\/settings\/mcp-servers\/oauth\/private-hosts$/ },
+  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts).
+  { methods: ["PUT"], path: /^\/settings\/secret-grants$/ },
   // Connecting and disconnecting a GitHub App (github-connection.ts), and forgetting a saved sign-in (sign-ins-secrets.ts).
   { methods: ["POST"], path: /^\/integrations\/github\/connect$/ },
   { methods: ["DELETE"], path: /^\/integrations\/github$/ },
@@ -474,10 +476,13 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}) };
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
-    // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter).
+    // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter); its
+    // processes' liveness ask, OOM-kill count and resumes after a death (`liveness`, `oomKills`, `deathResumes`) a test's
+    // when given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}) }) : dispatchRunner(deps);
+    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),
       store,

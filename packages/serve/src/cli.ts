@@ -8,6 +8,7 @@ import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
+import { openerEnv } from "./helper-env.js";
 import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
@@ -30,6 +31,7 @@ import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // The rest of the server (server.js, the runner, the harness adapters) loads after the port is bound (listen-first.ts):
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
+import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
 // command, the server and the runner alike.
@@ -40,8 +42,11 @@ installEnvProxy();
 
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
+       agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
+       agentrun-serve secrets disconnect 1password [--data DIR]
        agentrun-serve validate-template DIR
-       agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
+       agentrun-serve install-harness HARNESS [--data DIR]
+       agentrun-serve install-harness --list
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
        agentrun-serve sentry-check [--data DIR] [--message TEXT]
@@ -49,10 +54,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
        agentrun-serve learning connect|status|disconnect|retry --project PATH --runtime codex|claude-code [--url URL] [--data DIR] [--no-sync]
-       agentrun-serve runner --data DIR [--loops N] [--drain-timeout D] [--name NAME]
-       agentrun-serve runner --check --data DIR [--name NAME]
-       agentrun-serve runner --check --env [--data DIR]
-       agentrun-serve runner --check --heartbeat --data DIR [--name NAME]
+${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
@@ -210,7 +212,7 @@ refused and kept as it is. It writes nothing without --apply, and prints what it
 (AGENTRUN_STORE_URL's Postgres, else SQLite in --data), the server running or not; on SQLite it adds the workspace
 columns first when no server of this build has opened the store yet. Exit 0 when every agent is set or already there, 1
 when any is refused or missing, 2 for bad arguments, a file that is not that JSON, or a store behind this build (on
-Postgres, below migration 0036), which it never migrates: start a server of this build once.
+Postgres, below migration 0037), which it never migrates: start a server of this build once.
 
 \`agentrun-serve eval-template DIR\` runs a template package's eval cases (all, or each --case) as real runs of its agent
 and grades each run with the case's graders (templates/README.md, "Running the evals"). By default on a server of its
@@ -259,6 +261,13 @@ if (process.argv[2] === "native") {
   process.exit(await nativeMain(process.argv.slice(3), commandUsage));
 }
 
+// The operator connects a secret store on the server's host (onepassword/connect-command.ts): the token on stdin, saved
+// as the console saves it. 0 done, 1 refused, 2 a wrong command line.
+if (process.argv[2] === "secrets") {
+  const { secretsMain } = await import("./onepassword/connect-command.js");
+  process.exit(await secretsMain(process.argv.slice(3), defaultData, { stdin: process.stdin, out: (line) => console.log(line), err: (line) => console.error(line), env: process.env }));
+}
+
 if (process.argv[2] === "reset-password") {
   let dir: string | undefined;
   try {
@@ -281,15 +290,25 @@ if (process.argv[2] === "install-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve install-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" } }, allowPositionals: true });
+      return parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" }, recipe: { type: "string" }, list: { type: "boolean" } }, allowPositionals: true });
     } catch (error) {
       return usage((error as Error).message);
     }
   };
   const { values, positionals } = read();
   if (values.recipe !== undefined && positionals.length) usage("it takes a harness's name or --recipe FILE, not both.");
-  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const { acpPackage: shipping } = await import("./acp-package.js");
+  // The harnesses it installs by name, and the one list of them: the owner-installed harnesses (harness-owned.ts), each
+  // one's id, label, install and what its install checks, then the recipes the ACP package ships. `--list` prints their
+  // names, one a line, so the agentrun command names what its own server installs and keeps no list of its own.
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
+  const installable = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])];
+  if (values.list) {
+    if (values.recipe !== undefined || positionals.length) usage("--list takes nothing else.");
+    console.log(installable.join("\n"));
+    process.exit(0);
+  }
+  // A recipe AgentRun ships (the ACP package's: Google Antigravity's), by its name, is installed as its file is.
   const shipped = positionals.length === 1 ? shipping()?.bundledRecipePath?.(positionals[0]!) : undefined;
   // A recipe's harness (harness-recipe.ts): the recipe loaded under its five rules first, so a refused one downloads
   // nothing; then its release for this platform, as the Goose install does it. Which recipe resolved is said first.
@@ -313,9 +332,7 @@ if (process.argv[2] === "install-harness") {
       process.exit(1);
     }
   }
-  // The owner-installed harnesses (harness-owned.ts), each one's id, label, install and what its install checks.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
-  const names = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])].join(" or ");
+  const names = installable.join(" or ");
   if (positionals.length !== 1) usage(`it takes one harness: ${names}.`);
   const chosen = installers.find((each) => each.id === positionals[0]);
   if (!chosen) usage(`it installs ${names}, not ${positionals[0]}: claude-agent and codex install on first use, and pi and opencode come with AgentRun.`);
@@ -415,15 +432,16 @@ if (process.argv[2] === "check-harness") {
 // A template package folder checked by the one validator the server runs on the packages it ships (templates.ts): what
 // it holds as one JSON line and 0, or each problem and 1. Nothing in the package runs.
 if (process.argv[2] === "validate-template") {
-  const { PackageError, readPackage } = await import("./templates.js");
+  const { checkWorkflowPackage, PackageError, readPackage } = await import("./templates.js");
   const { positionals } = parseArgs({ args: process.argv.slice(3), options: { data: { type: "string" } }, allowPositionals: true });
   if (positionals.length !== 1) {
     console.error(`agentrun-serve validate-template takes one folder.\n\n${USAGE}`);
     process.exit(2);
   }
   try {
-    const { name, version, skills, evals } = readPackage(resolve(positionals[0]!));
-    console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals }));
+    const dir = resolve(positionals[0]!);
+    const { name, version, skills, evals, workflowFile } = await checkWorkflowPackage(readPackage(dir), dir);
+    console.log(JSON.stringify({ valid: true, name, version, skills: Object.keys(skills).filter((path) => /^[^/]+\/SKILL\.md$/.test(path)).map((path) => path.split("/")[0]), evals, ...(workflowFile ? { workflow: workflowFile } : {}) }));
     process.exit(0);
   } catch (error) {
     if (!(error instanceof PackageError)) throw error;
@@ -831,7 +849,7 @@ if (process.argv[2] === "eval-template") {
   // first visit sets the password with nothing to look up. That code works once and for 30 minutes, unlike the token, so
   // the opener's arguments and the browser's history hold nothing that outlasts the setup.
   // API-only: there is no console, so nothing to open.
-  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true, env: openerEnv(process.env) }).on("error", () => {}).unref();
   const record = join(resolve(data), SERVER_FILE);
   // The record goes only while it is this server's: a server that takes the lock next writes its own, which this stop must
   // not remove. One stop per press or process-manager stop; a later signal, or a stop past its deadline, stops at once

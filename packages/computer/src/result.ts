@@ -18,6 +18,9 @@ export type ComputerErrorCode =
 	// testConnection's: a key the vendor refused, and a vendor not reached.
 	| "unauthorized"
 	| "unreachable"
+	// No daemon binary on this machine where the provider reads it (an unbuilt checkout, a broken install): never the
+	// vendor's doing, and no retry finds one.
+	| "no_daemon"
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 
@@ -26,6 +29,8 @@ export interface ComputerError {
 	message: string;
 	/** With code vendor: the provider whose vendor failed (docker, daytona, ...), its descriptor's id. */
 	vendor?: string;
+	/** With code gone, the provider confirmed the machine was deleted or is being deleted. */
+	readonly goneReason?: "provider_deleted";
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
@@ -38,8 +43,13 @@ export const errorOf = (code: ComputerErrorCode, message: string, vendor: string
 export const failFor =
 	(vendor: string) =>
 	(code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: errorOf(code, message, vendor) });
-/** `error` passed up in new words: its code kept (or `code`), and while the code is vendor, its vendor with it. */
+/** `error` in new words. The vendor and gone reason stay with their respective codes. */
 export const failAs = (error: ComputerError, message: string, code: ComputerErrorCode = error.code): Result<never> => ({
 	ok: false,
-	error: code === "vendor" && error.vendor !== undefined ? { code, vendor: error.vendor, message } : { code, message },
+	error: {
+		code,
+		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
+		message,
+		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+	},
 });

@@ -6,7 +6,7 @@
 import type { Claim, HeldState, Loop, LoopFactory } from "./loop-contract.js";
 import type { Live } from "../store/store.js";
 import { redactedAnswer, redactedLive, redactedOutputWhole } from "../key-refusal.js";
-import { mustHold } from "./redact.js";
+import { bytesOf, headCut, mustHold, type Redact } from "./redact.js";
 
 export interface LiveTickerOptions {
   /** How often the changed held states are written. Default 250 ms. */
@@ -22,22 +22,72 @@ export interface LiveTicker {
   stop(): void;
 }
 
+/** The most characters of text (its strings and names) a running tool's args may hold and still be cut and shown while
+ *  it runs: past it they are shown as liveArgsNote, never cut on the runner's event loop, where a cut of megabytes held
+ *  every claim's renewals for seconds. The call's stored record shows them, cut, once it ends. */
+export const LIVE_ARGS_CHARS = 16_384;
+
+/** The most characters of a running tool's id or name the live view cuts and shows (headCut). */
+export const LIVE_ID_CHARS = 1_024;
+
+/** What a running tool's args too long to show while it runs read as: their size, never any of their words. */
+export const liveArgsNote = (bytes: number): string => `[arguments: ${bytes} bytes of text, not shown while the call runs]`;
+
+/** Each string and property name in `value` (an array's indexes are not names), each object read once, until `visit`
+ *  returns false. */
+function eachText(value: unknown, visit: (text: string) => boolean): void {
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const one = stack.pop();
+    if (typeof one === "string") {
+      if (!visit(one)) return;
+      continue;
+    }
+    if (one === null || typeof one !== "object" || seen.has(one)) continue;
+    seen.add(one);
+    // One at a time: a spread of an array of hundreds of thousands of members overflows the call's arguments.
+    if (Array.isArray(one)) for (const item of one) stack.push(item);
+    else
+      for (const [key, item] of Object.entries(one)) {
+        stack.push(key, item);
+      }
+  }
+}
+
+/** The UTF-8 bytes of `value`'s text when it holds more than `max` characters of it; else undefined. Read only until it
+ *  is past `max`, then counted, never cut. */
+function bytesOver(value: unknown, max: number): number | undefined {
+  let chars = 0;
+  eachText(value, (text) => (chars += text.length) <= max);
+  if (chars <= max) return undefined;
+  let bytes = 0;
+  eachText(value, (text) => ((bytes += bytesOf(text)), true));
+  return bytes;
+}
+
 /** A run's held state as the live view keeps it, under `values`, every secret value the run's one redactor holds. A
- *  running tool's id and name are cut whole (redactedAnswer). Its args by a workflow output's rule (redactedOutputWhole):
- *  read whole first, so a held value split across two of its fields withholds them as "[redacted]", as a call's arguments
- *  are in its Timeline; else every string, property names included; a number whose digits hold a held value or that
- *  equals one, withheld; an object two of whose names come out the same once cut, withheld whole, never one value
- *  dropped over the other. What is still
- *  streaming (the tool's output, the partial answer) by redactedLive: a tail as long as a held value's widest form is held
- *  back, so a secret half streamed at a tick shows none of itself; the settled record replaces it whole once it ends. */
-function cutHeld(state: HeldState, values: readonly string[]): HeldState {
+ *  running tool's id and name are cut by redactedAnswer, read no further than LIVE_ID_CHARS and the widest form of a
+ *  held value past it (headCut). Its args by a workflow output's rule (redactedOutputWhole): read whole first, so a held
+ *  value split across two of its fields withholds them as "[redacted]", as a call's arguments are in its Timeline; else
+ *  every string, property names included; a number whose digits hold a held value or that equals one, withheld; an object
+ *  two of whose names come out the same once cut, withheld whole, never one value dropped over the other. Args whose text
+ *  is past LIVE_ARGS_CHARS are not cut and not shown: liveArgsNote stands in their place. What is still streaming (the
+ *  tool's output, the partial answer) by redactedLive: a tail as long as a held value's widest form is held back, so a
+ *  secret half streamed at a tick shows none of itself, and no more than its shown head is read; the settled record
+ *  replaces it whole once it ends. */
+export function cutHeld(state: HeldState, values: readonly string[]): HeldState {
   if (values.length === 0) return state;
-  const tools = state.tools.map((tool) => ({
-    callId: redactedAnswer(tool.callId, values),
-    name: redactedAnswer(tool.name, values),
-    ...(tool.args !== undefined ? { args: redactedOutputWhole(tool.args, values) } : {}),
-    ...(tool.output !== undefined ? { output: redactedLive(tool.output, values) } : {}),
-  }));
+  const answer = Object.defineProperty((text: string) => redactedAnswer(text, values), "heldValues", { value: () => values, enumerable: false }) as Redact;
+  const tools = state.tools.map((tool) => {
+    const over = tool.args === undefined ? undefined : bytesOver(tool.args, LIVE_ARGS_CHARS);
+    return {
+      callId: headCut(answer, tool.callId, LIVE_ID_CHARS),
+      name: headCut(answer, tool.name, LIVE_ID_CHARS),
+      ...(tool.args !== undefined ? { args: over !== undefined ? liveArgsNote(over) : redactedOutputWhole(tool.args, values) } : {}),
+      ...(tool.output !== undefined ? { output: redactedLive(tool.output, values) } : {}),
+    };
+  });
   return { tools, ...(state.partial ? { partial: { text: redactedLive(state.partial.text, values) } } : {}) };
 }
 
@@ -62,13 +112,23 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
     }
   };
 
+  /** A run's held state as cutHeld shows it; nothing held when the cut fails, so a state that could not be cut is never
+   *  written, and one run's failed cut neither stops the tick's other rows nor every later write behind it. */
+  const cutOf = (state: HeldState, values: () => readonly string[]): HeldState => {
+    try {
+      return cutHeld(state, values());
+    } catch {
+      return { tools: [] };
+    }
+  };
+
   const tick = (): Promise<unknown> => {
     writing = writing.then(async () => {
       if (stopped) return;
-      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutHeld(stateOf(read), values()) }));
+      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutOf(stateOf(read), values) }));
       changed.clear();
       if (rows.length > 0) await store.live.put(rows).catch(() => undefined);
-    });
+    }).catch(() => undefined);
     return writing;
   };
   const timer = setInterval(() => void tick(), tickMs);
@@ -117,8 +177,12 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         stop: (reason) => loop.stop(reason),
         keepsComputer: (reason) => loop.keepsComputer?.(reason) ?? false,
         closing: () => loop.closing?.(),
+        // The close's last kill of what a loop left running (Runner.close) reaches the loop through this one too.
+        killNow: () => loop.killNow?.(),
         // A loop that knows its run's processes is endable for memory through this one too (Runner.endable).
         ...(loop.processes && loop.endFor ? { processes: () => loop.processes!(), endFor: (cause: string) => loop.endFor!(cause) } : {}),
+        // And read by the claim reserve as it starts (memory-pressure.ts claimReserve).
+        ...(loop.processRoot ? { processRoot: () => loop.processRoot!() } : {}),
       };
     },
     close: async () => {

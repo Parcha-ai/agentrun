@@ -56,6 +56,13 @@ export const JOB = 'release-archives';
 export const SIGN_JOB = 'release-sign';
 export const SMOKE_JOB = 'release-smoke';
 
+/**
+ * How long, from its start, a release-smoke that is smoking this tree's packed and signed archives is waited for past the deadline:
+ * it smokes the run's cuts (up to three) in turn, about two and a half minutes each, so it keeps this tree's receipts within nine
+ * minutes, and building the archives instead takes about seven.
+ */
+export const SMOKE_MINUTES = 9;
+
 /** The receipts the smoke job keeps, and the release takes from it: nothing else of its artifact is read. */
 export const RECEIPT_FILES = ['verification.json', 'npm-audit.json', 'audit-advisories.md', 'source-consumer.json'];
 
@@ -71,10 +78,12 @@ const QUEUE_BRANCH = 'gh-readonly-queue/main/';
  * release-smoke kept this tree's receipts: when it passed, or while it still smokes the run's other cuts (each in turn, keeping
  * each one's receipts as it passes), as soon as it kept them, made since it started. A job not listed yet is waited for
  * too while the run goes on (GitHub lists release-sign and release-smoke only once release-archives, which they need, has ended);
- * a run that ended without one has none. Each artifact is taken only as its job kept it,
+ * a run that ended without one has none. Once release-archives passed, a run that kept no archives of this tree is not waited on;
+ * one that did, and signed them, has its running smoke waited for past the deadline, up to `smokeFor` ms from the smoke's start.
+ * Each artifact is taken only as its job kept it,
  * by id: one of that name made after the job ended (a later job uploading over it), or two of one name, is refused.
  */
-export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
+export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000, smokeFor = SMOKE_MINUTES * 60_000 }) {
   if (parents.length !== 1) return { found: false, reason: `the tag has ${parents.length} parents: only a cut off main (one parent) has queue-built archives` };
   const [parent] = parents;
   const listed = await api(`actions/workflows/release-archives.yml/runs?event=merge_group&head_sha=${parent}&per_page=20`);
@@ -96,7 +105,7 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
     if (from !== undefined && !(Date.parse(artifact.created_at) >= Date.parse(from))) return { reason: `${name} in the merge queue run ${run} of ${parent} was made at ${artifact.created_at}, not by ${job} (it started at ${from})` };
     return { artifact: { name, id: artifact.id } };
   };
-  let archives;
+  let packed;
   let receipt;
   let smoked;
   for (;;) {
@@ -122,22 +131,29 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
       if (status === 'completed') return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${unlisted} job` };
       waiting ??= `${unlisted} in the merge queue run ${run} of ${parent} was not listed yet at the deadline (the run was ${status})`;
     }
-    if (!waiting) { archives = pack; smoked = smoke.completed_at; break; }
+    // Once release-archives passed, what it kept is all it keeps: a run whose cuts had another tree (a release tagged between the
+    // queue's cut and this one, or a cut on another day) kept another name, and the verify job builds now, not after the smoke.
+    if (pack?.status === 'completed' && !packed) {
+      packed = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`, { to: pack.completed_at });
+      if (!packed.artifact) return { found: false, reason: packed.reason };
+    }
+    if (!waiting) { smoked = smoke.completed_at; break; }
     // release-smoke smokes each cut in turn, the first cut first, and keeps each one's receipts as it passes: with release-archives
     // and release-sign passed, this tree's receipts are taken as soon as the running smoke has kept them (made since it started),
     // while it goes on to the run's other cuts.
     if (!unlisted && pack.status === 'completed' && sign.status === 'completed' && smoke.status === 'in_progress' && smoke.started_at) {
       const early = await keptBy(receiptName(tree), SMOKE_JOB, undefined, { from: smoke.started_at });
       if (early.reason) return { found: false, reason: early.reason };
-      if (early.artifact) { receipt = early; archives = pack; break; }
+      if (early.artifact) { receipt = early; break; }
       waiting = `${SMOKE_JOB} in the merge queue run ${run} of ${parent} had kept no ${receiptName(tree)} yet at the deadline`;
     }
-    if (now() + every > deadline) return { found: false, reason: waiting };
+    // A smoke already smoking this tree's packed and signed archives is waited for past the deadline, up to SMOKE_MINUTES from its
+    // start: it keeps this tree's receipts sooner than the verify job would build them.
+    const smoking = packed && !unlisted && sign.status === 'completed' && smoke.status === 'in_progress' && Date.parse(smoke.started_at);
+    const until = smoking ? Math.max(deadline, smoking + smokeFor) : deadline;
+    if (now() + every > until) return { found: false, reason: waiting };
     await wait(every);
   }
-  // A run whose cut had another tree (a release tagged between the queue's cut and this one, or a cut on another day) kept another name.
-  const packed = await keptBy(artifactName(tree), JOB, `the merge queue run ${run} of ${parent} kept no ${artifactName(tree)}: its cut was another tree`, { to: archives.completed_at });
-  if (!packed.artifact) return { found: false, reason: packed.reason };
   receipt ??= await keptBy(receiptName(tree), SMOKE_JOB, `the merge queue run ${run} of ${parent} kept no ${receiptName(tree)}`, { to: smoked });
   if (!receipt.artifact) return { found: false, reason: receipt.reason };
   return { found: true, run, ref: `refs/heads/${branch}`, artifact: packed.artifact, receipt: receipt.artifact };

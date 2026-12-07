@@ -20,6 +20,21 @@ test("a launch body round-trips its per-run fields", () => {
   assert.deepEqual(read, launch);
 });
 
+test("a computer held with no agent round-trips as one, refused in NO_AGENT's words; a kept agent field of any value reads as no agent, never an agent's hold; an agent's hold has none", async () => {
+  const { NO_AGENT } = await import("../dist/computer-held.js");
+  const base = { input: { content: "hold it" }, title: "Held", place: { mode: "runner" } };
+  const held = { ...base, hold: { minutes: 30, refused: NO_AGENT, agent: false } };
+  assert.deepEqual(launchBody(held).hold, { minutes: 30, refused: NO_AGENT, agent: false });
+  assert.deepEqual(readLaunchBody(launchBody(held)), held);
+  // A kept agent field that is not false (a corrupt row, another version's) fails safe: no agent starts on it.
+  for (const agent of [true, "no", null, 0]) {
+    assert.deepEqual(readLaunchBody({ ...launchBody(base), hold: { minutes: 5, agent } }).hold, { minutes: 5, refused: NO_AGENT, agent: false }, JSON.stringify(agent));
+  }
+  const agents = { ...base, hold: { minutes: 30 } };
+  assert.deepEqual(readLaunchBody(launchBody(agents)), agents);
+  assert.equal("agent" in launchBody(agents).hold, false);
+});
+
 test("a stored launch body that still holds a cap mode (written before the one mode) reads as if it had none", () => {
   const stored = { ...launchBody({ input: { content: "go" }, title: "Old run", place: { mode: "runner" }, maxCostUsd: 2.5 }), cap_mode: "expected" };
   const read = readLaunchBody(stored);

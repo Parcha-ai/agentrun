@@ -967,6 +967,28 @@ test("a learning run on a disk its start names starts from nothing the server's 
   assert.equal(own.disk, null);
 });
 
+test("a pane that names an archil_disk while its workspace keeps panes on another disk is refused at its start, at archil_disk, never moved to the workspace's disk; nothing is made", async () => {
+  const store = await freshStore();
+  const sandbox = { computer: { kind: "sandbox", provider: "e2b" } };
+  const asked = [];
+  const deps = (workspaceDisk) => startDeps({
+    pinnedOf: async () => ({ revision: revisionOf(sandbox), version: 1 }),
+    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
+    paneDiskOf: async (agentId) => (asked.push(agentId), workspaceDisk),
+  });
+  const named = { disk_id: "dsk-00000000000000bb" };
+  await assert.rejects(
+    () => startRun(store, deps("dsk-00000000000000aa"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }),
+    (e) => e.code === "input_invalid" && e.extra?.fields?.[0]?.field === "archil_disk" && /dsk-00000000000000bb/.test(e.extra.fields[0].message) && /dsk-00000000000000aa/.test(e.extra.fields[0].message),
+  );
+  assert.deepEqual(asked, ["a1"], "the workspace's disk was read for the pane's agent");
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  // The workspace's own disk named, no workspace disk, or a run that is no pane: started as before.
+  assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000bb"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
+  assert.ok(await startRun(await freshStore(), deps(undefined), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
+  assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000aa"), entryOf(), { input: { content: "hi" }, archil_disk: named }));
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });
@@ -1009,6 +1031,70 @@ test("pause writes a pause command for a workflow run; resume writes a resume co
   assert.deepEqual(await resume(store, moment({ kind: "workflow" })), { run_id: id, paused: false });
   const rows = await commandsOf(store, id);
   assert.deepEqual(rows.map((r) => r.kind), ["pause", "resume"]);
+});
+
+test("a keyed pause or resume is found by its key only within the key's window: a day on, the same key writes its command again", async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-ros-"));
+  dirs.push(dir);
+  let clock = 1_000_000;
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server", now: () => clock });
+  after(() => store.close().catch(() => undefined));
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = await queuedRun(store);
+  const flow = moment({ kind: "workflow" });
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual(await resume(store, flow, "idk_r", clock), { run_id: id, paused: false });
+  // A retry within the window: found, nothing written.
+  clock += 60_000;
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true, replayed: true });
+  // The key's window is a day (IDEMPOTENCY_TTL_S), as idempotent() keeps its answer: past it, the same key pauses again.
+  clock += 86_400_000;
+  assert.deepEqual(await pause(store, flow, "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual((await commandsOf(store, id)).map((row) => [row.kind, row.body]), [["pause", { key: "idk_p" }], ["resume", { key: "idk_r" }], ["pause", { key: "idk_p" }]]);
+  // A pause sent with no key carries nothing, as before.
+  await pause(store, flow);
+  assert.deepEqual((await commandsOf(store, id)).at(-1).body, {});
+});
+
+test("a keyed pause or resume retried after the run ended replays its earlier command; a new key, or none, is refused as finished", async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-ros-"));
+  dirs.push(dir);
+  let clock = 1_000_000;
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server", now: () => clock });
+  after(() => store.close().catch(() => undefined));
+  await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
+  const id = await queuedRun(store);
+  assert.deepEqual(await pause(store, moment({ kind: "workflow" }), "idk_p", clock), { run_id: id, paused: true });
+  assert.deepEqual(await resume(store, moment({ kind: "workflow" }), "idk_r", clock), { run_id: id, paused: false });
+  // The run ends; the first requests' answers were lost (another server, a restart), so each is retried with its key.
+  clock += 60_000;
+  for (const ended of [moment({ kind: "workflow", terminal: true, terminalKind: "completed", working: false }), moment({ kind: "workflow", cancelled: true, working: false })]) {
+    assert.deepEqual(await pause(store, ended, "idk_p", clock), { run_id: id, paused: true, replayed: true });
+    assert.deepEqual(await resume(store, ended, "idk_r", clock), { run_id: id, paused: false, replayed: true });
+    for (const fresh of [() => pause(store, ended, "idk_new", clock), () => resume(store, ended), () => resume(store, ended, "idk_p", clock)]) {
+      await assert.rejects(fresh, (e) => e.code === "not_continuable" && e.status === 409);
+    }
+  }
+  assert.deepEqual((await commandsOf(store, id)).map((row) => [row.kind, row.body]), [["pause", { key: "idk_p" }], ["resume", { key: "idk_r" }]], "nothing written after the end");
+});
+
+test("a pause or resume of a run that ended after its moment was read (the store refuses the command, RunFinal) is refused 409 not_continuable in the end's words, never a 500", async () => {
+  const store = await freshStore();
+  for (const [id, end, words] of [
+    ["run-done", { state: "ended" }, "This run is finished. Start a new run of the agent."],
+    ["run-failed", { state: "failed" }, "This run failed. Start a new run of the agent."],
+    ["run-cancelled", { state: "stopped", outcome: "cancelled" }, "This run was cancelled. Start a new run of the agent."],
+    ["run-stopped", { state: "stopped", outcome: "stopped" }, "This run was cancelled. Start a new run of the agent."],
+  ]) {
+    await queuedRun(store, id);
+    // The moment was read while the run went on; the run ends before the command is written.
+    const read = moment({ id, kind: "workflow" });
+    await store.runs.update(await store.claim(id, "runner-a"), end);
+    for (const send of [() => pause(store, read), () => resume(store, read), () => pause(store, read, "idk_p"), () => resume(store, read, "idk_r")]) {
+      await assert.rejects(send, (e) => e.code === "not_continuable" && e.status === 409 && e.message === words, id);
+    }
+    assert.equal((await commandsOf(store, id)).length, 0, "nothing written");
+  }
 });
 
 test("pause of an agentic run is 501 unsupported here, nothing written", async () => {

@@ -23,6 +23,8 @@ import { seal } from "../dist/sealing.js";
 import { storeOn } from "./store-helpers.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { landWorkflows, promoteChecked, startAt } from "./learned-workflow-seed-support.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 // Namespaces: a name the runner does not export reads as undefined, and its assertion says what is missing.
 const host = await import("../dist/runner/run-child-host.js");
@@ -558,6 +560,8 @@ test("a run that runs no agent's code here stays in its runner: a learning run, 
   assert.equal(host.runsInRunner("claude-agent", { sdk: { runtime: "claude-agent-sdk", instructions: "Policy." } }), true, "an SDK backend run");
   assert.equal(host.runsInRunner("pi", { native: { runtime: "claude-code", remote: { connector_id: "c-1" } } }), true, "a native run");
   assert.equal(host.runsInRunner("cli", { cli_learning: { runtime: "codex-cli", connection_id: "connection", session_id: "session", turn_id: "turn" } }), true, "a source CLI capture runs no agent code here");
+  // A pane opens the agent's workspace and seals its session's handover, its runner's alone (pane-loop.ts).
+  for (const pane of ["codex", "pi", "claude", "agy"]) assert.equal(host.runsInRunner("pi", { pane }), true, `a ${pane} pane`);
   for (const harness of ["pi", "claude-agent", "codex", "cli"]) assert.equal(host.runsInRunner(harness, {}), false, harness);
 });
 
@@ -1065,7 +1069,7 @@ test("a Mode 2 run's process writes a file bigger than its channel's frame throu
   // The run's process opens its folder as a Mode 2 claim's does: the Workspace its runner opened on the disk.
   setHeld(child.remote("held"));
   const claim = await archilWhereHeld({ signal: new AbortController().signal });
-  const ws = (await openRunWorkspace({ mode: 2, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
+  const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
   const bytes = randomBytes(3 * FRAME + 123);
   await ws.write("media/big.bin", bytes);
   // Read back on the runner's side of the disk (a read of it would not fit the channel's frame either).

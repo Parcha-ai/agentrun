@@ -1,0 +1,206 @@
+// EXPERIMENTAL (a pane): the jail a pane's CLI runs in on the runner, `agentrun-jail pane` (packages/serve/runas/jail/
+// pane.go). A pane's CLI is a program of its own on the runner, beside the runner's process, its keys and other runs'
+// folders, so it never runs as the runner does. The jail gives it:
+//   - files: read and run beneath what `read` names (the CLI's own install), read and write beneath what `write` names
+//     (its home, its working folder). Nothing else of the runner's disk: no /usr, no /etc, no /proc;
+//   - network: TCP connects to the `connect` ports alone (its model proxy, its environment's bridge, its MCP server, each
+//     on the runner's loopback behind a key of its own), never a port below 1024 (the cloud's metadata service), no
+//     listening socket, no UDP, no DNS;
+//   - environment: the names its driver gives it, values passed in the jail's own environment (never on its command line,
+//     which /proc shows), the runner's own never;
+//   - descriptors: its stdio, each a pipe of the runner's, never the runner's own;
+//   - signals: to its own processes alone, held by the kernel: a uid of its own (tier A) or Landlock's signal scope (tier
+//     B, Linux 6.12). The jail refuses to start a CLI where neither holds.
+//
+// Where the jail holds (paneIsolation: tier A or B) the CLI runs in it. Where the host can't give it (no Landlock, or
+// neither tier: an older kernel with no uid of the pane's own; no jail installed; a server running as root, or root's group) the CLI runs
+// without it, as the runner's user, and the runner logs `pane_isolation: none` with the jail's words. Any other failure
+// of the jail fails the pane. What holds either way: the CLI's environment is the driver's names alone, with none of the
+// runner's keys in it, its stdio three pipes, and every method a client sends screened before the CLI sees it. Without
+// the jail that is all: as the runner's user, the CLI can still read the runner's keys (its /proc environ, its files).
+import { spawn, type ChildProcess } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
+import { dirname, sep } from "node:path";
+
+/** Where the image puts the jail (packages/serve/docker/Dockerfile): root's, no capabilities. */
+export const PANE_JAIL = "/usr/local/bin/agentrun-jail";
+
+/** The exit status the jail refuses with: it ran nothing (pane.go, exitRefused). */
+export const JAIL_REFUSED = 126;
+
+/** How a pane's CLI is confined on this runner: the jail's tier (A, a uid of its own; B, Landlock's signal scope; or
+ *  both), with that uid under A as the jail named it, or none, with why. */
+export type PaneIsolation = { readonly tier: "A" | "B" | "A+B"; readonly uid?: number } | { readonly tier: "none"; readonly why: string };
+
+/** The line a runner logs for a pane's isolation. */
+export const paneIsolationLine = (isolation: PaneIsolation): string => `pane_isolation: ${isolation.tier}${isolation.tier === "none" ? ` (${isolation.why})` : ""}`;
+
+/** A CLI to start in a pane's jail: its program and arguments, its working folder, its whole environment, and what the
+ *  jail lets it reach. */
+export type PaneJailed = {
+  readonly program: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly read: readonly string[];
+  readonly write: readonly string[];
+  readonly connect: readonly number[];
+};
+
+/** The install a CLI's binary is part of: an npm package's vendored binary (`vendor/<target triple>/`) runs files beside
+ *  it (Codex's ripgrep, its resources), so the package's folder, above `vendor/`; a binary in a package's own folders, that package (the folder
+ *  under its last node_modules, a scoped package's two); else the binary's own folder. */
+export function installOf(file: string): string {
+  const real = realpathSync(file);
+  const parts = real.split(sep);
+  const vendor = parts.lastIndexOf("vendor");
+  if (vendor > 1 && /^[a-z0-9_]+-[a-z0-9_]+-linux-[a-z0-9_]+$/.test(parts[vendor + 1] ?? "")) return parts.slice(0, vendor).join(sep);
+  const at = parts.lastIndexOf("node_modules");
+  if (at < 0 || at + 1 >= parts.length - 1) return dirname(real);
+  const depth = parts[at + 1]!.startsWith("@") ? 3 : 2;
+  return at + depth < parts.length ? parts.slice(0, at + depth).join(sep) : dirname(real);
+}
+
+/** The port a loopback URL names: what a pane's CLI connects to. */
+export function portOf(url: string): number {
+  const parsed = new URL(url);
+  const port = Number(parsed.port || (parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80));
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error(`no port in ${parsed.origin}`);
+  return port;
+}
+
+/** The jail's arguments for `cli`, under `parent` (the process that starts it: the jail ends with it). Every environment
+ *  name is kept by name alone: its value is in the jail's environment, never on its command line. */
+export function paneJailArgs(cli: PaneJailed, parent = process.pid): string[] {
+  const args = ["pane", "--parent", String(parent)];
+  for (const path of new Set(cli.read)) args.push("--read", path);
+  for (const path of new Set(cli.write)) args.push("--write", path);
+  for (const port of new Set(cli.connect)) {
+    if (!Number.isInteger(port) || port < 1024 || port > 65_535) throw new Error(`A pane's CLI connects only to ports 1024 and above (the jail refuses the rest), and this one needs ${port}.`);
+    args.push("--connect", String(port));
+  }
+  for (const name of Object.keys(cli.env)) args.push("--keep-env", name);
+  args.push("--", cli.program, ...cli.args);
+  return args;
+}
+
+/** Starts `cli` in its jail (`jail`, the image's by default), its stdio three pipes of this process's, its environment
+ *  the driver's alone. */
+export function spawnPaneJailed(cli: PaneJailed, jail = PANE_JAIL): ChildProcess {
+  return spawn(jail, paneJailArgs(cli), { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+/** The jail's refusal, when a jailed CLI's end was one: its status JAIL_REFUSED and its own last words that nothing ran.
+ *  Then those words. */
+export function jailRefusal(code: number | null, stderr: string): string | undefined {
+  if (code !== JAIL_REFUSED) return undefined;
+  const refusal = stderr.split("\n").filter((line) => line.startsWith("agentrun-jail:")).findLast((line) => line.endsWith("nothing ran"));
+  return refusal?.slice("agentrun-jail:".length).trim().slice(0, 600);
+}
+
+/** How long the jail's probe may take before it fails the pane. */
+const PROBE_MS = 15_000;
+
+/** The jail's refusals that say what the host can't give a pane, the only ones a pane runs without the jail for: no
+ *  Landlock, Landlock below ABI 4 (its TCP rules), neither tier's signal confinement (pane.go landlockABI, netGate,
+ *  signalGate), and a server running as root, or root's group (refuseRoot: uid or gid 0, or ids that
+ *  disagree), whose CLI would be root's in the jail or out of it. */
+const HOST_CANT = [/^gate: Landlock is not available here\b/, /^gate: a pane's network is held by Landlock's TCP rules\b/, /^gate: a pane's CLI must signal its own processes and no other\b/, /^user: /];
+
+/** Whether the jail holds on this runner for `probe` (the CLI's own binary, asked its version, with its install to read
+ *  and the PATH it starts with): the jail's tier from its own words; none, with why, where the host can't give a pane
+ *  the jail (no jail installed, or one of HOST_CANT's refusals). Rejects for anything else (another refusal, a jail
+ *  that can't be run, a crash, a probe that didn't exit 0, even after its tier was said, no tier said, no answer in
+ *  PROBE_MS): the pane fails then, never runs without the jail. */
+export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | "args" | "cwd" | "read"> & { readonly env?: PaneJailed["env"] }): Promise<PaneIsolation> {
+  return new Promise((resolve, reject) => {
+    const failed = (words: string) => reject(new Error(`the pane's jail (${jail}) failed its probe, so the pane doesn't run: ${words}`));
+    let said = "";
+    let child: ChildProcess;
+    try {
+      child = spawnPaneJailed({ env: {}, ...probe, write: [], connect: [] }, jail);
+    } catch (error) {
+      return failed((error as Error).message);
+    }
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      failed(`no answer in ${PROBE_MS / 1000} s`);
+    }, PROBE_MS);
+    timer.unref();
+    child.stdin?.end();
+    child.stdout?.resume();
+    child.stderr?.on("data", (d: Buffer) => (said = (said + d.toString()).slice(-8000)));
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      if (error.code === "ENOENT") resolve({ tier: "none", why: `no jail at ${jail} (ENOENT)` });
+      else failed(error.message);
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      const refused = jailRefusal(code, said);
+      if (refused) return HOST_CANT.some((fact) => fact.test(refused)) ? resolve({ tier: "none", why: refused }) : failed(refused);
+      // The jail says its tier at its gate, before the probe runs: a tier counts only from a probe that then ended well.
+      if (code !== 0 || signal !== null) return failed(`its probe ended with ${code !== null ? `exit ${code}` : signal}: ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
+      const gate = said.split("\n").filter((line) => line.startsWith("agentrun-jail:")).find((line) => /\btier (A\+B|A|B)\b/.test(line));
+      const tier = gate && /\btier (A\+B|A|B)\b/.exec(gate)![1];
+      // Under tier A the gate names the uid (pane.go signalGate: "a uid of its own (1003, …)"): the CLI's, the jail's.
+      const uid = tier?.startsWith("A") ? Number(/\ba uid of its own \((\d+)\b/.exec(gate!)?.[1] ?? Number.NaN) : Number.NaN;
+      if (tier) resolve({ tier: tier as "A" | "B" | "A+B", ...(Number.isSafeInteger(uid) ? { uid } : {}) });
+      else failed(`it named no tier (${code ?? signal}): ${said.trim().split("\n").at(-1)?.slice(0, 300) ?? ""}`);
+    });
+  });
+}
+
+/** Starts `cli` as `isolation` says: in its jail, or, with none, on its own, with the same environment (the driver's
+ *  names alone) and the same three pipes. */
+export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {
+  if (isolation.tier !== "none") return spawnPaneJailed(cli, jail);
+  return spawn(cli.program, [...cli.args], { cwd: cli.cwd, env: { ...cli.env }, stdio: ["pipe", "pipe", "pipe"] });
+}
+
+/** How long jailedProcessOf looks for the jail's CLI before it gives up. */
+const CHILD_WAIT_MS = 15_000;
+
+/** The parent pid of `pid`, from /proc/<pid>/stat, or undefined once it is gone. The command name (field 2) may hold
+ *  spaces and parentheses, so the fields are read after its last `)`. */
+async function parentOf(pid: number): Promise<{ ppid: number; start: number } | undefined> {
+  try {
+    const after = (await readFile(`/proc/${pid}/stat`, "utf8")).split(") ").at(-1)!.split(" ");
+    return { ppid: Number(after[1]), start: Number(after[19]) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The children of `pid` now: from each of its threads' children lists (a Go program forks from any thread), else, where
+ *  the kernel keeps none, from every process's parent. */
+async function childrenOf(pid: number): Promise<number[]> {
+  try {
+    const threads = await readdir(`/proc/${pid}/task`);
+    const lists = await Promise.all(threads.map((tid) => readFile(`/proc/${pid}/task/${tid}/children`, "utf8")));
+    return lists.flatMap((list) => list.split(" ").filter(Boolean).map(Number));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+    const all = (await readdir("/proc").catch(() => [] as string[])).filter((name) => /^\d+$/.test(name)).map(Number);
+    const parents = await Promise.all(all.map(async (each) => [each, (await parentOf(each))?.ppid] as const));
+    return parents.filter(([, ppid]) => ppid === pid).map(([each]) => each);
+  }
+}
+
+/** The CLI a pane's jail (`jail`, its pid) started: its first child, the one the jail forks and then runs the CLI in
+ *  (pane.go startPaneChild: the same pid from the fork on). Looked for until it shows, the jail ends, or CHILD_WAIT_MS
+ *  pass (undefined then). The earliest started child, since any later one is a process the CLI left behind that the
+ *  jail took in (it reaps the pane's orphans). */
+export async function jailedProcessOf(jail: number, waitMs = CHILD_WAIT_MS): Promise<number | undefined> {
+  const end = Date.now() + waitMs;
+  for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+    const children = await childrenOf(jail);
+    if (children.length > 0) {
+      const started = await Promise.all(children.map(async (pid) => [pid, (await parentOf(pid))?.start ?? Number.POSITIVE_INFINITY] as const));
+      return started.reduce((first, each) => (each[1] < first[1] ? each : first))[0];
+    }
+    if ((await parentOf(jail)) === undefined || Date.now() >= end) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
+}

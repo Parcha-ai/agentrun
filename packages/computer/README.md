@@ -2142,10 +2142,25 @@ and its X11 shim drives it. With `kind: "linux"` it is kind `linux` on any templ
 provider, minus the X server, so it costs nothing to offer. A caller that names a template (`create({ image })`) gets
 that one: E2B Desktop's own, `desktop`, still works for kind `desktop`, since computerd needs only Xvfb and xfwm4 from
 it. Every call goes through the host's E2B JS SDK, the `e2b` package's `Sandbox` class, whose types `src/e2b.ts` imports
-as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import. The
-package is one of this package's `optionalDependencies`, pinned exactly, as Modal's, boxd's, ssh2 and Archil's `disk`
-are: a plain `npm install` brings it, and after `npm install --omit=optional` `create` refuses with `E2B needs the e2b
-package: npm install e2b@2.63.0`. `@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
+as types only (held as `typeof Sandbox` inside, `object` in the published types), so nothing loads from it at import.
+
+The `e2b` package is opt-in. Unlike Modal's, boxd's, ssh2 and Archil's `disk`, which are `optionalDependencies` that a
+plain `npm install` brings, it is an optional peer, pinned exactly: npm never installs it, so installing this package
+(or serve) brings no `e2b` and no tar 7, which `e2b` requires (`^7.5.22`, through its latest release) and on which npm's
+audit names high advisories. Without it, `create` refuses with `E2B needs the e2b package: npm install e2b@2.63.0`, and
+serve's Settings shows those words. To use the provider, install it beside this package, and, if your project uses
+npm's `overrides`, take tar 8 for it, as this repository does (`e2b` only packs a template's build context with
+`tar.create`):
+
+```json
+{
+  "dependencies": { "e2b": "2.63.0" },
+  "overrides": { "tar@>=7.5.22 <8.0.0": "^8.0.4" }
+}
+```
+
+The server image builds from this repository's workspace, so it carries `e2b` with tar 8 and needs neither step.
+`@e2b/desktop` is not used: it starts Xvfb and Xfce with `commands.run`, outside computerd's process table
 and with no bound or abort (`@e2b/desktop@2.5.0` `dist/index.mjs:387-415`), and the provider needs none of its other
 calls.
 
@@ -3473,8 +3488,10 @@ What Groundbox refuses or this host works around:
   `"default"` for kind desktop; the box image has both, and Xfce's terminal, text editor and file manager (Thunar),
   Firefox ESR and xdotool as its apps.
 - Groundbox's own image keeps toolchains under `/opt` (corepack's pnpm under
-  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`), deeper than the isolation probe's
-  8 levels, so `isolation.vendor-agent` can't prove the socket fence on it. That is why the box image is the default.
+  `/opt/corepack/v1/pnpm/<version>/dist/node_modules/...`, and `/opt/hostedtoolcache`). The isolation probe once
+  stopped 8 levels below each root, so `isolation.vendor-agent` couldn't prove the socket fence there, which is why the
+  box image is the default. The probe now walks to any depth within a 12 s budget per root, the roots at once; whether
+  this image's `/opt` fits that budget has not been run since.
 - A refused WebSocket upgrade hides its status from the client, so when a stream does not open the host reads the
   sandbox to say why (`not_found` for one that is gone).
 - Sizes are whole CPUs (1 to 16) and whole GB of memory (at most 4 a CPU); `check()` refuses any other. A team's plan
@@ -3523,7 +3540,7 @@ cases and Full 14/27, in 17 minutes; the exec pre-check passed all ten checks ag
 `{"swept":0,"gone":0,"stillThere":[],"leftAlone":0}`.
 
 On 2026-11-18, on Groundbox's own image, two `--long` runs passed Core 66/67: `isolation.vendor-agent` failed both
-times on folders under `/opt` deeper than the probe's 8 levels (above). On the same image, a command was held for 65
+times on folders under `/opt` deeper than the probe's 8 levels, its depth bound then (above). On the same image, a command was held for 65
 minutes, past the hour any one connection may last: Groundbox closed its socket four times meanwhile (code 1013), the
 host attached again each time, the command's 1950 lines came back once each and in order, and a write made after the
 hour reached it. A command read across sockets dropped mid-output (close code 4000) also came back whole.
@@ -4205,7 +4222,7 @@ export const FLY = defineProvider({
 	metered: true,
 	mounts: [],
 	network: ["none", "open"], // the network forms its computers make: none, open, allow
-	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"] }], // one per configuration
+	capabilities: [{ kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" }], // one per configuration
 	load: () => import("../fly.js"),
 });
 ```
@@ -4215,7 +4232,8 @@ registry, the kind registry or the package root loads no provider and no vendor 
 it is declared (`descriptorProblems`), in words. Its fields: `id`, `label`, `keys` (each key's name, the option it
 fills, and whether it is required), `settings` (a setting that is no key but fills an option, with its default),
 `metered`, `mounts`, `network` (the network forms its computers make, at least one of none, open and allow),
-`capabilities` (the kind and groups of each configuration), `defaultImage` (by setting kind),
+`capabilities` (the kind, groups and isolation of each configuration, the isolation its provider's `capabilities()`
+declares when built with the configuration's options: the router's isolation need reads it), `defaultImage` (by setting kind),
 `prepareImage` (a provider whose `prepareImage()` answers its image before a run: it builds, pulls or names it), `imageEnv` (the server's environment variable
 that, when set, names the image of every computer of the provider, as Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`), `connect`
 (whether its machines dial the server: `dial` always, as Fly Machines' and Cloudflare's; `either`, as its `connect`

@@ -21,9 +21,36 @@ describe("ToolCard", () => {
     expect(html(effect({ output: null }))).toContain("Finished with no output.");
     expect(html(effect({ output: null, status: "working", endedAt: null }))).toContain("Running");
   });
+  it("shows a cut call's words muted as why it stopped, and keeps a failed call's words destructive", () => {
+    const cut = html(effect({ status: "stopped", output: null, error: 'call node "ask": llm failed: the provider refused the request' }));
+    expect(cut).toContain("Stopped: call node");
+    expect(cut).not.toContain("text-destructive-text");
+    // A cut code node: serve writes its receipt as the output and only the word "stopped" as the error (runner/code-wasm.ts).
+    const receipt = { engine: "quickjs-wasm", vm_ms: 0, run_ms: 0, in_bytes: 12, out_bytes: 0 };
+    for (const output of [receipt, null]) {
+      const bare = html(effect({ tool: "code", status: "stopped", output, error: "stopped" }));
+      expect(bare).toContain("Stopped before it answered.");
+      expect(bare).not.toContain("text-destructive-text");
+    }
+    expect(html(effect({ status: "failed", output: null, error: "boom" }))).toContain("text-destructive-text");
+  });
 });
 
 describe("NodeDrawer, a map item", () => {
+  it("says a cut call stopped when a sibling item failed, naming that item, never the abort's bare words", () => {
+    const workflow = { v: 2, name: "t", root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "call", label: "pages", via: "tool", tool: "pdf_pages", args: { path: "{item}" }, out: "P", as: "p", deadline_s: 60 } } };
+    const graph = workflowGraph(workflow);
+    const call = (item: number, status: string, error: string) => effect({ node: "/root/body", executionPath: `/root/items/${item}/body`, item, tool: "pdf_pages", status, input: { path: `inputs/${item}.pdf` }, error });
+    const g: RunGraph = {
+      run: { id: "r", agent: "a", revision: "1", status: "failed", paused: false, startedAt: "2026-11-01T00:00:00Z", endedAt: "2026-11-01T00:00:02Z" },
+      workflow, graph, decisions: [], effects: [call(0, "stopped", "The operation was aborted"), call(2, "failed", "pdf_pages: no file inputs/no-such-file.pdf")],
+      totals: { cost_usd: 0, decisions: 0, effects: 2, elapsed_ms: 2000 },
+      nodes: { "/root": { status: "failed", items: [{ index: 0, status: "stopped", executionPath: "/root/items/0", label: "a.pdf" }, { index: 1, status: "not_run", executionPath: "/root/items/1" }, { index: 2, status: "failed", executionPath: "/root/items/2", label: "no-such-file.pdf" }] } },
+    };
+    const h = renderToStaticMarkup(<NodeDrawer data={g} selected={{ path: "/root", item: 0 }} onSelect={() => {}} onClose={() => {}} readFile={unread} />);
+    expect(h).toContain("Stopped when item 3 (no-such-file.pdf) failed.");
+    expect(h).not.toContain("The operation was aborted");
+  });
   it("shows a judged route's answer inside the item, though a route holds other nodes", () => {
     const workflow = { v: 2, name: "t", root: { node: "map", label: "each", itemsPath: "docs", as: "rows", body: { node: "route", label: "triage", provider: "jev", state: {}, instructions: "Which?",
       branches: { ok: { criteria: "fine", body: { node: "code", label: "a", code: "(s) => s" } }, no: { criteria: "not", body: { node: "code", label: "b", code: "(s) => s" } } } } } };

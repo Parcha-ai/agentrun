@@ -3,7 +3,8 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CENSUS_UNSCANNED, endedReason, FINAL_STATES, Fenced, RUNNER_STALE_MS, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CENSUS_UNSCANNED, endedReason, Fenced, RUNNER_STALE_MS, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
@@ -79,13 +80,13 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // The runner writes the handed sign-in hashes at its claim, under the epoch fence: an array (never the pointers), or null.
   if (patch.signInHanded !== undefined) set("sign_in_handed", patch.signInHanded === null ? null : JSON.stringify([...patch.signInHanded]));
   if (patch.endedAt !== undefined) set("ended_at", patch.endedAt);
-  else if (patch.state !== undefined && FINAL_STATES.includes(patch.state)) set("ended_at", now);
+  else if (isFinalRunState(patch.state)) set("ended_at", now);
   // When the run leaves 'running' (parks or ends), stamp when: a Browserbase sign-in it held keeps its save lease for the
   // settle window after this (runs.update's save decision reads left_running_at). Queued is never set through a patch.
   if (patch.state !== undefined && patch.state !== "running" && patch.state !== "queued") sets.push(`left_running_at = ${clock.sql}`), params.push(...clock.params);
   // A write that makes the run final is its release, in the same statement: no runner, no lease, the epoch moved on by one
   // as release() moves it. From this commit the run reads ended and released at once, and a later release is a no-op.
-  const ending = patch.state !== undefined && FINAL_STATES.includes(patch.state);
+  const ending = isFinalRunState(patch.state);
   if (ending) sets.push("runner = NULL", "claimed_until = NULL", "epoch = epoch + 1");
   // Nothing to change still proves the claim: the row comes back only under it, its epoch the claim's and its lease not
   // run out (claimed_until on this store's clock, the one that set it).
@@ -100,6 +101,8 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
   // And its computer sessions' viewer hand-overs, every kind: a run read ended never names a viewer.
   if (ending) await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", claim.runId);
+  // And its agent sessions' hand-overs (agent-attach.ts): a run read ended takes no attach.
+  if (ending) await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", claim.runId);
   for (const each of also) {
     switch (each.table) {
       case "channel_posts": {
@@ -127,7 +130,7 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // A run this patch leaves ended has its ledger row and spend rows (learn/ledger.ts record) in this same commit, over
   // every round its learning kept, this patch's included: an end, a later end after a follow-up and a patch of an ended
   // run's metrics each write them whole again.
-  if (FINAL_STATES.includes(run.state)) await recordLedger(tx, run, now);
+  if (isFinalRunState(run.state)) await recordLedger(tx, run, now);
   return run;
 }
 
@@ -158,7 +161,7 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
 }
 
 /** A final run, not purged (its purge took its row). */
-const FINAL_KEPT = `state IN (${FINAL_STATES.map((state) => `'${state}'`).join(", ")}) AND purged_at IS NULL`;
+const FINAL_KEPT = `state IN (${FINAL_SQL}) AND purged_at IS NULL`;
 
 /** A final run with no ledger row, not purged: one an earlier build ended. */
 const UNRECORDED = `${FINAL_KEPT} AND NOT EXISTS (SELECT 1 FROM learning_ledger WHERE learning_ledger.run_id = runs.id)`;
@@ -281,7 +284,7 @@ export const reopenableWhere = (d: Dialect): string => `(state = 'ended' OR (sta
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
  *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. */
 export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<void> {
-  if (state !== "ended" && state !== "stopped" && state !== "failed") return;
+  if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
   // words) and the cancel is taken, so a read never goes cancelled, then completed. Its message waiting is refused below.

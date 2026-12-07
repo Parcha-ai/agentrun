@@ -25,7 +25,9 @@ const reviewed = new Map([
   ['packages/computer/test/phone-provider.test.mjs', childScript],
   ['packages/computer/test/hosted-bake.test.mjs', childScript],
   ['packages/serve/test/launcher-worker.test.mjs', childScript],
+  ['packages/serve/test/opencode-project-root.test.mjs', childScript],
   ['packages/import/test/pool-oom.test.mjs', childScript],
+  ['packages/agentrun/test/codex.test.mjs', childScript],
   ['examples/eve-learning/workflow.test.mjs', childScript],
   ['spec/lean/sweep/capture-dsl.mjs', label],
   ['packages/serve/test/store-target.mjs', label],
@@ -81,9 +83,11 @@ const bare = new Map([
   ['examples/eve-learning/validate.mjs', copiedOut],
   ['examples/eve-learning/workflow-validate.mjs', copiedOut],
   ['packages/serve/src/native/remote-worker-bridge.ts', 'a package-local worker command, also imported by tests: its package requires Node >=24.22.3, which sets import.meta.main, and the installed bridge cannot import repository scripts/'],
+  ['packages/serve/src/runner/pane-sh.ts', "a Claude pane's shell prefix, served as a file of its own that imports nothing (pack-stage checks it), also imported by tests: its package requires Node >=24.22.3, which sets import.meta.main"],
   ['packages/agentrun/lib/tailscale.mjs', "the installer's tailnet step, also imported by service.mjs and tests: install.sh runs it on the Node it installed, inside the package's engines floor (>=24.22.3), which sets import.meta.main, and the installed launcher cannot import repository scripts/"],
   ['packages/dsl/test/fixtures/graph/generate.mjs', ownPackage],
   ['packages/dsl/test/fixtures/graph/record.mjs', ownPackage],
+  ['packages/workflow-ui/scripts/build.mjs', "the package's build, also imported by its tests: it keeps to its own package, so it imports nothing from scripts/, and runs on the workspace's Node (>=24.22.3, which sets import.meta.main), never from the published archive"],
 ]);
 const readsMain = (source) => source.includes('import.meta.main');
 const unasked = (sources) => sources.filter(([file, source]) => readsMain(source) && !bare.has(file)).map(([file]) => file);

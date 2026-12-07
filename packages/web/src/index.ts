@@ -31,7 +31,7 @@ export type {
   ProviderSettings,
   SearchProvider,
 } from "./providers/registry.js";
-export { type Fee, type Pay, PaidRefused } from "./fees.js";
+export { type Charge, type Fee, type Pay, PaidRefused, type Sent } from "./fees.js";
 export {
   type Breaker,
   type Failure,

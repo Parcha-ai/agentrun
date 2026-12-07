@@ -17,7 +17,7 @@ import { readLock, readLockFile } from './pnpm-lock.mjs';
 
 /** The console's build inputs, below the repository's root: with its own, the sources it imports through its aliases
  *  (vite.config.ts): the DSL's, the timeline library's, serve's tool-name grammar and pi-browser's core. */
-const INPUTS = ['apps/console/src', 'apps/console/index.html', 'apps/console/share.html', 'apps/console/package.json', 'apps/console/pnpm-lock.yaml', 'apps/console/pnpm-workspace.yaml', 'apps/console/tsconfig.json', 'apps/console/vite.config.ts', 'apps/console/third-party-notices.mjs', 'apps/console/credential-gate.mjs', 'apps/console/tailwind.config.ts', 'apps/console/postcss.config.js', 'packages/dsl/src', 'packages/dsl/schema', 'packages/serve/src/timeline', 'packages/serve/src/tool-names.ts', 'packages/web/src/text-urls.ts', 'packages/pi-browser/src/core'];
+const INPUTS = ['apps/console/src', 'apps/console/index.html', 'apps/console/share.html', 'apps/console/package.json', 'apps/console/pnpm-lock.yaml', 'apps/console/pnpm-workspace.yaml', 'apps/console/tsconfig.json', 'apps/console/vite.config.ts', 'apps/console/third-party-notices.mjs', 'apps/console/credential-gate.mjs', 'apps/console/tailwind.config.ts', 'apps/console/postcss.config.js', 'packages/dsl/src', 'packages/dsl/schema', 'packages/client/src/run-status.ts', 'packages/serve/src/timeline', 'packages/serve/src/tool-names.ts', 'packages/web/src/text-urls.ts', 'packages/pi-browser/src/core', 'packages/workflow-ui/src'];
 export const HASH_FILE = '.build-hash';
 
 const filesUnder = (path) => (statSync(path).isDirectory() ? readdirSync(path).sort().flatMap((name) => filesUnder(join(path, name))) : [path]);

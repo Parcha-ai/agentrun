@@ -38,17 +38,36 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** One thing wrong with a workflow, at its JSON Pointer path (empty for its root). */
 export type WorkflowIssue = { path: string; code: string; message: string };
 
+/** The node at JSON Pointer `path` in `workflow`. */
+const nodeAt = (workflow: unknown, path: string): any => path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
+
+/** The pointer of the second node named `label`, as the durable runner names a node: a child workflow's steps
+ *  `<invocation>/<step>` (dsl recovery/driver.ts labelsOf); "" when none is found. */
+function secondLabelled(workflow: Workflow, label: string, inspect: (workflow: Workflow) => { nodes: Array<{ path: string; parent?: string; kind: string }> }): string {
+  const nodes = inspect(workflow).nodes;
+  const byPath = new Map(nodes.map((entry) => [entry.path, entry]));
+  const named = nodes.filter((entry) => {
+    const own = nodeAt(workflow, entry.path)?.label;
+    if (typeof own !== "string") return false;
+    let full = own;
+    for (let up = byPath.get(entry.parent ?? ""); up; up = byPath.get(up.parent ?? "")) if (up.kind === "workflow") full = `${nodeAt(workflow, up.path)?.label}/${full}`;
+    return full === label;
+  });
+  return named[1]?.path ?? "";
+}
+
 /**
  * Every issue a save of `workflow` as a workflow revision refuses, as POST /workflows/validate lists them, and its
  * warnings. The issues: the DSL's structural validation (code not run, no input), and what the durable runner refuses
  * before any step (only once the DSL found nothing). The warnings: the DSL's, and, once the DSL found nothing, one
  * `TOOL_NOT_LISTED` for each call node `via: "tool"` whose tool `tools` does not list (`tools` undefined lists every
- * tool). That one is never an issue: the run binds a call node's tool listed or not (tools.ts grantedTools), so a save
- * takes it. A save asks with no `tools`. It writes nothing.
+ * tool), written as the DSL writes a warning about one node (`TOOL_NOT_LISTED at <pointer>: <message>`, its pointer the
+ * node's `tool`), so a reader draws it on that node. That one is never an issue: the run binds a call node's tool listed
+ * or not (tools.ts grantedTools), so a save takes it, and answers the same warnings. It writes nothing.
  */
 export async function workflowIssues(workflow: unknown, tools?: readonly string[]): Promise<{ issues: WorkflowIssue[]; warnings: string[] }> {
   if (!isRecord(workflow)) return { issues: [{ path: "", code: "NODE_FIELD_INVALID", message: "the workflow must be an object" }], warnings: [] };
-  const { inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const { formatPointerWarning, inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
   const checked = validateWorkflow(workflow as Workflow, { executeCode: false });
   const issues: WorkflowIssue[] = checked.ok ? [] : checked.issues.map(({ path, code, message }) => ({ path, code, message }));
   const warnings = [...((checked as { warnings?: string[] }).warnings ?? [])];
@@ -56,8 +75,8 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   if (tools) {
     for (const entry of inspectWorkflow(workflow as Workflow).nodes) {
       if (entry.kind !== "call") continue;
-      const node = entry.path.split("/").slice(1).reduce<any>((at, part) => at?.[part.replace(/~1/g, "/").replace(/~0/g, "~")], workflow);
-      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(`TOOL_NOT_LISTED: call node "${node.label}" at ${entry.path} uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`);
+      const node = nodeAt(workflow, entry.path);
+      if (node?.via === "tool" && !tools.includes(node.tool)) warnings.push(formatPointerWarning("TOOL_NOT_LISTED", `${entry.path}/tool`, `call node "${node.label}" uses the tool ${node.tool}, which the revision's tools do not list; its run binds it anyway`));
     }
   }
   // What the durable runner refuses before any step (each label once), asked of the runner itself on a memory store.
@@ -65,24 +84,29 @@ export async function workflowIssues(workflow: unknown, tools?: readonly string[
   const driver = await openRecovery(memoryStore(), workflow as Workflow, { key: "check" });
   const refusal = driver.preStepRefusal;
   await driver.close();
-  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: "", code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
+  // A label on two nodes is at the second one's pointer, so an editor draws it on that node.
+  if (refusal) issues.push(refusal.kind === "duplicate_label" ? { path: secondLabelled(workflow as Workflow, refusal.label, inspectWorkflow), code: "DUPLICATE_LABEL", message: refusal.message } : { path: "", code: `DURABLE_${refusal.code}`, message: refusal.message });
   return { issues, warnings };
 }
 
 /**
  * The one warning a run of `workflow` carries for its reserved names (the DSL's ReservedName: a label, `as`, `failedAs` or
- * route branch that is one of Object.prototype's own names, or "prototype"), or undefined when it has none. A save refuses
- * such a name; a document stored before that runs as written, since the engine reads each name as an own key. Each field
- * and name is said once, in document order. Its words are those names alone, a closed set, and the field each is in: no
- * label, value or path of the run's own.
+ * route branch that is one of Object.prototype's own names, or "prototype"; or a label holding "/", which a run names a
+ * child workflow's steps with), or undefined when it has none. A save refuses such a name; a document stored before that
+ * runs as written. Each reserved field and name is said once, in document order, and the labels holding "/" are counted:
+ * its words are a closed set of names, the field each is in and a count, never a label, value or path of the run's own.
  */
 export async function reservedNamesNote(workflow: Workflow): Promise<string | undefined> {
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   const named = validateWorkflow(workflow, { executeCode: false, reservedNames: "warn" }).reserved ?? [];
-  const said = [...new Set(named.map(({ field, name }) => `${field} "${name}"`))];
-  if (!said.length) return undefined;
-  if (said.length === 1) return `${said[0]} is a reserved name; rename it on your next save`;
-  return `${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names; rename them on your next save`;
+  const said = [...new Set(named.filter(({ name }) => !name.includes("/")).map(({ field, name }) => `${field} "${name}"`))];
+  const slashed = named.filter(({ name }) => name.includes("/")).length;
+  const parts = [
+    ...(said.length === 1 ? [`${said[0]} is a reserved name`] : said.length ? [`${said.slice(0, -1).join(", ")} and ${said.at(-1)} are reserved names`] : []),
+    ...(slashed ? [`${slashed === 1 ? "a label holds" : `${slashed} labels hold`} "/", which a run names a child workflow's steps with`] : []),
+  ];
+  if (!parts.length) return undefined;
+  return `${parts.join(", and ")}; rename ${said.length + slashed === 1 ? "it" : "them"} on your next save`;
 }
 
 /** How a run of a workflow revision ended, as the store's `carryBack` takes it. */

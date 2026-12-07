@@ -19,14 +19,14 @@ const exec = promisify(execFile);
 // packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
-export const releasePackageNames = { dsl: '@parcha/agentrun-dsl', jev: '@parcha/agentrun-jev', 'pi-browser': '@parcha/pi-browser', import: '@parcha/agentrun-import', web: '@parcha/agentrun-web', decisions: '@parcha/agentrun-decisions', computer: '@parcha/agentrun-computer', client: '@parcha/agentrun-client', eve: '@parcha/agentrun-eve', 'run-adapters': '@parcha/agentrun-kernel', 'run-adapters-claude-agent': '@parcha/agentrun-harness-claude', 'run-adapters-codex': '@parcha/agentrun-harness-codex', 'run-adapters-acp': '@parcha/agentrun-harness-acp', serve: '@parcha/agentrun-serve', agentrun: '@parcha/agentrun' };
+export const releasePackageNames = { dsl: '@parcha/agentrun-dsl', jev: '@parcha/agentrun-jev', 'pi-browser': '@parcha/pi-browser', import: '@parcha/agentrun-import', web: '@parcha/agentrun-web', decisions: '@parcha/agentrun-decisions', computer: '@parcha/agentrun-computer', client: '@parcha/agentrun-client', eve: '@parcha/agentrun-eve', 'workflow-ui': '@parcha/agentrun-workflow-ui', 'run-adapters': '@parcha/agentrun-kernel', 'run-adapters-claude-agent': '@parcha/agentrun-harness-claude', 'run-adapters-codex': '@parcha/agentrun-harness-codex', 'run-adapters-acp': '@parcha/agentrun-harness-acp', serve: '@parcha/agentrun-serve', agentrun: '@parcha/agentrun' };
 export const listedPackages = Object.keys(releasePackageNames);
 // The packages on a version line of their own (changes.mjs says why), checked and named at their manifest's version.
 export { ownVersionPackages };
 const releaseVersion = (directory, manifest, workspaceVersion) => (ownVersionPackages.includes(directory) ? manifest.version : workspaceVersion);
 // The clean consumer's runtime smoke in verify-packages, one key per installed package it runs: verify-packages asserts its
 // smoke against this set and the preflight requires a receipt that says exactly it, so the two cannot disagree.
-export const runtimeSmokeChecks = { core: true, jev: true, browser: true, serve: true, decisions: true, adapters: true, computer: true, import: true, web: true, client: true, eve: true, network: 'prohibited' };
+export const runtimeSmokeChecks = { core: true, jev: true, browser: true, serve: true, decisions: true, adapters: true, computer: true, import: true, web: true, client: true, eve: true, network: 'prohibited', workflowUi: { react18: true, react19: true } };
 // A package whose own manifest says "private": true is held: it is built, tested, typechecked, verified and checked to be at the workspace
 // version like every package, and it is never published. Lifting a hold removes that one flag; the publish set below follows it.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -113,12 +113,24 @@ export async function checkPublished(names, view = npmView) {
  *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
  *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
  *  pi-ai it was never tested with. */
+/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
+export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
+
 export function launcherPins(serve, lock) {
   const pins = {};
   for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {
     if (!name.startsWith('@earendil-works/') || /^\d+\.\d+\.\d+$/.test(range)) continue;
     const version = lock?.[`node_modules/${name}`]?.version;
     assert.ok(version, `${name} is a peer of @parcha/agentrun-serve at ${range}, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    pins[name] = version;
+  }
+  // The pi packages `agentrun pi`'s TUI draws with (packages/agentrun/lib/pi-tui.mjs), where the server runs pi: at the
+  // versions this repository installs, pi-coding-agent's the server's own exact one, so an install holds one copy of each.
+  const running = serve.dependencies?.['@earendil-works/pi-coding-agent'];
+  if (running !== undefined) for (const name of LAUNCHER_TUI) {
+    const version = lock?.[`node_modules/${name}`]?.version;
+    assert.ok(version, `${name} draws agentrun pi's TUI, and pnpm-lock.yaml installs no ${name}: @parcha/agentrun pins it at the version the lockfile installs`);
+    assert.ok(name !== '@earendil-works/pi-coding-agent' || version === running, `@parcha/agentrun-serve depends on ${name} at ${running}, and pnpm-lock.yaml installs ${version}: the TUI and the server would hold two copies`);
     pins[name] = version;
   }
   return pins;
@@ -139,8 +151,9 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
   if (directory === 'eve') for (const dependency of ['@parcha/agentrun-client', '@parcha/agentrun-dsl']) {
     assert.equal(manifest.dependencies?.[dependency], version, `eve must pin ${dependency} to the exact release version`);
   }
-  // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, and the pi packages
-  // the server takes by a range at the versions this repository installs (launcherPins): nothing else.
+  // `npx @parcha/agentrun` installs the server it was released with, at this release's exact version, the pi packages
+  // the server takes by a range and those its pi TUI draws with, at the versions this repository installs (launcherPins):
+  // nothing else.
   const pinned = Object.entries(launcher).map(([name, at]) => ` and on ${name} at ${at}`).join('');
   if (directory === 'agentrun') assert.deepEqual(manifest.dependencies, { '@parcha/agentrun-serve': workspaceVersion, ...launcher }, `@parcha/agentrun must depend on @parcha/agentrun-serve at the release version ${workspaceVersion}${pinned}, and on nothing else`);
 }

@@ -132,11 +132,13 @@ const HIDDEN = 2_000;
 const summarized = {
   ...policy,
   reasoningHidden: () => HIDDEN,
+  // A speed no model reaches: the time it was open bounds nothing, and once its content streamed none of the budget counts.
+  outputTokensPerSecondMost: () => 1e12,
   reasoningBytesOf: (event) => Buffer.byteLength(dataOf(event).summary ?? ''),
   contentBytesOf: (event) => { const data = dataOf(event); return Buffer.byteLength(data.summary ?? '') + Buffer.byteLength(data.text ?? ''); },
 };
 
-test("a request its client stops part way books what its content streamed and the part of its hidden reasoning budget its summary did not cover, max(0, budget - summary), as the proxy's stop fields say it, never the wire's bytes; a later process reads the same", async (t) => {
+test("a request its client stops part way once its content streamed books what its content streamed and nothing of its hidden reasoning budget, as the proxy's stop fields say it, never the wire's bytes; a later process reads the same", async (t) => {
   const [summary, text] = ['Weighing the two readings', 'The answer so far: 思考'];
   const stream = Buffer.from(`event: summary\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 1, summary })}\n\nevent: text\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 2, text })}\n\n`);
   // What a stop counts at, as serve's cap counts it: what streamed and the 1,024-token allowance, at $10 a million.
@@ -161,10 +163,33 @@ test("a request its client stops part way books what its content streamed and th
   });
   await settled;
   const content = Buffer.byteLength(summary) + Buffer.byteLength(text);
-  const want = stoppedUsd(content + Math.max(0, HIDDEN - Buffer.byteLength(summary)));
+  const want = stoppedUsd(content);
   assert.ok(want < HOLD && stream.length !== content, 'the case tells the figures apart: within the hold, and the wire is not the content');
-  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, "the stop's content and its unseen reasoning");
+  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, "the stop's content, and nothing of the budget");
   assert.equal(Math.round((await later(store)) * 1e9) / 1e9, Math.round(want * 1e9) / 1e9, 'read again at the same figure');
+});
+
+test("an answer that streams its content and ends whole with no usage says what streamed, its content and nothing of its hidden reasoning budget, and is booked by it", async (t) => {
+  const [summary, text] = ['Weighing the two readings', 'The answer, whole: 思考'];
+  const stream = Buffer.from(`event: summary\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 1, summary })}\n\nevent: text\ndata: ${JSON.stringify({ id: 'resp_0123456789', sequence_number: 2, text })}\n\n`);
+  const stoppedUsd = (tokens) => (tokens + 1_024) * 10 / 1e6;
+  const store = memorySessionStore();
+  const booking = await modelPortFor(await store.open('chat:n'), { key: 'chat:n', beforeRequest: () => ({ holdUsd: HOLD, stoppedUsd }) });
+  const { hooks, ends, settled } = watched(booking.models);
+  // The provider ends the stream itself, with no usage in it: an answer, its cost unknown.
+  const p = await startModelProxy({ policy: summarized, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async () => new Response(new Uint8Array(stream), { status: 200, headers: { 'content-type': 'text/event-stream' } }) }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => { res.resume(); res.on('end', resolve); res.on('error', resolve); });
+    req.on('error', resolve);
+    req.end('{}');
+  });
+  await settled;
+  const content = Buffer.byteLength(summary) + Buffer.byteLength(text);
+  assert.deepEqual(ends, [{ end: 'answered', usd: null, streamedTokens: content }], 'its content, and nothing of its 2,000-token budget');
+  assert.ok(stoppedUsd(content) < HOLD, 'setup: below its hold, so the count decides the figure');
+  assert.equal(Math.round(booking.spentUsd() * 1e9) / 1e9, Math.round(stoppedUsd(content) * 1e9) / 1e9, 'booked by what streamed');
 });
 
 /** One request whose client hangs up once it has the answer's first piece (`first`, a string, or several pieces the
@@ -314,4 +339,25 @@ test("a booked request's record keeps the host its gateway says served it, so a 
     assert.equal(turns[0].servedHost, served, String(served));
     assert.equal('servedHost' in turns[0], served !== undefined, 'none named: no key');
   }
+});
+
+test("a price that is not a number (NaN, a usage it could not sum) books the request at an unknown cost, and says so, never NaN", async (t) => {
+  const reports = [];
+  const said = [];
+  let done;
+  const settled = new Promise((resolve) => (done = resolve));
+  const hooks = { beforeRequest: async () => ({}), afterRequest: async (usage) => { reports.push(usage); done(); } };
+  const answer = async () => new Response('{"usage":{"in":7,"out":2}}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const p = await startModelProxy({ policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, price: () => Number.NaN, log: (message) => said.push(message), fetch: answer }, KEY);
+  t.after(() => p.close());
+  const { hostname, port } = new URL(p.url);
+  await new Promise((resolve) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => { res.resume(); res.on('end', resolve); });
+    req.end('{}');
+  });
+  await settled;
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].usd, null, `booked at an unknown cost: ${JSON.stringify(reports[0])}`);
+  assert.deepEqual([reports[0].input, reports[0].output], [7, 2], 'its usage kept');
+  assert.ok(said.some((line) => /the price is not a number; the request is booked at an unknown cost/.test(line)), said.join('\n'));
 });

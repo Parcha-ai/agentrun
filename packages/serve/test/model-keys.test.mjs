@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { harnessModelKeys } from "../dist/adapters.js";
-import { chooseModel, harnessRuns, hostModel, MODEL_KEYS, providerModels } from "../dist/model.js";
+import { chooseModel, harnessRuns, hostModel, MODEL_KEYS, providerModels, runModels } from "../dist/model.js";
 import { readingOf } from "../dist/server.js";
 import { agent, client, FAUX, follow, launchFor, printed, responsesEndpoint, scratch, serve, withEnv } from "./support.mjs";
 import { fileURLToPath } from "node:url";
@@ -122,6 +122,16 @@ test("on a gateway that takes bare ids, a key's default goes as the same model n
   assert.deepEqual(keyed, await chooseModel(gateway, "openai/gpt-6.1-terra"));
   assert.deepEqual(keyed, { model: { provider: "agent-model", modelId: "gpt-6.1-terra" }, namedProvider: "openai" });
   assert.deepEqual((await chooseModel({ ...gateway, AGENT_MODEL: "openai/gpt-6.1-sol" }, undefined)).model.modelId, "openai/gpt-6.1-sol", "an operator's AGENT_MODEL goes as configured");
+});
+
+// A model named on the gateway's own provider (`agent-model/<id>`, the id capabilities' models.default gives) names no
+// vendor: the provider before the id is serve's routing prefix, never a model's maker. Its wire and price are read from the
+// id itself, as AGENT_MODEL's are, so a Claude model goes on Messages (gatewayWire), where the gateway reads its prompt cache.
+test("on a gateway, a model named on the gateway's own provider names no vendor: a Claude model goes on Messages", async () => {
+  const gateway = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_GATEWAY_IDS: "bare", AGENT_MODEL_API_KEY: "not-a-secret" };
+  assert.deepEqual(await chooseModel(gateway, "agent-model/claude-sonnet-5-5"), { model: { provider: "agent-model", modelId: "claude-sonnet-5-5" } });
+  const { models } = await runModels(gateway, "agent-model/claude-sonnet-5-5");
+  assert.equal(models.getModel("agent-model", "claude-sonnet-5-5")?.api, "anthropic-messages");
 });
 
 test("behind a gateway, a run that holds the gateway's key alone takes the model the server's keys give, as the server chooses it: pi's and codex's, at each tier, bare ids too; a tier the host names keeps its own", async () => {

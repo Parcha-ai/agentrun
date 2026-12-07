@@ -338,7 +338,7 @@ test("HostedProvider's default daemonPath is hostedDaemonPath(facts.arch): the s
 			assert.equal(env.AGENTRUN_DAEMON_SHA256, createHash("sha256").update(readFileSync(path)).digest("hex"), arch);
 		} else {
 			// No build here (npm run build:daemon makes them): the create names the file it read.
-			assert.equal(result.error?.code, "not_found");
+			assert.equal(result.error?.code, "no_daemon");
 			assert.equal(result.error.message.includes(`no daemon binary at ${path}:`), true, result.error.message);
 		}
 	}

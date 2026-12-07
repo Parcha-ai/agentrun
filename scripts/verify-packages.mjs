@@ -9,8 +9,8 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
-import { MACHINE_PATH } from './machine-path.mjs';
 import { publishedTextChecker } from './published-text.mjs';
+import { assertArchiveContent } from './release-content-checks.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
@@ -82,16 +82,6 @@ async function run(command, args, cwd = root, allowFailure = false, commandEnv =
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 // What published text never says, read once (published-text.mjs).
 const publishedText = publishedTextChecker();
-const forbid = [
-  // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
-  ['machine-specific path', MACHINE_PATH],
-  ['private service endpoint', /https?:\/\/(?:localhost\b|127\.\d+\.\d+\.\d+\b|10\.\d+\.\d+\.\d+\b|192\.168\.\d+\.\d+\b|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|169\.254\.\d+\.\d+\b|[a-z0-9.-]+\.(?:internal|local|localhost)\b)/i],
-  ['embedded credential value', /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i],
-  ['private key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
-  ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
-  ['provider secret', /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/],
-  ['credential URL', /https?:\/\/[^\s/:]+:[^\s/@]+@/],
-];
 
 // Every file of the template packages the server ships: the server checks each package whole at its start
 // (src/templates.ts readPackage), so what ships under templates/ is what the repository holds there.
@@ -129,7 +119,7 @@ const allowedExtraFiles = {
   // and the API's CLI with its command table generated from the server's OpenAPI document (scripts/generate-clients.mjs),
   // the list of its hand-written commands (local.mjs), its wait-and-follow module (follow.mjs), the commands that read a secret from stdin (login.mjs), its skill's
   // installer (skill.mjs), its template package check (template.mjs), its user service (service.mjs), its --public-url check (public-url.mjs) and its tailnet
-  // step (tailscale.mjs), and the installer that brings its own Node (install.sh), which `agentrun service upgrade` runs.
+  // step (tailscale.mjs), its launcher for the Slack bridge (slack.mjs), and the installer that brings its own Node (install.sh), which `agentrun service upgrade` runs.
   // The computer package ships its image recipe for remote computers with an Archil mount: the root helper, whose sha256
   // the provider reads at run time to check an image (src/mount-archil.ts), its Dockerfile and install.sh (the build's
   // steps, which a vendor that builds in its own account runs), and the scripts that build it
@@ -138,7 +128,7 @@ const allowedExtraFiles = {
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/install.sh'],
+  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -228,6 +218,10 @@ const allowedEndpoints = {
     // The OpenCode adapter's MCP server listens on the loopback interface, on the free port it chose, and gives OpenCode that address.
     ['dist/harness-opencode/host/mcp.js',
       'http://127.0.0.1/mcp'], // key-gate: loopback-rule declares the MCP address of the OpenCode adapter, which listens on 127.0.0.1 only
+    // An agy pane points agy's proxy variables at a closed loopback port, as agy's recipe does, so a request of agy's own
+    // that skips the model proxy (an update, telemetry) fails at once.
+    ['dist/runner/agy-attach.js',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
 };
 
@@ -245,6 +239,9 @@ const usedEndpoints = new Set();
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const requiredFiles = {
+  // The workflow views a host app installs: the bundled entry, its declarations, its stylesheet, and the files every
+  // package carries.
+  'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/styles.css'],
   // The session readers behind serve's import, and the CLI that prints a home's per-session totals.
   import: ['package/LICENSE', 'package/NOTICE', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/cli.js'],
   // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
@@ -308,15 +305,16 @@ async function packAndInspect() {
     }
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
-      const decoded = content.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       const scanned = endpoints.reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
-      const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
-      for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
+      assertArchiveContent(scanned, `${manifest.name}/${name}`);
       // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
       // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
       const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
       assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
+        // The workflow views import the DSL as @dsl/<subpath> in source; the build writes each specifier (an import, an export
+        // from, or a declaration's import() type) as @parcha/agentrun-dsl/<subpath>. A comment may still say @dsl/.
+        if (directory === 'workflow-ui') assert.ok(!/(?:\bfrom|\bimport)\s*\(?\s*["']@dsl\//.test(content), `${manifest.name}/${name} imports a @dsl/ specifier, which no consumer resolves: build it again`);
         const imports = importsOf(content);
         for (const dependency of imports) {
           if (dependency.startsWith('.')) {
@@ -353,6 +351,72 @@ async function packAndInspect() {
   return tarballs;
 }
 
+/** The workflow views, from their archive and the DSL's, in an empty app on each React they take as a peer (18 and 19),
+ *  each with the newest release of that major from the registry: a NodeNext type-check of a page that renders them, and
+ *  the page run in jsdom, where the graph draws the workflow's nodes. Returns `{ react18: true, react19: true }`. */
+async function workflowUiSmoke(tarballs, packageDirectories) {
+  const archives = ['dsl', 'workflow-ui'].map(directory => tarballs[packageDirectories.indexOf(directory)]);
+  const typescript = (await json(join(root, 'node_modules', 'typescript', 'package.json'))).version;
+  const rendered = {};
+  for (const major of ['18', '19']) {
+    const app = join(temporary, `workflow-ui-react-${major}`);
+    await mkdir(app);
+    await writeFile(join(app, 'package.json'), JSON.stringify({ name: `workflow-ui-react-${major}`, version: '1.0.0', private: true, type: 'module' }));
+    await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...archives, `react@^${major}`, `react-dom@^${major}`], app);
+    await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-dev', '--save-exact', `typescript@${typescript}`, `@types/react@^${major}`, `@types/react-dom@^${major}`, 'jsdom@25.0.1'], app);
+    await writeFile(join(app, 'tsconfig.json'), JSON.stringify({ compilerOptions: { target: 'ES2023', module: 'NodeNext', moduleResolution: 'NodeNext', jsx: 'react-jsx', strict: true, noEmit: true, lib: ['ES2023', 'DOM'], types: [] }, include: ['page.tsx'] }));
+    await writeFile(join(app, 'page.tsx'), `import "@parcha/agentrun-workflow-ui/styles.css";
+import { workflowGraph } from "@parcha/agentrun-dsl/graph";
+import { GraphLegend, NodeForm, RunGraphView, WorkflowEditor, WorkflowGraph, type LoadRunGraph, type RunGraph, type ValidateWorkflow } from "@parcha/agentrun-workflow-ui";
+declare const workflow: Parameters<typeof workflowGraph>[0];
+declare const validate: ValidateWorkflow;
+declare const load: LoadRunGraph;
+export const page = <div className="agentrun-wf"><WorkflowGraph graph={workflowGraph(workflow)} label="smoke" /><GraphLegend run /></div>;
+export const parts: unknown[] = [RunGraphView, WorkflowEditor, NodeForm, validate, load, null as RunGraph | null];
+`);
+    await run(process.execPath, [join(app, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json'], app);
+    await writeFile(join(app, 'render.mjs'), `import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+const dom = new JSDOM('<!doctype html><div class="agentrun-wf" id="root"></div>', { pretendToBeVisual: true });
+for (const name of ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'MutationObserver', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame']) Object.defineProperty(globalThis, name, { value: dom.window[name], configurable: true, writable: true });
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const React = await import('react');
+const { createRoot } = await import('react-dom/client');
+const act = React.act ?? (await import('react-dom/test-utils')).act;
+const { WorkflowGraph } = await import('@parcha/agentrun-workflow-ui');
+const { workflowGraph } = await import('@parcha/agentrun-dsl/graph');
+const workflow = { v: 2, name: 'smoke', root: { node: 'chain', label: 'main', steps: [{ node: 'code', label: 'add', code: 's => s' }, { node: 'code', label: 'copy', code: 's => s' }] } };
+const root = createRoot(document.getElementById('root'));
+await act(async () => root.render(React.createElement(WorkflowGraph, { graph: workflowGraph(workflow), label: 'smoke' })));
+const svg = document.querySelector('.agentrun-wf svg.wf');
+assert.ok(svg, 'the graph is an svg.wf inside the root class');
+for (const label of ['add', 'copy']) assert.ok([...svg.querySelectorAll('.label')].some(node => node.textContent === label), 'the graph draws ' + label);
+assert.match(readFileSync(new URL(import.meta.resolve('@parcha/agentrun-workflow-ui/styles.css')), 'utf8'), /\.agentrun-wf svg\.wf \{/);
+await act(async () => root.unmount());
+console.log(JSON.stringify({ react: React.version }));
+`);
+    const { react } = JSON.parse((await run(process.execPath, ['render.mjs'], app)).stdout);
+    assert.equal(react.split('.')[0], major, `the app runs React ${major}`);
+    rendered[`react${major}`] = true;
+    // The views' production dependencies are in neither the server consumer nor the harness module, so their audit is
+    // here, on each app, under the same exceptions and the same AGENTRUN_AUDIT mode as the server consumer's.
+    const auditRun = await run('npm', ['audit', '--omit=dev', '--json'], app, true);
+    const audit = JSON.parse(auditRun.stdout);
+    assert.ok(audit.metadata?.vulnerabilities, `npm audit could not produce a vulnerability report for the React ${major} app`);
+    const appLock = JSON.parse(await readFile(join(app, 'package-lock.json'), 'utf8'));
+    const installed = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? []).map(node => [node, appLock.packages[node]?.version]));
+    const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, installed);
+    (receipt.workflowUiAudit ??= {})[`react${major}`] = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed };
+    await writeFile(join(receiptDir, `npm-audit-workflow-ui-react-${major}.json`), JSON.stringify(audit, null, 2) + '\n');
+    if (blocking.length && process.env.AGENTRUN_AUDIT === 'report') console.log(`::warning::The workflow views' production dependencies on React ${major} have high or critical advisories: ${blocking.map(entry => entry.package).join(', ')} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    else assert.deepEqual(blocking, [], `The workflow views' production dependencies on React ${major} have high or critical advisories; see .release/npm-audit-workflow-ui-react-${major}.json`);
+    receipt.checks.push(`The workflow views, from their archive and the DSL's, type-checked under NodeNext and drew a workflow's graph in jsdom on React ${react}.`);
+    console.log(`Workflow views: NodeNext type-check and the graph drawn on React ${react}.`);
+  }
+  return rendered;
+}
+
 /** Installs `tarballs` in clean consumers (no lockfile: dependencies resolve from the registry) and runs the smoke, the type
  *  checks and the dependency audit there. This runs code from the registry, so the merge queue keeps the archives before it
  *  (--pack-only, then --packed in a job of its own). */
@@ -375,7 +439,13 @@ async function smoke(tarballs) {
   const npmUmask = Number((await run('npm', ['config', 'get', 'umask'], consumer)).stdout.trim());
   const installedDaemonMode = npmExecutableMode(npmUmask, process.umask());
   receipt.installedPermissions = { npmUmask, systemUmask: process.umask(), daemonMode: installedDaemonMode };
-  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...tarballs], consumer);
+  // The workflow views are a browser package with React as a peer: in this consumer npm would install a React for them,
+  // which @earendil-works/chord's optional React peer (one exact version) then refuses. The server's packages and the
+  // harness module below install without them; the views are smoked in apps of their own (workflowUiSmoke).
+  const browserPackages = ['workflow-ui'];
+  const together = tarballs.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
+  const installedTogether = receipt.packages.filter((_, index) => !browserPackages.includes(packageDirectories[index]));
+  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', ...together], consumer);
   const typescript = await json(join(root, 'node_modules', 'typescript', 'package.json'));
   const nodeTypes = await json(join(root, 'node_modules', '@types', 'node', 'package.json'));
   const zod = await json(join(root, 'node_modules', 'zod', 'package.json'));
@@ -392,7 +462,7 @@ async function smoke(tarballs) {
   const copies = listCopies(consumerLock.packages);
   const developed = developedVersions(rootLock);
   const peerRanges = {};
-  for (const packed of receipt.packages) {
+  for (const packed of installedTogether) {
     const ranges = Object.fromEntries(Object.entries((await json(join(consumer, 'node_modules', packed.name, 'package.json'))).peerDependencies ?? {}).filter(([name]) => name in developed));
     if (Object.keys(ranges).length) peerRanges[packed.name] = ranges;
   }
@@ -401,7 +471,7 @@ async function smoke(tarballs) {
   const piProblems = checkPiFamily(copies, developed, peerRanges, laggingWorkspaces(rootLock, developed));
   if (piProblems.length) throw new Error(`The packages installed together do not land on the pi version the repository develops on:\n${piProblems.join('\n')}`);
   receipt.checks.push(`The consumer holds one pi-durable and one chord, at ${developed['@earendil-works/pi-durable']} and ${developed['@earendil-works/chord']}, the versions the repository develops the durable packages on.`);
-  for (const packed of receipt.packages) {
+  for (const packed of installedTogether) {
     const installed = await json(join(consumer, 'node_modules', packed.name, 'package.json'));
     assert.equal(installed.version, packed.version, `Installed version mismatch: ${packed.name}`);
   }
@@ -462,11 +532,12 @@ syncBuiltinESMExports();
     assert.equal(result.exitCode, 0, `Harness module example: npm ${args.join(' ')} failed: ${result.stderr || result.stdout}`);
     return result.stdout;
   }
-  await harnessModuleCommand(['install', '--ignore-scripts', '--no-audit', '--no-fund', ...tarballs]);
+  await harnessModuleCommand(['install', '--ignore-scripts', '--no-audit', '--no-fund', ...together]);
   assert.ok((await lstat(join(harnessModule, 'node_modules/@parcha/agentrun-harness-acp'))).isDirectory(), 'The harness module must install the ACP adapter package, not a workspace symlink');
   const harnessModuleOutput = await harnessModuleCommand(['test']);
   assert.match(harnessModuleOutput, /ℹ fail 0/);
-  assert.match(harnessModuleOutput, /ℹ pass 25/);
+  // 27: the goose facts no longer rule out replay-safe-rerun and fault-restarts-bounded (a CLI reruns a replay-safe cut call).
+  assert.match(harnessModuleOutput, /ℹ pass 27/);
   receipt.harnessModule.status = 'passed';
   receipt.checks.push('The harness module example installed from the tarballs, typechecked against the installed harness and conformance types, and passed the conformance suite on the installed fake ACP agent.');
   console.log('Harness module example: installed packages, typecheck and the conformance suite on the fake ACP agent passed.');
@@ -488,6 +559,9 @@ import { z } from 'zod';
 import { supportTriage } from '@parcha/agentrun-dsl/demo';
 import { openRecovery, withRecovery, memoryStore } from '@parcha/agentrun-dsl/recovery';
 import { registerStoreConformance } from '@parcha/agentrun-dsl/recovery/testing';
+import { WORKFLOW_NODE_KINDS } from '@parcha/agentrun-dsl/vocabulary';
+import { formatPointerWarning, parsePointerWarning } from '@parcha/agentrun-dsl/pointer-warning';
+import { compileQuestions } from '@parcha/agentrun-dsl/system-one';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -553,9 +627,10 @@ assert.ok(loadAuthorReference('language').includes(authorContract()));
 { assert.equal(webServer.parallelExtractFee(1).usd,0.001); assert.ok(new web.PaidRefused('no price') instanceof Error); assert.equal(typeof web.createWeb,'function'); assert.equal(web.fetchPage,undefined,'a server piece is in ./server alone'); assert.deepEqual([...webUrls.linksOf('see https://example.org/a and more')],['https://example.org/a']); const page=await webServer.fetchPage('https://example.org/'); assert.equal(page.ok,false,'with no guard nothing is fetched'); assert.match(page.error,/no public-host guard/); }
 { const key='fake-test-key-0123456789'; const seen=[]; const fetch=async(url,init)=>{ seen.push([url,init.headers.authorization]); return new Response(JSON.stringify({error:{code:'bad_request',message:'echo '+key}}),{status:400,headers:{'content-type':'application/json'}}); }; const c=new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:key,fetch}); await assert.rejects(c.runs.get('..'),client.AgentRunUsage); assert.throws(()=>new client.AgentRun({baseUrl:'https://agentrun.example.com/v2',apiKey:'a\\nb'}),client.AgentRunAuthError); const refused=await c.agents.get('a b').catch((error)=>error); assert.ok(refused instanceof client.AgentRunRefused); assert.deepEqual([refused.status,refused.code,refused.error.message],[400,'bad_request','echo [hidden]']); assert.ok(!refused.message.includes(key)); assert.deepEqual(seen,[['https://agentrun.example.com/v2/agents/a%20b','Bearer '+key]]); }
 assert.equal(typeof agentrunEve,'function'); assert.ok(eveWorkflow);
+{ assert.ok(WORKFLOW_NODE_KINDS.includes('judge')); assert.deepEqual(parsePointerWarning(formatPointerWarning('X','/root','m')),{code:'X',pointer:'/root',message:'m'}); assert.equal(compileQuestions({type:'object',properties:{ok:{type:'boolean',description:'Okay?'}},required:['ok']}).ok,true,'the browser subpaths an editor reads: ./vocabulary, ./pointer-warning and ./system-one'); }
 console.log(JSON.stringify({core:true,jev:true,browser:true,serve:true,decisions:true,adapters:true,computer:true,import:true,web:true,client:true,eve:true,network:'prohibited'}));
 `);
-  const smoke = JSON.parse((await offlineNode(['smoke.mjs'])).stdout);
+  const smoke = { ...JSON.parse((await offlineNode(['smoke.mjs'])).stdout), workflowUi: await workflowUiSmoke(tarballs, packageDirectories) };
   assert.deepEqual(smoke, runtimeSmokeChecks);
   receipt.runtimeSmoke = smoke;
   assert.match((await offlineNode(['node_modules/@parcha/agentrun-serve/dist/cli.js', '--help'])).stdout, /^usage: agentrun-serve /, 'the installed agentrun-serve bin prints its usage');
@@ -626,7 +701,12 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
   const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
   receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
-  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  // The views' apps (workflowUiSmoke) follow, so the release notes and the nightly issue read their advisories as well.
+  const views = await Promise.all(Object.entries(receipt.workflowUiAudit ?? {}).map(async ([app, result]) => {
+    const viewsAudit = JSON.parse(await readFile(join(receiptDir, `npm-audit-workflow-ui-react-${app.slice('react'.length)}.json`), 'utf8'));
+    return `\nThe workflow views in a React ${app.slice('react'.length)} app: ${advisoryReport(viewsAudit, result.accepted, result.blocking)}`;
+  }));
+  await writeFile(join(receiptDir, 'audit-advisories.md'), [advisoryReport(audit, accepted, blocking), ...views].join(''));
   const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
   const problems = [
     ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),

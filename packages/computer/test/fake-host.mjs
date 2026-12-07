@@ -28,7 +28,7 @@ export const LOOPBACK_ROUTES = [
 	{ family: "inet", dst: "127.255.255.255/32", type: "broadcast", table: 255, iface: "lo" },
 	{ family: "inet6", dst: "::1/128", type: "local", table: 255, iface: "lo" },
 ];
-const STDIN_VERBS = new Set(["mount", "revoke"]);
+const STDIN_VERBS = new Set(["mount", "revoke", "view"]);
 /** What start says, as its script does, when a session bus would not close: init is then never started. */
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
@@ -580,11 +580,18 @@ export function fakeHost({
 
 	/**
 	 * The install script's work on m, its words on proc's stdout: [exit code, stderr]. install: [s, d, h, r, a?, e?, n?, k?,
-	 * u?]. With a and e, the daemon is moved into place only once it reads e (sha "lie": it reads 64 zeros), as the script
-	 * checks it (exit 7, nothing moved).
+	 * u?]. The staged file is the daemon's gzip, unpacked as the script's gzip -dc does: one that is not a whole gzip fails
+	 * as an install does (exit 5). With a and e, the daemon is moved into place only once it reads e (sha "lie": it reads
+	 * 64 zeros), as the script checks it (exit 7, nothing moved).
 	 */
 	function installOn(m, proc, [staging, daemon, , , atomic, sha256, nonce, workspace, owner]) {
-		const bytes = m.files.get(staging);
+		const packed = m.files.get(staging);
+		let bytes;
+		try {
+			bytes = packed === undefined ? undefined : gunzipSync(packed);
+		} catch {
+			bytes = undefined;
+		}
 		if (install !== 0 || bytes === undefined) {
 			proc.out.push(`installing the daemon at ${daemon} failed\n`);
 			return [install || 5, ""];
@@ -639,6 +646,8 @@ export function fakeHost({
 				if (answered.exitCode === 0) {
 					if (verb === "mount" || verb === "revoke") m.box.mounted = { disk: argv[2], region: argv[3], folder: argv[4] };
 					if (verb === "serve") m.box.served = true;
+					// The view script's argv: sh -c VIEW sh <disk> <region> <view> <at> <archil>.
+					if (verb === "view") m.box.view = { disk: argv[4], region: argv[5] };
 					if (verb === "checkin") Object.assign(m.box, { mounted: undefined, served: false });
 				}
 				if (answered.output) proc.out.push(answered.output);
@@ -659,8 +668,9 @@ export function fakeHost({
 				// `... | base64 -d | gzip -dc > <path>`: a host that sends the bytes compressed (Archil's upload).
 				const gzipped = argv[2].includes("gzip -dc");
 				const decoded = Buffer.from(text.slice(0, length), "base64");
-				m.files.set(argv[4], gzipped ? gunzipSync(decoded) : decoded);
-				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec", ...(gzipped ? { gzipped: decoded.length } : {}) });
+				const sent = gzipped ? gunzipSync(decoded) : decoded;
+				m.files.set(argv[4], sent);
+				fake.uploads.push({ machine: m.id, path: argv[4], through: "exec", bytes: sent, ...(gzipped ? { gzipped: decoded.length } : {}) });
 				proc.exit(0);
 			};
 			proc.onWrite = done;
@@ -1054,8 +1064,9 @@ export function fakeHost({
 						await step("upload", ctx, m);
 						if (gone(m)) throw new NotFound(`machine ${id} not found`);
 						m.files.set(path, Buffer.from(bytes));
-						// What the root-only script had made root's alone when the daemon came in, if it ran.
-						fake.uploads.push({ machine: id, path, through: "upload", ...(m.rootOnly ? { rootOnly: [...m.rootOnly] } : {}) });
+						// What the root-only script had made root's alone when the daemon came in, if it ran. bytes: as the
+						// provider handed them over (the same object), so a test can tell two uploads of one cached gzip.
+						fake.uploads.push({ machine: id, path, through: "upload", bytes, ...(m.rootOnly ? { rootOnly: [...m.rootOnly] } : {}) });
 					},
 				}
 			: {}),

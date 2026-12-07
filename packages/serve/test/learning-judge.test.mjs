@@ -15,7 +15,7 @@ import { serve } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
-const { askHost, askThroughStore, besideLearningJudge, LEARNING_ASK_PREFIX, LEARNING_ASKS_MAX, LEARNING_JUDGE_KEY, LEARNING_JUDGE_MS, learningJudgeOf, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
+const { askHost, askThroughStore, besideLearningJudge, LEARNING_ASK_PREFIX, LEARNING_ASKS_MAX, LEARNING_JUDGE_KEY, LEARNING_JUDGE_MS, learningJudgeOf, servedCheckOf, startLearningRelay, toolCheckOf, writeLearningJudge } = await import("../dist/learning-judge.js");
 
 const QUESTION = { kind: "learning_correction", agent_id: "agent-1", run_id: "run-1", round: 1, correction: { line: "- Use metric units.", file: "- Always cite sources.\n- Use metric units.\n" } };
 const ask = (id = "lrn_1") => ({ ...QUESTION, event_id: id });
@@ -64,6 +64,96 @@ test("the host's answer: keep, refuse with its category, and any other answer un
     assert.equal(headers["webhook-id"], `lrn_${one.status}`, "the ask's event id is the message's id");
     assert.deepEqual(sent, ask(`lrn_${one.status}`), "the question whole, its kind in the signed body");
   }
+});
+
+// A tool check (tool_check): one call of a run's tool that a quota checks, its yes word `allow`.
+const CHECK = { kind: "tool_check", agent_id: "agent-1", run_id: "run-1", labels: { job: "job-1" }, tool: "email_send", arguments: { to: ["a@example.com"], subject: "Hi", text: "Hello" } };
+
+test("a tool check's answer: allow, or refuse with the host's words on one line (cut at 500 characters); keep, or any other answer, is unjudged", async (t) => {
+  const long = `${"word ".repeat(150)}end`;
+  const cases = [
+    { name: "allow", body: { verdict: "allow" }, want: { keep: true } },
+    { name: "refuse with words over lines", body: { verdict: "refuse", category: "spam", message: "Over the cap:\n25 new a day,\r\n\tresets at 00:00 UTC.\u2028" }, want: { refused: true, category: "spam", message: "Over the cap: 25 new a day, resets at 00:00 UTC." } },
+    { name: "refuse with words too long", body: { verdict: "refuse", message: long }, want: { refused: true, message: `${long.slice(0, 499)}…` } },
+    { name: "refuse with no words", body: { verdict: "refuse", message: " \n " }, want: { refused: true } },
+    { name: "a learning ask's yes word", body: { verdict: "keep" }, want: /names no verdict/ },
+  ];
+  for (const one of cases) {
+    const secret = mintSecret();
+    const hook = await hookServer(t, answerWith(200, one.body));
+    const verdict = await askHost({ url: hook.url, secret }, { ...CHECK, event_id: "chk_1" }, Date.now() + LEARNING_JUDGE_MS);
+    if (one.want instanceof RegExp) assert.match(verdict.unjudged ?? "", one.want, `${one.name}: ${JSON.stringify(verdict)}`);
+    else assert.deepEqual(verdict, one.want, one.name);
+    const [{ headers, body, sent }] = hook.got;
+    assert.equal(verify(secret, headers, body, Date.now()), undefined, `${one.name}: signed with the hook's secret`);
+    assert.deepEqual(sent, { ...CHECK, event_id: "chk_1" }, "the call whole, its kind in the signed body");
+  }
+});
+
+test("a tool check asks the server's host on any server with a hook, a runner apart through the store; with no hook, or a row it can't read, the check is unjudged and nothing is asked", async (t) => {
+  const { dir, server, runner } = await stores(t);
+  const hook = await hookServer(t, answerWith(200, { verdict: "refuse", message: "not to that address" }));
+  const apart = await runner();
+  const check = toolCheckOf(apart.settings, dir, { pollMs: 20 });
+  assert.match((await check(CHECK)).unjudged, /no launch hook/, "no row (a server from before checks): unjudged");
+  await writeLearningJudge(server.settings, { judged: false, relay: false });
+  assert.match((await check(CHECK)).unjudged, /no launch hook/);
+  await server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: false, relay: "yes" });
+  assert.match((await check(CHECK)).unjudged, /could not be read/);
+  assert.equal(await asksIn(server), 0);
+  assert.equal(hook.got.length, 0);
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 20 });
+  t.after(() => relay.close());
+  assert.deepEqual(await check(CHECK), { refused: true, message: "not to that address" }, "a server not API-only checks calls through its hook");
+  assert.equal(hook.got[0].sent.kind, "tool_check");
+  assert.match(hook.got[0].sent.event_id, /^chk_[0-9a-f]{32}$/);
+  assert.equal(await asksIn(server), 0, "the ask's row is gone");
+});
+
+const SERVED = { kind: "learning_served", agent_id: "agent-1", run_id: "run-1", labels: { workspace: "team:t-1" }, items: [{ id: "corrections", kind: "corrections", text: "- Use metric units." }, { id: "workflow:brief", kind: "workflow", name: "brief", description: "Writes the brief", workflow: "{}" }] };
+
+test("a learning_served answer: each item's verdict by its id (keep or refuse, the first for an id; any other entry left out, its item unjudged); a list of no shape, or a lone verdict, is unjudged", async (t) => {
+  const cases = [
+    { name: "one each", body: { verdicts: [{ id: "corrections", verdict: "refuse", category: "harassment" }, { id: "workflow:brief", verdict: "keep" }] }, want: { keep: true, items: [{ id: "corrections", verdict: "refuse" }, { id: "workflow:brief", verdict: "keep" }] } },
+    { name: "the first for an id; other words, other shapes and ids no object can hold left out", body: { verdicts: [{ id: "corrections", verdict: "keep" }, { id: "corrections", verdict: "refuse" }, { id: "workflow:brief", verdict: "allow" }, "keep", null, { id: 7, verdict: "keep" }, { id: "__proto__", verdict: "refuse" }] }, want: { keep: true, items: [{ id: "corrections", verdict: "keep" }, { id: "__proto__", verdict: "refuse" }] } },
+    { name: "no verdicts", body: { verdicts: [] }, want: { keep: true, items: [] } },
+    { name: "a learning ask's lone verdict", body: { verdict: "keep" }, want: /names no verdicts/ },
+    { name: "verdicts of no shape", body: { verdicts: { corrections: "keep" } }, want: /names no verdicts/ },
+  ];
+  for (const one of cases) {
+    const secret = mintSecret();
+    const hook = await hookServer(t, answerWith(200, one.body));
+    const verdict = await askHost({ url: hook.url, secret }, { ...SERVED, event_id: "srv_1" }, Date.now() + LEARNING_JUDGE_MS);
+    if (one.want instanceof RegExp) assert.match(verdict.unjudged ?? "", one.want, `${one.name}: ${JSON.stringify(verdict)}`);
+    else assert.deepEqual(verdict, one.want, one.name);
+    const [{ headers, body, sent }] = hook.got;
+    assert.equal(verify(secret, headers, body, Date.now()), undefined, `${one.name}: signed with the hook's secret`);
+    assert.deepEqual(sent, { ...SERVED, event_id: "srv_1" }, "every item whole in one ask, its kind in the signed body");
+  }
+});
+
+test("servedCheckOf asks the host of an API-only server with a hook, a runner apart through the store, each item's verdict carried back; with no hook, or on a server not API-only, nothing is asked (undefined); a row it can't read is unjudged", async (t) => {
+  const { dir, server, runner } = await stores(t);
+  const hook = await hookServer(t, answerWith(200, { verdicts: [{ id: "corrections", verdict: "refuse" }, { id: "workflow:brief", verdict: "keep" }] }));
+  const apart = await runner();
+  const check = servedCheckOf(apart.settings, dir, { pollMs: 20 });
+  assert.equal(await check(SERVED), undefined, "no row (a server from before it): nothing asked");
+  await writeLearningJudge(server.settings, { judged: true, relay: false });
+  assert.equal(await check(SERVED), undefined, "no hook, even API-only: nothing asked");
+  await server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: false, relay: "yes" });
+  assert.match((await check(SERVED)).unjudged, /could not be read/);
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 20 });
+  t.after(() => relay.close());
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  assert.equal(await check(SERVED), undefined, "a hook on a server not API-only (a trigger receiver's): nothing asked");
+  assert.equal(await asksIn(server), 0);
+  assert.equal(hook.got.length, 0);
+  await writeLearningJudge(server.settings, { judged: true, relay: true });
+  assert.deepEqual(await check(SERVED), { keep: true, items: [{ id: "corrections", verdict: "refuse" }, { id: "workflow:brief", verdict: "keep" }] }, "the verdicts cross the relay's row whole");
+  assert.equal(hook.got[0].sent.kind, "learning_served");
+  assert.match(hook.got[0].sent.event_id, /^srv_[0-9a-f]{32}$/);
+  assert.equal(await asksIn(server), 0, "the ask's row is gone");
 });
 
 test("a host that does not answer within the bound is unjudged", async (t) => {

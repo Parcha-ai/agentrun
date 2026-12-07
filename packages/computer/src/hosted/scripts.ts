@@ -28,7 +28,7 @@ export const NOT_HELD = "is not root's alone:";
  *  coreutils alike; a trailing `.` (an SELinux label) is allowed, a `+` (an ACL) is not. */
 const HELD = 'held() { x=$1; while :; do set -- $(ls -ldn "$x" 2>/dev/null); case "$1" in ?????[!w]??[!w]?|?????[!w]??[!w]?.) ;; *) false ;; esac && [ "$3" = 0 ] || { echo "the daemon at $d ' + NOT_HELD + ' $x is ${1:-missing}, owner ${3:-none}"; return 1; }; [ "$x" = / ] && return 0; x=${x%/*}; x=${x:-/}; done; }';
 
-/** Installs the uploaded daemon root-owned and read-only to its user, makes its home and socket directory (init gives
+/** Installs the uploaded daemon (its gzip, unpacked here: gzip is needed on the machine, as sha256sum is) root-owned and read-only to its user, makes its home and socket directory (init gives
  *  them to the daemon's user), and prints who installed it and the installed binary's sha256. As root, or through passwordless sudo; else
  *  it says why. The daemon's directory is made root's (0755) even when the image already had it, a stale entry at
  *  the daemon's path is removed first, and the whole path is held to `held` before and after; a path another user can
@@ -49,7 +49,9 @@ const INSTALL_SCRIPT = [
 	'[ -d "${b%/*}" ] || $p mkdir -p -m 0755 "${b%/*}" || { echo "installing the daemon at $d failed"; exit 5; }',
 	'held "${b%/*}" || exit 6',
 	'[ ! -L "$b" ] || { echo "the daemon at $d is not root\'s alone: $b is a symbolic link"; exit 6; }',
-	'$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p install -m 0755 -o 0 -g 0 "$s" "$t" || { echo "installing the daemon at $d failed"; exit 5; }',
+	// The upload is the daemon's gzip: unpacked by root into a file of root's alone that the noclobber makes new, then
+	// made 0755. One that fails to unpack (cut short, corrupted, no gzip on the machine) leaves nothing of it behind.
+	`$p mkdir -p "$b" "$h" "$r" && $p chown 0:0 "$b" && $p chmod 0755 "$b" && $p rm -f "$d" "$t" "$d.installed" && $p sh -c 'umask 077 && set -C && gzip -dc < "$1" > "$2"' sh "$s" "$t" && $p chown 0:0 "$t" && $p chmod 0755 "$t" || { $p rm -f "$t"; echo "installing the daemon at $d failed"; exit 5; }`,
 	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
 	'if [ -n "$a" ] && [ -n "$e" ]; then w=$($p sha256sum "$t" | cut -c1-64); [ "$w" = "$e" ] || { echo "sha256 $w"; echo "the daemon written to $t reads sha256 $w, not $e, so it is not moved into place"; $p rm -f "$t"; exit 7; }; fi',
 	'[ "$t" = "$d" ] || $p mv -f "$t" "$d" || { echo "installing the daemon at $d failed"; exit 5; }',
@@ -170,21 +172,42 @@ const BOOT_SCRIPT = [
 	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
 ].join("\n");
 
-/** Where read-stage leaves its copies: a directory root's alone (0700) in /run, which no other user can write. */
+/**
+ * Where read-stage and tree-stage leave their copies: a directory in /run, owned by root and writable by root alone,
+ * that any user may pass through but none but root may list (0711). Each stage makes it so before it writes.
+ */
 export const READ_COPIES = `${SOCKET_DIR}-read`;
 
 /**
  * read-stage: [uid, gid, path, copy, max]. Copies at most max bytes of path to copy (head -c, in coreutils and busybox),
  * the file opened as uid:gid with no supplementary groups, as the daemon opens it (setpriv, util-linux), so the copy
- * holds only what the daemon's user can read; root writes the copy under umask 077 in its directory, READ_COPIES. The
- * cap holds the copy, and the time and room it takes, to the size the caller expects, however large the file has grown
- * since. A copy that fails is removed, and the script fails: where setpriv is missing or takes no --reuid, every copy
- * fails, and the daemon reads the file.
+ * holds only what the daemon's user can read; root writes the copy under umask 077 in its directory, READ_COPIES, then
+ * gives it to the calling user, 0400. The cap holds the copy, and the time and room it takes, to the size the caller
+ * expects, however large the file has grown since. A copy that fails at any step is removed, and the script fails:
+ * where setpriv is missing or takes no --reuid, every copy fails, and the daemon reads the file.
+ *
+ * Who may read a copy (read-stage's and tree-stage's alike), and why. The copy is downloaded through the vendor's file
+ * API (Daytona's toolbox), which opens it as the user the vendor's exec runs as: the calling user, root or one with
+ * passwordless sudo (ROOT). So a stage gives the finished copy to that user, mode 0400, and to no other user but root:
+ *  - The calling user's uid and gid are read with `id -u` and `id -g` before sudo, by the shell the vendor's exec
+ *    started (the kernel's credentials of that process), and passed to the inner script as $5 and $6. Not
+ *    SUDO_UID/SUDO_GID: sudo alone sets them, and where the calling user is root they are missing, or are what a
+ *    parent's sudo left in the environment, naming another user.
+ *  - This widens nothing: the calling user can already read any file as root through passwordless sudo. Where it is
+ *    root, the chown is to root, and the copy is as it was. As the copy's owner it may chmod it; 0400 is what the stage
+ *    leaves, not a bound on its owner.
+ *  - The copy is never the daemon's user's: a stage whose calling user is the daemon's user ($5 = $0) fails before it
+ *    writes anything. The copy's group and other bits are 0, so the daemon's user can neither read nor write it.
+ *  - The directory is made root's (chown 0:0) and 0711 before each copy, whatever an earlier run or the image left
+ *    there: any user may open a path in it by name, and none but root may list it, add to it, or rename or remove an
+ *    entry. So the chmod and chown, which follow a symlink, act on the file root has just written, and no other user can
+ *    put a file in its place. A copy's name is 128 random bits (download.ts): passing through finds none.
+ *  - The copy is root's alone (umask 077) until the chmod and chown, which run only once it is whole.
  */
 const READ_STAGE_SCRIPT = [
 	"# agentrun-computer: read-stage",
 	ROOT,
-	`exec $p sh -c 'umask 077; mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- head -c "$4" -- "$2" >"$3" || { rm -f -- "$3"; exit 1; }' "$@"`,
+	`exec $p sh -c 'umask 077; [ "$5" != "$0" ] && mkdir -p "\${3%/*}" && chown 0:0 "\${3%/*}" && chmod 0711 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- head -c "$4" -- "$2" >"$3" && chmod 0400 "$3" && chown "$5:$6" "$3" || { rm -f -- "$3"; exit 1; }' "$@" "$(id -u)" "$(id -g)"`,
 ].join("\n");
 
 /** read-unstage: [copy]. Removes a copy read-stage made. */
@@ -206,16 +229,18 @@ export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIP
  * symlink as a link, and sockets, devices and pipes left out (find's types f, d and l). A name past ustar's 100 bytes
  * goes in a pax header. find's names go to tar through a pipe, and root writes the copy alone, under umask 077 in
  * READ_COPIES: the copy is the one file the script writes, so removing it (read-unstage) leaves nothing of a stage that
- * was killed part way. The tar's file-size limit is `blocks` 512-byte blocks (ulimit -f in a POSIX sh: dash, busybox,
- * and bash run as sh), so a tree past it fails rather than filling the machine's /run. find's own status comes back
- * on fd 4, since a POSIX sh's pipeline answers only tar's. Any failure (a directory the user can't read, a file changed
- * while it was read, a path whose resolved name is not its own, find or tar missing) removes the copy and fails the
- * script, and the daemon's pull is read instead.
+ * was killed part way. Once whole, it is the calling user's, 0400, as read-stage's is, for the reasons read-stage's
+ * comment gives: the calling user's uid and gid, read before sudo, are the inner script's $5 and $6, and one that is the
+ * daemon's user ($0) fails the stage. The tar's file-size limit is `blocks` 512-byte blocks (ulimit -f in a POSIX sh:
+ * dash, busybox, and bash run as sh), so a tree past it fails rather than filling the machine's /run. find's own status
+ * comes back on fd 4, since a POSIX sh's pipeline answers only tar's. Any failure (a directory the user can't read, a
+ * file changed while it was read, a path whose resolved name is not its own, find or tar missing, the chmod or chown)
+ * removes the copy and fails the script, and the daemon's pull is read instead.
  */
 const TREE_STAGE_SCRIPT = [
 	"# agentrun-computer: tree-stage",
 	ROOT,
-	`exec $p sh -c 'umask 077; cd / && mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && r=$(realpath -e -- "$2") || exit 1
+	`exec $p sh -c 'umask 077; [ "$5" != "$0" ] && cd / && mkdir -p "\${3%/*}" && chown 0:0 "\${3%/*}" && chmod 0711 "\${3%/*}" && r=$(realpath -e -- "$2") || exit 1
 if [ -d "$r" ]; then
   f=$( { { setpriv --reuid="$0" --regid="$1" --clear-groups -- find "$r" -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf "%P\\0"; echo $? >&4; } |
     ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "$r" --null --no-recursion -T - --hard-dereference --format=pax -cf - ) >"$3"; } 4>&1 ) &&
@@ -224,7 +249,7 @@ else
   [ -f "$r" ] && [ "\${r##*/}" = "\${2##*/}" ] && printf "%s\\0" "\${r##*/}" |
   ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "\${r%/*}" --null --no-recursion -T - --format=pax -cf - ) >"$3"
 fi
-[ "$?" = 0 ] || { rm -f -- "$3"; exit 1; }' "$@"`,
+[ "$?" = 0 ] && chmod 0400 "$3" && chown "$5:$6" "$3" || { rm -f -- "$3"; exit 1; }' "$@" "$(id -u)" "$(id -g)"`,
 ].join("\n");
 
 /** The tree-stage argv: the tar of path written to copy, made as uid:gid, at most `blocks` 512-byte blocks long. */

@@ -85,11 +85,18 @@
  * - `turn/interrupt` kills the running command and ends the turn interrupted;
  * - `recall` answers with the code word an earlier message of the thread
  *   ("the code word is …") named, from the rollout it resumed;
+ * - `FAKE_CODEX_INSTRUCTIONS=history`: a thread's `developerInstructions` are
+ *   its first `response_item` (a developer message), as Codex keeps them, and
+ *   `thread/resume` ignores the ones it is given: the thread keeps the ones it
+ *   started with (Codex 0.164, README's "ignores new developer instructions on
+ *   resume");
  * - `thread/start` refuses a dynamic tool named `mcp` or `mcp__…`, as Codex
  *   0.164 does (its own MCP client's names are reserved);
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
  *   one JSON line with when it came and this process's pid
  *   (`{ at, pid, frame }`).
+ * - `die`: once the turn has started and its user message is in the rollout,
+ *   app-server SIGKILLs itself, as a kill or the kernel's OOM kill ends it.
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -135,6 +142,7 @@ const write = (type, payload) => {
 const ensureMeta = () => {
   if (thread.lines.length > 0 || existsSync(thread.path)) return;
   write('session_meta', { id: thread.id, session_id: thread.id, cwd: thread.cwd, cli_version: 'fake', model_provider: 'gateway', dynamic_tools: thread.dynamicTools });
+  if (thread.developer) write('response_item', { type: 'message', role: 'developer', content: [{ type: 'input_text', text: thread.developer }] });
 };
 const request = (method, params) =>
   new Promise((resolve, reject) => {
@@ -398,6 +406,11 @@ async function runTurn(turnId, clientId, text) {
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
   const lag = process.env.FAKE_CODEX_LAG === '1';
+  if (trimmed === 'die') {
+    await sleep(thinkMs);
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   if (process.env.FAKE_CODEX_MODEL === 'responses') {
     last = await modelTurn(turnId);
     if (last === INTERRUPTED) {
@@ -553,6 +566,14 @@ async function handle(m) {
   const reply = (result) => send({ id: m.id, result });
   const fail = (code, message) => send({ id: m.id, error: { code, message } });
   const p = m.params ?? {};
+  // `FAKE_CODEX_DIE_ON` (`<method> <file>`): the first request of that method across processes (its file not there yet:
+  // made now) is never answered: app-server SIGKILLs itself with the request pending.
+  const [dieOn, dieOnce] = (process.env.FAKE_CODEX_DIE_ON ?? '').split(' ');
+  if (dieOn && m.method === dieOn && !existsSync(dieOnce)) {
+    writeFileSync(dieOnce, '');
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   switch (m.method) {
     case 'initialize':
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).
@@ -566,7 +587,7 @@ async function handle(m) {
       const path = join(home, 'sessions', '2026', '10', '06', `rollout-2026-10-06T00-00-00-${id}.jsonl`);
       const reserved = (p.dynamicTools ?? []).find((t) => t?.name === 'mcp' || String(t?.name ?? '').startsWith('mcp__'));
       if (reserved) return fail(-32600, `dynamic tool name is reserved: ${reserved.name}`);
-      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd) };
+      thread = { id, path, cwd: p.cwd, dynamicTools: p.dynamicTools ?? [], lines: [], planted: projectConfig(p.cwd), ...(process.env.FAKE_CODEX_INSTRUCTIONS === 'history' && p.developerInstructions ? { developer: p.developerInstructions } : {}) };
       // `FAKE_CODEX_OFFERED`: the dynamic tools the thread was given, one JSON line of their names at each start and resume,
       // for a test to read.
       if (process.env.FAKE_CODEX_OFFERED) appendFileSync(process.env.FAKE_CODEX_OFFERED, `${JSON.stringify(thread.dynamicTools.map((t) => t.name))}\n`);

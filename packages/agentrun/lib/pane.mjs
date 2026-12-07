@@ -1,0 +1,295 @@
+// What `agentrun codex` and `agentrun pi` share (EXPERIMENTAL, the server's AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane is
+// a run that is a live session of one CLI's, started with `pane: "<cli>"`, reached through the server's
+// GET /v2/runs/{run_id}/attach/<cli>, a WebSocket on this CLI's token. Here: the agent a GitHub checkout is (one agent a
+// repo, whichever CLI made it), the run's start or join, and the wait for its session (the run's claim, or its wake from
+// parked), which the attach route answers with 404 until it is up.
+import { execFileSync } from "node:child_process";
+import { connect as tcp } from "node:net";
+import { connect as tls } from "node:tls";
+
+/** Exits: 0 the TUI ended (the session goes on); 1 the session never came up, or the TUI failed; 2 refused (the flags). */
+export const REFUSED = 2;
+export const ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** How long the run's session may take to come up: the run's claim, or its wake from parked. */
+export const READY_MS = 10 * 60_000;
+/** How often the session's handshake is tried while it comes up, and how often the run itself is read meanwhile (its
+ *  phase, and whether it ended first). */
+const PROBE_MS = 250;
+const READ_MS = 2_000;
+/** How often the run is read while a TUI is attached: its end ends the TUI, which would only try to reconnect. */
+export const WATCH_MS = 5_000;
+export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
+/** How long a pane's command, its TUI gone, leaves this process to end on its own before it exits with its code. */
+export const LEAVE_EXIT_MS = 1_000;
+/** How long an attach waits for the run's cap (sayCapKept) before it goes on and says the run keeps its own. */
+const CAP_READ_MS = 3_000;
+
+/** `code`, a pane's command's once its TUI is gone (a leave, the run's end), and with `io` the process's own an exit
+ *  with it after `ms` unless the process ended first. Node's WebSocket waits for the server's answer to its close with
+ *  no bound, and its socket holds the process open meanwhile: on a deployed server `agentrun pi` said how to attach again
+ *  and then did not exit for 20 s and more. The timer holds nothing open; a test's io, which has no exit, is untouched. */
+export function leaveWith(io, code, ms = LEAVE_EXIT_MS) {
+  if (typeof io.exit === "function") setTimeout(() => io.exit(code), ms).unref();
+  return code;
+}
+/** A client's WebSocket close: final, masked (a zero mask), status 1000. */
+const CLOSE_FRAME = Buffer.from([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]);
+
+/** How many ids an agent made for a repo tries, each taken one passed over. */
+const ID_TRIES = 20;
+/** The provider of the sandbox an agent made for a repo runs on when the CLI's default agent names none. */
+const SANDBOX_PROVIDER = "e2b";
+
+/** owner/name of a GitHub remote's address: https (with a user or token, never kept), ssh:// or git://, or scp-like
+ *  `git@github.com:owner/name`, with or without `.git`. Undefined for any other host, path or form. */
+export function githubRepo(remote) {
+  const given = typeof remote === "string" ? remote.trim() : "";
+  let host;
+  let path;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(given)) {
+    if (!URL.canParse(given)) return undefined;
+    const url = new URL(given);
+    if (!/^(https?|ssh|git|git\+ssh|ssh\+git):$/.test(url.protocol)) return undefined;
+    [host, path] = [url.hostname, url.pathname];
+  } else {
+    const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(given);
+    if (!scp) return undefined;
+    [host, path] = [scp[1], scp[2]];
+  }
+  if (host.toLowerCase() !== "github.com") return undefined;
+  const named = /^\/?([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(path);
+  if (!named || /^\.{1,2}$/.test(named[2])) return undefined;
+  return `${named[1]}/${named[2]}`;
+}
+
+/** The id an agent made for `repo` takes: the repo's name in the letters an id takes both here (--agent) and on the
+ *  server (a letter or digit first), at most 90 of them; the first of it, it-2, it-3... not in `taken`. */
+export function agentIdOf(repo, taken) {
+  const stem = repo.split("/")[1].replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 90).replace(/[^A-Za-z0-9]+$/, "") || "repo";
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? stem : `${stem}-${n}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
+/** The address of the origin of the checkout this command runs in, or undefined (no checkout, no origin, no git). */
+export function originOf(env) {
+  try {
+    return execFileSync("git", ["remote", "get-url", "origin"], { env: { ...env, GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+const parsed = (bytes) => {
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+/** One API call: `{ answer }`, the parsed body, or `{ refused: { status, code, message } }`; `{}` once `signal`, when
+ *  given, ended it first. */
+export async function call(cli, target, io, method, path, value, { signal } = {}) {
+  let said;
+  const client = {
+    ...cli.clientOf(target, io),
+    refused: (response, bytes) => {
+      const answer = parsed(bytes);
+      said = { status: response.status, code: answer?.error?.code ?? `http_${response.status}`, message: answer?.error?.message ?? `HTTP ${response.status}` };
+      return 1;
+    },
+  };
+  const { bytes, code, late } = await cli.request(client, { method, path, headers: {}, signal, ...(value === undefined ? {} : { body: Buffer.from(JSON.stringify(value)), type: "application/json" }) });
+  if (late) return {};
+  return code !== undefined ? { refused: said } : { answer: parsed(bytes) };
+}
+
+/** Every agent the server lists (not archived), page by page. */
+async function agentsOf(cli, target, io) {
+  const all = [];
+  let cursor;
+  for (let pages = 0; pages < 1000; pages++) {
+    const listed = await call(cli, target, io, "GET", `/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (listed.refused) throw cli.fail(1, `The agents were not listed: ${listed.refused.code}: ${listed.refused.message}`);
+    all.push(...(Array.isArray(listed.answer?.agents) ? listed.answer.agents : []));
+    cursor = listed.answer?.next_cursor;
+    if (typeof cursor !== "string" || !cursor) break;
+  }
+  return all;
+}
+
+/** The agents bound to `repo` (their definition's `repo`, as GitHub names compare: in any case), oldest first: the list
+ *  is newest first. */
+const boundTo = (agents, repo) => agents.filter((agent) => typeof agent?.definition?.repo === "string" && agent.definition.repo.toLowerCase() === repo.toLowerCase() && typeof agent.agent_id === "string").reverse();
+
+/** The agent `repo` is, for the pane CLI `name` (codex, pi): the first made of those bound to it, whichever CLI made it,
+ *  else one made now. A new one runs `harness` on a sandbox with the repo bound (the pane checks it out in its workspace),
+ *  on the computer and model of the CLI's default agent (`fallback`, its id) when that agent is there and its computer is
+ *  a sandbox (a pane needs both), else an E2B sandbox and the server's model. Its id is the repo's name, made unique
+ *  (agentIdOf); an id taken meanwhile (by an archived agent, or another pane CLI in the same checkout) reads the list
+ *  again, which may now hold the repo's agent, before the next is tried. */
+export async function repoAgent({ cli, target, io, repo, name, harness, fallback }) {
+  for (let tries = 0, taken = new Set(); tries < ID_TRIES; tries++) {
+    const agents = await agentsOf(cli, target, io);
+    const [bound, ...others] = boundTo(agents, repo);
+    if (bound) {
+      io.stderr.write(`agentrun ${name}: agent ${bound.agent_id}, bound to ${repo}${others.length ? ` (also bound to it: ${others.map((agent) => agent.agent_id).join(", ")}; --agent picks another)` : ""}\n`);
+      return bound.agent_id;
+    }
+    for (const agent of agents) if (typeof agent?.agent_id === "string") taken.add(agent.agent_id);
+    const id = agentIdOf(repo, taken);
+    const base = agents.find((agent) => agent?.agent_id === fallback)?.definition;
+    const computer = base?.computer?.kind === "sandbox" ? base.computer : { kind: "sandbox", provider: SANDBOX_PROVIDER };
+    const definition = { id, name: repo, instructions: `You work on the GitHub repository ${repo}, checked out in /workspace.`, harness, computer, ...(typeof base?.model === "string" ? { model: base.model } : {}), repo };
+    const made = await call(cli, target, io, "POST", "/agents", { definition });
+    if (made.refused?.code === "agent_exists") {
+      taken.add(id);
+      continue;
+    }
+    if (made.refused) throw cli.fail(1, `No agent was made for ${repo}: ${made.refused.code}: ${made.refused.message} Name one with --agent AGENT_ID.`);
+    io.stderr.write(`agentrun ${name}: made agent ${id} for ${repo}\n`);
+    return id;
+  }
+  throw cli.fail(1, `No agent was made for ${repo}: ${ID_TRIES} ids were taken. Name one with --agent AGENT_ID.`);
+}
+
+/** What a pane CLI `name` (codex, pi) adds to a server's not_found for the agent it chose itself (no --agent, no GitHub
+ *  checkout): where the agent comes from instead. */
+export const noAgentHint = (name, envName) => `Run agentrun ${name} in a checkout whose origin is on GitHub (its agent is made for you), or name an agent with --agent AGENT_ID (or ${envName}).`;
+
+/** The pane of `agent` started with `body` (its `pane` the CLI): `{ runId, existing }`, existing when the server answered
+ *  with the agent's live pane (one pane an agent), which this CLI joins. A refused start fails the command with the
+ *  server's words (a live pane of the other CLI's says how to reach or stop it), on a line led by `say` (the command:
+ *  "agentrun agy") as the command's other lines are; `missing`, said after them when the server has no such agent. */
+export async function startPane({ cli, target, io, say, agent, body, missing }) {
+  const made = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(agent)}/runs`, body);
+  if (made.refused) {
+    const words = `${made.refused.code}: ${made.refused.message}`;
+    const next = missing && made.refused.code === "not_found" ? `${/[.!?]$/.test(words) ? "" : "."} ${missing}` : "";
+    throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
+  }
+  const runId = made.answer?.run_id;
+  if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, `${say}: the server started a run and named no run id.`);
+  return { runId, existing: made.answer?.existing === true };
+}
+
+/** What `say` (a pane command) tells a person who gave --max-cost-usd `asked` to a run already started (--run, or the
+ *  agent's live pane joined): a run's cap is set at its start, so the flag changes nothing here, and the command says so,
+ *  with the run's own cap `kept` (null: none; undefined: its read failed) and how to raise it. Undefined when the run's
+ *  cap is the one asked for. Only words: nothing here changes a cap. */
+export function capKeptLine(say, runId, asked, kept) {
+  const flag = `${say}: --max-cost-usd ${asked} is not applied`;
+  if (kept === undefined) return `${flag}: run ${runId} was started already and keeps its own cap (agentrun runs get ${runId} shows it).`;
+  if (kept === null) return `${flag}: run ${runId} was started with no cap and keeps none.`;
+  if (kept === asked) return undefined;
+  const dollars = `$${kept.toFixed(2)}`;
+  if (asked > kept) return `${flag}: run ${runId} keeps its cap of ${dollars}. To raise it: agentrun runs raise-cap ${runId} --max-cost-usd ${asked}`;
+  return `${flag}: run ${runId} keeps its cap of ${dollars}; a run's cap is raised, never lowered.`;
+}
+
+/** Says capKeptLine for `runId`, a run this command attaches to without starting it, when --max-cost-usd `cap` was given:
+ *  the run read for its cap (`cost.cap_usd`, absent when it has none), for CAP_READ_MS at most. No cap given: no read,
+ *  nothing said. The line said, for the command to say again once its TUI is gone (a TUI clears the screen it starts on,
+ *  as agy does), else undefined. */
+export async function sayCapKept({ cli, target, io, say, runId, cap }) {
+  if (cap === undefined) return;
+  const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(CAP_READ_MS) }).catch(() => undefined);
+  const capUsd = read?.answer?.cost?.cap_usd;
+  const kept = !read?.answer ? undefined : typeof capUsd === "number" ? capUsd : null;
+  const line = capKeptLine(say, runId, cap, kept);
+  if (line) io.stderr.write(`${line}\n`);
+  return line;
+}
+
+/** The server's socket for `base` (http or https). */
+export function dial(base, connectors = { tcp, tls }) {
+  const secure = base.protocol === "https:";
+  const port = Number(base.port || (secure ? 443 : 80));
+  const socket = secure ? connectors.tls({ host: base.hostname, port, servername: base.hostname }) : connectors.tcp({ host: base.hostname, port });
+  // Nagle off: a keystroke or a frame is a few bytes, and one held for the last one's ACK is a round trip of lag.
+  socket.setNoDelay(true);
+  return { socket, ready: secure ? "secureConnect" : "connect" };
+}
+
+/** The status the server's attach route answers a handshake with now: 101 once the run's session is up, 404 before; 0
+ *  for none (unreachable, or `signal` aborted). */
+function probe(base, path, token, signal) {
+  return new Promise((resolve) => {
+    const { socket, ready } = dial(base);
+    let settled = false;
+    // A session's handshake answered is closed as a WebSocket closes (a masked close, 1000), so the session reads a close
+    // and not a reset; anything after it (the session's own close) ends the socket.
+    const done = (status) => {
+      if (settled) return void socket.destroy();
+      settled = true;
+      signal?.removeEventListener("abort", off);
+      if (status === 101) socket.end(CLOSE_FRAME);
+      else socket.destroy();
+      resolve(status);
+    };
+    const off = () => done(0);
+    signal?.addEventListener("abort", off, { once: true });
+    socket.setTimeout(15_000, () => done(0));
+    socket.once("error", () => done(0));
+    socket.once(ready, () => {
+      socket.write([`GET ${path} HTTP/1.1`, `Host: ${base.host}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+    });
+    let head = "";
+    socket.on("data", (chunk) => {
+      head += chunk.toString("latin1");
+      const line = /^HTTP\/1\.1 (\d{3})/.exec(head);
+      if (line) done(Number(line[1]));
+    });
+  });
+}
+
+/** The attach route's path for `cli` under the server's base path. */
+export const attachPath = (target, runId, cli) => `${new URL(target.base).pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/${cli}`;
+
+/** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
+ *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
+ *  first, the token is refused, or READY_MS passes; a server still starting (503) is waited for, said as "starting".
+ *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting) is
+ *  waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
+ *  returns), as an attached TUI ends with the run, instead of a failure. */
+export async function paneUp({ cli, target, io, runId, path, name, label, say = (phase) => io.stderr.write(`agentrun ${name}: ${phase}\n`), patient = false, signal, ended }) {
+  const base = new URL(target.base);
+  const until = Date.now() + READY_MS;
+  let said = "";
+  let readAt = 0;
+  for (;;) {
+    if (signal?.aborted) return;
+    const status = await probe(base, path, target.token, signal);
+    if (signal?.aborted) return;
+    if (status === 101) return;
+    if (status === 401) throw cli.fail(1, "The server refused this CLI's token for the run's session.");
+    if (Date.now() - readAt < READ_MS) {
+      await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
+      continue;
+    }
+    readAt = Date.now();
+    if (Date.now() > until) throw cli.fail(1, `Run ${runId}'s ${label} did not come up in ${READY_MS / 60_000} minutes (is the pane experiment on for this server?).`);
+    let read;
+    try {
+      read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(runId)}`);
+    } catch (error) {
+      if (!patient) throw error;
+      if (said !== "unreachable") say((said = "unreachable"));
+      continue;
+    }
+    // 503: a server still starting (its store opening), waited for like a session not yet up.
+    if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${read.refused.code}: ${read.refused.message}`);
+    const run = read.answer ?? {};
+    if (ENDED.has(run.status)) {
+      if (ended) return ended(run.status);
+      // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
+      const why = typeof run.error?.message === "string" && run.error.message ? `: ${run.error.message}` : ".";
+      throw cli.fail(1, `Run ${runId} ended (${run.status}) before its ${label} came up${why}`);
+    }
+    const phase = read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "";
+    if (phase && phase !== said) say((said = phase));
+    await new Promise((resolve) => setTimeout(resolve, PROBE_MS));
+  }
+}

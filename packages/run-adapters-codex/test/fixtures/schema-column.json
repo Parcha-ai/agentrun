@@ -1,5 +1,5 @@
 {
- "recordedWith": "codex-cli 0.164.0 through a model gateway; the public schema corpus (examples and synthetic shapes) only; each schema as a host tool's verbatim inputSchema",
+ "recordedWith": "codex-cli 0.164.0 through a model gateway; the public schema corpus (examples and synthetic shapes) only; each schema as a host tool's verbatim inputSchema; since 2026-12-04 the schema Codex is offered is the adapter's copy (codexOffered), so the rows whose copy differs were recorded through the adapter, with a local stand-in provider",
  "rows": [
   {
    "hash": "f592fb93da2b759e2ccd31110ec456cdbd88dd05cecd5c82896500199f31b5ec",
@@ -1771,7 +1771,16 @@
     "type": "object",
     "properties": {
      "p": {
-      "type": "string"
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "items": {},
+      "properties": {}
      }
     }
    },
@@ -2901,6 +2910,207 @@
     "properties": {
      "a": {
       "type": "string"
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "88b5f41c1e1e82d4f96bf741dcdc9372ef6081e9f4d36b230a7402a5d40933d9",
+   "source": "codex-probe: array with no items",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "array",
+      "description": "Any values."
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "array",
+      "description": "Any values.",
+      "items": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "9aa688ed47864893fc9ee2273c7b8fa0724ba9384112187618618e8d08f8f061",
+   "source": "codex-probe: array with no items, in an anyOf",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "anyOf": [
+       {
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "anyOf": [
+       {
+        "type": "array",
+        "items": {}
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "f86931a3c9dac5ab79d72d6700073734e6f2f4f5f68dace3675c435687461606",
+   "source": "codex-probe: untyped with a description",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "description": "Any JSON value."
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "description": "Any JSON value.",
+      "items": {},
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "444fdb495074799724e7e429f2d59d95f3ba77cdcbb81e228052f2e2611607b6",
+   "source": "codex-probe: untyped with minLength",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "minLength": 2
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "items": {},
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "442aa0f9f85a74da6016b6df145d09f1b891516c120b4163d1999294cccfd7dc",
+   "source": "codex-probe: untyped with maximum",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "maximum": 3
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "items": {},
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "providerStatus": 200,
+   "argsIntact": true
+  },
+  {
+   "hash": "5d14b1d6f221e2aa053e5c448ac0770020307bfef563604f1ec2ba3d9e9e193b",
+   "source": "codex-probe: untyped with properties",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "items": {},
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
      }
     }
    },

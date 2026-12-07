@@ -25,6 +25,12 @@ export class ChannelClosed extends Error {
   override name = "ChannelClosed";
 }
 
+/** The channel ended because a frame broke its protocol (past the cap, unreadable, not a message): the other side wrote
+ *  what no channel sends, never a socket that closed under it. */
+export class ChannelBroken extends ChannelClosed {
+  override name = "ChannelBroken";
+}
+
 /** A call the other side refused before running it: no such target or method. */
 export class ChannelRefused extends Error {
   override name = "ChannelRefused";
@@ -32,9 +38,19 @@ export class ChannelRefused extends Error {
 
 /** A call or an answer past the channel's cap: it fails alone, and the channel goes on. It crosses as itself (registered
  *  on both sides), so a runner can tell a run with a record that cannot cross from one that may go on; its message names
- *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin). */
+ *  the bytes and the cap. A paged read is kept within the cap page by page (run-child-host.ts pagedWithin), and a read's
+ *  answer past what a page may hold crosses in pieces its receiver pulls (big-reads.ts). */
 export class FrameTooLarge extends RangeError {
   override name = "FrameTooLarge";
+  /** The bytes of the call or answer the channel did not send, and its cap, when the channel measured them (#send). */
+  declare bytes?: number;
+  declare frame?: number;
+}
+
+/** A turn of the run whose journal commit is past the channel's frame (several full-size images in one turn): the run's
+ *  process fails it in these words (big-reads.ts commitWithin), and the run ends with them (runner.ts TURN_TOO_LARGE). */
+export class TurnTooLarge extends RangeError {
+  override name = "TurnTooLarge";
 }
 
 /** The error classes made again by name on the receiving side, so instanceof holds across the channel. Each side
@@ -252,7 +268,7 @@ export class Channel {
       if (message.t === "call") {
         const pending = this.#pending.get(message.id);
         this.#pending.delete(message.id);
-        pending?.reject(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`));
+        pending?.reject(Object.assign(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`), { bytes: body.length, frame: this.#maxFrame }));
         return;
       }
       if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new FrameTooLarge(`an answer of ${body.length} bytes is past the channel's ${this.#maxFrame}`)) });
@@ -268,7 +284,7 @@ export class Channel {
     this.#buffer = this.#buffer.length ? Buffer.concat([this.#buffer, chunk]) : chunk;
     while (this.#buffer.length >= 4) {
       const length = this.#buffer.readUInt32BE(0);
-      if (length > this.#maxFrame) return this.close(new ChannelClosed(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
+      if (length > this.#maxFrame) return this.close(new ChannelBroken(`a frame of ${length} bytes is past the channel's ${this.#maxFrame}`));
       if (this.#buffer.length < 4 + length) return;
       const body = this.#buffer.subarray(4, 4 + length);
       this.#buffer = this.#buffer.subarray(4 + length);
@@ -276,9 +292,9 @@ export class Channel {
       try {
         message = deserialize(body);
       } catch (error) {
-        return this.close(new ChannelClosed(`a frame did not read: ${(error as Error).message}`));
+        return this.close(new ChannelBroken(`a frame did not read: ${(error as Error).message}`));
       }
-      if (!this.#isMessage(message)) return this.close(new ChannelClosed("a frame is not a message of the channel"));
+      if (!this.#isMessage(message)) return this.close(new ChannelBroken("a frame is not a message of the channel"));
       this.#handle(message);
     }
   }

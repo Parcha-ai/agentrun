@@ -20,6 +20,7 @@ import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey 
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
+import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
 import { computerLapsedWords, endKept, KEEP_MS, KEPT_DELETE_MS, keptKeyOf, readKept, sweepKept, writeKept } from "../dist/workspace/computer-kept.js";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -796,10 +797,14 @@ test("a kept desktop whose run ended while parked (a stop, a cancel) is ended at
 test("a kept desktop the run's end already let go (run-end-computers.ts) has its row removed by the janitor's next pass, with nothing failed", async () => {
   const one = await server();
   await (await one.claim(3)).park();
+  const identity = await one.store.settings.get(SERVER_ID_KEY);
+  assert.ok(identity);
   one.account.computers.delete("c1");
   one.store.runs.set("run-1", "stopped");
   assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
-  assert.equal(one.store.settings.rows.size, 0);
+  assert.equal(one.store.settings.rows.has(keptKeyOf("run-1")), false);
+  assert.deepEqual([...one.store.settings.rows.keys()], [SERVER_ID_KEY]);
+  assert.deepEqual(await one.store.settings.get(SERVER_ID_KEY), identity);
 });
 
 test("the keep's end and a resume never both have it: a row the resume took is not ended, and one ended is not attached", async () => {
@@ -1824,7 +1829,7 @@ test("a synced folder's park whose delta does not land keeps nothing: the comput
   one.account.computer.plant.file("/workspace/late.log", "x");
   one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   // Archil's failure in serve's words (its own, "the disk is away", on the runner log line).
-  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: put "late\.log": Archil couldn't be reached\. Try again, or pick another place in Settings\.\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
+  await assert.rejects(first.park("approval"), /^Error: the run's folder was not let go cleanly: the final sync failed \(.*late\.log: put "late\.log": Archil answered with an error \(HTTP 503\)\. Try again in a minute\. The server log has its answer\.\), so writes since the last sync may be lost$/, "not kept; the runner logs why");
   assert.deepEqual(deletes(one.account), ["c1"]);
   assert.equal(await readKept(one.store.settings, "run-1"), undefined);
   assert.equal(one.mounts.revoked, 1);

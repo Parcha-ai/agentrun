@@ -6,13 +6,12 @@
 // named computer-daytona-<hex> and removed by that name, pass or fail.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { after, describe, it } from "node:test";
+import { randomBytes } from "node:crypto";
+import { after, before, describe, it } from "node:test";
 import "./teardown.mjs";
 import { DaemonClient } from "../../dist/index.js";
 import { childCommands } from "../../dist/hosted/scripts.js";
+import { daemonUpload } from "./upload.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
@@ -54,19 +53,22 @@ describe("the Daytona provider's commands in a root container", { skip: LIVE ? f
 		for (const child of children) child.kill("SIGKILL");
 		for (const name of names) execFileSync("docker", ["rm", "--force", name], { stdio: "ignore" });
 	});
+	let upload;
+	before(async () => {
+		upload = await daemonUpload();
+	});
 
 	/**
-	 * A root container of image with the daemon at the staging path, as the toolbox's upload leaves it, given the two
-	 * capabilities init --own-network needs, as Daytona's root (the open runner runs it privileged) holds.
+	 * A root container of image with the daemon's upload (its gzip, as the provider sends it) at the staging path, as the
+	 * toolbox's upload leaves it, given the two capabilities init --own-network needs, as Daytona's root (the open runner
+	 * runs it privileged) holds. sha is the daemon's own, which the install prints once it has unpacked it.
 	 */
 	function sandbox(image) {
 		const name = `computer-daytona-${randomBytes(6).toString("hex")}`;
 		names.push(name);
-		const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
-		const daemon = fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url));
 		docker("run", "--detach", "--name", name, "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", image, "sleep", "600");
-		docker("cp", daemon, `${name}:${STAGING}`);
-		return { name, arch, sha: createHash("sha256").update(readFileSync(daemon)).digest("hex") };
+		docker("cp", upload.file, `${name}:${STAGING}`);
+		return { name, arch: upload.arch, sha: upload.sha };
 	}
 
 	for (const { image, suid, copy } of IMAGES) {

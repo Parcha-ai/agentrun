@@ -7,6 +7,21 @@ import { join, resolve } from "node:path";
 import { mask, now, sleep } from "./core.mjs";
 import { makeAgent } from "./scenarios.mjs";
 
+/** What the join check asks A after a second terminal joined: its earlier reply token, or NONE. */
+export const RECALL_QUESTION = "What exact text did I ask you to reply with earlier in this conversation? Answer with only that text, or NONE.";
+
+/** A's answer to the last RECALL_QUESTION on its screen: "kept" (its earlier token), "lost" (NONE), or undefined while
+ *  none is drawn. Only what follows the question counts: the question itself ends "or NONE.", and the screen above it
+ *  holds the token from the earlier turn. */
+export function recallAnswer(screen, mark) {
+  const at = screen.lastIndexOf(RECALL_QUESTION);
+  if (at < 0) return undefined;
+  const answer = screen.slice(at + RECALL_QUESTION.length);
+  if (answer.includes(mark)) return "kept";
+  if (/\bNONE\b/.test(answer)) return "lost";
+  return undefined;
+}
+
 export function tuiKit(o, out, tag) {
   // Every path the launcher names is made absolute against the harness's own cwd first: launch.sh cds into the TUI's
   // directory before it runs the CLI, and tmux starts it from its own cwd. A bare --node (no slash) stays a PATH lookup.
@@ -29,6 +44,19 @@ export function tuiKit(o, out, tag) {
   };
   const until = async (s, test, ms = 120_000, from = now()) => { for (const end = now() + ms; now() < end;) { if (test(screen(s, 300))) return Math.round(now() - from); await sleep(100); } return null; };
   const keys = (s, ...k) => tmux("send-keys", "-t", s, ...k);
+  // Leaves as a person does: the kind's leave keys one at a time, none once the CLI has left (its `left` words, or the
+  // launcher's EXIT= line). A key sent after it left reaches the launcher's shell: a TUI that quits on the first Ctrl+C
+  // (Codex 0.172) would take the second as the shell's SIGINT, and the session would close with its exit text. Whether
+  // it left.
+  const leave = async (s, leaveKeys, left = /EXIT=/, ms = 3_000) => {
+    const gone = (t) => left.test(t) || /EXIT=/.test(t);
+    for (const k of leaveKeys) {
+      if (gone(screen(s, 300))) return true;
+      keys(s, k);
+      if ((await until(s, gone, ms)) !== null) return true;
+    }
+    return gone(screen(s, 300));
+  };
   // Enter is sent apart from the text, and again while the text still sits in the composer's last line: under load a
   // TUI (Codex's paste-burst guard) can take an Enter that lands with the typed text as a newline, not a submit.
   const typeLine = async (s, text) => {
@@ -46,7 +74,7 @@ export function tuiKit(o, out, tag) {
   };
   const has = (word) => spawnSync(node, [cli, word, "--help"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENTRUN_BASE_URL: o.base } }).status === 0;
   const killAll = () => { for (const s of sessions) tmux("kill-session", "-t", s); };
-  return { launch, tmux, screen, save, start, until, keys, typeLine, has, killAll };
+  return { launch, tmux, screen, save, start, until, keys, leave, typeLine, has, killAll };
 }
 
 /** One kind's TUI walk. */
@@ -106,15 +134,15 @@ export async function tuiScenario(x, kit, dir) {
   kit.save(B.s, name("06-second-tui"));
   // A asks for the earlier token after B joined: is A's conversation still the one the session holds?
   const tq = now();
-  await kit.typeLine(A.s, "What exact text did I ask you to reply with earlier in this conversation? Answer with only that text, or NONE.");
-  const kept = await kit.until(A.s, (t) => t.split(mark).length - 1 >= 3 || /\bNONE\b(?![\s\S]*Answer with only)/.test(t), 120_000, tq);
-  const aTxt = kit.screen(A.s, 300);
-  x.R.check(sc, "first_tui_context_kept_after_join", aTxt.split(mark).length - 1 >= 3, `${kept} ms; A's answer ${aTxt.split(mark).length - 1 >= 3 ? "kept the earlier token" : "lost it (NONE or other)"}`, { ...K, severity: sev });
+  await kit.typeLine(A.s, RECALL_QUESTION);
+  const kept = await kit.until(A.s, (t) => recallAnswer(t, mark) !== undefined, 120_000, tq);
+  const answer = recallAnswer(kit.screen(A.s, 300), mark);
+  x.R.check(sc, "first_tui_context_kept_after_join", answer === "kept", `${kept} ms; A's answer ${answer === "kept" ? "kept the earlier token" : answer === "lost" ? "lost it (NONE)" : "never came"}`, { ...K, severity: sev });
   await sleep(1500);
   kit.save(A.s, name("07-first-after-join"));
   kit.save(B.s, name("07b-second-sees-first"));
   // B leaves; the exit text says how to come back.
-  for (const k of m.leaveKeys) { kit.keys(B.s, k); await sleep(80); }
+  await kit.leave(B.s, m.leaveKeys, m.left);
   const bExit = await kit.until(B.s, (t) => /EXIT=/.test(t), 20_000);
   const bTxt = kit.screen(B.s, 100);
   x.R.check(sc, "leave_says_how_to_return", bExit !== null && /--run/.test(bTxt), bTxt.split("\n").filter((l) => /agentrun/.test(l)).slice(-2).join(" | "), K);
@@ -125,9 +153,9 @@ export async function tuiScenario(x, kit, dir) {
     x.R.under(sc, "run_flag_first_draw", rDraw, x.T.tuiJoinDraw, "", K);
     await sleep(2000);
     kit.save(R.s, name("09-run-flag"));
-    for (const k of m.leaveKeys) { kit.keys(R.s, k); await sleep(80); }
+    await kit.leave(R.s, m.leaveKeys, m.left);
   }
-  for (const k of m.leaveKeys) { kit.keys(A.s, k); await sleep(80); }
+  await kit.leave(A.s, m.leaveKeys, m.left);
   await kit.until(A.s, (t) => /EXIT=/.test(t), 10_000);
   if (runId) await x.c.api("POST", `/runs/${runId}/stop`, {});
 }
@@ -145,5 +173,5 @@ export async function parkScenario(x, kit, dir, runId) {
   for (let t = now(); now() - t < 60_000;) { if ((await x.c.api("GET", `/runs/${runId}`)).json?.claim) { claimedAt = Math.round(now() - W.t0); break; } await sleep(300); }
   x.R.check(sc, "claimed_again", claimedAt !== null, `${claimedAt} ms`, K);
   kit.save(W.s, `${x.k.name}-10-wake`);
-  for (const k of x.k.tui.leaveKeys) { kit.keys(W.s, k); await sleep(80); }
+  await kit.leave(W.s, x.k.tui.leaveKeys, x.k.tui.left);
 }

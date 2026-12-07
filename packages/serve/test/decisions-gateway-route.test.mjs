@@ -26,7 +26,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
-const { decisionProvidersIn, decisionsOf, FAUX_JEV_ENV, jevNoRunKey, jevRoute, jevRunKeyBudgetSpent, jevRunKeyOf, providerMissing, withJevRunKey } = await import("../dist/decisions.js");
+const { decisionProvidersIn, decisionsOf, FAUX_JEV_ENV, JEV_MODELS, jevNoRunKey, jevRoute, jevRunKeyBudgetSpent, jevRunKeyOf, providerMissing, withJevRunKey } = await import("../dist/decisions.js");
 const { layJevRunKey } = await import("../dist/runner/claim-secrets.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { searchFor } = await import("../dist/web-search.js");
@@ -139,7 +139,7 @@ test("2. TYPESAFE_API_KEY, set, still wins on a gateway server: TypeSafe's API i
   asked.length = 0;
   const server = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, TYPESAFE_API_KEY: TYPESAFE_KEY };
   assert.equal(jevRoute(server), "typesafe");
-  assert.deepEqual(decisionsOf(server)[0], { id: "jev", available: true }, "TypeSafe's route, with no gateway note");
+  assert.deepEqual(decisionsOf(server)[0], { id: "jev", available: true, models: JEV_MODELS }, "TypeSafe's route, with no gateway note");
   // The claim's environment as the runner lays it on that server: TypeSafe's key for the Jev node; the run holds its own
   // model key too. layJevRunKey lays no reader there, and the providers are TypeSafe's.
   const claimEnv = layJevRunKey({ ...server, [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, { origin: gw.url, key: () => RUN_KEY });
@@ -163,6 +163,9 @@ test("3. a run with no model key of its own on the gateway route is refused in w
   assert.equal(failed.message, jevNoRunKey);
   assert.deepEqual({ code: failed.detail?.code, unsent: failed.detail?.unsent }, { code: "configuration", unsent: true }, "a configuration failure, nothing sent");
   assert.ok(!JSON.stringify(journal).includes(SERVER_KEY), "the server's key is not in the run's record");
+  const probe = await fetch(gw.url);
+  assert.equal(probe.status, 404, "the fixture answered a bare request to its root");
+  await probe.arrayBuffer();
   assert.deepEqual(gw.requests, [], "nothing was sent to the gateway: no request on the server's key");
   // The provider alone: no reader laid (a claim with no key holder), and a reader that answers none (a run whose launch
   // holds no key yet, or no longer).

@@ -83,6 +83,38 @@ describe("a workflow decision in flight", () => {
     // A path outside any map (the run's second step here): its node's label alone.
     expect(inFlightWords({ ...held, execution_path: "/root/steps/1" }, decisionIn(graph))).toBe("result deciding");
   });
+  it("leaves the strip in the render whose graph reads its place done, while the page that lists it is a read older", () => {
+    // The page and the graph are two reads on their own clocks: the graph can show an answer the page has not caught up to.
+    const [held] = decidingPage.body.in_flight as NonNullable<TimelinePage["in_flight"]>;
+    const atResult = { ...held, execution_path: "/root/steps/1" };
+    const each = graph.nodes["/root/steps/0"]!;
+    const itemDone = { ...graph, nodes: { ...graph.nodes, "/root/steps/1": { status: "working" as const }, "/root/steps/0": { ...each, items: each.items!.map((it) => (it.index === 1 ? { ...it, status: "done" as const } : it)) } } };
+    const resultDone = { ...itemDone, nodes: { ...itemDone.nodes, "/root/steps/1": { status: "done" as const } } };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const strip = () => host.querySelector("[data-in-flight]")?.textContent ?? null;
+    const show = (g: RunGraph) => act(() => root!.render(createElement(InFlight, { items: [model, held, atResult], decisionAt: decisionIn(g), now: Date.parse(SENT) })));
+    show({ ...itemDone, nodes: { ...itemDone.nodes, "/root/steps/0": each } });
+    expect(strip()).toContain("check deciding item 2");
+    expect(strip()).toContain("result deciding");
+    // The map item's cell reads done: its decision leaves in that same render, the node still working stays.
+    show(itemDone);
+    expect(strip()).not.toContain("check deciding");
+    expect(strip()).toContain("result deciding");
+    expect(strip()).toContain("inkling-2-mini thinking");
+    // A done cell holds only the paths under its own: item 2 done says nothing of an item 11.
+    expect(decisionIn(itemDone)!("/root/steps/0/items/10/body")?.done).toBeUndefined();
+    // A node outside any map reads done: its decision leaves too; a model request named by no place stays.
+    show(resultDone);
+    expect(strip()).not.toContain("deciding");
+    expect(strip()).toContain("inkling-2-mini thinking");
+    // Nothing left: no strip.
+    act(() => root!.render(createElement(InFlight, { items: [held, atResult], decisionAt: decisionIn(resultDone), now: Date.parse(SENT) })));
+    expect(strip()).toBeNull();
+    // A graph whose node states are withheld says nothing of them: what the page lists stays.
+    act(() => root!.render(createElement(InFlight, { items: [held], decisionAt: decisionIn({ ...resultDone, nodes: "[redacted]" } as unknown as RunGraph), now: Date.parse(SENT) })));
+    expect(strip()).toContain("check deciding item 2");
+  });
   it("shows in the live run's header as its node's label, never a sha256", async () => {
     const v2 = {
       getRun: async () => deciding.body as unknown as Run,

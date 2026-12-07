@@ -57,7 +57,7 @@ export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as cons
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const TIERS = ["fast", "default", "strong"] as const;
 export type Tier = (typeof TIERS)[number];
-const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGENT_MODEL", strong: "AGENT_MODEL_STRONG" };
+export const TIER_ENV: Record<Tier, string> = { fast: "AGENT_MODEL_FAST", default: "AGENT_MODEL", strong: "AGENT_MODEL_STRONG" };
 /** The model `env` names for `tier` of its own (AGENT_MODEL_FAST, AGENT_MODEL_STRONG; AGENT_MODEL for the default), or
  *  undefined when it names none: a tier the host has no model of, whose request runs on the run's own model. */
 export const tierModelOf = (env: NodeJS.ProcessEnv, tier: Tier): string | undefined => env[TIER_ENV[tier]] || undefined;
@@ -312,7 +312,10 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     // ids whole refuses every such model ("Invalid model name passed in model=agent-model/…").
     const routed = !configured && id !== undefined && id.startsWith(`${MODEL_PROVIDER}/`) && id.length > MODEL_PROVIDER.length + 1;
     const sent = routed ? id.slice(MODEL_PROVIDER.length + 1) : id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
-    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(id && slash > 0 ? { namedProvider: id.slice(0, slash) } : {}) };
+    // The route prefix names no vendor either: the model's wire and price are read from its id (gatewayWire,
+    // catalogPrice), as AGENT_MODEL's, so a Claude model behind it goes on Messages.
+    const vendor = id && slash > 0 ? id.slice(0, slash) : undefined;
+    return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(vendor && vendor !== MODEL_PROVIDER ? { namedProvider: vendor } : {}) };
   }
   if (!named) return { why: withPlanWords(env, harness, `${none}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}${ADD_A_KEY}`), host: true, needs: "key" };
   const slash = named.indexOf("/");
@@ -488,7 +491,7 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
   if (!ids.length) return { models, model, byTier, unpriced };
   if (faux) {
     type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
-    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
+    const mod = (await import(pathToFileURL(faux).href)) as { default?: unknown; cost?: Tokens | "unknown"; contextWindow?: number; maxTokens?: number; tokenSize?: { min: number; max: number }; usage?: (context: unknown, usage: Tokens, options?: { maxTokens?: number }) => Tokens };
     const price = typeof mod.cost === "object" ? mod.cost : undefined;
     if (typeof mod.default !== "function") throw new Error(`the faux module ${faux} has no default export function`);
     // A faux model with no price ("unknown"), as a provider that does not price it: unpriced, so the runner's route books
@@ -498,8 +501,9 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     const helpers: FauxHelpers = { message: ai.fauxAssistantMessage, text: ai.fauxText, thinking: ai.fauxThinking, toolCall: ai.fauxToolCall };
     // `contextWindow` sizes the faux model's window, so a test can make a run long enough to compact; `maxTokens` its
     // output ceiling, so a test can price a request's whole output allowance as a real model's (64,000 on Sonnet 4.5),
-    // or run one whose ceiling bounds nothing (cap.ts noCeiling).
-    const core = ai.createFauxCore({ models: ids.map((id) => ({ id, ...(price ? { cost: price } : {}), ...(typeof mod.contextWindow === "number" ? { contextWindow: mod.contextWindow } : {}), ...(typeof mod.maxTokens === "number" ? { maxTokens: mod.maxTokens } : {}) })) as [{ id: string }, ...{ id: string }[]] });
+    // or run one whose ceiling bounds nothing (cap.ts noCeiling). `tokenSize` the tokens of each piece its replies stream in,
+    // so a test can stream a reply of many megabytes in a few pieces.
+    const core = ai.createFauxCore({ ...(mod.tokenSize ? { tokenSize: mod.tokenSize } : {}), models: ids.map((id) => ({ id, ...(price ? { cost: price } : {}), ...(typeof mod.contextWindow === "number" ? { contextWindow: mod.contextWindow } : {}), ...(typeof mod.maxTokens === "number" ? { maxTokens: mod.maxTokens } : {}) })) as [{ id: string }, ...{ id: string }[]] });
     const step = (async (context: unknown, options?: { signal?: AbortSignal }, _state?: unknown, model?: { id?: string }) => reply(context, { ...helpers, ...(options?.signal ? { signal: options.signal } : {}), ...(model?.id ? { model: model.id } : {}) })) as unknown as Parameters<typeof core.setResponses>[0][number];
     core.setResponses(Array.from({ length: 10_000 }, () => step));
     // `cost` (USD per million tokens) prices the faux model's usage, which the faux core leaves at $0, so a run's

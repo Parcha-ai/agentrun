@@ -32,13 +32,18 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
+import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
 /** The model agy 1.5.14 asks a session's title on, whatever model the session runs. No route holds it: the title is
  *  refused (403), so a run pays for no title. */
 export const AGY_SIDE_MODEL = "gemini-3.1-flash-lite-preview";
+/** The model agy 1.5.14's tool rater (PolicyGuardian) escalates a pending tool call to, after a first look on
+ *  AGY_SIDE_MODEL: measured in its terminal UI, each tool call before it runs. */
+export const AGY_RATER_MODEL = "gemini-3.8-flash";
 
 /** The keys a generateContent request may carry: the API's own client-side ones. `cachedContent` (a cache the provider
  *  holds) is not among them. */
@@ -59,23 +64,53 @@ const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "
 const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
-/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy sends up to two of a turn's
- *  requests at once; each asks for what half the run has left buys at its model's output price, at most 65,535 tokens
- *  (one under the 65,536 Gemini 4 takes) and at least 32,768, so a turn's answer always fits. A gateway holds a request's
- *  output priced in full before it is sent, so asking past that share is what it refuses mid-run. */
-export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as const;
+/** What agy's turn request keeps back for its one side request (OutputShare.beside): its title, sent with the first
+ *  prompt at LOW thinking, at its own least (3,072 tokens: an answer and LOW's allowance) and its input (the title
+ *  generator's prompt and the person's first words), priced at the output price, which is five times the input's. */
+export const AGY_SIDE_TOKENS = 4_096;
+/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy's turn sends one request at a
+ *  time; beside it, a side request (its title, with the first prompt) is held at its own least (proxy.ts sideShareOf).
+ *  A turn's request asks for what the run has left, less AGY_SIDE_TOKENS kept back for that title when nothing else is
+ *  in flight, at its model's output price, at most 65,535 tokens (one under the 65,536 Gemini 4 takes), and never less
+ *  than its least (geminiOutputLeast: its answer and its thinking). A gateway holds a request's output priced in full
+ *  before it is sent, so asking past that share is what it refuses mid-run. */
+export const AGY_OUTPUT_SHARE = { inFlight: 1, least: ANSWER_TOKENS_LEAST, most: 65_535, beside: AGY_SIDE_TOKENS } as const;
+/** The thinking tokens a request may spend at its level, at most, beside its answer: Codex's allowances by effort
+ *  (codex policy.ts REASONING_TOKENS_ALLOWED), Gemini publishing none. agy's turn asks HIGH. */
+export const GEMINI_THINKING_ALLOWED: Readonly<Record<string, number>> = Object.freeze({ LOW: 2_048, MEDIUM: 8_192, HIGH: 16_384 });
+
+/** The least output a Gemini body may be limited to and still answer (ProviderPolicy.outputLeast), as Codex's: 1,024
+ *  tokens, and its thinking level's allowance (a body naming none thinks at HIGH, Gemini's default), or, once the session
+ *  has seen its model think (`seen.most`, the most thoughtsTokenCount one of its answers reported), twice that most,
+ *  never past the allowance. Gemini's thinking shares the output limit, so a limit is a least, not a budget: the request
+ *  still goes with all the output its share of the cap buys, and an answer the limit cuts is the cap's cut. */
+export function geminiOutputLeast(body: Record<string, unknown>, seen?: { most?: number }): number {
+  const config = isPlain(body.generationConfig) ? body.generationConfig : {};
+  const thinking = isPlain(config.thinkingConfig) ? config.thinkingConfig : {};
+  const level = typeof thinking.thinkingLevel === "string" ? thinking.thinkingLevel.toUpperCase() : "HIGH";
+  const allowed = GEMINI_THINKING_ALLOWED[level] ?? GEMINI_THINKING_ALLOWED.HIGH!;
+  const most = seen?.most;
+  return ANSWER_TOKENS_LEAST + (typeof most === "number" && Number.isSafeInteger(most) && most >= 0 ? Math.min(allowed, 2 * most) : allowed);
+}
 
 /** The path of a streamed and of a whole generateContent request on `model`. */
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
 const wholePath = (model: string): string => `/v1beta/models/${model}:generateContent`;
 
-/** The routes: the session's model, streamed (`alt=sse`) or whole. Nothing else: not agy's title model
- *  (AGY_SIDE_MODEL), no model list, no token count, no file or cache API. */
-export function geminiRoutes(model: string): readonly ProxyRoute[] {
-  return Object.freeze([
+/** The routes: the session's model, streamed (`alt=sse`) or whole, and the side models named (`sideModels`, none by
+ *  default: agy's title model, AGY_SIDE_MODEL, is refused, so a run pays for no title) sent on the session's. Nothing
+ *  else: no model list, no token count, no file or cache API. */
+export function geminiRoutes(model: string, sideModels: readonly string[] = []): readonly ProxyRoute[] {
+  const routes: ProxyRoute[] = [
     { method: "POST", path: streamPath(model), query: ["alt=sse"] },
     { method: "POST", path: wholePath(model) },
-  ]);
+  ];
+  for (const side of new Set(sideModels)) {
+    if (side === model) continue;
+    routes.push({ method: "POST", path: streamPath(side), query: ["alt=sse"], upstreamPath: streamPath(model) });
+    routes.push({ method: "POST", path: wholePath(side), upstreamPath: wholePath(model) });
+  }
+  return Object.freeze(routes);
 }
 
 export interface GeminiPolicyOptions {
@@ -91,6 +126,30 @@ export interface GeminiPolicyOptions {
   tools: readonly string[];
   /** Our MCP server's name at this start (AcpProxySession.server). Default `agentrun`. */
   server?: string;
+  /** More MCP servers' tools, by server: offered beside `tools` (a pane's agy, whose sandbox server is its own). */
+  servers?: Readonly<Record<string, readonly string[]>>;
+  /** The models agy's side calls name, each sent on the session's model. Default its title model alone (AGY_SIDE_MODEL). */
+  sideModels?: readonly string[];
+  /** The replies agy cut off, put back into its turns' requests (interruptedReplies): its fetch must be the proxy's too. */
+  replies?: InterruptedReplies;
+  /** The words a turn's request the run's spend cap refused is answered in, as the model's answer (capAnswer), from the
+   *  cap's refusal: a pane's agy, whose person reads its screen, where agy shows a refusal only inside its own error
+   *  frame ("Error 400, Message: …, Status: …, Details: []"). Absent, or undefined for a refusal: refused as any, which
+   *  a headless run ends on (turnRefusedWords). */
+  capWords?: (refusal: CapRefusalSaid) => string | undefined;
+  /** The words a turn's answer ends in when it stopped at the output the run's cap left it (MAX_TOKENS on a request the
+   *  cap limited), from the cut and the output its answer billed (thinking included): the answer then ends clean in them
+   *  (capCutAnswer). A pane's agy, which discards an answer cut at its limit and asks again, four times, each asked and
+   *  paid, then shows "Output retries exhausted". Absent: the answer goes as it came, and the cut is told to the harness
+   *  (onCut), as a headless run's is. */
+  capCutWords?: (cut: CapCut, outputTokens: number | undefined) => string;
+}
+
+/** `text` as a whole answer of the model's on Gemini's API, for a request on `path`: one server-sent event on a streamed
+ *  path, else the JSON. Nothing was sent, so it bills no token. */
+export function geminiAnswer(text: string, path: string): { contentType: string; body: string } {
+  const answer = { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } };
+  return path.endsWith(":streamGenerateContent") ? { contentType: "text/event-stream", body: `data: ${JSON.stringify(answer)}\r\n\r\n` } : { contentType: "application/json", body: JSON.stringify(answer) };
 }
 
 /** A host tool's name as agy offers it to its model: `mcp_`, our MCP server's name at this start, `_`, the tool's. */
@@ -157,6 +216,49 @@ const outputAsked = (body: Record<string, unknown>): number | undefined => {
   return typeof max === "number" && Number.isSafeInteger(max) && max > 0 ? max : undefined;
 };
 
+/** The most output tokens a second, thinking included, a Gemini model streams: about six times the fastest published.
+ *  Artificial Analysis measures Gemini 4 Neon at 85 to 97 a second by its thinking level (2026-12), and the highest any
+ *  source reports for it is 151. A stopped request's thinking it was not shown counts at most this many for each second
+ *  it was open (ProviderPolicy.outputTokensPerSecondMost). */
+export const GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
+
+/** The parts of one server-sent event's first candidate (its data, JSON), or none. */
+function eventParts(event: string): Record<string, unknown>[] {
+  const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+  if (!data) return [];
+  let object: unknown;
+  try {
+    object = JSON.parse(data);
+  } catch {
+    return [];
+  }
+  const candidate = isPlain(object) && Array.isArray(object.candidates) ? object.candidates[0] : undefined;
+  const content = isPlain(candidate) ? candidate.content : undefined;
+  return isPlain(content) && Array.isArray(content.parts) ? content.parts.filter(isPlain) : [];
+}
+
+/** The content bytes one event carries (ProviderPolicy.contentBytesOf): its parts' text, thought summaries included, and
+ *  each function call's JSON, UTF-8; never the candidate, usage and model fields Gemini frames every piece in. */
+const geminiContentBytes = (event: string): number =>
+  eventParts(event).reduce((sum, part) => sum + (typeof part.text === "string" ? Buffer.byteLength(part.text) : 0) + (isPlain(part.functionCall) ? Buffer.byteLength(JSON.stringify(part.functionCall)) : 0), 0);
+
+/** The thought bytes one event carries (ProviderPolicy.reasoningBytesOf): its thought parts' text (a summary, asked
+ *  with includeThoughts), UTF-8. */
+const geminiThoughtBytes = (event: string): number =>
+  eventParts(event).reduce((sum, part) => sum + (part.thought === true && typeof part.text === "string" ? Buffer.byteLength(part.text) : 0), 0);
+
+/** The thinking a body leaves unshown at most (ProviderPolicy.reasoningHidden): its thinking budget where it states one
+ *  (0: thinking off), else its output bound, as Gemini thinks by default and at a level states no budget. A summary it
+ *  streams (includeThoughts) is subtracted by the proxy as it comes. */
+const geminiThinkingHidden = (body: Record<string, unknown>): number | undefined => {
+  const asked = outputAsked(body);
+  const config = isPlain(body.generationConfig) ? body.generationConfig : {};
+  const thinking = isPlain(config.thinkingConfig) ? config.thinkingConfig : undefined;
+  const budget = thinking?.thinkingBudget;
+  if (typeof budget === "number" && Number.isFinite(budget) && budget >= 0) return asked === undefined ? budget : Math.min(budget, asked);
+  return asked;
+};
+
 /** `body` with its output limited to `max` tokens; only the number gets smaller. */
 export function limitGeminiOutput(body: Record<string, unknown>, max: number): Record<string, unknown> {
   const asked = outputAsked(body);
@@ -201,6 +303,7 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) refuse(400, "tools must be a list");
     const ours = new Set(options.tools.map((name) => agyToolName(name, options.server)));
+    for (const [server, tools] of Object.entries(options.servers ?? {})) for (const name of tools) ours.add(agyToolName(name, server));
     const kept: unknown[] = [];
     for (const tool of body.tools as unknown[]) {
       if (!isPlain(tool)) refuse(400, "a tool must be an object");
@@ -354,11 +457,12 @@ function answerFields(text: string): AnswerFields {
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked), and only when it counts the prompt. Input is the prompt less the tokens read from the provider's cache;
- *  output is the answer and its thoughts. */
+ *  blocked) or the stream ended in its error event (streamFailureOf: what it reported before the error, booked as the
+ *  proxy books any provider's), and only when it counts the prompt. Input is the prompt less the tokens read from the
+ *  provider's cache; output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
   const fields = answerFields(text);
-  if (fields.finish === undefined && !fields.blocked) return undefined;
+  if (fields.finish === undefined && !fields.blocked && streamFailureOf(text) === undefined) return undefined;
   const usage = fields.usage;
   if (!usage) return undefined;
   // A request always has a prompt: a usage counting none (a gateway's translation writes every count as 0) counted
@@ -366,9 +470,29 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
-  const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
+  const said = tokenCount(usage.thoughtsTokenCount);
+  const thoughts = said ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;
-  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(thoughts ? { reasoning: thoughts } : {}) };
+  // Its thinking as Gemini reported it, 0 too: an answer that says it thought none is the session's thinking seen
+  // (geminiOutputLeast), where one that says nothing of it is not.
+  return { input: prompt - cached, output: answer + thoughts, cacheRead: cached, ...(said !== undefined ? { reasoning: said } : {}) };
+}
+
+/** The input an answer reported before its end (its last `usageMetadata`, which Gemini writes on every piece): the prompt
+ *  less the tokens read from the provider's cache, and those, for a stop's price. Undefined when it counts no prompt (a
+ *  gateway's translation writes every count as 0, or none until its end). */
+export function geminiInputRead(text: string): { input: number; cacheRead: number } | undefined {
+  const usage = answerFields(text).usage;
+  if (!usage) return undefined;
+  const prompt = tokenCount(usage.promptTokenCount);
+  if (prompt === undefined || prompt === 0) return undefined;
+  // A cache count it names that is not a count makes the reading none, never 0 (which would price the cached tokens as
+  // fresh input and leave none at the cache rate: a different figure, not the bound). Absent (or null): none cached.
+  const said = usage.cachedContentTokenCount;
+  const cachedCount = said === undefined || said === null ? 0 : tokenCount(said);
+  if (cachedCount === undefined) return undefined;
+  const cached = Math.min(cachedCount, prompt);
+  return { input: prompt - cached, cacheRead: cached };
 }
 
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
@@ -583,30 +707,298 @@ export function gatewayFinal(status: number, text: string, request: { answering:
  *  left, function calling turned off). A side call (its command rating) offers none and sets no toolConfig. */
 const answersTurn = (body: Record<string, unknown>): boolean => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined;
 
+/** The replies agy cut off, for one agy process: what `restore` puts back and `fetch` keeps. */
+export interface InterruptedReplies {
+  /** A turn's request with each reply kept put back: the policy's `apply`, so the request is held and priced with it. */
+  restore(body: Record<string, unknown>): Record<string, unknown>;
+  /** The proxy's fetch over `base`: keeps the text a turn's answer streamed when agy cut it off. */
+  fetch(base?: typeof fetch): typeof fetch;
+}
+
+/** agy drops a reply the person interrupted (Esc) from its conversation. Its next request has the person's next words right
+ *  after the words before, as if the model never answered, so a model asked to go on has nothing to go on from: it asks
+ *  the person to paste what was on their screen. The proxy keeps what a turn's answer streamed when agy cut it off (its
+ *  request aborted before the stream ended), and puts it back as the model's turn in each later request whose contents
+ *  start with that request's and go on with a turn that is not the model's: the next request and every later one of that
+ *  conversation, which leave it out too. Text alone: a call agy never ran has no response, which Gemini refuses, and a
+ *  thought is the model's own. Matched by the contents as agy sent them (a compaction, which rewrites them, matches no
+ *  more), the last `most` kept. */
+export function interruptedReplies(most = 16): InterruptedReplies {
+  const kept: { contents: readonly string[]; text: string }[] = [];
+  // The contents agy sent, by the contents restore gave its request, for the fetch to key what it keeps by.
+  const asked: { out: readonly string[]; sent: readonly string[] }[] = [];
+  const wire = (contents: readonly unknown[]): string[] => contents.map((content) => JSON.stringify(content));
+  /** The request `leaving` (the contents the fetch sees) is one restore gave: the same, or with the proxy's wrap-up note
+   *  (addNote) after it, as one more part of its last turn or as a turn of its own. */
+  const restored = (leaving: readonly unknown[]) => {
+    const went = wire(leaving);
+    return asked.findLast(({ out }) => {
+      if (went.length !== out.length && went.length !== out.length + 1) return false;
+      if (out.some((content, i) => i < out.length - 1 && content !== went[i])) return false;
+      if (!out.length || went[out.length - 1] === out[out.length - 1]) return true;
+      const last = JSON.parse(out[out.length - 1]!) as { role?: unknown; parts?: unknown[] };
+      const now = leaving[out.length - 1] as { role?: unknown; parts?: unknown[] } | undefined;
+      return went.length === out.length && isPlain(now) && now.role === last.role && Array.isArray(now.parts) && Array.isArray(last.parts) && now.parts.length === last.parts.length + 1 && JSON.stringify(now.parts.slice(0, -1)) === JSON.stringify(last.parts);
+    })?.sent;
+  };
+  return {
+    restore(body) {
+      const contents = Array.isArray(body.contents) ? (body.contents as unknown[]) : [];
+      const sent = wire(contents);
+      let out = [...contents];
+      // The longest first, so each goes in at its own place in what agy sent.
+      for (const reply of [...kept].sort((a, b) => b.contents.length - a.contents.length)) {
+        const at = reply.contents.length;
+        const next = contents[at];
+        if (sent.length <= at || (isPlain(next) && next.role === "model") || reply.contents.some((content, i) => content !== sent[i])) continue;
+        out = [...out.slice(0, at), { role: "model", parts: [{ text: reply.text }] }, ...out.slice(at)];
+      }
+      asked.push({ out: wire(out), sent });
+      if (asked.length > 4) asked.shift();
+      return out.length === contents.length ? body : { ...body, contents: out };
+    },
+    fetch: (base = fetch) => async (input, init) => {
+      let contents: readonly string[] | undefined;
+      try {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+        if (isPlain(body) && answersTurn(body) && Array.isArray(body.contents)) contents = restored(body.contents);
+      } catch {
+        contents = undefined;
+      }
+      const response = await base(input, init);
+      if (!contents || !response.ok || !response.body) return response;
+      const decoder = new TextDecoder();
+      let line = "";
+      let text = "";
+      let ended = false;
+      const read = (chunk: string) => {
+        const lines = (line + chunk).split("\n");
+        line = lines.pop() ?? "";
+        for (const one of lines) {
+          if (!one.startsWith("data:")) continue;
+          try {
+            const event = JSON.parse(one.slice(5)) as { candidates?: { content?: { parts?: { text?: unknown; thought?: unknown }[] } }[] };
+            for (const part of event.candidates?.[0]?.content?.parts ?? []) if (typeof part.text === "string" && part.thought !== true) text += part.text;
+          } catch {}
+        }
+      };
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => {
+        if (ended || !text.trim()) return;
+        kept.push({ contents: contents!, text });
+        if (kept.length > most) kept.shift();
+      }, { once: true });
+      const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+          read(decoder.decode(chunk, { stream: true }));
+        },
+        flush() {
+          ended = true;
+        },
+      }));
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    },
+  };
+}
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
     id: "agy-gemini",
-    routes: geminiRoutes(options.model),
+    routes: geminiRoutes(options.model, options.sideModels),
     keyOf: (headers) => String(headers["x-goog-api-key"] ?? ""),
     authHeaders: (credential): Record<string, string> => (options.auth === "x-goog-api-key" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }),
-    apply: (body) => applyGemini(body, options),
+    apply: (body) => {
+      const out = applyGemini(body, options);
+      return options.replies && answersTurn(out) ? options.replies.restore(out) : out;
+    },
     answers: answersTurn,
     // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
     // (Gemini documents none of its own).
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
+    // A step after one Gemini billed, carried whole (its system instruction, tools and earlier contents unchanged): its
+    // input bound is that bill and the bytes it adds (geminiInputAfter), where its own bytes bound every earlier step
+    // again. Gemini through a gateway counts nothing, and no local count reads its tokenizer.
+    inputAfter: geminiInputAfter,
+    // agy's turn, its title and its tool rater go on one model, interleaved, each with its own system instruction and
+    // tools: each step reads the last bill of its own conversation.
+    conversationOf: geminiConversation,
+    // Beside a bound read from the last bill, on its log line: the thought text and signature bytes it counts, which
+    // Gemini may not bill as a prompt (a later, tighter bound is decided on those lines).
+    inputAfterParts: geminiAfterParts,
     outputAsked,
-    outputLeast: () => ANSWER_TOKENS_LEAST,
+    outputLeast: geminiOutputLeast,
     outputShare: AGY_OUTPUT_SHARE,
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,
+    inputReadOf: geminiInputRead,
+    // A stop has no usage (Gemini says it once a candidate finished): it counts the content that streamed, never the
+    // framing, and the thinking it was not shown, at most a Gemini model's speed for the time it was open.
+    contentBytesOf: geminiContentBytes,
+    reasoningBytesOf: geminiThoughtBytes,
+    reasoningHidden: geminiThinkingHidden,
+    outputTokensPerSecondMost: () => GEMINI_OUTPUT_TOKENS_PER_SECOND_MOST,
     filtered,
     cut,
     // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
     ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
+    ...(options.capWords ? { capRefusalAnswer: capAnswer(options.capWords), againOf: againAfterRefusal(options.capWords) } : {}),
+    ...(options.capCutWords ? { capCutAnswer: capCutAnswer(options.capCutWords) } : {}),
   };
 }
+
+/** One answer object, cut at its limit (a candidate's finishReason MAX_TOKENS), ended clean: STOP, any function call
+ *  dropped, and the words added as its last part. Its usage is kept as it came, so it is booked at what was billed.
+ *  Undefined: not cut. */
+function endedClean(answer: unknown, words: (outputTokens: number | undefined) => string): Record<string, unknown> | undefined {
+  if (!isPlain(answer) || !Array.isArray(answer.candidates) || !isPlain(answer.candidates[0]) || answer.candidates[0].finishReason !== "MAX_TOKENS") return undefined;
+  const candidate = answer.candidates[0];
+  const usage = isPlain(answer.usageMetadata) ? answer.usageMetadata : {};
+  const billed = (tokenCount(usage.candidatesTokenCount) ?? 0) + (tokenCount(usage.thoughtsTokenCount) ?? 0);
+  const content = isPlain(candidate.content) ? candidate.content : { role: "model" };
+  // A call the cut may have left part way (a translated route writes unfinished arguments whole) is never run: the cut
+  // answer keeps its words alone.
+  const parts = (Array.isArray(content.parts) ? content.parts : []).filter((part) => !(isPlain(part) && part.functionCall !== undefined));
+  const said = parts.some((part) => isPlain(part) && typeof part.text === "string" && part.thought !== true);
+  const text = `${said ? "\n\n" : ""}${words(billed > 0 ? billed : undefined)}`;
+  return { ...answer, candidates: [{ ...candidate, content: { ...content, parts: [...parts, { text }] }, finishReason: "STOP" }, ...answer.candidates.slice(1)] };
+}
+
+/** The person's last prompt in a Gemini body: its last user content that carries text and no tool's result. What agy
+ *  sends again when its person asks again after the cap stopped a step. */
+function promptOf(body: Record<string, unknown> | undefined): unknown {
+  const contents = Array.isArray(body?.contents) ? body.contents : [];
+  for (let k = contents.length - 1; k >= 0; k--) {
+    const content = contents[k];
+    if (!isPlain(content) || content.role !== "user" || !Array.isArray(content.parts)) continue;
+    if (content.parts.some((part) => isPlain(part) && typeof part.text === "string") && !content.parts.some((part) => isPlain(part) && part.functionResponse !== undefined)) return content;
+  }
+  return undefined;
+}
+
+/** The bytes of `value` as JSON: what geminiInputAfter counts a content it adds at, a token a byte. */
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** What agy's next request adds after the cap refused a turn's request for room (ProviderPolicy.againOf), as the pinned
+ *  build asks again: the refusal's words (capRefusalAnswer) as the model's turn, then its person's prompt again, each at
+ *  its bytes with the local count's margin. The words are the most `words` says: the proxy gives it at most 300
+ *  characters of the cap's words, here each the widest a character is in UTF-8 but for an escape, and figures of
+ *  $99,999.99. Undefined for a body with no prompt. */
+const againAfterRefusal = (words: (refusal: CapRefusalSaid) => string | undefined) => {
+  let most: number | undefined;
+  return (body: Record<string, unknown>): number | undefined => {
+    const prompt = promptOf(body);
+    if (prompt === undefined) return undefined;
+    if (most === undefined) {
+      const said = words({ message: "\u2026".repeat(300), figures: { spentUsd: 99_999.99, needsUsd: 99_999.99, leastCapUsd: 99_999.99 } });
+      most = said === undefined ? 0 : jsonBytes({ role: "model", parts: [{ text: said }] });
+    }
+    return most + jsonBytes(prompt) + LOCAL_COUNT_MARGIN.perItem * 2;
+  };
+};
+
+/** The cap's cut `cut` of a step agy asks again: agy keeps the cut answer whole in its history (`parts`, every part it
+ *  streamed: its thought text, its words, its thought signatures; never the cap's words), and its person sends the prompt
+ *  again (the last of `body`'s). The figure counts both at their bytes with the local count's margin (capCutAgain). */
+const cutAsked = (cut: CapCut & { again?: CapCutAgain }, parts: readonly unknown[], body: Record<string, unknown> | undefined): CapCut => {
+  const prompt = promptOf(body);
+  return capCutAgain(cut, jsonBytes({ role: "model", parts }) + (prompt === undefined ? 0 : jsonBytes(prompt)) + LOCAL_COUNT_MARGIN.perItem * 2);
+};
+
+/** Each part of the first candidate of a Gemini answer (one streamed event, or the whole answer). */
+const partsOf = (answer: unknown): unknown[] => {
+  if (!isPlain(answer) || !Array.isArray(answer.candidates) || !isPlain(answer.candidates[0])) return [];
+  const content = answer.candidates[0].content;
+  return isPlain(content) && Array.isArray(content.parts) ? content.parts : [];
+};
+
+/** A turn's answer the run's cap cut (ProviderPolicy.capCutAnswer), ended clean in `words` of the cut: on the streamed
+ *  path each whole event is read, and the one whose candidate stopped at MAX_TOKENS is written ended; every other byte
+ *  goes as it came. */
+const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown>; cutSaid?: (said: CapCutSaid) => void }): Response => {
+  if (!response.ok || !response.body) return response;
+  /** Every part the answer streamed, read event by event: what agy keeps of it. */
+  const streamed: unknown[] = [];
+  const say = (outputTokens: number | undefined) => {
+    const asked = cutAsked(cut, streamed, request.body);
+    try {
+      request.cutSaid?.({ ...(outputTokens === undefined ? {} : { outputTokens }), capUsd: asked.capUsd, raiseToUsd: asked.raiseToUsd });
+    } catch {
+      /* only the log line: the answer ends in its words */
+    }
+    return words(asked, outputTokens);
+  };
+  const headers = response.headers;
+  if (!request.path.endsWith(":streamGenerateContent")) {
+    const body = response.text().then((text) => {
+      let answer: unknown;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        return text;
+      }
+      streamed.push(...partsOf(answer));
+      const ended = endedClean(answer, say);
+      return ended ? JSON.stringify(ended) : text;
+    });
+    return new Response(new ReadableStream({ async start(controller) { controller.enqueue(new TextEncoder().encode(await body)); controller.close(); } }), { status: response.status, statusText: response.statusText, headers });
+  }
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let held = "";
+  /** One whole event (its blank line included), ended clean when it is the cut. */
+  const eventOut = (event: string): string => {
+    const lines = event.split(/\r?\n/);
+    const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, ""));
+    if (data.length !== 1) return event;
+    let answer: unknown;
+    try {
+      answer = JSON.parse(data[0]!);
+    } catch {
+      return event;
+    }
+    streamed.push(...partsOf(answer));
+    if (!data[0]!.includes("MAX_TOKENS")) return event;
+    const ended = endedClean(answer, say);
+    return ended ? `data: ${JSON.stringify(ended)}${event.slice(event.search(/\r?\n\r?\n$/))}` : event;
+  };
+  const flush = (end: boolean): string => {
+    let out = "";
+    for (;;) {
+      const at = /\r?\n\r?\n/.exec(held);
+      if (!at) break;
+      out += eventOut(held.slice(0, at.index + at[0].length));
+      held = held.slice(at.index + at[0].length);
+    }
+    if (end) {
+      out += held;
+      held = "";
+    }
+    return out;
+  };
+  const ending = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      held += decoder.decode(chunk, { stream: true });
+      const out = flush(false);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+    flush(controller) {
+      held += decoder.decode();
+      const out = flush(true);
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+  }));
+  return new Response(ending, { status: response.status, statusText: response.statusText, headers });
+};
+/** A turn's request the run's cap refused, answered as the model's answer in `words` of the refusal
+ *  (ProviderPolicy.capRefusalAnswer): agy shows it as it shows any answer, its turn ends, and the person's next prompt
+ *  asks again. No words for it: refused as any. */
+const capAnswer = (words: (refusal: CapRefusalSaid) => string | undefined) => (refusal: CapRefusalSaid, request: { path: string }) => {
+  const text = words(refusal);
+  return text ? geminiAnswer(text, request.path) : undefined;
+};
 
 /** The provider agy's requests go to through the proxy. */
 export interface GeminiProvider {
@@ -637,7 +1029,8 @@ export interface GeminiProxyOptions {
  *  proxy's own key for the session, never the provider's. A provider stop on its content filter ends the drive. */
 export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
   return async (session) => {
-    const policy = geminiPolicy({ model: options.model, tools: session.tools, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
+    const replies = interruptedReplies();
+    const policy = geminiPolicy({ model: options.model, tools: session.tools, replies, ...(session.server ? { server: session.server } : {}), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(options.provider.auth ? { auth: options.provider.auth } : {}) });
     const proxy = await startModelProxy({
       policy,
       hooks: session.models,
@@ -649,7 +1042,8 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
-      ...(options.provider.auth === "x-goog-api-key" ? (options.fetch ? { fetch: options.fetch } : {}) : { fetch: watchTurnFailures((reason) => session.halt(reason), options.fetch) }),
+      // The replies agy cuts off kept for its next requests (interruptedReplies).
+      fetch: replies.fetch(options.provider.auth === "x-goog-api-key" ? options.fetch : watchTurnFailures((reason) => session.halt(reason), options.fetch)),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // A turn's request the proxy refuses before it is sent, with or without a gateway: the refusal is the runner's own.

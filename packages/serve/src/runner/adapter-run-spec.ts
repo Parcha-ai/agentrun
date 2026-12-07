@@ -1,6 +1,5 @@
-// The runner's pi spec (design 2.1: "the runner takes every run"). What app.ts built for a run it launched — the run's
-// workspace, its computer, its tools, its model route, its spend cap and its end metrics — built here instead, from the
-// run's launch record and its revision, and handed to the kernel's adapter loop (adapter-loop.ts) as one AdapterRunSpec.
+// Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
+// tools, model route, spend cap and end metrics to the adapter loop.
 // The dispatch switch (dispatch.ts resolve) runs a pi run on `createAdapterLoop((claim, run) =>
 // adapterRunSpecFromLaunch(launch, run, deps, claim, runner))`, and so does a harness a module adds with no adapter facts
 // of its own: the session's adapter is the run's runner's (RunnerHarness.adapter), pi's for a pi run.
@@ -33,10 +32,11 @@ import { firstMessage, inputMessage, messageText, opensFiles } from "../run-mani
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
-import type { Store } from "../store/store.js";
+import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
-import { quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
+import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
+import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
@@ -86,6 +86,7 @@ import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
 import { type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
+import { servedLearning } from "./learning-served.js";
 import type { ReplayCalls } from "../learn/replay-calls.js";
 import { servedOf, workflowDigest } from "./workflow-first.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
@@ -111,7 +112,7 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { besideBuiltInWeb, builtInWebOn, type MonidFake, monidWhereHeld, withMonid } from "./monid-run.js";
+import { besideBuiltInWeb, builtInWebOn, type MonidFake, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
@@ -171,6 +172,20 @@ export const BROWSER_ON_RUNNER = true;
 export const browserListed = (host: Pick<ToolHost, "ledger" | "browserComputer">, granted: readonly string[]): boolean =>
   BROWSER_ON_RUNNER && host.ledger?.paid !== undefined && (granted.includes(BROWSER_TOOL) || host.browserComputer !== undefined);
 
+/** A claim's run row and its revision, as its runner read them (AdapterSpecDeps.claimRead). */
+export interface ClaimRead {
+  readonly run: RunRow;
+  readonly revision: RevisionRow;
+}
+
+/** Run `runId`'s row and its revision: the claim's its runner handed (AdapterSpecDeps.claimRead) where it is that run's,
+ *  else read from the store now, the revision none where the row is gone. */
+export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "claimRead">, runId: string): Promise<{ readonly run: RunRow | undefined; readonly revision: RevisionRow | undefined }> {
+  if (deps.claimRead?.run.id === runId) return deps.claimRead;
+  const run = await deps.store.runs.get(runId);
+  return { run, revision: run ? await deps.store.agents.revision(run.revisionId) : undefined };
+}
+
 /** What the runner hands the spec builder, beside the claim and the loop's own Harness (the AdapterRun): the store (its
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
@@ -187,6 +202,10 @@ export interface AdapterSpecDeps {
    *  the run's own process (run-child.ts): taken as it is there, never capped again on settings read later, so the run's
    *  tools and the keys it was handed are of one reading. Absent: the claim caps its launch itself. */
   readonly claimedPlane?: RunLaunch["plane"];
+  /** The claim's run row and revision as its runner read them at the claim (run-child-host.ts), handed to the run's own
+   *  process with its start (run-child.ts): its loop's choice and its spec take them from here (runAndRevision), never
+   *  over the channel again. Absent: each reads them from the store. */
+  readonly claimRead?: ClaimRead;
   /** The key the store's sealed values are opened under (store/seal.ts): the runner's. Undefined in a run's own process
    *  (run-child.ts), which never holds it: what a claim opens with it is asked of the runner there (held.ts). */
   readonly sealKey: Buffer | undefined;
@@ -259,6 +278,13 @@ export interface AdapterSpecDeps {
    *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's skills are handed no
    *  arguments from the model's Skill call (claude-skill-args.ts, cli-run-spec.ts). */
   readonly serverFacts?: () => ServesOthersFacts;
+  /** The launch hook's host's check of a call a tool quota checks (learning-judge.ts toolCheckOf). A run in a process of
+   *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
+   *  run's process may not read. Absent, this process asks through its own store. */
+  readonly toolCheck?: ToolCheck;
+  /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
+   *  servedCheckOf), handed and absent as `toolCheck` is. */
+  readonly servedCheck?: ServedCheck;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */
@@ -483,9 +509,10 @@ export type RunPermissions = {
   readonly quota: (tool: string, args: unknown) => string | undefined;
 };
 
-export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
-  let current = await storeSettings(store);
-  const approvers = await readApprovers(store.settings);
+export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
+  // Two reads of the server's settings that need nothing of each other: asked at once.
+  const [first, approvers] = await Promise.all([storeSettings(store), readApprovers(store.settings)]);
+  let current = first;
   // A Workspace's paths are in the run's folder: its folder named as a computer names it, for the gate's path checks.
   const folder = typeof root === "string" ? root : COMPUTER_ROOT;
   // Where the run's shell is (run-tools.ts shell): with no computer, a tool no setting names takes the kernel's ruled
@@ -549,7 +576,12 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   // (quotaTurn): the count read and the slot taken with nothing between, so two calls at once for one last slot never
   // both run. A slot is taken only for a call that runs now: an allow, or an ask a person has approved. A held call whose
   // result is in the journal leaves quotaHeld: counted there, or its slot freed (an error, a refusal, a deny).
+  // A quota's `check` asks the host about a covered call once it would run (an allow, or an ask a person has approved),
+  // after its slot is taken and outside the one-at-a-time turn, so checks of calls made at once are asked at once: a call
+  // the host refuses or does not answer is refused, its slot freed. A call parked for a person is not checked until they
+  // approve it, so the host never hears of a call that does not run.
   const quotas = options.quotas ?? [];
+  const { check, schemaOf } = options;
   const quotaHeld = new Map<number, Set<string>>();
   let quotaChain: Promise<unknown> = Promise.resolve();
   const quotaTurn = <T>(work: () => Promise<T>): Promise<T> => {
@@ -579,29 +611,55 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   const denies = (answer: Answer): boolean => answer === "deny" || (typeof answer === "object" && "deny" in answer);
   /** A covered call's answer: past a quota's `most`, refused (never parked); else `rest` (the settings' and the tool's own
    *  answer), put to a person when a quota asks (whatever the setting or the approvals say), its card saying why. */
-  const quotaDecide = (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, covering: readonly number[], rest: () => Promise<Answer>): Promise<Answer> => quotaTurn(async () => {
+  const quotaDecide = async (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, covering: readonly number[], rest: () => Promise<Answer>): Promise<Answer> => {
+    const decided = await quotaCounted(call, options, covering, rest);
+    const checking = decided.runsNow ? covering.find((i) => quotas[i]!.check === true) : undefined;
+    if (checking === undefined) return decided.answer;
+    const refusal = await checked(call, options, quotas[checking]!);
+    if (refusal === undefined) return decided.answer;
+    if (call.callId) for (const i of decided.held) quotaHeld.get(i)?.delete(call.callId);
+    return { deny: refusal };
+  };
+  /** A checked call's refusal, or undefined when the host allows it: its arguments too large to put to the host, the
+   *  host's refusal in its words, or no answer to be had (unjudged). */
+  const checked = async (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, quota: ToolQuota): Promise<string | undefined> => {
+    const asked = gate.askedAs(call.tool, call.args);
+    const ran = options.replayed ? "unknown" : "no";
+    // What the tool's schema marks as encoded bytes (an attachment's content) is left out, its size said in its place.
+    const args = checkedArguments(call.args ?? {}, schemaOf?.(asked));
+    const bytes = Buffer.byteLength(JSON.stringify(args) ?? "", "utf8");
+    if (bytes > MAX_CHECKED_ARGUMENT_BYTES) return checkTooLargeText(asked, quota, bytes, ran);
+    const verdict: HostVerdict = check ? await check(asked, args).catch(() => ({ unjudged: "the check failed" })) : { unjudged: "this run's gate has no host to check calls with" };
+    if ("keep" in verdict) return undefined;
+    return "refused" in verdict ? checkRefusedText(asked, quota, verdict.message, ran) : checkUnjudgedText(asked, quota, verdict.unjudged, ran);
+  };
+  /** A covered call's answer before any check, one call at a time: past a quota's `most`, refused; else `rest`, put to a
+   *  person where a quota asks. `runsNow`: the call runs on this answer (an allow, or an ask a person approved), its slots
+   *  taken in the quotas `held`. */
+  const quotaCounted = (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, covering: readonly number[], rest: () => Promise<Answer>): Promise<{ readonly answer: Answer; readonly runsNow: boolean; readonly held: readonly number[] }> => quotaTurn(async () => {
+    const no = (answer: Answer) => ({ answer, runsNow: false, held: [] });
     const asked = gate.askedAs(call.tool, call.args);
     const ran = options.replayed ? "unknown" : "no";
     const counting = covering.filter((i) => quotas[i]!.most !== undefined);
     // A call no count reaches (a gate asked with no journal read) is never let through uncounted; a call run again after
     // a crash was let through once already, and is not counted again.
-    if (counting.length && !options.ran && !options.replayed) return { deny: quotaUncountedText(asked, quotas[counting[0]!]!) };
+    if (counting.length && !options.ran && !options.replayed) return no({ deny: quotaUncountedText(asked, quotas[counting[0]!]!) });
     const counted = options.ran ? counting : [];
     for (const i of counted) {
       const used = await quotaUsed(i, options.ran!, call.callId);
-      if (used >= quotas[i]!.most!) return { deny: quotaSpentText(asked, quotas[i]!, used, ran) };
+      if (used >= quotas[i]!.most!) return no({ deny: quotaSpentText(asked, quotas[i]!, used, ran) });
     }
     const asking = covering.find((i) => quotas[i]!.ask === true);
     const because = asking === undefined ? undefined : quotaBecause(quotas[asking]!);
-    if (because !== undefined && !approvers) return { deny: noApproverText(asked, ran, because) };
+    if (because !== undefined && !approvers) return no({ deny: noApproverText(asked, ran, because) });
     let answer = await rest();
-    if (denies(answer)) return answer;
+    if (denies(answer)) return no(answer);
     if (because !== undefined) answer = typeof answer === "object" && "ask" in answer ? { ask: answer.ask, because: answer.because === undefined ? because : `${because}; ${answer.because}` } : { ask: {}, because };
     // An ask with a reason (the quota's, or its tool's own) runs on the call's own approval alone (`reasoned`).
     const reasoned = typeof answer === "object" && "ask" in answer && answer.because !== undefined;
     const runsNow = answer === "allow" || (call.callId !== undefined && (await options.approved?.(call.callId, reasoned)) === true);
     if (call.callId && runsNow) for (const i of counted) quotaHeld.set(i, (quotaHeld.get(i) ?? new Set()).add(call.callId));
-    return answer;
+    return { answer, runsNow, held: runsNow ? counted : [] };
   });
   // The computer off, written to the run's journal once. A write that fails (a fenced claim, a journal error) never fails
   // the call, whose refusal stands: the claim's next refusal of the computer's tools writes it again.
@@ -729,12 +787,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.reach", at);
   holds.logTo(log);
   at = stepNow();
-  const runRow = await deps.store.runs.get(claim.runId);
+  // In a run's own process, its runner's claim read (AdapterSpecDeps.claimRead): no round trip.
+  const { run: runRow, revision: revisionRow } = await runAndRevision(deps, claim.runId);
   if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
   // A run handed a browser sign-in this runner can't read back (its seal does not open here, or nothing of it is kept):
   // what it said could repeat a pointer nothing can cut, so it ends failed at its claim, in main's words (runs.ts).
   if (!(await (deps.sealKey ? handedSignInReadsBack(deps.store, deps.sealKey, runRow) : heldOrThrow("a handed sign-in's read-back").signInReadsBack()))) throw new ClaimRefused(UNREADABLE_SIGN_IN);
-  const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
@@ -747,16 +805,19 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in this
-  // claim's memory only); else Mode 1, the run's local folder. The same for the pi and the CLI spec.
+  // claim's memory only); else Mode 1, the run's local folder. The same for the pi and the CLI spec. A computer held with
+  // no agent (hold.agent false) keeps no run's folder in either mode: no Archil disk, the local Workspace (Mode 1) with
+  // nothing written in it, and its computer mounting none (noFolder).
+  const agentless = launch.hold?.agent === false;
   const archilSettings = await loadArchilSettings(deps.store, deps.env);
-  const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
+  const mode: 1 | 2 = archilSettings === undefined || agentless ? 1 : 2;
   // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
-  const noExec = noExecRegionOf(archilSettings);
+  const noExec = agentless ? undefined : noExecRegionOf(archilSettings);
   // Whether the claim's computer is one a lost claim may leave running for the runner's next claim (it keeps: a desktop,
   // a phone or a sandbox), known once it is made: at a loss the runner goes on from (claimLost), its mount keeps the
   // claim's credential (archil-claim.ts leftAtLoss), and what becomes of that computer removes it.
   let leaves = false;
-  const archil = archilSettings === undefined
+  const archil = archilSettings === undefined || agentless
     ? undefined
     // The run's mount credential is minted per run the first time a computer's mount asks (archil-mount-credential.ts), on
     // the account key from the server's environment first, then the sealed row; named for the run and this claim's epoch, with
@@ -777,7 +838,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // the run's folder on the disk.
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log });
   holds.hold({ ws });
   mark("child.workspace", at, { mode });
   at = stepNow();
@@ -786,10 +847,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // per run (uploads.ts copyRunFiles), and its opening message saved beside them as inputs/message.md (placeRunInputs);
   // a copy that fails ends the run failed, saying why. A run's own process copies nothing: its runner placed them before
   // the process started (run-child-host.ts), as the server's held uploads are never the run's to read.
-  if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
+  // A computer held with no agent has none: nothing is written in its Workspace.
+  if (!agentless && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
   // The run's template eval fakes (AdapterSpecDeps.evalFakes), read once: its files, its metered jobs' media and its tools.
   const fakes = deps.evalFakes?.(runRow.agentId);
-  await seedEvalFiles(ws.workspace, fakes?.files);
+  if (!agentless) await seedEvalFiles(ws.workspace, fakes?.files);
   mark("child.inputs", at);
   at = stepNow();
 
@@ -815,7 +877,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // there. A desktop or a phone (the revision's computer setting, the one computerForClaim starts) brings its kind's
   // skill, named in the prompt beside the revision's own. The prompt is made from those texts (a moved project's from its
   // pinned snapshot), never read back from the run's folder, and the run's read answers a path there from them too.
-  const skillTexts = movedProject
+  // A computer held with no agent lays none: no agent reads them.
+  const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
     ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
     : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
   const currentSkills = Object.keys(skillTexts);
@@ -848,7 +911,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // through the session this spec returns, after `tools` is made.
   let filedIn: Workspace | undefined;
   const hold = (values: string[]) => cut.hold(values);
-  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
+  const mcp = heldRefusal !== undefined ? undefined : await mcpWhereHeld({ claim, store: deps.store, sealKey: deps.sealKey, grants: granted, harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   mark("child.mcp", at);
@@ -878,7 +941,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   );
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -897,7 +960,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
@@ -1034,7 +1097,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The run's computer off for the run (its first deny's, this claim's or an earlier one's) is on the run's journal.
   // The run's tool quotas are kept at its gate, which reads the journal's calls by their catalog names: the run's MCP and
   // monid tools' (`catalog`, made below, before any call reaches the gate).
-  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
+  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), schemaOf: (name: string) => mcp?.schemaOf?.(name) ?? monidSchemaOf(revisionRow.monidPin ?? undefined, name), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck((deps.toolCheck ?? toolCheckOf(deps.store.settings, deps.data)), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
   // A park lets a computer the gate turned off go rather than keep it (SpecHolds Held.computerOff).
   holds.hold({ computerOff: gate.computerOff });
 
@@ -1108,7 +1171,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them: it settles no audit and starts no replay run, starts on no workflow, and its tool runs
   // none (so no learned tier is routed, below).
-  const learned: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
+  // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
+  // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
+  const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
+  const learned: LearnedFirst = served ? { ...laidFirst, choice: served.choice, workflows: [...served.workflows] } : laidFirst;
   const firstChoice = learned.choice;
   // A replay run's call nodes: reads live through a cache seeded from the graded run's recorded calls, writes only ever
   // answered from that recording (runner/promotion.ts replayCallsOver, learn/replay-calls.ts).
@@ -1182,14 +1250,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
-  // The run's system prompt, as main's per-run process builds it (app.ts), in system-prompt.ts systemPrompt's order: the
-  // environment line first (environment.ts, as pi installs it before every other section), then the revision's
-  // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
-  // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
-  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
-  // never this process's environment). The one path for every harness.
+  // The shared system prompt builder orders the sections for every harness. This spec supplies the revision's
+  // instructions and skills, the learning section chosen for this claim and the launch record's effort guidance.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
-  const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
+  const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
@@ -1303,7 +1367,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(runKey ? { modelKey: runKey } : {}),
     // The run's end-of-run step, when it learns (the spec's, which the loop prefers over its deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
-    ...(start ? { learningLaid: laidOf(seedLaid) } : {}),
+    ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),
     // The tool host's install lifecycle (its bindings' onConversation/beforeResume/beforeRelease), run by the adapter loop.
@@ -1371,7 +1435,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // timeline says nothing of keeping it and no row is written.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
     ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
-    release: (how) => holds.release(how),
+    release: async (how) => holds.reportRelease(await holds.release(how)),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
       secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
@@ -1403,9 +1467,8 @@ export function hostToolCtxOf(run: AdapterRun, context: Context, results: ToolRe
   };
 }
 
-/** Whether a run has the learned_workflow tool, by main's rule (app.ts): its revision is agentic and its agent learned
- *  a workflow it may run (`workflows`: the claim's seed lay chose them, runner/learning-seed.ts). A revision never names
- *  the tool among its own: the run has it beside them, so the harness is told of it as of theirs. */
+/** An agentic revision gets the learned_workflow tool when the claim's seed chose at least one runnable workflow.
+ *  The harness sees it alongside the revision's granted tools. */
 export const learnsWorkflows = (kind: string, workflows: readonly LearnedWorkflow[]): boolean => kind === "agentic" && workflows.length > 0;
 
 /** A tier a learned workflow's node names, as the run has it: its model's id, or why it could not be reached. */
@@ -1754,6 +1817,12 @@ async function bindNonHandTools(host: ToolHost, kind: string, granted: readonly 
   // it passes spec.lifecycle. The decision providers come from the claim's secrets (claim-secrets.ts). Wired against that
   // seam when it lands; never a second journalSessions + runCap over the one journal (the double-book we closed).
   return tools;
+}
+
+/** The fake MCP origins a test runner's deps may carry (githubMcpOrigin, composioMcpOrigin), as mcpWhereHeld takes them:
+ *  a headless run's claim and a pane's read them here alone. */
+export function mcpOriginsOf(deps: Pick<AdapterSpecDeps, "githubMcpOrigin" | "composioMcpOrigin">): { githubMcpOrigin?: string; composioMcpOrigin?: string } {
+  return { ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}) };
 }
 
 /** What a claim's MCP servers and calendar_events may reach on loopback (mcpForClaim's and buildToolHost's `loopback` and

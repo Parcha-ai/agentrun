@@ -17,7 +17,7 @@
 //    (ModelProxyOptions.peers).
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { FileTail } from "@parcha/agentrun-kernel/process";
@@ -92,6 +92,8 @@ export interface LocalMachineOptions {
     /** On a person's ChatGPT plan: its rules (CodexPolicyOptions.plan). */
     plan?: boolean;
     credentialRefused?: ModelProxyOptions["credentialRefused"];
+    /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
+    headers?: ModelProxyOptions["headers"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -112,7 +114,7 @@ export interface LocalMachineOptions {
    *  starts on them instead of making and migrating its own. Read only when the folder and its files are `owner`'s,
    *  written by no one else, and stamped for `version` and `sha256` (the binary the session runs, as checked); else
    *  Codex makes its own, as without one, and `log` says why. */
-  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void };
+  stateSeed?: { root: string; version: string; sha256: string; owner: number; log?: (message: string, fields?: Record<string, unknown>) => void } | { files: readonly CacheFile[] };
 }
 
 /** A command and its arguments, as the machine starts it. */
@@ -275,15 +277,39 @@ const waitOn = (held: Promise<void> | undefined, ms: number, signal: AbortSignal
 /** A lease file: `.lease-<n>`, n counting the machines that held the directory. */
 const LEASE_FILE = /^\.lease-([1-9][0-9]*)$/;
 
-/** The newest lease file in `base`: its number (0 when there is none) and the pid it holds (0 once released). */
+/**
+ * The newest lease file in `base`: its number (0 when there is none) and the pid it holds (0 once released). A file of
+ * that name this harness cannot have made is refused, not read: one numbered past the largest safe integer (the next
+ * number would be the same one, and the acquire would loop on it without yielding), a link (opened without following
+ * it) or anything but a regular file (a FIFO's read would block the process).
+ */
 function newestLease(base: string): { n: number; pid: number } {
   let n = 0;
   for (const name of readdirSync(base)) {
     const m = LEASE_FILE.exec(name);
-    if (m) n = Math.max(n, Number(m[1]));
+    if (!m) continue;
+    if (!Number.isSafeInteger(Number(m[1]) + 1)) throw notALease(base, name, "its number is past the last one a lease takes");
+    n = Math.max(n, Number(m[1]));
   }
-  return { n, pid: n === 0 ? 0 : Number(readFileSync(join(base, `.lease-${n}`), "utf8")) };
+  if (n === 0) return { n, pid: 0 };
+  const name = `.lease-${n}`;
+  let fd: number;
+  try {
+    fd = openSync(join(base, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ELOOP") throw notALease(base, name, "it is a link");
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw notALease(base, name, "it is not a regular file");
+    return { n, pid: Number(readFileSync(fd, "utf8")) };
+  } finally {
+    closeSync(fd);
+  }
 }
+
+const notALease = (base: string, name: string, why: string): Error =>
+  new Error(`agentrun-harness-codex: ${name} in the session directory ${base} is not a lease file this harness made (${why}): remove it to use the directory`);
 
 /** `file` made with this pid in it, whole at once (a link of a written file), unless it is there: then false. */
 function claim(file: string): boolean {
@@ -391,8 +417,10 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
     let catalog: Uint8Array | undefined;
     // The state databases, read once for the session; never through a link, and only if they are the host's alone.
-    const state = options.stateSeed ? readStateSeed(options.stateSeed.root, options.stateSeed) : undefined;
-    if (state && "why" in state) options.stateSeed?.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: options.stateSeed.root, version: options.stateSeed.version });
+    // Or the host's own bytes (the adapter checked what binary they are for), as they are: no folder is read.
+    const onDisk = options.stateSeed && "root" in options.stateSeed ? options.stateSeed : undefined;
+    const state = onDisk ? readStateSeed(onDisk.root, onDisk) : options.stateSeed && "files" in options.stateSeed ? { files: options.stateSeed.files } : undefined;
+    if (onDisk && state && "why" in state) onDisk.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: onDisk.root, version: onDisk.version });
     const stateFiles = state && "files" in state ? state.files : [];
     const seed = () => {
       if (options.seed) upload(options.seed.dir, seeded);
@@ -452,6 +480,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         origin: route.target,
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),

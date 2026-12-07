@@ -58,7 +58,8 @@ import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
-import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
+import { archilAnswer, archilSaid } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX, GREP_TIME_MS,
@@ -133,6 +134,11 @@ export type ArchilWorkspaceOptions = {
   readonly region?: string;
   /** The disk token a computer's mount takes, asked for when a mount is made (the claim's, archil-claim.ts). */
   readonly mountToken?: () => string | Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has the whole disk read-only at /ws too. */
+  readonly view?: boolean;
+  /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
+   *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */
+  readonly viewToken?: () => string | Promise<string>;
   /** The run whose files these are and the runner's log: where Archil's own words go when a call fails, the caller
    *  answered in serve's (provider-error-words.ts). Default: the runner's stderr, under no run. */
   readonly tell?: ProviderTell;
@@ -190,8 +196,8 @@ class FolderHeld extends Error {
  *  about the agent's own path, and one too big for a call (413) TOO_LARGE. A folder another client held past the wait
  *  (FolderHeld) says so in serve's words, Archil's status and code in them, and Archil's own message goes to the runner
  *  log. Any other failure, a disk that is not there at Archil (UNAVAILABLE, never a file or folder that is not there, so
- *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (providerFailed), its own on
- *  one runner log line through `tell`. */
+ *  no caller takes it for an empty folder) among them, is Archil's: said in serve's words (archil-again.ts archilSaid), and
+ *  all Archil answered (archil-again.ts archilAnswer) on one runner log line through `tell`. */
 function failed(error: unknown, path: string, what: string, tell: ProviderTell): WorkspaceError {
   if (error instanceof WorkspaceError) return error;
   if (error instanceof FolderNotMade) return error.why;
@@ -204,8 +210,11 @@ function failed(error: unknown, path: string, what: string, tell: ProviderTell):
   // Serve's words alone: Archil's own for a 404 add nothing the agent acts on, and name the disk's keys.
   if (status === 404 && !(error instanceof ArchilDiskMissing)) return new WorkspaceError("NOT_FOUND", `${show(path)} is not there (${what})`, at);
   if (status === 413 || (error as { code?: unknown })?.code === "EntityTooLarge") return new WorkspaceError("TOO_LARGE", `${what} ${show(path)}: more than the disk takes in one call`, at);
-  // A disk gone at Archil is the machine gone: its own words say so, and no status does.
-  const said = providerFailed(error instanceof ArchilDiskMissing ? { code: "gone", message: error.message } : error, DISK_AT, tell);
+  // A call Archil never answered is said as one, never as an answer that was an error; one it answered carries its status.
+  const said = archilSaid(error, DISK_AT);
+  // The runner log gets all Archil answered (archil-again.ts archilAnswer): its status, code, request id and body, or
+  // for a call that got no answer the cause under undici's "fetch failed".
+  tell.log(providerErrorLine(tell.runId, DISK_AT.site, said.class, `${what} ${show(path)}: ${archilAnswer(error)}`, tell.secrets));
   const why = asOwnWords(new WorkspaceError("UNAVAILABLE", `${what} ${show(path)}: ${said.words}`, at));
   sortedAs.set(why, said.class);
   return why;
@@ -240,6 +249,8 @@ class ArchilWorkspace implements Workspace {
   readonly #onCleanupFailed: (message: string) => void;
   readonly #region: string | undefined;
   readonly #mountToken: (() => string | Promise<string>) | undefined;
+  readonly #view: boolean;
+  readonly #viewToken: (() => string | Promise<string>) | undefined;
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -264,6 +275,8 @@ class ArchilWorkspace implements Workspace {
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
     this.#region = options.region;
     this.#mountToken = options.mountToken;
+    this.#view = options.view === true;
+    this.#viewToken = options.viewToken;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -756,7 +769,8 @@ class ArchilWorkspace implements Workspace {
           await this.#settle(rel, () => this.#disk.deleteObject(refused.key)).catch((error: unknown) => {
             if (error instanceof FolderHeld) throw error;
             // Archil's words for the file it kept go to the runner log; the agent reads how many, and serve's words.
-            const said = providerFailed(error, DISK_AT, this.#tell);
+            const said = archilSaid(error, DISK_AT);
+            this.#tell.log(providerErrorLine(this.#tell.runId, DISK_AT.site, said.class, `remove ${show(refused.key)}: ${archilAnswer(error)}`, this.#tell.secrets));
             throw asOwnWords(new WorkspaceError("UNAVAILABLE", `${errors.length} of ${files.length} files under ${show(rel)} were not removed: ${said.words}`, { path: rel, cause: error }));
           });
         }
@@ -911,22 +925,26 @@ class ArchilWorkspace implements Workspace {
   /** No computer: every background call is REFUSED, cause no-computer. */
   readonly process = noProcesses;
 
-  /** The Archil mount of the root with `token`: refused without a region and a token function. */
-  #mount(token: string): MountSpec {
+  /** The Archil mount of the root with `token` (and the view's `viewToken`): refused without a region and a token
+   *  function, and a view without its own token function. */
+  #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token };
+    if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 
-  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token. */
+  /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token; with
+   *  the view, the view's read-only token too. */
   async mountSpec(): Promise<MountSpec> {
-    this.#mount("");
-    return this.#mount(await this.#mountToken!());
+    this.#mount("", "");
+    const token = await this.#mountToken!();
+    return this.#mount(token, this.#view ? await this.#viewToken!() : "");
   }
 
   async attach(computer: AttachableComputer, check: MountCheck): Promise<Workspace> {
     // The computer module's read-back never holds the token, so the mount is compared without one. A synced folder
     // reads back with no source: the runner pushed this folder into it (synced-folder.ts).
-    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount(""), check);
+    await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount("", ""), check);
     // The computer syncs the mount after each changing call (the attach contract), and a synced folder's client lands
     // the delta here before each answers: nothing more to make durable here.
     return attachedWorkspace(this, computer, { synced: async () => true });

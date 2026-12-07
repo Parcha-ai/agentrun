@@ -11,10 +11,11 @@
 // the plan: POST /computers takes workspace_id, name (≤ 80), os, ram, cpu, template_ref and ends_in_hours (1 to 720,
 // after which Orgo deletes the computer); DELETE /computers/{id} answers 404 computer_not_found once it is gone and 409
 // computer_waking while it wakes; POST /computers/{id}/extend { hours } with an Idempotency-Key lengthens Orgo's end.
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { networkRefusal } from "./hosted/network.js";
+import { type DaemonRead, daemonAt, gzWithin } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { childCommands, type DaemonExpected, daemonDrift } from "./hosted/scripts.js";
 import { DaemonClient } from "./client.js";
@@ -84,6 +85,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
+import { noDaemonWords } from "./daemon-fix.js";
 import { type ComputerError, failFor, ok, type Result, vendorFail } from "./result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { listTested } from "./test-connection.js";
@@ -465,13 +467,15 @@ export class OrgoProvider implements ComputerProvider {
 	 *  caller's step marks (CreateMark), the same steps a hosted provider's create tells where Orgo has them. */
 	async #createNamed(spec: ComputerSpec, request: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
 		let at = performance.now();
-		let daemon: Buffer;
+		let daemon: DaemonRead;
 		try {
-			daemon = readFileSync(this.#daemonPath);
+			daemon = daemonAt(this.#daemonPath);
 		} catch {
-			return fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return fail("no_daemon", noDaemonWords(this.#daemonPath));
 		}
 		marked(mark, "daemon_read", at);
+		// Its gzip, for the upload once Orgo's computer runs, made beside the create and waited for only there.
+		void daemon.gz();
 		if (signal?.aborted) return fail("aborted", "create was aborted before Orgo was called");
 		at = performance.now();
 		const workspace = await this.#workspace.read(signal);
@@ -664,7 +668,7 @@ export class OrgoProvider implements ComputerProvider {
 		ref: ComputerRef,
 		status: string,
 		file: LabelsFile,
-		daemon: Buffer,
+		{ sha256, gz }: DaemonRead,
 		signal?: AbortSignal,
 		init: { deadline: string; maxDeadline: string } = file,
 		mark?: CreateMark,
@@ -677,7 +681,17 @@ export class OrgoProvider implements ComputerProvider {
 		if (!running.ok) return running;
 		const staging = `${STAGING}${randomBytes(8).toString("hex")}`;
 		at = performance.now();
-		const uploaded = await this.#channel.upload(ref.id, staging, daemon, { timeoutMs: uploadMs, ...(signal ? { signal } : {}) });
+		// The daemon's gzip, which install unpacks as root: the sha256 read back is the daemon's, unpacked in place. This
+		// create's own wait on the shared gzip: one aborted meanwhile sends nothing to the computer.
+		const waited = await gzWithin(gz, signal);
+		if (waited === undefined || "error" in waited) {
+			marked(mark, "upload", at);
+			return waited === undefined
+				? fail("aborted", `the daemon's upload into ${ref.name} was aborted before it began`)
+				: fail("invalid", `the daemon binary at ${this.#daemonPath} could not be gzipped for its upload: ${waited.error instanceof Error ? waited.error.message : String(waited.error)}`);
+		}
+		const { packed } = waited;
+		const uploaded = await this.#channel.upload(ref.id, staging, packed, { timeoutMs: uploadMs, ...(signal ? { signal } : {}) });
 		marked(mark, "upload", at);
 		if (!uploaded.ok) return fail(uploaded.error.code, `the daemon's upload into ${ref.name} failed: ${uploaded.error.message}`);
 		const commands = childCommands({ staging, deadline: init.deadline, user: `${this.#uid}:${this.#gid}`, display: this.#display, maxDeadline: init.maxDeadline });
@@ -686,7 +700,6 @@ export class OrgoProvider implements ComputerProvider {
 		marked(mark, "install", at);
 		if (!install.ok) return install;
 		if (install.value.exitCode !== 0) return fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${install.value.output.trim().slice(0, 500)}`);
-		const sha256 = createHash("sha256").update(daemon).digest("hex");
 		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.output)?.[1];
 		if (read !== sha256) return fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
 		// The tools live in init's own network namespace, which cuts the X server's abstract socket: they reach it through
@@ -1017,14 +1030,19 @@ export class OrgoProvider implements ComputerProvider {
 		});
 	}
 
-	/** DELETE, tried again while Orgo answers 409 (waking), then the wait until Orgo no longer has the computer. */
+	/**
+	 * DELETE, tried again while Orgo answers 409 (waking) or 5xx, then the wait until Orgo no longer has the computer. A
+	 * delete is idempotent (one Orgo no longer has is done), and Orgo answers 500 "Failed to delete computer" to deletes
+	 * of several computers at once with the computer left running, which a later DELETE deletes.
+	 */
 	async #delete(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
 		const { requestMs, pollMs, goneMs } = this.#timeouts;
 		for (let tries = 1; ; tries++) {
 			const deleted = await this.#rest.request("DELETE", `/computers/${encodeURIComponent(ref.id)}`, { timeoutMs: requestMs });
 			if (deleted.ok || deleted.error.code === "not_found") break;
 			const status = (deleted as { status?: number }).status;
-			if (status !== 409 || tries >= DELETE_TRIES) return deleted;
+			const again = status === 409 || (status !== undefined && status >= 500);
+			if (!again || tries >= DELETE_TRIES) return deleted;
 			await pause(pollMs);
 		}
 		await this.#forget(ref.id);
@@ -1268,11 +1286,11 @@ export class OrgoProvider implements ComputerProvider {
 	 * that says the daemon was replaced and why.
 	 */
 	async #replaceDaemon(ref: ComputerRef, file: LabelsFile, lease: EntryLease, why: string, signal?: AbortSignal): Promise<Result<string[]>> {
-		let daemon: Buffer;
+		let daemon: DaemonRead;
 		try {
-			daemon = readFileSync(this.#daemonPath);
+			daemon = daemonAt(this.#daemonPath);
 		} catch {
-			return fail("not_found", `${ref.name}'s daemon needs replacing, since ${why}, and there is no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+			return fail("no_daemon", `${ref.name}'s daemon needs replacing, since ${why}, and there is ${noDaemonWords(this.#daemonPath)}`);
 		}
 		const renewed = await renewEntry(this.#ledger, ref, lease, "its daemon being replaced by an attach");
 		if (!renewed.ok) return fail(renewed.error.code, `${ref.name}'s daemon needs replacing, since ${why}, and is left as it is: ${renewed.error.message}`);

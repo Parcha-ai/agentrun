@@ -5,6 +5,7 @@
 //
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
+import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
@@ -182,6 +183,9 @@ export interface Held {
   /** The runner's look at the image's install of the claim's own harness, taken for this claim (harness-look.ts
    *  runnerHarnessLook): checked against its seal by the runner, which the process holds it to by stat alone. */
   harnessLook(): Promise<HarnessLook>;
+  /** The seed of Codex's state databases its runner holds in memory (adapters.ts heldCodexStateSeed), for a claim of
+   *  Codex alone: the bytes the process writes into its own session's CODEX_HOME. None for another harness's claim. */
+  codexStateSeed(): Promise<HeldStateSeed | undefined>;
   /** The claim's computer (workspace/computer-for-claim.ts), made and held by the runner. */
   computer(ask: HeldComputerAsk): Promise<unknown>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:

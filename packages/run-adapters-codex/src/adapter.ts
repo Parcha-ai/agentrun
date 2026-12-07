@@ -11,22 +11,23 @@
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, type HostSkill } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
+import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
 import { codexTarget } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
 import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
-import { codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
-import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM } from "./rollout.js";
+import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
+import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
-import { serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
+import type { HeldStateSeed } from "./state-seed.js";
+import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
 
@@ -64,6 +65,10 @@ export interface CodexProvider {
   plan?: boolean;
   /** Told the credential a request was sent with when the provider answered 401 to it (ModelProxyOptions.credentialRefused). */
   refused?: (credential: string) => void | Promise<void>;
+  /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata:
+   *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
+   *  they never reach its process. Send a gateway's only to it. */
+  headers?: Readonly<Record<string, string>>;
 }
 
 /** Codex's own web search, as a session may turn it on: `live` (it searches the web as it runs). */
@@ -108,8 +113,11 @@ export interface CodexAdapterOptions {
    *  each session's CODEX_HOME so app-server starts on them instead of making its own: used only when the seed's folder
    *  and files are `owner`'s (the host's uid) and no one else's to write, and its stamp names the checked binary
    *  (state-seed.ts), and only in a process whose uid is not `owner`: a process of the owner's own uid could rewrite the
-   *  seed for every run after it, so it is given none (and `log` says so). Default none: Codex makes its own at each start. */
-  stateSeed?: { root: string; owner: number };
+   *  seed for every run after it, so it is given none (and `log` says so). Or the seed as bytes the host holds in memory
+   *  (holdStateSeed: `{ codex, sha256, files }`), for a process of any uid: a copy of them is written into each session,
+   *  and only when `codex` and `sha256` are the checked binary's pins (else none, and `log` says why). Default none: Codex
+   *  makes its own at each start. */
+  stateSeed?: { root: string; owner: number } | HeldStateSeed;
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
 }
@@ -120,6 +128,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
+  if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   return undefined;
 }
 
@@ -146,14 +155,16 @@ function skillsSeed(skills: readonly HostSkill[]): MachineSeed {
  * The settle reads only this, so it and the next Codex agree on what Codex has. The copied harness keeps its own copy
  * of the rule: its own patch budget has no room for a call here.
  */
-export async function resumedRollout(journal: NativeJournal): Promise<string[]> {
-  const thread = journal.records<{ threadId: string; path: string }>(THREAD_STREAM).at(-1)?.data;
+export async function resumedRollout(journal: NativeJournal, withdrawable?: readonly string[]): Promise<string[]> {
+  const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
-  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? restored : [];
+  return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !withdrawnSince(thread.withdrawable, withdrawable) ? restored : [];
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   if (options.webSearch !== undefined && options.webSearch !== "live") throw new TypeError("agentrun-harness-codex: webSearch is \"live\" or absent");
+  const headersWrong = hostHeaderProblems(options.provider?.headers);
+  if (headersWrong.length) throw new Error(`agentrun-harness-codex: provider.headers: ${headersWrong.join("; ")}`);
   // The skills first: a skill Codex would skip or list under another name is the host's to fix, binary or not.
   const skills = options.skills ?? [];
   const skillsWrong = skillProblems(skills);
@@ -168,9 +179,16 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // can't write it. The owner's own uid (every run as the host's user), or one this process can't name, starts as without
   // a seed, and the host is told once.
   const runsAs = process.getuid?.();
-  const ownersOwn = options.stateSeed !== undefined && (runsAs === undefined || runsAs === options.stateSeed.owner);
-  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: options.stateSeed!.root });
-  const stateSeed = !ownersOwn && checked !== undefined && options.stateSeed && pinnedSha ? { ...options.stateSeed, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
+  const onDisk = options.stateSeed && "root" in options.stateSeed ? options.stateSeed : undefined;
+  const ownersOwn = onDisk !== undefined && (runsAs === undefined || runsAs === onDisk.owner);
+  if (ownersOwn) options.log?.(`codex: no state seed: this process runs as ${runsAs === undefined ? "a user it can't name" : `uid ${runsAs}, the seed's owner`}, so a run could rewrite it for the runs after it; Codex makes its own databases`, { root: onDisk!.root });
+  const stateSeed = !ownersOwn && checked !== undefined && onDisk && pinnedSha ? { ...onDisk, version: CODEX_VERSION, sha256: pinnedSha, ...(options.log ? { log: options.log } : {}) } : undefined;
+  // The seed as the host's bytes: written into each session as they are, only when the binary they were made by is the
+  // one checked above (a stand-in's sessions take none).
+  const held = options.stateSeed && "files" in options.stateSeed ? options.stateSeed : undefined;
+  const heldWhy = !held ? undefined : checked === undefined || !pinnedSha ? "no checked binary" : held.codex !== CODEX_VERSION ? `it was made by Codex ${JSON.stringify(String(held.codex).slice(0, 40))}, and this binary is ${CODEX_VERSION}` : held.sha256 !== pinnedSha ? `it was made by another binary (sha256 ${String(held.sha256).slice(0, 12)}), not this one (${pinnedSha.slice(0, 12)})` : undefined;
+  if (held && heldWhy) options.log?.(`codex: no state seed (${heldWhy}); Codex makes its own databases`, { version: CODEX_VERSION });
+  const heldSeed = held && !heldWhy ? { files: held.files } : undefined;
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -236,7 +254,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // call's failure. The call runs as a kernel effect, whose intent is durable before it is entered, so a crash inside
         // a `never` tool is always reported, never repeated (the copied harness's wait for Codex's own `function_call` line
         // before it runs such a tool is a second guard, not the one that protects it).
-        tools: tools.map((tool) => bridgeTool(argumentsChecked(tool), {
+        // Codex is offered its copy of each schema (codexOffered): the same meaning, in the form it carries unchanged. The
+        // check and each call's arguments are the host's schema's.
+        tools: tools.map((tool) => bridgeTool({ ...argumentsChecked(tool), inputSchema: codexOffered(tool.inputSchema) }, {
           name: codexToolName(tool.name),
           // Codex strips some keywords from the schema its model is given: they are said in plain words in the
           // description (the schema itself is the host's). A rule Codex drops whole is also checked on each call here
@@ -262,6 +282,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         config: { skills: { bundled: { enabled: false } }, include_permissions_instructions: false, tool_output_token_limit: CODEX_TOOL_OUTPUT_TOKENS },
         model: modelFor(spec),
         ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         ...(effort ? { effort } : {}),
         credential: async () => options.provider.credential(),
         gatewayUrl: options.provider.origin,
@@ -280,7 +301,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             ...(io.cwd ? { cwd: io.cwd } : {}),
             ...(options.confine ? { confine: options.confine } : {}),
             ...(seed ? { seed } : {}),
-            ...(stateSeed ? { stateSeed } : {}),
+            ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
             // The built-ins are off: Codex's own apply_patch, with no environment to run in, is offered to no model
             // (catalog.ts). A stand-in runs no Codex, so it has no catalog to read.
             ...(checked !== undefined ? { catalog: { command: checked, ...(options.log ? { log: options.log } : {}) } } : {}),
@@ -294,6 +315,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+              ...(options.provider.headers ? { headers: options.provider.headers } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
               // The proxy waits on a silent model as long as Codex does on one (a model on the host's own machine).
               ...(options.streamIdleMs !== undefined ? { stallMs: options.streamIdleMs } : {}),
@@ -310,7 +332,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
-      const open = () => openDrive({ writer, signal: io.signal, live });
+      // `attempt`: which rebuild of a drive whose app-server died mid-turn this is (harness.ts APP_SERVER_RESTARTS).
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -321,30 +344,54 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
       let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
       let closed = false;
+      // Each interrupt or close, counted: a turn whose drive is rebuilt reads whether one landed meanwhile.
+      let halts = 0;
       // The session's one close, which every caller waits for: a second close returns when the first is done.
       let closing: Promise<void> | undefined;
       const run = () => {
         const before = turnsIn(drive).length;
-        const current = drive;
         state = "idle";
         running = (async () => {
-          let outcome: { status: TurnStatus; error?: string };
+          let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
           // answer's output tokens when the provider said them, and the cap's figures when the limit was the cap's.
           let stop: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut } = {};
-          try {
-            await harness.drive(current);
-            const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
-            if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
-            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
-          } catch (error) {
-            // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why.
-            outcome = current.signal.aborted
-              ? abortedOutcome(current.signal, io.signal)
-              : { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
-            // A stop that landed before this turn ran (while send() was still recording its prompt) found no turn to stop,
-            // and reads the session as it was: the turn is open now, its prompt pending, so it reads open_turn.
-            if (current.signal.aborted) state = holdsTurn(current.state()) ? "open_turn" : "idle";
+          for (let attempt = 0; !outcome; attempt += 1) {
+            const current = drive;
+            try {
+              await harness.drive(current);
+              const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: string; outputTokens?: unknown; capCut?: unknown } | undefined;
+              if (ended?.stopReason === "length") stop = { stopReason: "length", ...(typeof ended.outputTokens === "number" ? { outputTokens: ended.outputTokens } : {}), ...(capCutOf(ended.capCut) ?? {}) };
+              outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            } catch (error) {
+              if (current.signal.aborted) {
+                // Stopped by the session or its host: interrupted. A stop that landed before this turn ran (while send()
+                // was still recording its prompt) found no turn to stop, and reads the session as it was: the turn is open
+                // now, its prompt pending, so it reads open_turn.
+                outcome = abortedOutcome(current.signal, io.signal);
+                state = holdsTurn(current.state()) ? "open_turn" : "idle";
+              }
+              // app-server died mid-turn (harness.ts `Restart`): the drive is rebuilt from the log and the turn resumes on a
+              // new app-server, as the Claude adapter restarts its CLI, APP_SERVER_RESTARTS times a turn at most (counted
+              // here, so each turn has its own). A stop that lands while the drive is rebuilt (interrupt, close: it halted
+              // the dead drive) halts the new one before it runs, and a rebuild that fails fails the turn.
+              else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) {
+                const seen = halts;
+                try {
+                  drive = await open(attempt + 1);
+                } catch (rebuild) {
+                  outcome = { status: "failed", error: `the turn's app-server died, and its drive could not be rebuilt: ${String((rebuild as Error)?.message ?? rebuild)}`.slice(0, 500) };
+                  continue;
+                }
+                if (halts !== seen || closed) {
+                  drive.halt?.(new SessionHalt(closed ? "closed" : "interrupted"));
+                  outcome = abortedOutcome(drive.signal, io.signal);
+                  state = holdsTurn(drive.state()) ? "open_turn" : "idle";
+                }
+              }
+              // Halted by anything else: failed, naming why.
+              else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
+            }
           }
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
@@ -374,6 +421,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+        ...(options.provider.headers ? { headers: options.provider.headers } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -414,7 +462,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
           // next turn's model never saw, so carrying it never sends it twice.
           const folded = drive.state();
-          const rollout = await resumedRollout(new NativeJournal(drive));
+          const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           state = "idle";
@@ -424,6 +472,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return running;
         },
         async interrupt() {
+          halts += 1;
           drive.halt?.(new SessionHalt("interrupted"));
           await running?.catch(() => {});
           // The turn it stopped is still open in the session (an interrupt writes no end, and a prompt it stopped before
@@ -432,6 +481,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         },
         close() {
           closed = true;
+          halts += 1;
           closing ??= (async () => {
             drive.halt?.(new SessionHalt("closed"));
             await running?.catch(() => {});

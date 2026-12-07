@@ -21,6 +21,7 @@ import { correctionsProblems } from "./learn/index.js";
 import { linkCheck } from "./link-check.js";
 import { frontMatter } from "./manifest.js";
 import { inputMessage } from "./run-manifest.js";
+import { isTerminalStatus } from "./run-status.js";
 import { shownUrl } from "./mcp-probe.js";
 import { isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf, mcpToolName, monidNameOf, parseToolName } from "./tool-names.js";
 import type { EvalFakes } from "./runner/adapter-run-spec.js";
@@ -110,7 +111,6 @@ const GRADER_FIELDS: Record<string, string[]> = {
 };
 /** A target: a field of the answer's JSON, dotted for a nested one. */
 const TARGET = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
-const ENDED = ["completed", "failed", "cancelled"];
 /** Where each fake MCP server listens: loopback, for the server on this machine that the eval runs on. */
 const LOOPBACK = "127.0.0.1"; // key-gate: loopback-rule each fake MCP server listens on loopback only, for a server on this machine
 /** A host name on this machine: a case with fake MCP servers needs a server here, which reaches them on loopback. */
@@ -1245,11 +1245,13 @@ function longestKeep(size: (keep: number) => number, high: number, room: number)
 
 /** A grader's calls, one line each (`head`, then `: <result>`), in at most `room` characters: whole when they fit; else
  *  each result past a length L keeps its first two thirds and last third of L with its middle cut and marked, L the
- *  longest that fits, a web call's (`tool`, web-calls.ts) every url whole and each of its snippets or its page's text cut
- *  to L; else, when the web calls' url lists alone pass the room, every other result cut to nothing and each url list
- *  keeping its head and tail as a result does; else, every result cut to nothing, the middle calls dropped and marked. A
- *  cut says so on the list's first line, so the grader knows what it does not see; `what` names what follows each head
- *  there (a fake MCP server's list cuts a call's arguments). */
+ *  longest that fits, a web_search's (`tool`, web-calls.ts) every url whole and each of its snippets cut to L, and each
+ *  page a web_fetch read whole; else every result but those pages cut to nothing, and each page's text keeping its head
+ *  and tail at a length P, the longest that fits, its url and title whole (a page is a source a grader checks the run's
+ *  claims against, so it gives way last); else, when the web calls' url lists alone pass the room, every other result
+ *  cut to nothing and each url list keeping its head and tail as a result does; else, every result cut to nothing, the
+ *  middle calls dropped and marked. A cut says so on the list's first line, so the grader knows what it does not see;
+ *  `what` names what follows each head there (a fake MCP server's list cuts a call's arguments). */
 export function fitCalls(lines: readonly { head: string; result: string; tool?: string }[], room: number, what = "result"): string {
   return fitCallsWith(lines, room, what).text;
 }
@@ -1263,18 +1265,29 @@ function fitCallsWith(lines: readonly { head: string; result: string; tool?: str
   const results = lines.filter((one) => one.result).length;
   const said = saidCut;
   const webs = lines.map((one) => (one.tool ? webShownOf(one.tool, one.result) : undefined));
-  const LONG = said(`each long ${what} keeps its head and tail, its middle cut where marked${webs.some(Boolean) ? "; a web_search keeps every result's url, title and date, and a web_fetch its url and title, their snippets and page text cut" : ""}`);
+  // A page a web_fetch read is a source a grader checks the run's claims against: it is cut only once every other result
+  // is cut to nothing, and then to a length of its own (`page`), its text keeping its head and tail. One more length in
+  // the same search, so no share of the room is set aside for pages a run may not have fetched.
+  const pages = lines.map((one, i) => one.tool === WEB_FETCH_TOOL && webs[i] !== undefined);
+  const shownAs = (i: number, keep: number, page: number) => (pages[i] ? webs[i]!(page, middle) : webs[i]!(keep));
+  const searches = webs.some((web, i) => web && !pages[i]);
+  const LONG = (page: number) => said(`each long ${what} keeps its head and tail, its middle cut where marked${searches ? "; a web_search keeps every result's url, title and date, its snippets cut" : ""}${!pages.some(Boolean) ? "" : page === Number.POSITIVE_INFINITY ? "; a web_fetch keeps its whole page" : "; a web_fetch keeps its url and title, and its page text's head and tail, cut only once every other result is cut to nothing"}`);
   // What a result cut to `keep` adds to its line, ": " included: the marker a cut adds is at most 40 characters, counted
   // on every result `keep` cuts.
   const cutTo = (text: string, keep: number) => (text.length > keep ? keep + 42 : text ? text.length + 2 : 0);
   const high = Math.max(...lines.map((one) => one.result.length));
   const longest = (size: (keep: number) => number) => longestKeep(size, high, room);
   // A web call's line is measured as it is shown.
-  const size = (keep: number) => LONG.length + 1 + lines.reduce((sum, one, i) => sum + (webs[i] ? line(one.head, webs[i](keep)).length : one.head.length + cutTo(one.result, keep)) + 1, 0);
-  if (size(0) <= room) {
-    const keep = longest(size);
-    return { text: [LONG, ...lines.map((one, i) => line(one.head, webs[i] ? webs[i](keep) : middle(one.result, keep)))].join("\n"), cut: lines.filter((one) => one.result.length > keep).length, dropped: 0 };
-  }
+  const size = (keep: number, page: number) => LONG(page).length + 1 + lines.reduce((sum, one, i) => sum + (webs[i] ? line(one.head, shownAs(i, keep, page)).length : one.head.length + cutTo(one.result, keep)) + 1, 0);
+  const fitted = (keep: number, page: number) => ({
+    text: [LONG(page), ...lines.map((one, i) => line(one.head, webs[i] ? shownAs(i, keep, page) : middle(one.result, keep)))].join("\n"),
+    cut: lines.filter((one, i) => (pages[i] ? shownAs(i, keep, page) !== shownAs(i, keep, Number.POSITIVE_INFINITY) : one.result.length > keep)).length,
+    dropped: 0,
+  });
+  // The pages whole and every other result cut to the longest length that fits; else every other result cut to nothing
+  // and the pages to the longest length that fits.
+  if (size(0, Number.POSITIVE_INFINITY) <= room) return fitted(longest((keep) => size(keep, Number.POSITIVE_INFINITY)), Number.POSITIVE_INFINITY);
+  if (size(0, 0) <= room) return fitted(0, longest((page) => size(0, page)));
   // The web calls' url lists alone pass the room: every other result is left out, and each list keeps its head and tail.
   if (webs.some(Boolean)) {
     const OVER = said(`the web calls' url lists alone pass it, so every other ${what} is left out, and each url list keeps its head and tail, its middle cut where marked`);
@@ -1584,7 +1597,7 @@ export async function waitRun(api: Api, runId: string, deadline: number, signal?
       rows = [...view.values()].sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
       state = page.state;
       const status = String(page.status);
-      if (ENDED.includes(status) && page.final && !page.has_more) return { status, rows };
+      if (isTerminalStatus(status) && page.final && !page.has_more) return { status, rows };
       if (status === "input_required" && !page.has_more) {
         const waiting = rows.findLast((row) => row.kind === "waiting");
         return { status, rows, waiting: typeof waiting?.summary === "string" ? waiting.summary : "it waits on a person" };
@@ -2458,7 +2471,7 @@ async function startRun(ctx: Ctx, agentId: string, body: Json, what: string): Pr
 
 /** A run waited for, as it stands: one that ended is forgotten, any other (waiting on a person, timed out) cancelled. */
 async function settle(ctx: Ctx, runId: string, status: string): Promise<void> {
-  if (!ENDED.includes(status)) await cancelled(ctx.api, runId);
+  if (!isTerminalStatus(status)) await cancelled(ctx.api, runId);
   ctx.made.runs.delete(runId);
 }
 
@@ -2475,7 +2488,7 @@ async function cancelled(api: Api, runId: string): Promise<void> {
   while (Date.now() < until) {
     const read = await api("GET", `/runs/${runId}`).catch(() => undefined);
     if (!read || read.status !== 200 || !isObject(read.body)) return;
-    if (ENDED.includes(String(read.body.status))) return;
+    if (isTerminalStatus(String(read.body.status))) return;
     await sleep(500);
   }
 }

@@ -4,7 +4,7 @@
 // against a scripted API and clock (and what it can't remove, a failed check each), the pane refusals, every kind's
 // capability table, Claude Code's and agy's live screens read by their markers (fixtures/*.screens.json), a pty turn
 // read from the session's events, a `!` line's output between its sentinels, the TUI launcher with a relative --cli,
-// and the agent MCP, web_fetch and tools scenarios against a scripted API and session. The pty tests need @xterm/headless (AUTOQA_XTERM,
+// and the agent MCP, web_fetch, web_search booking and tools scenarios against a scripted API and session. The pty tests need @xterm/headless (AUTOQA_XTERM,
 // a path or a specifier) and skip without it.   node --test test/
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -22,8 +22,8 @@ import { answerText, loadXterm, ptySession, readScreen, shellOutput, toolLines, 
 import { cleanUp, cleanupChecks, sandboxCheck } from "../lib/cleanup.mjs";
 import { matchProvider, owner, pack, unpack } from "../lib/labels.mjs";
 import { createReport } from "../lib/report.mjs";
-import { LIMITS, mcpName, paneRefusal, SCENARIOS } from "../lib/scenarios.mjs";
-import { tuiKit } from "../lib/tui.mjs";
+import { LIMITS, mcpName, paneRefusal, SCENARIOS, searchUnjudged } from "../lib/scenarios.mjs";
+import { RECALL_QUESTION, recallAnswer, tuiKit } from "../lib/tui.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
@@ -210,6 +210,31 @@ test("tui: the launcher runs a relative --cli from the TUI's directory, every pa
   rmSync(root, { recursive: true, force: true });
 });
 
+test("tui: leaving sends the kind's leave keys only until the CLI has left; a TUI that quits on the first Ctrl+C keeps its session and its exit text", { skip: spawnSync("tmux", ["-V"]).status !== 0 && "no tmux" }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "aq-leave-")));
+  const cli = join(root, "fake-agentrun.mjs");
+  // A CLI that leaves on its first Ctrl+C, as Codex 0.172 does, and says how to come back.
+  writeFileSync(cli, [
+    "process.stdin.setRawMode(true); process.stdin.resume(); process.stdout.write('ready\\n');",
+    "process.stdin.on('data', (b) => { if (b.includes(3)) { process.stdin.setRawMode(false); process.stdout.write('session goes on. To attach again: agentrun fake --run R1\\n'); process.exit(0); } });",
+  ].join("\n"));
+  mkdirSync(join(root, "out", "screens"), { recursive: true });
+  const kit = tuiKit({ cli, node: process.execPath, base: "http://127.0.0.1:9", "token-env": "AQ_TEST_KEY", "tmux-prefix": "aqt-" }, join(root, "out"), `lv${process.pid}`);
+  try {
+    const { s } = kit.start("leave", root, "fake");
+    assert.notEqual(await kit.until(s, (t) => /ready/.test(t), 15_000), null, kit.screen(s));
+    assert.equal(await kit.leave(s, ["C-c", "C-c"], /session goes on/), true);
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(kit.tmux("has-session", "-t", s).status, 0, "the session outlived the leave: no second Ctrl+C reached its shell");
+    const screen = kit.screen(s);
+    assert.match(screen, /agentrun fake --run R1/);
+    assert.match(screen, /EXIT=0/);
+  } finally {
+    kit.killAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("cleanup: what it could not remove is a failed check each, and a step that throws doesn't stop the rest", async () => {
   const { api, calls } = fakeApi((m, p) => {
     if (m === "GET") return { status: 200, json: { runs: [] } };
@@ -301,6 +326,66 @@ test("web_fetch on a terminal kind: each case is judged by the journal's result,
   assert.match(skipped[0].detail, /sees only the call's heading/);
 });
 
+test("a terminal pane's tools by the names its CLI shows: the session's files server (agentrun_files), web calls counted", async () => {
+  // What the live CLIs show on a pane: agy `● Used McpAgentrunFilesWrite`, `McpAgentrunWebFetch`; Claude Code
+  // mcp__agentrun_files__read, its own Bash, mcp__agentrun__web_fetch.
+  const shown = {
+    agy: ["McpAgentrunFilesRead", "McpAgentrunFilesWrite", "McpAgentrunFilesEdit", "McpAgentrunFilesBash", "McpAgentrunWebFetch", "McpAgentrunWebSearch"],
+    claude: ["Bash", "mcp__agentrun_files__read", "mcp__agentrun_files__write", "mcp__agentrun_files__edit", "mcp__agentrun__web_fetch", "mcp__agentrun__web_search"],
+  };
+  for (const name of ["agy", "claude"]) {
+    const kind = KINDS[name];
+    const listed = fakeX({ api: fakeApi(() => undefined).api, kind, session: { prompt: async () => ({ text: shown[name].join(", "), tools: [], errors: [], end: "idle" }), mcpServers: async () => ["agentrun", "agentrun_files"] } });
+    await SCENARIOS.paneTools(listed);
+    const offers = listed.R.report.checks.filter((c) => c.id.startsWith("offers_"));
+    assert.equal(offers.length, 5, name);
+    for (const c of offers) assert.equal(c.pass, true, `${name} ${c.id}: ${c.detail}`);
+
+    // web_fetch: each call the screen shows is counted, under the CLI's own spelling of the name.
+    const rows = [];
+    const { api } = fakeApi((m, p) => (m === "GET" && p.startsWith("/runs/run-1/timeline") ? { status: 200, json: { rows, has_more: false, next_after: rows.length } } : undefined));
+    let n = 0;
+    const webName = shown[name].find((t) => /web_?fetch/i.test(t));
+    const session = {
+      prompt: async (text) => {
+        const id = `call-${++n}`;
+        const res = /169\.254/.test(text) ? { ok: false, refused: "not a public host" } : /status\/404/.test(text) ? { ok: false, status: 404, error: "HTTP 404" } : { ok: true, status: 200, text: "Example Domain Dummy PDF file" };
+        rows.push({ id: `${id}-use`, kind: "tool_use", tool_name: "agentrun.web_fetch", tool_use_id: id });
+        rows.push({ id: `${id}-res`, kind: "tool_result", tool_use_id: id, tool_status: res.ok ? "success" : "failed", tool_result_text: JSON.stringify(res) });
+        return { tools: [{ name: webName, ms: null, isError: false, text: "", source: "screen" }], text: "done", errors: [], end: "idle" };
+      },
+    };
+    const fetched = fakeX({ api, kind, session, T: { journalWait: 0 } });
+    await SCENARIOS.webFetch(fetched);
+    const journaled = fetched.R.report.checks.find((c) => c.id === "journaled_server_side");
+    assert.equal(journaled.pass, true, `${name}: ${journaled.detail}`);
+  }
+});
+
+test("a terminal pane's sandbox calls are its CLI's own: tools_journaled is a skip that says so, never a fail", async () => {
+  for (const name of ["agy", "claude"]) {
+    const files = new Map();
+    const turn = (tool, answer) => ({ tools: [{ name: tool, ms: null, isError: false }], text: answer ?? "", errors: [], end: "idle", source: "screen" });
+    const session = {
+      prompt: async (text) => {
+        let m;
+        if ((m = /create (\S+) containing exactly the text: (\S+)/.exec(text))) { files.set(m[1], m[2]); return turn("write", "ok"); }
+        if ((m = /read (\S+), then/.exec(text))) return turn("read", files.get(m[1]));
+        if ((m = /on (\S+) to replace "(\S+)" with "(\S+)"/.exec(text))) { files.set(m[1], files.get(m[1]).replace(m[2], m[3])); return turn("edit", "ok"); }
+        if ((m = /run: cat (\S+) and/.exec(text))) return turn("bash", files.get(m[1]));
+        return turn("none", "ok");
+      },
+      shell: async (cmd) => ({ output: `${files.get(/^cat (\S+)$/.exec(cmd)?.[1])}\n`, exitCode: 0 }),
+    };
+    const { api } = fakeApi((m, p) => (m === "GET" && p.startsWith("/runs/run-1/timeline") ? { status: 200, json: { rows: [], has_more: false, next_after: 0 } } : undefined));
+    const x = fakeX({ api, kind: KINDS[name], session });
+    await SCENARIOS.tools(x);
+    const c = x.R.report.checks.find((y) => y.id === "tools_journaled");
+    assert.equal(c?.pass, null, `${name}: ${c?.detail}`);
+    assert.match(c.detail, /CLI's own/);
+  }
+});
+
 test("tools: an answer passes only with its token, and the edited file is read apart by the person's shell", async () => {
   const session = ({ writes }) => {
     const files = new Map();
@@ -325,6 +410,52 @@ test("tools: an answer passes only with its token, and the edited file is read a
   const bad = fakeX({ api: fakeApi(() => undefined).api, kind: KINDS.pi, session: session({ writes: false }) });
   await SCENARIOS.tools(bad);
   assert.deepEqual(["read_answer", "edit_landed", "edited_file_content"].map((id) => checksOf(bad)[id]), [false, false, false]);
+});
+
+test("web_search booked: tools_usd is judged after the run ends (null while it works), $0 passes for a keyless provider only", async () => {
+  // The server answers tools_usd null while a run is at work, and the run's tool spend once it has ended.
+  const run = async ({ provider, endedUsd, stop = true }) => {
+    let ended = false;
+    const rows = [];
+    const { api } = fakeApi((m, p) => {
+      if (m === "GET" && p.startsWith("/runs/run-1/timeline")) return { status: 200, json: { rows, has_more: false, next_after: rows.length } };
+      if (m === "GET" && p === "/runs/run-1") return { status: 200, json: { status: ended ? "cancelled" : "working", cost: { tools_usd: ended ? endedUsd : null } } };
+      if (m === "POST" && p === "/runs/run-1/stop") { ended = true; return { status: 202 }; }
+    });
+    const result = JSON.stringify({ provider, objective: "Find the Node.js release schedule page", queries: ["Node.js release schedule"], results: [{ url: "https://nodejs.org/en/about/previous-releases" }] });
+    const session = {
+      closed: false,
+      prompt: async () => {
+        rows.push({ id: "s1-use", kind: "tool_use", tool_name: "agentrun.web_search", tool_use_id: "s1" }, { id: "s1-res", kind: "tool_result", tool_use_id: "s1", tool_status: "success", tool_result_text: result });
+        return { tools: [{ name: "web_search", ms: 500, isError: false, text: result }], text: "done", errors: [], end: "idle" };
+      },
+    };
+    const x = fakeX({ api, kind: KINDS.pi, session, T: { stop: 2_000, clientClosed: 0 } });
+    x.c.probe = async () => 404;
+    x.S.toolNames = ["web_search"];
+    await SCENARIOS.webSearch(x);
+    session.closed = true;
+    if (stop) await SCENARIOS.stop(x);
+    // What the harness does after a kind's scenarios: a search whose booking no stop judged is a skip, said why.
+    searchUnjudged(x);
+    return x.R.report.checks.filter((c) => c.scenario === "web_search" && c.id === "booked");
+  };
+  const keyless = await run({ provider: "firecrawl-keyless", endedUsd: 0 });
+  assert.equal(keyless.length, 1, "one booked check, made once");
+  assert.equal(keyless[0].pass, true, keyless[0].detail);
+  assert.match(keyless[0].detail, /firecrawl-keyless/);
+  // A paid provider must show its price; $0 or null after the end is unbooked.
+  const paidZero = await run({ provider: "parallel", endedUsd: 0 });
+  assert.equal(paidZero[0].pass, false, paidZero[0].detail);
+  const paid = await run({ provider: "parallel", endedUsd: 0.005 });
+  assert.equal(paid[0].pass, true, paid[0].detail);
+  const unread = await run({ provider: "firecrawl-keyless", endedUsd: null });
+  assert.equal(unread[0].pass, false, "null after the end is no booking, keyless or not");
+  // Left out by --only or --skip (no stop): one booked check still, a skip that says why, never a check missing.
+  const unjudged = await run({ provider: "parallel", endedUsd: 0.005, stop: false });
+  assert.equal(unjudged.length, 1, "the check is still reported");
+  assert.equal(unjudged[0].pass, null, "as a skip");
+  assert.match(unjudged[0].detail, /stop scenario did not judge it/);
 });
 
 const fixture = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
@@ -634,4 +765,19 @@ test("pty: prompt, tool, abort, shell and ping against the fake CLI", { skip: !T
     const code = await s.shell("printf 'x'; false");
     assert.deepEqual([code.exitCode, code.output], [1, "x"], "$? is still the command's");
   } finally { cli?.kill(); s.close(); }
+});
+
+// The join check asks A for its earlier token and waits for the answer. The question itself ends "or NONE.", so a wait
+// that reads the whole screen sees NONE (and stops) as soon as the question is typed, before any answer is drawn: the
+// check then read a screen with no answer and called the context lost. Only what comes after the question is the answer.
+test("the join check's answer is read after its question: the question alone is no answer, then the token is kept and NONE is lost", () => {
+  const mark = "tui-agy-oo8e";
+  const before = `> Reply with exactly: ${mark}\n  ${mark}\n\n> Use the bash tool to run exactly: sleep 40; echo late\n  Interrupted\n`;
+  const asked = `${before}> ${RECALL_QUESTION}\n\n  Thinking...\n`;
+  assert.equal(recallAnswer(asked, mark), undefined, "the question typed, no answer drawn yet");
+  assert.equal(recallAnswer(`${asked}  ${mark}\n`, mark), "kept", "A answers its earlier token");
+  assert.equal(recallAnswer(`${asked}  NONE\n`, mark), "lost", "A answers NONE");
+  assert.equal(recallAnswer(before, mark), undefined, "no question on the screen: nothing to read, though the token is there twice");
+  const again = `${before}> ${RECALL_QUESTION}\n  ${mark}\n> ${RECALL_QUESTION}\n`;
+  assert.equal(recallAnswer(again, mark), undefined, "asked a second time: only the last question's answer counts");
 });

@@ -3,6 +3,7 @@ import { AnalyticsFilter, MissionAnalytics } from "@/components/MissionAnalytics
 import type { Agent } from "@/lib/agentForm";
 import { type Client, follow, problemOf } from "@/lib/client";
 import { hasAnalyticsActivity, rangeFrom, type Stats, type StatsRange } from "@/lib/mission";
+import { PERSON_WAIT, QUEUED_OR_WORKING } from "@/lib/run-status";
 import { isFinal } from "@/workflow-ui/lib/runGraph";
 import type { RunStatus } from "@/lib/v2";
 import { pause, TRIES_MS } from "@/lib/viewing";
@@ -12,7 +13,7 @@ export const FIRST_RANGE: StatsRange = "30d";
 /** The most runs going at once the tab follows (each on its own timeline read). */
 const FOLLOWED = 10;
 /** The statuses of a run that is going: the ones the tab asks for, so an old run waiting on a person is followed too. */
-const GOING: RunStatus[] = ["queued", "working", "input_required", "paused"];
+const GOING = [...QUEUED_OR_WORKING, ...PERSON_WAIT];
 
 /** One agent's analytics (`GET /v2/stats?agent=`), drawn as Mission Control draws the whole server's: its tokens, time,
  *  success and cost, by harness and effort, per day and its top tools, over the range picked above them. `stats`: the

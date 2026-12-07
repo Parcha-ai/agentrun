@@ -8,13 +8,13 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
+export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn"] as const;
+export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;
@@ -28,11 +28,13 @@ const SDK_EVENTS_FIELDS = ["sequence", "events"] as const;
 
 export const BODY_FIELDS = {
   createAgent: DEFINITION_BODY_FIELDS,
+  writeWorkspaceDiskFile: ["content"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
   createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision"), ...HANDED_SECRET_FIELDS],
-  sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS],
+  // A host's message for a firing (trigger_firing), as createRun's run for one.
+  sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
   raiseRunCap: ["max_cost_usd", "limits", "ceiling_usd"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],
@@ -47,6 +49,11 @@ export const BODY_FIELDS = {
   startRun: NONE,
   callRunComputer: ["method", "params"],
   releaseRunComputer: NONE,
+  // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
+  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "max_cost_usd", "wait"],
+  callHeldComputer: ["method", "params"],
+  // A command in the background on a held computer (computer-exec.ts execParams).
+  execHeldComputer: ["argv", "cwd", "env"],
   putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
   saveToolKey: ["values"],
   saveHarnessKey: ["value"],
@@ -61,6 +68,7 @@ export const BODY_FIELDS = {
   saveComposioServer: ["api_key", "api_key_env", "toolkit", "tools", "user_id", "auth_config_id", "price_usd"],
   startMcpOAuth: ["url", "scopes", "client_id", "client_secret", "toolkit"],
   putMcpPrivateHosts: ["hosts"],
+  putSecretGrants: ["grants"],
   connectGitHub: ["org", "contents"],
   scanForSuggestions: ["repo", "start", "run_id", "scan"],
   createSuggestedAgent: ["name"],
@@ -70,6 +78,8 @@ export const BODY_FIELDS = {
   createTrigger: TRIGGER_FIELDS,
   updateTrigger: TRIGGER_FIELDS,
   releaseTriggerFiring: ["error"],
+  // Stream's secret, given to a trigger whose sender makes it (server.ts setTriggerSecret).
+  setTriggerSecret: ["secret"],
   importTemplate: ["source", "files", "dry_run", "trust_publisher"],
   // Refused whole, one input_invalid naming both fields, not unknownFields' issue per field.
   resolveSourceSync: ["revision", "snapshot"],

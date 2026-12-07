@@ -5,6 +5,7 @@ import { maxRunsOf } from "../host.js";
 import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
+import { paneSectionSources } from "./pane-instructions.js";
 
 /** The runner's own lines on stderr, in its name: off the event loop when stderr is a file (line-out.ts). */
 const runnerLog = (line: string): void => errLine(`agentrun-serve runner: ${line}`);
@@ -101,7 +102,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // given counts as serving others (harness-allow.ts, harness-loops.ts refuseHarnessOff). Where they say it serves
   // others, and where none were given, claude-agent's skills are handed no Skill arguments (claude-skill-args.ts).
   const { installForClaim } = await import("../harness-install.js");
-  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
+  const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, instructionSections: paneSectionSources(store.settings), ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog,
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
     keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, runnerLog) };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can
@@ -127,17 +128,19 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : dispatchRunner(deps);
   // It claims by the host's memory as well as by --max-runs (memory-claim.ts): a heavy harness's run waits queued for room,
   // each run's own process weighed with it.
-  const { runnerMemory, RUN_PROCESS_MIB } = await import("./memory-claim.js");
+  const { runnerMemory, runProcessMib } = await import("./memory-claim.js");
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
   // And the folders under this machine's temporary folder that workflow runs which ended left (runner/workflow-temp.ts).
   const { sweepEndedWorkflowTemp } = await import("./workflow-temp.js");
   await sweepEndedWorkflowTemp(store, tmpdir(), { log: runnerLog });
-  // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
-  // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
-  // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
-  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, { runsAs: isolation?.kind ?? "process" });
+  // The seed of Codex's state databases, made once for the binary its Codex runs load (adapters.ts startCodexStateSeed).
+  // For runs of a uid of their own, on disk beside its claims: a Codex run claimed before it is made starts without it. For
+  // runs in processes of this runner's own user, held in memory and made before its first claim (waited for at most
+  // CODEX_SEED_WAIT_MS), as a run of that user could write any seed on disk. None for runs in this process.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, isolation ? { runsAs: isolation.kind } : {});
+  if (isolation?.kind === "process") await seeding.ready();
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
@@ -168,10 +171,12 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { removingWorkflowTemp } = await import("./workflow-temp.js");
   const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key })));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
-  // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
-  const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");
+  // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's. Its claims hold
+  // back the weight of each run still starting against what the container holds (claimReserve), as the runner's do.
+  const { claimReserve, containerMemory, memoryEventFiles, memoryGate, oomKillTeller, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
-  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
+  const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
+  const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory, onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
   // runner's, on stderr (a stderr whose reader closed loses them, never the process: cli.ts).
   const { startJanitor } = await import("../workspace/computer-janitor.js");
@@ -184,8 +189,16 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder).
-  const ender = startMemoryEnder({ read: memoryOf, runs: () => runner.endable(), write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), runner: name });
+  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder):
+  // read every 5 s, every 250 ms from 75%, and at once on the kernel's memory.events; each OOM kill said (runner_oom_kill).
+  const ender = startMemoryEnder({
+    read: memoryOf,
+    runs: () => runner.endable(),
+    write: (line) => (onLine ? onLine(line, null) : outLine(line, null)),
+    runner: name,
+    ...(readMemory ? {} : { events: memoryEventFiles() }),
+    onRead: oomKillTeller({ runner: name, read: memoryOf, write: (line) => (onLine ? onLine(line, "warn") : outLine(line, "warn")) }),
+  });
   const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains

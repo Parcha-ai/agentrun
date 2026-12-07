@@ -1,0 +1,136 @@
+// A pane on its workspace's disk (workspace/pane-folder.ts): which disk a pane run keeps its work on, and the takeover
+// its mount asks for when the agent's workspace there is held. The takeover is folder-takeover.ts's, over a fake Archil
+// delegations API, read again while a hold is live (a box just released leaves a hold Archil marks orphaned in seconds).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { FolderHeld } from "../dist/workspace/folder-takeover.js";
+import { paneDiskOf, paneTakeOver } from "../dist/workspace/pane-folder.js";
+import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
+import { workspaceDiskKey } from "../dist/workspace/workspace-disk.js";
+
+const DISK = "dsk-00000000000a7a01";
+const FOLDER = "agents/a1-0123456789abcdef/workspace";
+
+/** A store with `rows` in its settings, run r1 in workspace `runWs` and every agent in `agentWs`. */
+const storeOf = (rows, { runWs = null, agentWs = null } = {}) => ({
+  settings: { get: async (key) => rows[key] },
+  runs: { workspace: async () => runWs },
+  agents: { workspace: async () => agentWs },
+});
+
+test("paneDiskOf: the run's workspace's disk when it has one made and available (the run's own workspace first, else its agent's); else none", async () => {
+  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK } }, { runWs: "acme" }), "r1", "a1"), DISK);
+  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK } }, { agentWs: "acme" }), "r1", "a1"), DISK, "the agent's workspace when the run names none");
+  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey(null)]: { diskId: DISK } }), "r1", "a1"), DISK, "the requests with no workspace share one");
+  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("acme")]: { diskId: DISK, pending: true } }, { runWs: "acme" }), "r1", "a1"), undefined, "made, not yet available: the agent's own disk");
+  assert.equal(await paneDiskOf(storeOf({ [workspaceDiskKey("other")]: { diskId: DISK } }, { runWs: "acme" }), "r1", "a1"), undefined, "another workspace's disk is never this pane's");
+  assert.equal(await paneDiskOf(storeOf({}, { runWs: "acme" }), "r1", "a1"), undefined);
+});
+
+/** A claim whose takeOverFolder answers each of `answers` in turn (an Error is thrown), recording each call. */
+function claimOf(answers) {
+  const calls = [];
+  return {
+    calls,
+    takeOverFolder: async (folder, boxGone, signal) => {
+      calls.push({ folder, gone: await boxGone(), signal });
+      const answer = answers[Math.min(calls.length - 1, answers.length - 1)];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+const noWait = async () => {};
+
+test("paneTakeOver: a free folder or a dead box's hold taken is ok; boxGone is the mount's own", async () => {
+  for (const answer of [{ outcome: "free" }, { outcome: "taken", revoked: 2 }]) {
+    const claim = claimOf([answer]);
+    const done = await paneTakeOver(claim, { sleep: noWait })({ disk: DISK, folder: FOLDER, boxGone: async () => true });
+    assert.deepEqual(done, { ok: true, value: undefined });
+    assert.deepEqual(claim.calls.map(({ folder, gone }) => ({ folder, gone })), [{ folder: FOLDER, gone: true }]);
+  }
+});
+
+test("paneTakeOver: a hold read live is read again until it is orphaned and taken, within the wait; past it, refused in the takeover's words", async () => {
+  const live = new FolderHeld(`The folder ${FOLDER} is checked out by a live client (1 delegation not orphaned): its pane is still running, so it is not taken.`, true);
+  const settles = claimOf([live, live, { outcome: "taken", revoked: 1 }]);
+  const waits = [];
+  const done = await paneTakeOver(settles, { everyMs: 5, sleep: async (ms) => { waits.push(ms); } })({ disk: DISK, folder: FOLDER, boxGone: async () => true });
+  assert.deepEqual(done, { ok: true, value: undefined });
+  assert.equal(settles.calls.length, 3);
+  assert.deepEqual(waits, [5, 5]);
+
+  const stays = claimOf([live]);
+  const refused = await paneTakeOver(stays, { waitMs: 0, sleep: noWait })({ disk: DISK, folder: FOLDER, boxGone: async () => true });
+  assert.deepEqual(refused, { ok: false, error: { code: "refused", message: live.message } });
+  assert.equal(stays.calls.length, 1);
+});
+
+test("paneTakeOver: an orphaned hold whose box is not confirmed gone, or Archil refusing, is refused at once, never read again", async () => {
+  for (const error of [new FolderHeld(`The folder ${FOLDER}'s holder is orphaned at Archil, and its box is not confirmed gone: a paused box keeps its folder, so it is not taken.`, false), new Error("Archil refused to list the delegations on the disk (503): busy")]) {
+    const claim = claimOf([error]);
+    const done = await paneTakeOver(claim, { sleep: noWait })({ disk: DISK, folder: FOLDER, boxGone: async () => false });
+    assert.deepEqual(done, { ok: false, error: { code: "refused", message: error.message } });
+    assert.equal(claim.calls.length, 1);
+  }
+  const none = await paneTakeOver({}, { sleep: noWait })({ disk: DISK, folder: FOLDER, boxGone: async () => true });
+  assert.equal(none.ok, false);
+});
+
+test("openRunWorkspace with view: an agent's workspace whose computer mount has the whole disk at /ws too; never a run's folder, never Mode 1", async () => {
+  await assert.rejects(openRunWorkspace({ mode: 1, folder: "agent", view: true, agentId: "a1", runId: "r1", data: "/nonexistent", log: () => {} }), /Mode 2 alone/);
+  const { keepText } = await import("../dist/runner/redact.js");
+  await assert.rejects(openRunWorkspace({ mode: 2, folder: "run", view: true, agentId: "a1", runId: "r1", archil: { disk: {}, region: "aws-us-east-1" }, redact: keepText, log: () => {} }), /agent's workspace alone/);
+});
+
+test("instructionLayers: the workspace's desk/AGENTS.md and the agent's agents/<agent>/AGENTS.md (CLAUDE.md where there is no AGENTS.md), cut at 64 KiB; one that can't be read is said and left out", async () => {
+  const { instructionLayers, LAYER_BYTES } = await import("../dist/workspace/pane-folder.js");
+  const { agentFolderKey } = await import("../dist/workspace/workspace-disk.js");
+  const notFound = () => Object.assign(new Error("NoSuchKey"), { status: 404 });
+  const diskOf = (files, { broken } = {}) => ({
+    asked: [],
+    async getRange(key, range) {
+      this.asked.push({ key, range });
+      if (broken && key.startsWith(broken)) throw Object.assign(new Error("Archil answered 503"), { status: 503 });
+      if (!(key in files)) throw notFound();
+      return files[key] === "" ? { status: 416, body: new Uint8Array() } : { status: 206, body: Buffer.from(files[key]) };
+    },
+  });
+  const agentFolder = agentFolderKey("claude");
+  const disk = diskOf({ "desk/AGENTS.md": "Run pnpm test before a push.", [`${agentFolder}/CLAUDE.md`]: "You are claude: review, never merge." });
+  const lines = [];
+  assert.deepEqual(await instructionLayers(disk, "claude", (line) => lines.push(line)), { workspace: "Run pnpm test before a push.", agent: "You are claude: review, never merge." });
+  assert.ok(disk.asked.every(({ range }) => range === `bytes=0-${LAYER_BYTES - 1}`));
+  assert.deepEqual(lines, [`the instructions on the workspace disk at this pane's start: desk/ 28 bytes, ${agentFolder}/ 36 bytes`], "what was read is said at every start");
+  lines.length = 0;
+  assert.deepEqual(await instructionLayers(diskOf({ "desk/AGENTS.md": "" }), "codex", () => {}), { workspace: "" }, "an empty file is an empty layer; none is no layer");
+  const failing = diskOf({ [`${agentFolder}/AGENTS.md`]: "mine" }, { broken: "desk/" });
+  assert.deepEqual(await instructionLayers(failing, "claude", (line) => lines.push(line)), { agent: "mine" });
+  assert.match(lines.join("\n"), /desk\/ on the workspace disk could not be read, so the pane starts without them: Archil answered 503/);
+
+  // A disk that never answers holds the pane's start no longer than the deadline: the late layer is said and left out.
+  const slow = { getRange: (key) => (key.startsWith("desk/") ? new Promise(() => {}) : Promise.resolve({ status: 206, body: Buffer.from("mine") })) };
+  const late = [];
+  const started = Date.now();
+  assert.deepEqual(await instructionLayers(slow, "claude", (line) => late.push(line), 50), { agent: "mine" });
+  assert.ok(Date.now() - started < 2_000, "the start waited past the deadline");
+  assert.match(late.join("\n"), /desk\/ on the workspace disk were not read in 50 ms, so the pane starts without them/);
+  assert.match(late.join("\n"), /at this pane's start: desk\/ none, /, "a layer left out is said as none");
+});
+
+test("instructionLayers: a first read on a cold disk (a key minted, the gateway reached) that takes several seconds still gives the pane its layers; only a disk that never answers is left out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { instructionLayers } = await import("../dist/workspace/pane-folder.js");
+  const { agentFolderKey } = await import("../dist/workspace/workspace-disk.js");
+  const notFound = () => Object.assign(new Error("NoSuchKey"), { status: 404 });
+  const files = { "desk/AGENTS.md": "When asked for the workspace word, say BANANA.", [`${agentFolderKey("claude")}/AGENTS.md`]: "You are claude." };
+  // Each read answers 6 s after it is asked: a cold start's, as a pane's first request to Archil's gateway can take.
+  const cold = { getRange: (key) => new Promise((resolve, reject) => setTimeout(() => (key in files ? resolve({ status: 206, body: Buffer.from(files[key]) }) : reject(notFound())), 6_000)) };
+  const lines = [];
+  const reading = instructionLayers(cold, "claude", (line) => lines.push(line));
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1_000);
+  }
+  assert.deepEqual(await reading, { workspace: files["desk/AGENTS.md"], agent: "You are claude." }, `the layers a cold disk gives in 6 s: ${lines.join(" | ")}`);
+});

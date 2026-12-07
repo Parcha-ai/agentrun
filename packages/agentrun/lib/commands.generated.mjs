@@ -1114,6 +1114,329 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "computers",
+      "call"
+    ],
+    "operationId": "callHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/call",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "method",
+        "type": "string",
+        "enum": [
+          "apps.install",
+          "apps.launch",
+          "apps.list",
+          "apps.terminate",
+          "deadline.extend",
+          "exec.run",
+          "files.list",
+          "files.mkdir",
+          "files.move",
+          "files.read",
+          "files.remove",
+          "files.stat",
+          "files.write",
+          "hello",
+          "input.actions",
+          "mount.sync",
+          "ping",
+          "process.list",
+          "process.read",
+          "process.resize",
+          "process.signal",
+          "process.start",
+          "process.wait",
+          "process.write",
+          "screen.read",
+          "screen.shot",
+          "screen.watch",
+          "tar.pull.begin",
+          "tar.pull.end",
+          "tar.pull.read",
+          "tar.push.begin",
+          "tar.push.end",
+          "tar.push.write",
+          "ui.act",
+          "ui.observe"
+        ],
+        "required": true,
+        "description": "The protocol method."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Send a held computer one protocol call"
+  },
+  {
+    "command": [
+      "computers",
+      "exec"
+    ],
+    "operationId": "execHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/exec",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "cwd",
+        "type": "string",
+        "required": false,
+        "description": "Where it runs, absolute or from the user's home. Absent: the computer's own."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Start a command in the background on a held computer"
+  },
+  {
+    "command": [
+      "computers",
+      "get"
+    ],
+    "operationId": "getHeldComputer",
+    "method": "GET",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A held computer: where its start is, or the computer"
+  },
+  {
+    "command": [
+      "computers",
+      "list"
+    ],
+    "operationId": "listHeldComputers",
+    "method": "GET",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The computers held for you now"
+  },
+  {
+    "command": [
+      "computers",
+      "providers"
+    ],
+    "operationId": "listComputerProviders",
+    "method": "GET",
+    "path": "/computers/providers",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": false,
+        "description": "The kind. Absent: each kind, under `kinds`."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "image",
+        "type": "string",
+        "required": false,
+        "description": "An image the computer starts from: only providers that may start it are picked (a pick's `images`)."
+      },
+      {
+        "name": "isolation",
+        "type": "string",
+        "enum": [
+          "container",
+          "gvisor",
+          "microvm",
+          "vm",
+          "machine"
+        ],
+        "required": false,
+        "description": ""
+      },
+      {
+        "name": "gpu_type",
+        "type": "string",
+        "required": false,
+        "description": "With gpu_count: a GPU type a provider declares."
+      },
+      {
+        "name": "gpu_count",
+        "type": "integer",
+        "required": false,
+        "description": "With gpu_type: how many."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "release"
+    ],
+    "operationId": "releaseHeldComputer",
+    "method": "DELETE",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Let a held computer go"
+  },
+  {
+    "command": [
+      "computers",
+      "start"
+    ],
+    "operationId": "startHeldComputer",
+    "method": "POST",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a start safe to retry: a retry under the same key answers the computer the first start got (`why` `replayed`, with `Idempotent-Replayed: true`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most 200 characters."
+      }
+    ],
+    "bodyFlags": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": true,
+        "description": "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone."
+      },
+      {
+        "name": "provider",
+        "type": "string",
+        "required": false,
+        "description": "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked (GET /computers/providers)."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "hold_minutes",
+        "type": "integer",
+        "required": false,
+        "description": "How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30."
+      },
+      {
+        "name": "max_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap."
+      },
+      {
+        "name": "wait",
+        "type": "boolean",
+        "required": false,
+        "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
       "connectors",
       "complete-remote-command"
     ],
@@ -1675,6 +1998,140 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Send a reserved file's bytes"
+  },
+  {
+    "command": [
+      "fs",
+      "cat"
+    ],
+    "operationId": "readWorkspaceDiskFile",
+    "method": "GET",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [
+      {
+        "name": "download",
+        "type": "integer",
+        "required": false,
+        "description": "`1` forces a download."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "EXPERIMENTAL: one file of the workspace's own disk, raw"
+  },
+  {
+    "command": [
+      "fs",
+      "disk"
+    ],
+    "operationId": "getWorkspaceDisk",
+    "method": "GET",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
+  },
+  {
+    "command": [
+      "fs",
+      "ls"
+    ],
+    "operationId": "listWorkspaceDiskFiles",
+    "method": "GET",
+    "path": "/workspace/disk/files",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "under",
+        "type": "string",
+        "required": false,
+        "description": "A folder of the disk to list instead of `desk/` and `agents/`, from its root."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "setup"
+    ],
+    "operationId": "ensureWorkspaceDisk",
+    "method": "POST",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
+  },
+  {
+    "command": [
+      "fs",
+      "write"
+    ],
+    "operationId": "writeWorkspaceDiskFile",
+    "method": "PUT",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json",
+      "application/octet-stream",
+      "*/*"
+    ],
+    "rawBody": true,
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder"
   },
   {
     "command": [
@@ -2311,6 +2768,26 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-secret-grants"
+    ],
+    "operationId": "getSecretGrants",
+    "method": "GET",
+    "path": "/settings/secret-grants",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The keys granted to agents' panes from 1Password: names and references, never a value"
+  },
+  {
+    "command": [
+      "local",
       "get-suggestion"
     ],
     "operationId": "getSuggestion",
@@ -2336,6 +2813,29 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it"
+  },
+  {
+    "command": [
+      "local",
+      "get-template-sample"
+    ],
+    "operationId": "getTemplateSample",
+    "method": "GET",
+    "path": "/templates/{template}/samples/{file}",
+    "pathParams": [
+      "template",
+      "file"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "A file one of a template package's samples names"
   },
   {
     "command": [
@@ -3169,6 +3669,12 @@ export const COMMANDS = [
         ],
         "required": false,
         "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
+      },
+      {
+        "name": "AgentRun-Fetch-Group",
+        "type": "string",
+        "required": false,
+        "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
       }
     ],
     "bodyFlags": [
@@ -3256,19 +3762,31 @@ export const COMMANDS = [
         "name": "hold",
         "type": "boolean",
         "required": false,
-        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
+        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
       },
       {
         "name": "hold_minutes",
         "type": "integer",
         "required": false,
-        "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+        "description": "With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
         "name": "run_id",
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,
@@ -3711,6 +4229,12 @@ export const COMMANDS = [
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {
+        "name": "question_asked_at",
+        "type": "string",
+        "required": false,
+        "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
+      },
+      {
         "name": "said",
         "type": "string",
         "required": false,
@@ -3751,7 +4275,14 @@ export const COMMANDS = [
     ],
     "multiSegment": [],
     "query": [],
-    "headers": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [],
     "hasBody": false,
     "bodyRequired": false,
@@ -3858,7 +4389,14 @@ export const COMMANDS = [
     ],
     "multiSegment": [],
     "query": [],
-    "headers": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [],
     "hasBody": false,
     "bodyRequired": false,
@@ -3895,6 +4433,12 @@ export const COMMANDS = [
         ],
         "required": false,
         "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
+      },
+      {
+        "name": "AgentRun-Fetch-Group",
+        "type": "string",
+        "required": false,
+        "description": "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header."
       }
     ],
     "bodyFlags": [
@@ -3982,19 +4526,31 @@ export const COMMANDS = [
         "name": "hold",
         "type": "boolean",
         "required": false,
-        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
+        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
       },
       {
         "name": "hold_minutes",
         "type": "integer",
         "required": false,
-        "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+        "description": "With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
         "name": "run_id",
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "pane",
+        "type": "string",
+        "enum": [
+          "codex",
+          "pi",
+          "claude",
+          "agy"
+        ],
+        "required": false,
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
       }
     ],
     "hasBody": true,
@@ -4055,7 +4611,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "End the current turn"
+    "summary": "End the current turn; a TUI pane's run ends for good"
   },
   {
     "command": [
@@ -5430,6 +5986,12 @@ export const SECRET_ROUTES = [
     "operationId": "saveToolKey",
     "method": "PUT",
     "path": "/settings/tool-keys/{key_id}",
+    "publicFields": []
+  },
+  {
+    "operationId": "setTriggerSecret",
+    "method": "PUT",
+    "path": "/triggers/{trigger_id}/secret",
     "publicFields": []
   },
   {

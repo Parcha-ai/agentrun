@@ -78,6 +78,10 @@ export interface AnthropicPolicyOptions {
   /** The session's model, and the one the CLI's small background calls use (default: the session's). */
   model: string;
   smallModel?: string;
+  /** The most output tokens a second the session's models stream (ProviderPolicy.outputTokensPerSecondMost). Default,
+   *  read from each request's model: CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST for a Claude model, none for another (the
+   *  proxy's own figure for any model). A figure: that one for every request; null: none of the policy's own. */
+  outputTokensPerSecondMost?: number | null;
   /** The session's own tool names (`spec.tools`): every other tool definition is dropped. */
   tools: readonly string[];
   /** The CLI's own tools the session has, offered by their own names beside its tools (`Skill`, when it has skills). */
@@ -98,6 +102,9 @@ export interface AnthropicPolicyOptions {
   toolSearch?: boolean;
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
+  /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+  betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
   onThinkingDisabled?: (request: { model: string }) => void;
@@ -412,6 +419,30 @@ export function anthropicUsage(text: string): AnthropicUsage | undefined {
   return bookedUsage({ ...startUsage, ...(isPlain(lastDelta) ? lastDelta : {}) });
 }
 
+/** The input a Messages stream reported at its start (its `message_start` usage: uncached input, cache reads and cache
+ *  writes), for a stop's price before its end came, or undefined when it reported none (a translation's own start says
+ *  0 of each). Read by parsing each SSE `data:` line on its own, as anthropicUsage reads them. */
+export function anthropicInputRead(text: string): { input: number; cacheRead: number; cacheWrite: number } | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    let event: unknown;
+    try { event = JSON.parse(line.slice(5)); } catch { continue; }
+    if (!isPlain(event) || event.type !== "message_start") continue;
+    const usage = isPlain(event.message) && isPlain(event.message.usage) ? event.message.usage : undefined;
+    if (!usage) return undefined;
+    const input = tokenCount(usage.input_tokens);
+    if (input === undefined) return undefined;
+    // A cache count it names that is not a count (a fraction, below 0, a string) makes the whole reading none: read as 0,
+    // the cached tokens would be left out of the stop's price. Absent (or null): none read from or written to the cache.
+    const cacheRead = usage.cache_read_input_tokens === undefined || usage.cache_read_input_tokens === null ? 0 : tokenCount(usage.cache_read_input_tokens);
+    const cacheWrite = usage.cache_creation_input_tokens === undefined || usage.cache_creation_input_tokens === null ? 0 : tokenCount(usage.cache_creation_input_tokens);
+    if (cacheRead === undefined || cacheWrite === undefined) return undefined;
+    const read = { input, cacheRead, cacheWrite };
+    return read.input + read.cacheRead + read.cacheWrite > 0 ? read : undefined;
+  }
+  return undefined;
+}
+
 /** Whether a Messages answer ended on the provider's refusal (`stop_reason: "refusal"`, its content filter): a whole body's
  *  `stop_reason`, or a stream's last `message_delta` stop. Read by parsing, never by matching text, each SSE `data:` line
  *  on its own, as anthropicUsage reads them. */
@@ -508,9 +539,28 @@ export function addAnthropicNote(body: Record<string, unknown>, text: string): R
   return { ...body, messages: [...messages.slice(0, end), { role: "user", content: [note] }, ...trailing] };
 }
 
+/** The most output tokens a second, thinking included, a Claude model streams: about seven times the fastest any
+ *  publishes. Artificial Analysis measures Claude Opus 5 on Anthropic's API at about 54 a second (median, 2026-12), and
+ *  fast mode streams up to 2.5 times standard speed (Anthropic's docs), about 135; the Haiku models are faster than Opus
+ *  and slower than this. A stopped request's unseen thinking counts at most this many for each second it was open. */
+export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
+
+/** Whether a model id names a Claude model (`claude-…`, or a gateway's `anthropic/claude-…`). */
+const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
+
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
+  // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none of the
+  // policy's own, so the proxy's figure for any model). Read from the body's model, so a small model that is not Claude's
+  // is told none.
+  const stated = options.outputTokensPerSecondMost;
+  const rateOf = (body: Record<string, unknown>): number | undefined => {
+    if (stated !== undefined) return stated ?? undefined;
+    const model = typeof body.model === "string" ? body.model : options.model;
+    return isClaudeModel(model) ? CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST : undefined;
+  };
   return {
     id: "anthropic",
+    outputTokensPerSecondMost: rateOf,
     routes: CLAUDE_MESSAGES_ROUTES,
     addNote: addAnthropicNote,
     keyOf: (headers) => {
@@ -520,7 +570,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     authHeaders: (credential): Record<string, string> => (options.auth === "bearer" ? { authorization: `Bearer ${credential}` } : { "x-api-key": credential }),
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
-      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
+      const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
       if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
       return value;
     },
@@ -549,6 +599,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     contentBytesOf: anthropicContentBytes,
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
+    inputReadOf: anthropicInputRead,
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
   };

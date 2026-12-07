@@ -17,14 +17,14 @@ import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
-import { agyHidden, agyMissing, agyModel } from "./harness-agy.js";
+import { agyHidden, agyMissing, agyModel, agyOwnedLook } from "./harness-agy.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
 import { CURSOR_DEFAULT_MODEL, CURSOR_KEY, cursorCardOf, cursorHidden, cursorLimitsOf, cursorMissing } from "./harness-cursor.js";
 import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
-import { HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
+import { type BakedSeen, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
 import { chooseModel, gatewayClaudeModel, hostModel, MODEL_PROVIDER } from "./model.js";
 import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
@@ -102,6 +102,10 @@ export interface HarnessEntry {
    *  for a claim's own process to keep in place of its own check (AdapterNeeds.cliVouch); none where the runner can't
    *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch. */
   vouch?(root: string): Promise<string | undefined>;
+  /** A runner's look at the image's install of an owner-installed harness (agy's: harness-owned.ts ownedLook), for a
+   *  claim's own process, which holds the install to it where it can't see owners (runner/harness-look.ts
+   *  heldOwnedLook); none for a harness the image doesn't install for its owner. */
+  ownedLook?(env: NodeJS.ProcessEnv): Promise<BakedSeen | { readonly why: string } | undefined>;
   /** Why it is not listed on `env` (harnessIds: capabilities, the tools' harnesses), in words that end with what to do;
    *  undefined while it is. One its owner installs (Goose: harness-goose.ts) is listed only once it is there and verified.
    *  It is still in the table, so a run or a save naming it is refused with these words. */
@@ -535,8 +539,8 @@ async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
 }
 
 /** agy's entry: as Goose's (moduleEntryOf over its launch, listed once installed and verified), its model a Gemini
- *  model of serve's gateway alone, one its package lists, the first by default (harness-agy.ts agyModel); its start's
- *  probe asks of that default. */
+ *  model of serve's gateway, or with none a Gemini model OpenRouter serves (on the route), one its package lists, the
+ *  first by default (harness-agy.ts agyModel); its start's probe asks of that default. */
 function agyEntryOf(facts: AdapterFacts): HarnessEntry {
   const base = moduleEntryOf(facts, agyLaunch, {
     missing: async (env) => {
@@ -551,12 +555,16 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
   });
   return Object.freeze({
     ...base,
-    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model),
-    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref) : undefined),
+    // Its proxy forwards with the route's fetch (its facts' forwardsRoute): a Gemini model OpenRouter serves runs on it
+    // where the host has no gateway (agyModel's route).
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model, { route: true }),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref, { route: true }) : undefined),
     refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
-      const chosen = given ? undefined : agyModel(env, undefined);
+      const chosen = given ? undefined : agyModel(env, undefined, { route: true });
       return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
     },
+    // The runner's look at the image's install of it, for its claim's own process (runner/harness-look.ts).
+    ownedLook: (env: NodeJS.ProcessEnv) => agyOwnedLook(env),
   });
 }
 

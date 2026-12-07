@@ -3,15 +3,14 @@ import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
-// A run's launch record: the one JSON body the server writes when it starts a run (start = INSERT run, design 2.1), and
-// the runner reads at its claim to build the run's spec. It replaces the per-run `serve.json` the old per-run process read
-// (app.ts meta.input, place, effort, cap): no process, no door, no marker file, one body written once. What a person sees
-// (the v2 start request) is unchanged; this is only where its fields live.
+// The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
+// to build the run spec with its input, placement, effort and spend cap.
 //
 // The input's origin keeps its fail-safe on read (#1856): a run started by a trigger keeps an origin only when it names
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
-import { HOLD_MINUTES } from "./computer-held.js";
+import { HOLD_MINUTES, NO_AGENT } from "./computer-held.js";
+import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -129,12 +128,18 @@ export interface RunLaunch {
   /** A run started with `hold: true` (computer-held.ts): its computer waits for its owner's start, and stays the owner's
    *  after the agent's end until released, each wait for at most `minutes` with no call. `refused`: its model kept it from
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
-   *  the owner's to call, and its agent never starts, every start and message refused in these words. */
-  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal };
+   *  the owner's to call, and its agent never starts, every start and message refused in these words. `agent: false`: a
+   *  computer held with no agent, which only POST /v2/computers/held makes (runs-over-store.ts StartOptions.agentless),
+   *  never a create body: refused in NO_AGENT's words, its computer holding no run's folder (computer-held.ts). */
+  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly agent?: false };
   /** The run's tool quotas as its start gave them (RunCreate `tool_quotas`, tool-quotas.ts), which its gate keeps at
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
+   *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
+   *  attaching wakes it. */
+  readonly pane?: AttachCli;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -279,8 +284,9 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
-    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}) } } : {}),
+    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(launch.pane ? { pane: launch.pane } : {}),
   };
 }
 
@@ -332,6 +338,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -367,6 +374,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(pane ? { pane } : {}),
   };
 }
 
@@ -381,21 +389,25 @@ function readToolQuotas(value: unknown): readonly ToolQuota[] | null | undefined
     if (!isObject(quota) || !Array.isArray(quota.tools) || quota.tools.length === 0 || !quota.tools.every((tool) => typeof tool === "string")) return null;
     const most = quota.most;
     if (most !== undefined && !(typeof most === "number" && Number.isInteger(most) && most >= 0)) return null;
-    if ((quota.writes !== undefined && typeof quota.writes !== "boolean") || (quota.ask !== undefined && typeof quota.ask !== "boolean") || (quota.reason !== undefined && typeof quota.reason !== "string")) return null;
-    if (most === undefined && quota.ask !== true) return null;
-    quotas.push({ tools: [...(quota.tools as string[])], ...(quota.writes === true ? { writes: true } : {}), ...(most !== undefined ? { most } : {}), ...(quota.ask === true ? { ask: true } : {}), ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}) });
+    if ((quota.writes !== undefined && typeof quota.writes !== "boolean") || (quota.ask !== undefined && typeof quota.ask !== "boolean") || (quota.check !== undefined && typeof quota.check !== "boolean") || (quota.reason !== undefined && typeof quota.reason !== "string")) return null;
+    if (most === undefined && quota.ask !== true && quota.check !== true) return null;
+    quotas.push({ tools: [...(quota.tools as string[])], ...(quota.writes === true ? { writes: true } : {}), ...(most !== undefined ? { most } : {}), ...(quota.ask === true ? { ask: true } : {}), ...(quota.check === true ? { check: true } : {}), ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}) });
   }
   return quotas;
 }
 
 /** A launch's hold as it keeps it, else undefined (none kept). A minutes that isn't a number waits HOLD_MINUTES. A hold
  *  kept that is not an object (a corrupt row, another version's) is a hold whose model was refused, in words that name
- *  the field and never what it holds: read as none, the run would start and its claim open its model's keys. */
+ *  the field and never what it holds: read as none, the run would start and its claim open its model's keys. A hold that
+ *  keeps any `agent` is one with no agent (an `agent` other than false is another version's or a corrupt row's: read as
+ *  none, its claim would mount the run's folder in a computer made for no agent), refused in NO_AGENT's words. */
 function readHold(value: unknown): RunLaunch["hold"] {
   if (value === undefined) return undefined;
   if (!isObject(value)) return { minutes: HOLD_MINUTES, refused: unreadable("hold") };
+  const minutes = typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES;
+  if (value.agent !== undefined) return { minutes, refused: NO_AGENT, agent: false };
   const refused = readRefusal(value.refused);
-  return { minutes: typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES, ...(refused ? { refused } : {}) };
+  return { minutes, ...(refused ? { refused } : {}) };
 }
 
 /** The refusal of a held run whose launch's `field` can't be read. */

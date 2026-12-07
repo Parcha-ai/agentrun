@@ -1,5 +1,5 @@
 // Files the nightly release audit's findings in one GitHub issue, so a new advisory is seen the morning after it is published
-// without turning a run red. Reads the gate's receipt (.release/verification.json, audit.blocking: the high or critical
+// without turning a run red. Reads the gate's receipt (.release/verification.json, audit.blocking and workflowUiAudit's: the high or critical
 // packages no exception accepts) and its report (.release/audit-advisories.md). With such a package it opens the issue, or
 // rewrites the open one; with none it closes the open one. One issue, found by its title.
 //   GH_TOKEN=... node scripts/audit-issue.mjs --run-url <the run's URL>
@@ -9,6 +9,13 @@ import { join } from 'node:path';
 import { isMain } from './is-main.mjs';
 
 export const ISSUE_TITLE = 'Dependency advisories: the nightly release audit';
+
+/** The receipt's high or critical packages that no exception accepts: the server consumer's (audit.blocking), then those only
+ *  the workflow views' React apps add (workflowUiAudit.<app>.blocking), each package once. */
+export function receiptBlocking(receipt) {
+  const all = [...(receipt.audit?.blocking ?? []), ...Object.values(receipt.workflowUiAudit ?? {}).flatMap(app => app.blocking ?? [])];
+  return all.filter((entry, index) => all.findIndex(other => other.package === entry.package) === index);
+}
 
 /** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. `open` is the open issue's
  *  number, or undefined; `blocking` the receipt's audit.blocking; `report` the gate's audit-advisories.md. */
@@ -32,7 +39,7 @@ if (isMain(import.meta)) {
   const gh = (...rest) => execFileSync('gh', rest, { encoding: 'utf8' });
   const found = JSON.parse(gh('issue', 'list', '--state', 'open', '--search', `in:title "${ISSUE_TITLE}"`, '--json', 'number,title', '--limit', '20'))
     .filter(issue => issue.title === ISSUE_TITLE).map(issue => issue.number).sort((a, b) => a - b);
-  const plan = issuePlan({ blocking: receipt.audit?.blocking ?? [], report, open: found[0], runUrl });
+  const plan = issuePlan({ blocking: receiptBlocking(receipt), report, open: found[0], runUrl });
   if (plan.action === 'open') console.log(gh('issue', 'create', '--title', ISSUE_TITLE, '--body', plan.body).trim());
   if (plan.action === 'update') gh('issue', 'edit', String(plan.number), '--body', plan.body);
   if (plan.action === 'close') gh('issue', 'close', String(plan.number), '--comment', plan.body);

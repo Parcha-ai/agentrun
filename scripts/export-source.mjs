@@ -6,10 +6,10 @@ import { promisify } from 'node:util';
 import { chmod, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MACHINE_PATH } from './machine-path.mjs';
 import { npmExecFile } from './npm-command.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 import { publishedTextChecker } from './published-text.mjs';
+import { scanSourceContent } from './release-content-checks.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const arguments_ = process.argv.slice(2);
@@ -50,6 +50,8 @@ const LICENSE_FROM_SOURCE = new Map([
 ]);
 const roots = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 if (entries['packages/eve']) roots.push('eve');
+if (entries['packages/slack']) roots.push('slack');
+if (entries['packages/workflow-ui']) roots.push('workflow-ui');
 const inventory = new Map();
 const unresolved = [];
 function resolveDependency(from, name) {
@@ -178,30 +180,6 @@ function excluded(path, file) {
     (file && /^.+\.review\.[^/]+$/.test(parts.at(-1))) ||
     /\.(?:tgz|tar|gz|pem|key|p12|pfx|map|log)$/.test(path);
 }
-const forbidden = [
-  // The one machine-path rule, shared with verify-packages.mjs (machine-path.mjs says what it takes and what it leaves).
-  ['machine_path', MACHINE_PATH],
-  // No leading host group: it made the scan quadratic on a long run of host characters, and only the match's presence is used.
-  ['internal_domain', /(?:code\.run|northflank\.com|ts\.net)\b/i],
-  ['private_key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
-  ['provider_secret', /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/],
-  ['aws_access_key', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
-  ['credential_url', /https?:\/\/[^\s/:]+:[^\s/@]+@/],
-  ['bearer_secret', /\bBearer\s+[A-Za-z0-9._-]{24,}/],
-  ['literal_credential', /(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"][^'"\n]{8,}['"]/i],
-];
-// Northflank's domain counts as an internal domain: an address under it names a hosted deployment. Northflank is also a
-// computer vendor, so each {path, url} pair below is reviewed in its file alone: the provider scorecard cites
-// Northflank's public docs, and the Northflank provider's own files name its public API host (https and wss), docs and
-// pricing page. Any other mention of the domain on the same line (a console URL under app., a host under the domain's own
-// name), a host under the other internal domains, or the domain in any other file, still blocks.
-const northflankPublic = /(?:https|wss):\/\/api\.northflank\.com(?![\w-]|\.[\w-])|https:\/\/northflank\.com\/(?:docs\/|pricing(?![\w-]|\.[\w-]))/g;
-const vendorCitations = [
-  { path: 'packages/computer/SCORECARD.md', url: /https:\/\/northflank\.com\/docs\//g },
-  ...['src/northflank.ts', 'src/conformance/northflank.ts', 'test/northflank-provider.test.mjs', 'test/fake-northflank.mjs', 'README.md', 'SCORECARD.md', 'PROVIDERS.md']
-    .map(file => ({ path: `packages/computer/${file}`, url: northflankPublic })),
-];
 const findings = [], reviewed = [], files = [];
 // What published text never says (published-text.denylist), every exported file checked, its reviewed exceptions
 // (published-text.allowlist) recorded with their reasons.
@@ -210,26 +188,9 @@ function scan(path, content) {
   const { blocked, allowed } = publishedText.check(path, content);
   for (const finding of blocked) findings.push({ path, line: finding.line, rule: `published_text:${finding.rule}`, lineSha256: sha256(finding.text) });
   for (const finding of allowed) reviewed.push({ path, line: finding.line, rule: `published_text:${finding.rule}`, lineSha256: sha256(finding.text), reason: finding.reason });
-  const lines = content.split('\n');
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    const decoded = line.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
-    for (const [rule, pattern] of forbidden) {
-      const expression = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g');
-      const matches = new Set([...line.matchAll(expression), ...(decoded === line ? [] : decoded.matchAll(expression))].map(match => match[0]));
-      for (const matched of matches) {
-        const proof = { path, line: index + 1, rule, lineSha256: sha256(line) };
-        // Public examples/tests may use explicit fake credentials, never plausible secrets.
-        const fakeCredential = rule === 'literal_credential' && /^(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)['"]?\s*[=:]\s*['"](?:fake-test-key|fake|test-key|example|your-key|YOUR_[A-Z_]+|not-a-secret)['"]$/i.test(matched);
-        const citations = vendorCitations.filter(pair => pair.path === path);
-        const docsCitation = rule === 'internal_domain' && citations.length > 0 &&
-          ![line, decoded].some(text => citations.reduce((rest, pair) => rest.replaceAll(pair.url, ''), text).toLowerCase().includes(matched.toLowerCase()));
-        if (fakeCredential) reviewed.push({ ...proof, reason: 'Explicit fake/example credential literal.' });
-        else if (docsCitation) reviewed.push({ ...proof, reason: 'public vendor documentation citation' });
-        else findings.push(proof);
-      }
-    }
-  }
+  const contentScan = scanSourceContent(path, content);
+  for (const finding of contentScan.findings) findings.push(finding);
+  for (const finding of contentScan.reviewed) reviewed.push(finding);
 }
 async function collect(relative = '') {
   for (const entry of (await readdir(join(root, relative), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -240,7 +201,7 @@ async function collect(relative = '') {
     if (entry.isDirectory()) { await collect(path); continue; }
     if (!entry.isFile()) throw new Error(`Source export refuses special file: ${path}`);
     const ext = extension(path);
-    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path) || /^scripts\/published-text\.(?:deny|allow)list$/.test(path);
+    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve|slack|workflow-ui)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path) || /^scripts\/published-text\.(?:deny|allow)list$/.test(path);
     if (!isText && !binaryExtensions.has(ext)) throw new Error(`Unreviewed source-export file type: ${path}`);
     const bytes = await readFile(join(root, path));
     if (ext === '.pdf' && !assetsLines.some(line => line.includes(`\`${path.split('/').at(-1)}\``) && line.includes(sha256(bytes)))) throw new Error(`Unreviewed PDF: ${path} is not in ASSETS.md with its SHA-256 ${sha256(bytes)} on its line`);

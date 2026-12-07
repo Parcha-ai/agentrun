@@ -28,7 +28,7 @@ The token goes on stdin, never on the command line:
 agentrun login --base-url "$AGENTRUN_BASE_URL" < token.txt
 ```
 
-Never print, echo or log the token, and never pass it as an argument; the CLI never prints it. `agentrun logout` removes the config file. Keys and other secrets are set in the console, signed in: the token can't write one, so no command does (`agentrun tool-keys list` names the keys and fields, and whether each is set, never a value).
+Never print, echo or log the token, and never pass it as an argument; the CLI never prints it. `agentrun logout` revokes the kept key on its server where the server offers that (`revoked` in its output says whether it did), then removes the config file. Keys and other secrets are set in the console, signed in: the token can't write one, so no command does (`agentrun tool-keys list` names the keys and fields, and whether each is set, never a value).
 
 ## Connect agent
 

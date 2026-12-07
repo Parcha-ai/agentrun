@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { codexOf, codexStateSeedRoot, makeCodexStateSeed, startCodexStateSeed } from "../dist/adapters.js";
+import { CODEX_SEED_WAIT_MS, codexOf, codexStateSeedRoot, makeCodexStateSeed, startCodexStateSeed } from "../dist/adapters.js";
+import { heldCodexStateSeed } from "../dist/codex-seed-held.js";
 import { harnessesOf, installDirOf } from "../dist/harness-install.js";
 import { linkHarnesses } from "./support.mjs";
 import { CODEX_VERSION } from "@parcha/agentrun-harness-codex";
@@ -170,7 +171,7 @@ test("a run's process, another user than the data's, reads the seed: the harness
   assert.deepEqual(given.stateSeed, { root: codexStateSeedRoot(data), owner: 65534 });
 });
 
-test("a runner whose runs run as its own user, the data's owner, makes no seed, removes one an earlier start made, and says why once", async (t) => {
+test("a runner whose runs run as its own user, the data's owner, holds its seed in memory, removes one an earlier start made, and says so once; one whose runs are in its own process makes none", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await linkHarnesses(data);
@@ -180,12 +181,17 @@ test("a runner whose runs run as its own user, the data's owner, makes no seed, 
     assert.ok(statSync(codexStateSeedRoot(data)).isDirectory());
     const lines = [];
     const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), runsAs ? { runsAs } : undefined);
+    t.after(() => seeding.stop());
     // Gone before the start goes on to its claims: a run of this runner's own uid could write it for the next slot-mode start.
     assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, String(runsAs));
     await seeding.done;
     assert.equal(lines.length, 1, String(runsAs));
-    assert.match(lines[0], /^no state seed for Codex [\d.]+: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
-    assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, "nothing made");
+    if (runsAs) assert.match(lines[0], /^Codex [\d.]+'s state seed made in \d+ ms, held by this runner: each Codex run starts on a copy of it$/);
+    else assert.match(lines[0], /^no state seed for Codex [\d.]+: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
+    assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, "nothing on disk");
+    assert.equal(heldCodexStateSeed(data, "codex") !== undefined, runsAs === "process", String(runsAs));
+    await seeding.stop();
+    assert.equal(heldCodexStateSeed(data, "codex"), undefined, "let go at the runner's stop");
   }
 });
 

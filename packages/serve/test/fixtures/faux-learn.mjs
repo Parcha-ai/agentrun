@@ -1,5 +1,6 @@
 // A faux model and a faux harness for learning's tests, no key and no network. A run answers "Job answer." (or, when
-// its instructions say "Say your prompt.", the system prompt it was given). Its compile turn (learn/compile.ts, asked
+// its instructions say "Say your prompt.", the system prompt it was given, and on pi, when they also say "Say your
+// tools.", each tool it was given after it, by name and description). Its compile turn (learn/compile.ts, asked
 // when the agent's job is due to be compiled) answers with the workflow block a `Compile: <JSON string>` line of the
 // instructions gives, as given, else COMPILED, a one-node workflow the checks and the dry run pass; a re-ask the checks
 // sent back is answered the same way.
@@ -26,7 +27,7 @@ const textOf = (value) => (typeof value === "string" ? value : Array.isArray(val
 /** pi-ai's system prompt and every system message's text and sections, as the model would see them. */
 const systemOf = (context) => [context.systemPrompt, ...context.messages.filter((m) => m.role === "system").flatMap((m) => [textOf(m.content), ...Object.values(m.sections ?? {}).map(textOf)])].filter(Boolean).join("\n");
 
-const answerOf = (system) => (/Say your prompt\./.test(system) ? system : "Job answer.");
+const answerOf = (system, tools = []) => (/Say your prompt\./.test(system) ? [system, ...(/Say your tools\./.test(system) ? tools.map((tool) => `## ${tool.name}\n${tool.description}`) : [])].join("\n\n") : "Job answer.");
 /** The compile turn's answer, by the instructions in `system`. */
 const compiledOf = (system) => {
   const given = /^Compile: (".*")$/m.exec(system)?.[1];
@@ -68,7 +69,7 @@ export default function reply(context, faux) {
   }
   const reads = readsOf(system);
   if (done < reads.length) return faux.message(faux.toolCall("read", { path: reads[done] }), { stopReason: "toolUse" });
-  return faux.message(answerOf(system));
+  return faux.message(answerOf(system, [...(context.tools ?? []), ...context.messages.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []))]));
 }
 
 /** As a faux harness (claude-agent and codex): the job's answer, then the compile turn's, when one is asked. */

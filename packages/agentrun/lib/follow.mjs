@@ -139,9 +139,12 @@ async function getJson(client, path, reached, deadline) {
   }
 }
 
-/** The run printed, a line on stderr for one that waits on a person, and its exit code. */
+/** The run printed, a line on stderr for one that waits on a person, and its exit code. An ended run's learning receipt
+ *  (`learning_receipt.text`, what learning did on it) is one line on stderr after it, so stdout stays the run's JSON. */
 function settle(client, run, id) {
   client.print(run);
+  const receipt = run.learning_receipt?.text;
+  if (typeof receipt === "string" && receipt) client.io.stderr.write(`${receipt.replace(/[\r\n]+/g, " ")}\n`);
   if (!PERSON.has(run.status)) return EXIT[run.status];
   const go = `then \`agentrun runs wait ${id}\``;
   const why = run.status === "paused" ? `is paused: resume it with \`agentrun runs resume ${id}\``

@@ -1,4 +1,5 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
+import type { ArchilTakeOver } from "./mount-archil.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -90,6 +91,12 @@ export interface GpuCapability {
 	region?: string;
 	/** The size a GPU computer gets for each GPU (the vendor's defaults). */
 	perGpu?: { cpus: number; memoryMb: number; diskMb: number };
+	/**
+	 * The images a GPU computer starts from, where the provider makes them from these alone and its check() refuses any
+	 * other with GPUs (Daytona: its GPU snapshot, or its default). Absent: any image the configuration takes. The router
+	 * reads it (route.ts offerRefusal), so it never offers GPUs from an image the provider would refuse.
+	 */
+	images?: string[];
 	/** The mount kinds a GPU computer takes, where fewer than capabilities().mount: a synced folder, which needs no FUSE. */
 	mounts?: MountKind[];
 	/**
@@ -152,11 +159,16 @@ export interface AllowCapability {
  */
 export type DaemonMode = "pid1" | "child" | "none";
 
+/** What keeps a computer's programs apart (capabilities().isolation); descriptor.ts ISOLATIONS lists them, weakest first. */
+export type Isolation = "host" | "container" | "gvisor" | "microvm" | "vm" | "machine";
+
 export interface ComputerCapabilities {
 	/** What the computer is: the shape its tools take. With daemon, it sets which groups are Core. */
 	kind: ComputerKind;
 	/** Who ends a computer at its deadline: the vendor, or our janitor by label. */
 	lifetime: "vendor" | "janitor";
+	/** Listing for recovery with ownership labels: bulk across runs with an empty filter, or scoped to one run. */
+	listing?: "bulk" | "scoped";
 	/** The network forms it makes: of its descriptor's network (the forms all its configurations make), its own. */
 	network: NetworkForm[];
 	/** With network "allow": what an allowlist may hold and which ports it opens. */
@@ -171,7 +183,7 @@ export interface ComputerCapabilities {
 	 * What keeps the computer's programs apart from everything else. host: they are processes of the machine the
 	 * provider runs on, as its user (the local browser's Chrome, held only by Chrome's own sandbox and its egress proxy).
 	 */
-	isolation: "container" | "gvisor" | "microvm" | "vm" | "machine" | "host";
+	isolation: Isolation;
 	os: ComputerOs;
 	/**
 	 * With release "stop": true when a stop ends in deletion, so release(ref, "stop") leaves no computer, listed or
@@ -439,6 +451,9 @@ export interface CallContext {
 	signal?: AbortSignal;
 }
 
+/** A bulk recovery list can ignore foreign names and nonterminal run hashes before reading any guest. */
+export type BulkRecoveryFilter = { serverId: string; runHashes: ReadonlySet<string> };
+
 /** One value Settings offers for a picked key (keyChoices): the value saved, and the words a person picks it by. */
 export interface KeyChoice {
 	value: string;
@@ -455,6 +470,9 @@ export interface KeyChoice {
 export interface CreateContext extends CallContext {
 	requestId: string;
 	mark?: CreateMark;
+	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
+	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
+	archilTakeOver?: ArchilTakeOver;
 }
 
 /**
@@ -508,6 +526,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
  */
 export interface ReleaseContext extends CallContext {
 	claim?: ComputerClaim;
+	/** Scoped recovery can make one release request under its current terminal-run check. */
+	oneAttempt?: boolean;
 }
 
 /** A live connection to a computer's daemon. */
@@ -542,6 +562,12 @@ export interface ComputerProvider {
 	attach(ref: { id: string } | { labels: Record<string, string> }, context?: AttachContext): Promise<Result<AttachedComputer>>;
 	/** Every computer this provider made that carries all of these labels: the janitor's view. */
 	list(labels: Record<string, string>, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	listForBulkRecovery?(filter: BulkRecoveryFilter, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** A complete active list for exactly this run, or a failure, in at most two requests. Providers exposing this
+	 *  method must honor oneAttempt on release and bound confirmation reads to seven requests. */
+	listForRecovery?(runId: string, context?: CallContext): Promise<Result<ComputerInfo[]>>;
+	/** Scoped recovery looks back this far from a run's end. Defaults to the provider's maximum lifetime. */
+	readonly recoveryLookbackMs?: number;
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
@@ -576,8 +602,11 @@ export interface ComputerProvider {
 	 * labels (the computer's spec labels it carries) `mine` answers true for is removed: a host shared by several callers
 	 * has each remove its own alone. `mine` is asked before the provider reads the leftover's computer, so a caller whose
 	 * answer says no create of its own is under way makes that read the last word.
+	 * With `claimsBelow` (`labels` then name one run, RUN_LABEL), a leftover of that run whose epoch label reads below it
+	 * is an ended claim's (releaseOlder: a later claim holds the run, or the run is over), with no create of it under way:
+	 * removed whatever its age. One whose computer is there is never removed, with it or without.
 	 */
-	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean> }): Promise<Result<string[]>>;
+	sweepLeftovers?(context: { labels: Record<string, string>; now: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean>; claimsBelow?: number }): Promise<Result<string[]>>;
 	/**
 	 * One account-level read with the provider's keys (a list by label, the vendor's whoami) that never creates a
 	 * computer, so it never spends: Settings' "test connection". ok with words on what it read, or the error: unauthorized

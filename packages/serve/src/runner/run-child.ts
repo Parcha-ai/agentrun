@@ -1,25 +1,30 @@
-// A run's own process (run-child-host.ts starts it, one per claim): `node --import dist/secrets.js dist/runner/run-child.js`,
-// as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from descriptor 3 and
-// closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
+// A run's own process (run-child-host.ts starts it, one per claim): `node --max-semi-space-size=N --import
+// dist/runner/run-child-oom.js --import dist/secrets.js dist/runner/run-child.js`, or the runner bundle's three
+// (childArgv), as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from
+// descriptor 3 and closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
 //
 // It runs the claim's loop as the runner would have in its own process (the dispatch, the run's harness loop), with what
 // the runner holds asked over the channel: the run's journal (the runner's, behind its fence), the store's reads of the
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
 // the channel closes under it (its runner gone).
+// First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads. Its
+// start's `--import` (childArgv) runs it sooner, before this module's graph is read, and before a split bundle's chunks.
+import "./run-child-oom.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import { type Claim, type Command, type HeldState, type Journal, type Loop, type LoopDeps, recoveriesDone, type StopReason } from "./loop-contract.js";
-import { heldRedactor, processSecretRedactor } from "./redact.js";
-import { Channel } from "./run-channel.js";
+import { runProcessRedactor } from "./redact.js";
+import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
+import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
-import type { JournalReads, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { startSecretlint } from "../secret-cut.js";
 
@@ -56,36 +61,20 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
-/** A journal's reads for run `runId`, each `call(read, args)` to the runner with the arguments the caller gave but its
- *  context (the runner reads with its own: run-child-host.ts readOf). */
-function readerOf(runId: string, call: (read: string, args: unknown[]) => Promise<unknown>): JournalReads {
-  const read = (method: string, ...args: unknown[]) => call(method, args) as Promise<never>;
-  return {
-    runId,
-    conversation: (id) => read("conversation", id),
-    scanConversations: (query, limit, cursor) => read("scanConversations", query, limit, cursor),
-    entry: ((...args: unknown[]) => (args.length >= 3 ? read("entry", args[0], args[1]) : read("entry", args[0]))) as JournalReads["entry"],
-    findLatestHeadMarker: (conversation, at) => read("findLatestHeadMarker", conversation, at),
-    scanEntries: (query, limit, cursor) => read("scanEntries", query, limit, cursor),
-    task: (id) => read("task", id),
-    scanTasks: (query, limit, cursor) => read("scanTasks", query, limit, cursor),
-    submission: (id) => read("submission", id),
-    scanSubmissions: (query, limit, cursor) => read("scanSubmissions", query, limit, cursor),
-    submissionByRequest: (conversation, request) => read("submissionByRequest", conversation, request),
-    findDocument: (address, at) => read("findDocument", address, at),
-    document: ((address: unknown, at: unknown) => read("document", address, at)) as JournalReads["document"],
-    scanDocuments: ((query: unknown, limit: unknown, cursor: unknown) => read("scanDocuments", query, limit, cursor)) as JournalReads["scanDocuments"],
-    commitsAfter: (after, limit) => read("commitsAfter", after, limit),
-    close: async () => {},
-  };
-}
+/** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
+ *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */
+let refusal: TurnTooLarge | ReadsBusy | undefined;
+const refused = (error: unknown): never => {
+  if (error instanceof TurnTooLarge || error instanceof ReadsBusy) refusal ??= error;
+  throw error;
+};
 
 /** The run's journal, the runner's of the claim: every write and read made there, under its fence. */
 function remoteJournal(claim: Claim): Journal {
   return {
-    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args)),
+    ...readerOf(claim.runId, (read, args) => channel.call("journal", read, args).catch(refused)),
     async commit(batches, receive) {
-      const { result, seqs } = (await channel.call("journal", "commit", [batches])) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
+      const { result, seqs } = (await commitWithin(() => channel.call("journal", "commit", [batches])).catch(refused)) as { result: Awaited<ReturnType<Journal["commit"]>>; seqs: [number, never][] };
       for (const [index, seq] of seqs) receive(index, seq);
       return result;
     },
@@ -122,6 +111,9 @@ channel.expose("loop", async (method, args) => {
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
+      // Every secret this process holds, and the run's own tool keys carried as its runner carries them, read from what its
+      // pipe handed it: its native journals cut them before they name a record.
+      const own = runProcessRedactor(init.claim.runId);
       const loopDeps: LoopDeps = {
         journal: () => journal,
         flush: () => channel.call("runner", "flush", []) as Promise<void>,
@@ -135,13 +127,25 @@ channel.expose("loop", async (method, args) => {
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
         live: (reader) => void (read = reader),
-        redact: heldRedactor(processSecretRedactor()),
+        // Its first model request, told to its runner's claim reserve (run-child-host.ts starting).
+        modelAsked: () => channel.post("runner", "asked", []),
+        redact: own.redact,
         ...(init.releaseBoundMs === undefined ? {} : { releaseBoundMs: init.releaseBoundMs }),
         ...(init.releaseMarginMs === undefined ? {} : { releaseMarginMs: init.releaseMarginMs }),
         releaseBy: () => releaseBy,
       };
+      // A carried name it was not handed fails closed (carriedRecordCut refuses every native journal write of the run);
+      // said here, by name only.
+      if (own.unhanded.length) deps.log?.(`run ${init.claim.runId}: its process was not handed ${own.unhanded.join(", ")}, which the run carries: no native journal record of it is written`);
+      // The claim's launch as its runner read it for this start (ChildInit.read), once; any later read is the store's.
+      let handed = init.read;
+      const launchOf = async (runId: string) => {
+        const read = handed;
+        handed = undefined;
+        return read && runId === init.claim.runId ? { body: read.launchBody } : await store.runs.launch(runId);
+      };
       // Its runner counted the harness's key rows before it made this process (staysInRunner): never again here.
-      loop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
+      loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
       let last = "";
@@ -164,7 +168,7 @@ channel.expose("loop", async (method, args) => {
         channel.post("runner", "live", [state, keeps]);
       }, LIVE_POLL_MS);
       try {
-        return await loop.start(init.claim);
+        return await startAnswer(loop.start(init.claim), () => refusal);
       } finally {
         clearInterval(poll);
       }
@@ -179,6 +183,10 @@ channel.expose("loop", async (method, args) => {
       // The close's cut of the release, for a loop already stopping (run-child-host.ts closing).
       if (typeof args[0] === "number") releaseBy = args[0];
       return (await loopMade).closing?.();
+    case "ping":
+      // The runner's ask that this process answer (run-child-host.ts watch): answered at once, from its event loop, so a
+      // process stopped, stuck in the kernel or spinning answers nothing, and its runner kills it and hands its run back.
+      return true;
     default:
       throw new Error(`a run's loop has no ${method}`);
   }

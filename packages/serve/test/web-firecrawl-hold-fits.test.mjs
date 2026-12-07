@@ -89,16 +89,17 @@ test("an uncapped run sends the scrape as asked and charges the credits reported
   assert.equal(pdfPagesOf(run.sent[0]), FIRECRAWL_PDF_PAGES_IN_TIME, "the pages asked, unchanged, on an uncapped run");
   near(run.paid.spentUsd(), credits(3), "the 3 credits reported");
   const fee = { name: "Parallel's search", by: "parallel", usd: 0.001, basis: "Parallel's list price" };
-  await bookedIn({ call: "c8", paid: run.paid }, () => paidRequest(fee, async () => new Response("{}", { status: 200 })));
+  await bookedIn({ call: "c8", paid: run.paid }, () => paidRequest(fee, async () => ({ billed: true })));
   near(run.paid.spentUsd(), credits(3) + 0.001, "charged its $0.001 price, never $0");
 });
 
-test("paidRequest settles a fee held below its price at no more than the hold, whatever `charged` says", async () => {
+test("paidRequest settles a fee held below its price at no more than the hold, whatever cost its send says", async () => {
   const run = await cappedRun(0.5, () => page({ creditsUsed: 1 }));
   const fee = { name: "Firecrawl's scrape", by: "firecrawl", usd: 9.9, basis: "Firecrawl's most for a scrape", least: { usd: 0.00099, basis: "one page" } };
   let told;
-  const response = await bookedIn({ call: "c9", paid: run.paid }, () => paidRequest(fee, async (heldUsd) => ((told = heldUsd), new Response("{}", { status: 200 })), () => 7));
-  assert.equal(response.status, 200);
+  const charge = await bookedIn({ call: "c9", paid: run.paid }, () => paidRequest(fee, async (heldUsd) => ((told = heldUsd), { billed: true, cost: { usd: 7, basis: "the $7 said" } })));
+  assert.equal(charge.kind, "billed");
+  near(charge.usd, 0.5, "its Charge is the hold");
   near(told, 0.5, "send is told the $0.50 held");
   near(run.paid.spentUsd(), 0.5, "charged the hold, not the $7 said");
 });

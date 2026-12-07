@@ -503,7 +503,8 @@ test('the merge queue\'s archives are made in a workflow of their own, where onl
   assert.deepEqual(Object.keys(queue.jobs), [JOB, SIGN_JOB, SMOKE_JOB]);
   for (const name of [JOB, SIGN_JOB, SMOKE_JOB]) assert.equal(ci.jobs[name], undefined, `ci.yml has no ${name}`);
   assert.deepEqual(queue.permissions, { contents: 'read' });
-  assert.deepEqual(queue.jobs[JOB].permissions, { contents: 'read' }, 'the build tools run here: no OIDC token beside them');
+  assert.deepEqual(queue.jobs[JOB].permissions, { contents: 'read', actions: 'read' }, 'the build tools run here: no OIDC token beside them, and a token that reads runs only');
+  assert.deepEqual(queue.jobs[JOB].steps.filter(step => JSON.stringify(step).includes('token')).map(step => step.id), ['running'], 'the token goes to the one step that reads release-cut.yml\'s runs');
   assert.deepEqual(queue.jobs[SIGN_JOB].permissions, { contents: 'read', 'id-token': 'write', attestations: 'write' }, 'the only job that signs');
   assert.deepEqual(queue.jobs[SMOKE_JOB].permissions, { contents: 'read' }, 'the smoke runs code from the registry: it signs nothing');
   for (const [name, job] of Object.entries(ci.jobs)) for (const scope of ['id-token', 'attestations']) assert.equal(job.permissions?.[scope], undefined, `${name} holds no ${scope}`);
@@ -537,7 +538,7 @@ test('release-sign signs every archive, packed.json and the tree of each cut, as
   }
   const keeps = queue.jobs[JOB].steps.filter(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.deepEqual(keeps.map(step => step.id), ['keep', 'keep-alone', 'keep-after']);
-  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'after-tree': '${{ steps.after.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}', 'after-archives-id': '${{ steps.keep-after.outputs.artifact-id }}' });
+  assert.deepEqual(queue.jobs[JOB].outputs, { date: '${{ steps.date.outputs.date }}', previous: '${{ steps.cut.outputs.previous }}', running: '${{ steps.running.outputs.running }}', 'running-date': '${{ steps.running.outputs.running-date }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}', 'after-tree': '${{ steps.after.outputs.tree }}', 'archives-id': '${{ steps.keep.outputs.artifact-id }}', 'alone-archives-id': '${{ steps.keep-alone.outputs.artifact-id }}', 'after-archives-id': '${{ steps.keep-after.outputs.artifact-id }}' });
 });
 const what = step => step.uses ? `uses ${step.uses.replace(/@.*$/, '')}${step.with?.stage ? ` ${step.with.stage}` : ''}` : `run ${step.run.trim().split('\n').at(-1)}`;
 
@@ -554,7 +555,8 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
     'uses actions/setup-node',
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
     'run echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"',
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --running-cut >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" >> "$GITHUB_OUTPUT"',
     'run git checkout -q --detach "$RELEASE_TAG"',
     'uses ./.github/actions/release-archives pack',
     'uses actions/upload-artifact',
@@ -573,6 +575,14 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
   const cut = job.steps[at(/release-cut\.mjs --local --sha/)];
   assert.equal(cut.id, 'cut');
   assert.equal(cut.env.CUT_DATE, '${{ steps.date.outputs.date }}', 'dated as release-smoke cuts it again');
+  // release-cut.yml's run in progress: its commit's release is tagged here first (cutRunning), so the cuts are on it as on GitHub.
+  const running = job.steps[at(/release-cut\.mjs --running-cut/)];
+  assert.equal(running.id, 'running');
+  assert.deepEqual(running.env, { GH_TOKEN: '${{ github.token }}' });
+  assert.equal(running.if, undefined);
+  assert.equal(cut.env.RUNNING, '${{ steps.running.outputs.running }}');
+  assert.equal(cut.env.RUNNING_DATE, '${{ steps.running.outputs.running-date }}', 'that release dated as that run cut it, though it tags after midnight');
+  assert.ok(at(/release-cut\.mjs --running-cut/) < at(/release-cut\.mjs --local --sha/), 'read before the first cut');
   const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
   const build = at(/^\.\/\.github\/actions\/release-archives$/);
   const upload = at(/^actions\/upload-artifact@[0-9a-f]{40}$/);
@@ -635,7 +645,7 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     'uses actions/checkout',
     'uses actions/setup-node',
     `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
-    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" --running "$RUNNING" --running-date "$RUNNING_DATE" --previous "$PREVIOUS" >> "$GITHUB_OUTPUT"',
     'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
     'uses actions/download-artifact',
     'uses ./.github/actions/release-archives smoke',
@@ -664,6 +674,9 @@ test('the merge queue smokes those archives in a job of its own, after they are 
     assert.deepEqual(at(7).with, { name: receiptName(`\${{ needs.release-archives.outputs.${tree} }}`), path: receiptPaths, 'include-hidden-files': true, 'if-no-files-found': 'error', 'retention-days': 3, overwrite: true }, 'its receipts, and none of the archives: release.yml takes the bytes from release-archives only');
     for (const index of [4, 5, 6, 7]) assert.equal(at(index).if, when);
   }
+  assert.equal(steps[3].env.RUNNING, '${{ needs.release-archives.outputs.running }}', 'the release release-archives tagged first, tagged here first again unless GitHub has it by now');
+  assert.equal(steps[3].env.RUNNING_DATE, '${{ needs.release-archives.outputs.running-date }}');
+  for (const index of [8, 13]) for (const key of ['RUNNING', 'RUNNING_DATE']) assert.equal(steps[index].env[key], undefined, 'the first cut tagged it: the later cuts are on it');
   assert.equal(steps[8].if, "needs.release-archives.outputs.alone-tree != ''");
   assert.match(steps[9].run, /^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n/, 'a clean tree for the second cut');
   assert.equal(steps[13].if, "needs.release-archives.outputs.after-tree != ''");
@@ -716,6 +729,9 @@ test('Discord reads the published URL and can fail without failing the release',
   assert.ok(announced > published);
   assert.equal(steps[announced].env.RELEASE_URL, `\${{ steps.${steps[published].id}.outputs.url }}`);
   assert.equal(steps[announced].env.DISCORD_WEBHOOK_URL, '${{ secrets.DISCORD_RELEASES_WEBHOOK_URL }}');
+  assert.equal(steps[announced].env.DISCORD_RELEASE_EDITOR_API_KEY, '${{ secrets.DISCORD_RELEASE_EDITOR_API_KEY }}');
+  assert.equal(steps[announced].env.DISCORD_RELEASE_EDITOR_AGENT_ID, '${{ vars.DISCORD_RELEASE_EDITOR_AGENT_ID }}');
+  assert.match(steps[announced].run, /\$RUNNER_TEMP\/changelog/);
   assert.equal(steps[announced]['continue-on-error'], true);
 });
 

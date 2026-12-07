@@ -46,6 +46,8 @@ const SENTENCE = {
   down: (p) => `${p} couldn't be reached. Try again, or pick another place in Settings.`,
   machine: (p, kind) => `${p} refused the ${kind}, or no longer has it. Try again, and a new one starts.`,
   other: (p) => `${p} answered with an error. The server log has the details.`,
+  // This server's own build missing, never the provider's doing: the provider is named by the lead the site says it in.
+  daemon: (_p, kind) => `this server has no computerd build for it (the daemon every ${kind} computer runs); the server log says how to build or reinstall it, then try again.`,
 };
 
 /** One row per class, each told by its structure alone (the computer package's code), and an unknown one: a code that
@@ -56,6 +58,7 @@ const ROWS = [
   { name: "provider down or unreachable", cls: "down", error: (lead) => ({ code: "unreachable", message: RAW(lead) }) },
   { name: "machine refused or gone", cls: "machine", error: (lead) => ({ code: "not_found", message: RAW(lead) }) },
   { name: "other (the vendor's own failure)", cls: "other", error: (lead) => ({ code: "vendor", vendor: "docker", message: RAW(lead) }) },
+  { name: "this server's computerd build missing", cls: "daemon", error: (lead) => ({ code: "no_daemon", message: RAW(lead) }) },
   { name: "unknown", cls: "other", error: (lead) => ({ code: "invalid", message: RAW(lead) }) },
 ];
 
@@ -266,13 +269,14 @@ test("a provider error told by its text alone (the vendor's own code) reads its 
 });
 
 /** One row per class for the run's disk (Archil), each told by its structure (an HTTP status, or the disk gone), and
- *  an unknown one: no status, text that names no class. */
+ *  an unknown one: no status, text that names no class. A 5xx or a status no class names is an answer Archil gave as an
+ *  error, and its words carry the status (`words`) in place of the class's sentence. */
 const DISK_ROWS = [
   { name: "key refused", cls: "key", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(401, "Unauthorized", RAW(lead)); }) },
   { name: "quota or billing", cls: "quota", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(429, "SlowDown", RAW(lead)); }) },
-  { name: "provider down or unreachable", cls: "down", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
+  { name: "provider down or unreachable", cls: "down", words: "Archil answered with an error (HTTP 503). Try again in a minute. The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(503, "ServiceUnavailable", RAW(lead)); }) },
   { name: "disk gone", cls: "machine", fail: (disk, lead) => (disk.gone = { region: "aws-us-east-1", words: RAW(lead) }) },
-  { name: "other", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
+  { name: "other", cls: "other", words: "Archil answered with an error (HTTP 400). The server log has its answer.", fail: (disk, lead) => (disk.getRange = async () => { throw new FakeDiskError(400, "InvalidRequest", RAW(lead)); }) },
   { name: "unknown", cls: "other", fail: (disk, lead) => (disk.getRange = async () => { throw new Error(RAW(lead)); }) },
 ];
 
@@ -290,10 +294,36 @@ for (const [n, row] of DISK_ROWS.entries()) {
     assert.ok(error, "the read fails");
     assert.equal(error.code, "UNAVAILABLE");
     assert.ok(error.message.startsWith(`read "notes.md": `), error.message);
-    sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    if (row.words === undefined) sayOnly(error.message, row.cls, "Archil", "disk", "the read's error");
+    else {
+      for (const leak of LEAKS) assert.ok(!error.message.includes(leak), `no ${JSON.stringify(leak)} in ${JSON.stringify(error.message)}`);
+      assert.equal(error.message, `read "notes.md": ${row.words}`);
+    }
     loggedOnce(lines, lead, "run-1", "files", row.cls, "the read");
   });
 }
+
+test("a create its provider fails for this server's missing computerd build ends the run in those words, never as the machine refused or gone; the provider's words, with its fix, on the claim's daemon line", async () => {
+  const { record, run } = await claim();
+  const said = "no daemon binary at /tmp/wsb/x/computerd-linux-amd64: run `pnpm --filter @parcha/agentrun-computer run build:daemon`";
+  record.createFails = { code: "no_daemon", message: said };
+  const error = await firstStart(await run());
+  assert.ok(error);
+  assert.equal(error.code, "computer_unavailable");
+  assert.equal(error.message, "Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
+  assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
+});
+
+test("the daemon class is read from code no_daemon alone, never from text; CLASS_CODE says it again as no_daemon", async () => {
+  const { CLASS_CODE, providerErrorClass, providerErrorWords, providerError, reworded } = await import("../dist/workspace/provider-error-words.js");
+  assert.equal(CLASS_CODE.daemon, "no_daemon");
+  const missing = { code: "no_daemon", message: "no daemon binary at /x/computerd: reinstall @parcha/agentrun-computer" };
+  for (const error of [missing, providerError(missing), reworded(providerError(missing), "again"), { code: CLASS_CODE.daemon, message: "" }]) assert.equal(providerErrorClass(error), "daemon", JSON.stringify(error));
+  assert.deepEqual(providerErrorWords(missing, { provider: "Archil", kind: "sandbox" }), { class: "daemon", words: SENTENCE.daemon("Archil", "sandbox") });
+  // The same words under another code are that code's class: the text names none.
+  assert.equal(providerErrorClass({ ...missing, code: "not_found" }), "machine");
+  assert.equal(providerErrorClass({ message: missing.message }), "other");
+});
 
 test("serve's own refusal at the claim passes as it is, never as a provider's 'other', and logs no provider line", async () => {
   // A spec the computer can't be made with is serve's own refusal (code computer_unavailable, as computerSpecOf throws

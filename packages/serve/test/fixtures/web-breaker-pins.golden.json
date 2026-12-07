@@ -55,7 +55,7 @@
    "lines": [
     "event=web_provider_held provider=parallel tool=key kind=quota until=run",
     "event=web_provider_held provider=parallel tool=search kind=quota until=run",
-    "event=web_receipt op=search provider=none tries=parallel:error/HTTP_402 classifier=off cost_usd=0.001"
+    "event=web_receipt op=search provider=none tries=parallel:error/HTTP_402 classifier=off cost_usd=0"
    ]
   },
   {
@@ -78,7 +78,7 @@
    },
    "lines": [
     "event=web_provider_held provider=parallel tool=search kind=rate until=<iso>",
-    "event=web_receipt op=search provider=none tries=parallel:error/HTTP_429 classifier=off cost_usd=0.001"
+    "event=web_receipt op=search provider=none tries=parallel:error/HTTP_429 classifier=off cost_usd=0"
    ]
   },
   {

@@ -52,10 +52,10 @@ test("the image keeps serve's scripts: the context's allowlist takes packages/ w
   for (const line of ignore.filter((one) => !one.startsWith("!") && !testFiles.includes(one))) assert.equal(/scripts|\.mjs/.test(line), false, `.dockerignore leaves out no script: ${line}`);
   const stages = (await readFile(DOCKERFILE, "utf8")).split(/^FROM /m).slice(1);
   assert.match(stages.find((stage) => /^\S+ AS build\n/.test(stage)) ?? "", /^COPY packages packages$/m, "the build stage copies packages/ whole");
-  // serve's archive holds no scripts/: the layout copies the two the image runs (the dial conformance run and the harness
-  // bake a derived image repeats) from the context, after serve is laid.
+  // serve's archive holds no scripts/: the layout copies the three the image runs (the dial conformance run, the harness
+  // bake a derived image repeats, and the runner's bundle, which the layout runs itself) from the context, after serve is laid.
   const layout = stages.find((stage) => /^\S+ AS layout\n/.test(stage)) ?? "";
-  assert.match(layout, /^COPY packages\/serve\/scripts\/dial-conformance\.mjs packages\/serve\/scripts\/bake-harnesses\.mjs packages\/serve\/scripts\/$/m, "the layout copies serve's dial-conformance.mjs and bake-harnesses.mjs");
+  assert.match(layout, /^COPY packages\/serve\/scripts\/dial-conformance\.mjs packages\/serve\/scripts\/bake-harnesses\.mjs packages\/serve\/scripts\/bundle-runner\.mjs packages\/serve\/scripts\/$/m, "the layout copies serve's dial-conformance.mjs, bake-harnesses.mjs and bundle-runner.mjs");
   assert.ok(layout.indexOf("COPY packages/serve/scripts/") > layout.indexOf("lay-packages.mjs /tmp/packed /src"), "after the packages are laid, which empties each package's folder");
   assert.match(stages.at(-1) ?? "", /^COPY --from=layout --chown=root:root \/src\/packages \/opt\/agentrun\/packages$/m, "the final stage copies the layout's packages to /opt/agentrun");
 });
@@ -114,9 +114,12 @@ test("the Dockerfile removes the CLIs from the dependencies the image takes, and
   assert.ok(build.indexOf("rm -rf node_modules/@anthropic-ai/claude-agent-sdk ") > build.indexOf("node scripts/build-workspaces.mjs"), "the build stage removes them after the workspace's build");
   assert.match(final, /^COPY --from=runtime-deps --chown=root:root \/src\/node_modules \/opt\/agentrun\/node_modules$/m, "the image's node_modules is the runtime's dependencies");
   assert.doesNotMatch(final, /^COPY --from=(?!runtime-deps )\S+ [^\n]*node_modules/m, "and no other stage's");
-  const copies = [...final.matchAll(/^COPY [^\n]* \/opt\/agentrun\S*$/gm)].map((copy) => copy.index);
+  // Under /opt/agentrun: the tree itself or a path in it, never a sibling such as /opt/agentrun-codex (the pane's baked
+  // Codex, outside the tree the check reads).
+  const copies = [...final.matchAll(/^COPY [^\n]* \/opt\/agentrun(?:\/\S*)?$/gm)].map((copy) => copy.index);
   const run = final.indexOf("RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun");
   assert.equal(copies.length, 3, "the final stage puts three things under /opt/agentrun: the runtime's node_modules, the layout's packages and the one repository script they import");
   assert.ok(run > Math.max(...copies), "the final stage runs the image check after everything under /opt/agentrun is in");
+  assert.doesNotMatch(final, /^COPY [^\n]* \/opt\/agentrun\/\S*codex\S*$/m, "the pane's baked Codex goes beside the tree, not in it");
   assert.ok(run < final.indexOf("USER node"), "the check runs before the image drops to the node user");
 });

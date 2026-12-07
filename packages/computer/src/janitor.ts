@@ -1,6 +1,6 @@
 // The janitor: ends computers whose deadline has passed, for a provider whose vendor does not end them itself; and, on a
 // takeover, the run's computers of an older claim.
-import { epochOf, epochProblem, ownerOf, RUN_LABEL, runProblem } from "./labels.js";
+import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
 import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
 import { type ComputerError, fail, failAs, ok, type Result } from "./result.js";
 
@@ -21,13 +21,15 @@ export interface SweepOptions {
 	 * this store) answers true for its own alone.
 	 */
 	mine?: (labels: Record<string, string>) => boolean | Promise<boolean>;
+	/** Opt in to recovery on a vendor-lifetime provider. Delete only run computers the caller confirms are terminal. */
+	recoverTerminal?: (info: ComputerInfo) => boolean | Promise<boolean>;
 	signal?: AbortSignal;
 }
 
 export interface Swept {
 	/** The names of the computers deleted. */
 	deleted: string[];
-	/** How many were left, their deadline still ahead. */
+	/** How many of the listed computers the sweep left. */
 	kept: number;
 	/** For a provider with sweepLeftovers: what its computers left behind that the sweep removed, by name. */
 	leftovers?: string[];
@@ -77,11 +79,13 @@ async function ownerEnds(info: ComputerInfo, owner: ComputerOwner, at: number, o
  * its owner is gone (ownerGone), or once it has been detached for longer than its owner's idle TTL. One whose owner
  * the janitor cannot read is kept. A
  * provider that declares persistence is swept for its agents' computers alone under lifetime "vendor", since no vendor
- * ends them.
+ * ends them. A caller that opts into recoverTerminal instead sweeps only run computers it confirms are terminal,
+ * regardless of deadline, and does not sweep leftovers.
  */
-export async function sweep(provider: ComputerProvider, { labels = {}, now, ownerGone, mine, signal }: SweepOptions = {}): Promise<Result<Swept>> {
+export async function sweep(provider: ComputerProvider, { labels = {}, now, ownerGone, mine, recoverTerminal, signal }: SweepOptions = {}): Promise<Result<Swept>> {
 	const { lifetime, maxLifetimeMs, persistence } = provider.capabilities();
-	if (lifetime !== "janitor" && persistence === undefined) {
+	const recover = lifetime === "vendor" ? recoverTerminal : undefined;
+	if (lifetime !== "janitor" && persistence === undefined && recover === undefined) {
 		return fail("refused", `the ${provider.id} provider declares lifetime "${lifetime}": its vendor ends its computers itself, so the janitor does not sweep them`);
 	}
 	if (now !== undefined && !(now instanceof Date && !Number.isNaN(now.getTime()))) return fail("invalid", "now must be a Date");
@@ -100,13 +104,15 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 		const tenure = tenureOf(info, persistence);
 		// An agent's computer goes by its owner's rules, never a deadline: one whose owner the janitor cannot read is kept.
 		// A run's goes by its deadline, and under lifetime "vendor" its vendor ends it.
-		const ends = tenure.agent ? tenure.owner !== undefined && (await ownerEnds(info, tenure.owner, at, ownerGone)) : lifetime === "janitor" && !alive(deadline, at, cap);
+		const ends = recover ? !tenure.agent && (await recover(info)) === true
+			: tenure.agent ? tenure.owner !== undefined && (await ownerEnds(info, tenure.owner, at, ownerGone))
+			: lifetime === "janitor" && !alive(deadline, at, cap);
 		if (!ends) {
 			kept++;
 			continue;
 		}
 		if (signal?.aborted) return fail("aborted", `the sweep was aborted; it had deleted ${deleted.join(", ") || "none"}`);
-		const released = await provider.release(ref, "delete");
+		const released = await provider.release(ref, "delete", recover ? { signal } : undefined);
 		if (released.ok) deleted.push(ref.name);
 		else {
 			firstError ??= released.error;
@@ -117,7 +123,7 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	// computer released above takes its own parts with it.
 	let leftovers: string[] | undefined;
 	let leftBehind: string | undefined;
-	if (provider.sweepLeftovers) {
+	if (provider.sweepLeftovers && !recover) {
 		if (signal?.aborted) return fail("aborted", `the sweep was aborted; it had deleted ${deleted.join(", ") || "none"}`);
 		const left = await provider.sweepLeftovers({ labels, now: new Date(at), signal, ...(mine === undefined ? {} : { mine }) });
 		if (left.ok) leftovers = left.value;
@@ -142,6 +148,14 @@ export interface ReleasedOlder {
 	kept: ComputerRef[];
 	/** Of those released, each whose epoch label was missing or not an epoch, with what was wrong: it could not prove it is current. */
 	unproven: Array<{ ref: ComputerRef; problem: string }>;
+	/** For a provider with sweepLeftovers: the parts the run's claims below the epoch left with no computer, removed, by name. */
+	leftovers: string[];
+}
+
+/** A computer with no server label is legacy. A labelled one can only be released by the named server. */
+export function runServerMatches(labels: Record<string, string> | undefined, serverId: string | undefined): boolean {
+	const marked = labels?.[RUN_SERVER_LABEL];
+	return marked === undefined || marked === serverId;
 }
 
 /**
@@ -149,17 +163,22 @@ export interface ReleasedOlder {
  * epoch, and every one of the run whose epoch label is missing or unreadable, since it cannot prove it is current. The
  * run's computers of this epoch are kept. A computer of the run with a higher epoch means a later claim holds the run:
  * the call is refused as fenced before it releases anything. It lists by the run's label, and still holds each listed
- * computer to it: a computer of another run is never touched, whatever list gives.
+ * computer to it. Computers marked for another server are left before comparing their epochs.
  *
- * Every release is attempted. When any fails, the result is an error naming each computer left and why, and what was
- * released: a partial cleanup is never a success, so a caller revokes nothing and mounts nothing after it. An aborted
+ * A provider with sweepLeftovers then removes, after the releases, what the run's claims below the epoch left with no
+ * computer (Docker: the egress proxy and volume of a create cut off before its computer ran), whatever their age: those
+ * claims are over, so none of their creates is under way (claimsBelow). The sweep lists by the run label and checks
+ * the server marker on each part. A part whose computer is still there is kept.
+ *
+ * Every release, and that sweep, is attempted. When any fails, the result is an error naming each computer left and why,
+ * and what was released: a partial cleanup is never a success, so a caller revokes nothing and mounts nothing after it. An aborted
  * call starts no further release and says which ran. It revokes no mount: that is the root helper's, inside the
  * computer, and a deleted computer holds none.
  *
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal }: CallContext = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId }: CallContext & { serverId?: string | undefined } = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
@@ -174,7 +193,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const newer: string[] = [];
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run) continue;
+		if (labels?.[RUN_LABEL] !== run || !runServerMatches(labels, serverId)) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		if (!read.ok) {
@@ -192,8 +211,10 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const detached: ComputerRef[] = [];
 	const failed: string[] = [];
 	let firstError: ComputerError | undefined;
+	let leftovers: string[] = [];
+	let leftBehind: string | undefined;
 	const done = () =>
-		`it released ${released.map((ref) => ref.name).join(", ") || "none"}${detached.length > 0 ? `, detached the agents' ${detached.map((ref) => ref.name).join(", ")}` : ""}${failed.length > 0 ? `, and could not release ${failed.join("; ")}` : ""}`;
+		`it released ${released.map((ref) => ref.name).join(", ") || "none"}${detached.length > 0 ? `, detached the agents' ${detached.map((ref) => ref.name).join(", ")}` : ""}${failed.length > 0 ? `, and could not release ${failed.join("; ")}` : ""}${leftBehind === undefined ? "" : `, and could not remove what its claims left behind: ${leftBehind}`}`;
 	for (const [at, { ref, epoch: was, owned }] of older.entries()) {
 		if (signal?.aborted) {
 			const left = older.slice(at).map((one) => one.ref.name);
@@ -206,8 +227,18 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 			failed.push(`${ref.name} (${was === undefined ? "no epoch" : `epoch ${was}`}): ${result.error.message}`);
 		}
 	}
+	// Then what the run's ended claims left with no computer, after their computers, which take their own parts with them.
+	if (provider.sweepLeftovers) {
+		if (signal?.aborted) return fail("aborted", `${what} was aborted: ${done()}; it did not start the sweep of what its claims left behind`);
+		const left = await provider.sweepLeftovers({ labels: { [RUN_LABEL]: run }, now: new Date(), claimsBelow: epoch, mine: (labels) => runServerMatches(labels, serverId), ...(signal ? { signal } : {}) });
+		if (left.ok) leftovers = left.value;
+		else {
+			firstError ??= left.error;
+			leftBehind = left.error.message;
+		}
+	}
 	if (firstError) return failAs(firstError, `${what} is incomplete: ${done()}`);
-	return ok({ released, detached, kept, unproven });
+	return ok({ released, detached, kept, unproven, leftovers });
 }
 
 /** What a host records around each release releaseUnheld makes. `releasing` runs before a computer's release is sent: a

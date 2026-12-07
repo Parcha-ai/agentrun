@@ -9,7 +9,7 @@
 // the words of every refusal. These doc comments are the contract a new vendor reads (PROVIDERS.md, "The eleven
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
-import type { ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
+import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -103,12 +103,13 @@ export interface MachineHost {
 	 */
 	upload?(id: string, path: string, bytes: Uint8Array, ctx: HostCall): Promise<void>;
 	/**
-	 * The bytes of the file at path in the machine, whole, read as root. Optional, on an exec host alone: one whose exec
-	 * output is slow has it (Daytona's: its toolbox's files/download, where exec's stdout is a log read at about 0.3 MB/s).
+	 * The bytes of the file at path in the machine, whole, read as the user the vendor's exec runs as (root on Daytona,
+	 * the machine's user on boxd). Optional, on an exec host alone: one whose exec output is slow has it (Daytona's: its
+	 * toolbox's files/download, where exec's stdout is a log read at about 0.3 MB/s; boxd's: its fs.readStream).
 	 * A files.read past one chunk then takes its first chunk from the daemon and the rest from one copy of the file the
-	 * adapter makes as the daemon's user (./hosted/download.ts), so root's read never shows what that user cannot read. A
-	 * path that is not there throws. maxBytes is the most the file may hold: one past it throws a HostError of code
-	 * limit, and no more of it than maxBytes and the piece that crossed it is ever held in memory.
+	 * adapter makes as the daemon's user (./hosted/download.ts), so the vendor's read never shows what that user cannot
+	 * read. A path that is not there throws. maxBytes is the most the file may hold: one past it throws a HostError of
+	 * code limit, and no more of it than maxBytes and the piece that crossed it is ever held in memory.
 	 */
 	download?(id: string, path: string, ctx: HostCall, maxBytes: number): Promise<Uint8Array>;
 	/**
@@ -247,6 +248,10 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only used by list(): the create knows which version of the name it wrote. */
+	exactName?: true;
+	/** Only used by list(): filter by vendor name before opening a guest. */
+	recovery?: BulkRecoveryFilter;
 }
 
 /**
@@ -380,7 +385,7 @@ export interface HostFacts {
 	 * name's labels. Its first check and convergence ask by the name alone: they look for the request's machine whatever
 	 * run or epoch it was made with.
 	 */
-	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number; unpacked?: true }; named?: true };
+	labels?: { count?: number; bytes?: number; packed?: { valueBytes?: number; unpacked?: true }; named?: true; runServerInName?: true };
 	/**
 	 * Paths of the vendor's image that root runs or reads and whose permissions its template build sets wider than
 	 * root's: create makes each root's alone (owned by root, writable by no group or other user), and everything under a

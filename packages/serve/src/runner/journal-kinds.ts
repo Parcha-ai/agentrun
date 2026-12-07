@@ -6,8 +6,14 @@
 // `agentrun.session.key` entry on the run's root conversation. Every entry inside a session's conversation is resume log
 // only (kernel.submission, kernel.start, kernel.end, kernel.retry, kernel.blob, runner.response, runner.submit,
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
+import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+
+/** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
+ *  person's command), `{busy: false}` once nothing has worked for the pane's settle time. The run's view reads the newest
+ *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
+export const PANE_TURN = "agentrun.pane.turn";
 
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
@@ -474,12 +480,13 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 export interface EndData {
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
-  readonly state: "ended" | "stopped" | "failed";
+  readonly state: FinalRunState;
   readonly summary?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
-   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). Absent on every
-   *  other end. */
-  readonly stop?: "output_limit";
+   *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
+   *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
+   *  the cap's words. Absent on every other end. */
+  readonly stop?: "output_limit" | "cap_cut";
   /** With `stop`: the output the cut answer used, when its harness said. */
   readonly outputTokens?: number;
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'

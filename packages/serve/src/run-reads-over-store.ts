@@ -3,7 +3,7 @@
 // route answers today — the same status codes, words and shapes. A run's files are read through the run's Workspace
 // (workspace/, not a run directory the server owns); its browser state and its timeline read the run's launch, revision and
 // journal. The live halves (a run's open browser viewer, the timeline's live stream) read the runner's live state through
-// the store (live/stream.ts watchRun) and the viewer handover, which the runner publishes.
+// the store (live/timeline-wake.ts timelineWake) and the viewer handover, which the runner publishes.
 import { type InFlight, inFlightOf, toolsInFlight } from "./in-flight.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { TimelineEvent } from "./timeline/index.js";
@@ -16,6 +16,7 @@ import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
 import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
+import { GRAPH_TERMINAL } from "./run-status.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
@@ -45,6 +46,9 @@ export interface RunReadsDeps {
   /** The run's recordings folder on this machine, read-only (run-recordings.ts recordingsWorkspace): null when it recorded
    *  nothing. */
   recordings(store: RunReadsStore, runId: string): Promise<Workspace | null>;
+  /** The 410 a read of the run's files answers once a purge of it has begun (agent-delete.ts purgeBegun: its own
+   *  tombstone, or its agent's purge mark), or undefined. Unset: no read asks (unlessPurged). */
+  gone?(store: RunReadsStore, runId: string): Promise<ApiError | undefined>;
   /** The environment the plane re-check reads (tool-plane.ts recheckPlane): the server's keys as it holds them. */
   readonly env: NodeJS.ProcessEnv;
   /** The run's open live browser viewer, when its runner serves one (its link), or undefined. The runner publishes the
@@ -83,9 +87,11 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  const workspace = await deps.runWorkspace(store, runId);
-  // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
-  const { files, deep } = workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+  const { files, deep } = await unlessPurged(store, runId, deps, async () => {
+    const workspace = await deps.runWorkspace(store, runId);
+    // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
+    return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+  });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const listed = files.slice(0, FILE_LIST_CAP);
   const truncated = deep || files.length > FILE_LIST_CAP;
@@ -109,10 +115,29 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   const rel = checkedPath(decodedPath(rawPath), "the run's own, not a file it wrote");
   const recording = rel.startsWith(`${RECORDINGS}/`) ? rel.slice(RECORDINGS.length + 1) : undefined;
-  const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
-  if (!workspace) throw new ApiError("not_found", "no such file");
-  if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
-  return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
+  return unlessPurged(store, runId, deps, async () => {
+    const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
+    if (!workspace) throw new ApiError("not_found", "no such file");
+    if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
+    return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
+  });
+}
+
+/** `read` of run `runId`'s files, as a purge of it allows (GREP-3P2): refused with the purge's 410 (deps.gone) when one
+ *  began before it, so no folder is asked for on a disk its agent's purge deleted; and when its disk fails under it
+ *  (UNAVAILABLE) and a purge began since, as an agent's purge deletes its disk before it writes its runs' tombstones. A
+ *  410 is no fault: no Sentry issue. A disk failing with no purge begun, and any other failure, is the read's own. */
+export async function unlessPurged<T>(store: RunReadsStore, runId: string, deps: RunReadsDeps, read: () => Promise<T>): Promise<T> {
+  const before = await deps.gone?.(store, runId);
+  if (before) throw before;
+  try {
+    return await read();
+  } catch (error) {
+    if (!isWorkspaceError(error, "UNAVAILABLE")) throw error;
+    // The disk's failure stands when the store can't be asked again.
+    const since = await deps.gone?.(store, runId).catch(() => undefined);
+    throw since ?? error;
+  }
 }
 
 /** Why a cut read of a file of an ended run is withheld (403) when its census can't say where the secrets the run was
@@ -255,8 +280,16 @@ export async function runGraphView(store: Store, runId: string, deps: RunReadsDe
   // servedPart, and every other field (its workflow, its structure, any added later) whole.
   const cut = await deps.cutValues(store, runId);
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // Paused as the last pause or resume asked (POST /runs/{id}/pause and /resume answer `paused` so): the runner takes it at
+  // its next step, so the run's status moves up to a step later, and a graph read in between agrees with the answer. A run
+  // asked neither reads paused by its status. A finished one never does, by its end or its status (a status can read
+  // finished a moment before its end is written): a pause that raced the end is taken by no step. A refused pause or
+  // resume writes no command (runs-over-store.ts pauseOrResume), so only an accepted one counts.
+  const finished = ended || GRAPH_TERMINAL.has(status);
+  const asked = finished ? undefined : (await store.commands(runId, 0)).filter((command) => command.kind === "pause" || command.kind === "resume").at(-1);
+  const paused = !finished && (asked ? asked.kind === "pause" : status === "paused");
   return servedGraphView(await runGraph({
-    run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused: status === "paused", startedAt: facts.createdAt, endedAt: facts.endedAt },
+    run: { id: runId, agent: facts.agentId, revision: facts.revision, status, paused, startedAt: facts.createdAt, endedAt: facts.endedAt },
     ended,
     workflow,
     input: launch?.input ?? {},
@@ -303,24 +336,82 @@ export interface TimelineDeps {
   /** The model requests a live run has in flight (in-flight.ts modelsInFlight over its journal); read only while it is
    *  not final. None: a page names its tool calls in flight alone. */
   inFlight?(store: Store, runId: string, context: Context): Promise<InFlight[]>;
+  /** About how many characters of rows the runs' logs may keep between reads (default TIMELINE_LOGS_BUDGET). */
+  readonly logsBudget?: number;
 }
+
+/** About how many characters of rows the timeline reader keeps across its runs' logs: past it, the logs read least
+ *  lately go (the one just read always stays), and a reader of one that went gets every row again, with `reset`. */
+export const TIMELINE_LOGS_BUDGET = 64 * 1024 * 1024;
 
 /** The run timeline reader over the store (getTimeline): one RowLog per run, its change numbers stable across this server's
  *  polls (as the old live run's log was across a process's life), synced from the run's journal on each read. `page` is the
  *  old route's page, byte-identical, with the long-poll wait: it returns at once when the page changed, the run is final, or
  *  `waitMs` passed; else it re-reads the journal every `pollMs` until one of those. The route frames the SSE stream around it,
- *  and the live wake can come from watchRun in place of the poll; the page itself is the same either way.
+ *  and uses timelineWake to know when to re-read the page.
  *
  *  Not folded in here: the learning row's freshness (the old rowsNow re-read of a learning row approved or retired since) —
  *  the switch/store-view applies it to the rows, as it owns the learning view. */
-export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: string, after: number, waitMs: number, limit: number, calls?: boolean): Promise<TimelinePage> } {
+export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: string, after: number, waitMs: number, limit: number, calls?: boolean): Promise<TimelinePage>; readonly kept: { readonly logs: number; readonly bytes: number } } {
   const clock = new ChangeClock();
   // A `calls` read's rows (each call's arguments and output's head too) are another log of the run's: a cursor is its own.
+  // The logs are kept in the order last read, and only to a budget (logsBudget): every run a reader ever followed kept its
+  // log for the process's life, so the heap grew with each run read since the start.
   const logs = new Map<string, RowLog>();
+  const budget = deps.logsBudget ?? TIMELINE_LOGS_BUDGET;
+  let keptBytes = 0;
   const logOf = (key: string): RowLog => {
-    let log = logs.get(key);
-    if (!log) logs.set(key, (log = new RowLog(clock)));
+    const log = logs.get(key) ?? new RowLog(clock);
+    logs.delete(key);
+    logs.set(key, log);
     return log;
+  };
+  /** After `key`'s log synced: the logs least lately read go until the rest fit the budget, `key`'s never. */
+  const bound = (key: string): void => {
+    let bytes = 0;
+    for (const log of logs.values()) bytes += log.bytes;
+    for (const [other, log] of logs) {
+      if (bytes <= budget) break;
+      if (other === key) continue;
+      bytes -= log.bytes;
+      logs.delete(other);
+    }
+    keptBytes = bytes;
+  };
+  // One build of a run's rows at a time (each key's): a request whose view was read after the build under way began
+  // takes its rows; one whose view was read before it waits for the next build, which begins once that one ends and
+  // which every request arriving meanwhile shares. A build reads the run's whole journal and renders every row, so a
+  // long run's readers (a console following it, a caller that retries a read it gave up on) each building their own
+  // held as many copies of it at once; now at most one is built and one waits per run.
+  type Build = { readonly from: number; readonly rows: Promise<TimelineEvent[]> };
+  const builds = new Map<string, { current?: Build; next?: Promise<TimelineEvent[]> }>();
+  let ticks = 0;
+  const begin = (key: string, flight: { current?: Build; next?: Promise<TimelineEvent[]> }, store: Store, runId: string, calls: boolean): Promise<TimelineEvent[]> => {
+    const build: Build = {
+      from: ++ticks,
+      rows: deps.timelineRows(store, runId, deps.context, calls).finally(() => {
+        if (flight.current !== build) return;
+        flight.current = undefined;
+        if (!flight.next) builds.delete(key);
+      }),
+    };
+    flight.current = build;
+    return build.rows;
+  };
+  /** The run's rows, built after `viewed` (the tick its view was read at). */
+  const rowsOf = (key: string, store: Store, runId: string, calls: boolean, viewed: number): Promise<TimelineEvent[]> => {
+    let flight = builds.get(key);
+    if (!flight) builds.set(key, (flight = {}));
+    const under = flight.current;
+    // Between one build's end and the start of the one waiting for it, a reader joins that one: it begins after this
+    // reader's view was read, and never beside another.
+    if (!under) return flight.next ?? begin(key, flight, store, runId, calls);
+    if (under.from > viewed) return under.rows;
+    const waiting = flight;
+    return (waiting.next ??= under.rows.then(() => undefined, () => undefined).then(() => {
+      waiting.next = undefined;
+      return begin(key, waiting, store, runId, calls);
+    }));
   };
   const pollMs = deps.pollMs ?? 1_000;
 
@@ -331,10 +422,10 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // missing. The rows may run ahead of the status, never behind it.
     const view = await deps.runView(store, runId);
     if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
-    const rows = await deps.timelineRows(store, runId, deps.context, calls);
+    const key = calls ? `${runId}\0calls` : runId;
+    const rows = await rowsOf(key, store, runId, calls, ++ticks);
     const status = String(view.status);
     const state = String(view.state);
-    const log = logOf(calls ? `${runId}\0calls` : runId);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
     const final = view.poll_after_ms === 0;
     // What it waits on now, while it is live: a request sent or answered is a change, as a row is.
@@ -344,10 +435,14 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // lapses or comes back, as a run read would tell. Only while queued, the one status that hides it: the pages of a run
     // that shows add no change at its claim's release, which a page reader (the console, follow) would read as nothing new.
     const held = status === "queued" ? (view.claim ? ":held" : ":unheld") : "";
+    // The log is taken after the last await, so it is synced, paged and bounded in one go: one taken before a read let
+    // go meanwhile (bound, for another run) would page a log no later read finds.
+    const log = logOf(key);
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
     log.sync(rows);
     log.setState(`${status}:${state}${held}${waiting.key ? `:${waiting.key}` : ""}`);
     const page = log.page(after, limit);
+    bound(key);
     // The run's whole Cost object, as GET /runs/{id} serves it (store-view costOfView): the page and the run read send the
     // same shape, so a reader need not read both to price the run.
     const cost = (view.cost as Record<string, unknown> | undefined) ?? null;
@@ -362,6 +457,9 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
         if (!page.unchanged || page.final || Date.now() >= deadline) return page;
         await sleep(Math.min(pollMs, deadline - Date.now()));
       }
+    },
+    get kept() {
+      return { logs: logs.size, bytes: keptBytes };
     },
   };
 }

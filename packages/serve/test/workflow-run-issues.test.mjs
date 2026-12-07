@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { parsePointerWarning } from "@parcha/agentrun-dsl";
 import { readWorkflowRun, workflowIssues, WorkflowRunUnread } from "../dist/workflow-run.js";
 
 const TOOLS = ["stock.check", "prices.quote", "prices.slow_quote"];
@@ -43,18 +44,23 @@ test("a malformed workflow is an issue at the node's path, and its message quote
   assert.deepEqual(await codes("not a workflow", TOOLS), [["", "NODE_FIELD_INVALID"]]);
 });
 
-test("a call node whose tool the revision's tools do not list is a TOOL_NOT_LISTED warning naming its path and tool, never an issue: its run binds it anyway", async () => {
+test("a call node whose tool the revision's tools do not list is a TOOL_NOT_LISTED warning at its tool's pointer, never an issue: its run binds it anyway", async () => {
   assert.deepEqual(await workflowIssues(workflowDoc(), ["stock.check", "prices.quote"]), {
     issues: [],
-    warnings: ['TOOL_NOT_LISTED: call node "quote slow" at /root/steps/1/branches/slow/body uses the tool prices.slow_quote, which the revision\'s tools do not list; its run binds it anyway'],
+    warnings: ['TOOL_NOT_LISTED at /root/steps/1/branches/slow/body/tool: call node "quote slow" uses the tool prices.slow_quote, which the revision\'s tools do not list; its run binds it anyway'],
   });
   const none = await workflowIssues(workflowDoc(), []);
   assert.deepEqual(none.issues, []);
-  assert.deepEqual(none.warnings.map((warning) => /^TOOL_NOT_LISTED: call node "([^"]+)" at (\S+) uses the tool (\S+),/.exec(warning)?.slice(1)), [
-    ["stock", "/root/steps/0", "stock.check"],
-    ["quote fast", "/root/steps/1/branches/fast/body", "prices.quote"],
-    ["quote slow", "/root/steps/1/branches/slow/body", "prices.slow_quote"],
+  assert.deepEqual(none.warnings.map((warning) => { const { code, pointer } = parsePointerWarning(warning) ?? {}; return [code, pointer]; }), [
+    ["TOOL_NOT_LISTED", "/root/steps/0/tool"],
+    ["TOOL_NOT_LISTED", "/root/steps/1/branches/fast/body/tool"],
+    ["TOOL_NOT_LISTED", "/root/steps/1/branches/slow/body/tool"],
   ]);
+  // A branch's name may hold ": ": the pointer through it reads back whole.
+  const colon = workflowDoc();
+  colon.root.steps[1].branches = { fast: colon.root.steps[1].branches.fast, "tier: slow": colon.root.steps[1].branches.slow };
+  const [warning] = (await workflowIssues(colon, ["stock.check", "prices.quote"])).warnings;
+  assert.equal(parsePointerWarning(warning)?.pointer, "/root/steps/1/branches/tier: slow/body/tool", warning);
   // A workflow the DSL refuses answers its issues alone: no tool is checked against the list.
   const malformed = workflowDoc();
   malformed.root.steps[0].out = "PrivateSchema";
@@ -67,7 +73,12 @@ test("what the durable runner refuses before any step is an issue too: two nodes
   twice.root.steps[1].label = "Private label";
   twice.root.steps[0].label = "Private label";
   const { issues } = await workflowIssues(twice, TOOLS);
-  assert.deepEqual(issues.map(({ code }) => code), ["DUPLICATE_LABEL"]);
+  // At the second node's pointer, so an editor draws it on that node.
+  assert.deepEqual(issues.map(({ path, code }) => [path, code]), [["/root/steps/1", "DUPLICATE_LABEL"]]);
+  // A label repeated inside a route's branch is at that node's own pointer.
+  const nested = workflowDoc();
+  nested.root.steps[1].branches.slow.body.label = "stock";
+  assert.deepEqual(await codes(nested, TOOLS), [["/root/steps/1/branches/slow/body", "DUPLICATE_LABEL"]]);
 });
 
 test("a run in the driver's keyed layout is not read here, and a read with no journal or context is refused in words", async () => {

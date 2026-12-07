@@ -5,7 +5,7 @@
 // provider, a pin of this server's listings) is in it; and what cannot travel is named: blocked (the export is refused by
 // the CLI) or remade (the target sets it up again).
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -14,7 +14,7 @@ import { memoryFiles, readPackage, readPackages } from "../dist/templates.js";
 import { agentPackage } from "../dist/agent-package.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { scratch, serve } from "./support.mjs";
+import { scratch, serve, withEnv } from "./support.mjs";
 
 const TEMPLATES = new URL("../templates/", import.meta.url).pathname;
 /** Each bundled template's parameters for its apply here: what an owner would give, so every pin fills. */
@@ -99,10 +99,15 @@ async function agentOn(api, id) {
   return { definition, skills: agent.skills.map((skill) => [skill.path, skill.sha256]), triggers };
 }
 
-/** Each bundled template applied on `api` with its parameters and every tool granted: its agent's id, by template. */
-async function applyEvery(api) {
+/** Every key a bundled template names in its `secrets`, each a random stand-in, held in the environment: a server started
+ *  after this holds them, so it applies the template (an apply refuses one whose key it lacks). Never sent anywhere. */
+const holdSecrets = (t) => withEnv(t, Object.fromEntries(readPackages().flatMap((p) => p.secrets).map((name) => [name, randomBytes(24).toString("base64url")])));
+
+/** Each bundled template applied on `api` with its parameters and every tool granted (`workflows: false`, its agentic
+ *  ones alone): its agent's id, by template. */
+async function applyEvery(api, { workflows = true } = {}) {
   const made = {};
-  for (const pkg of readPackages()) {
+  for (const pkg of readPackages().filter((p) => workflows || !p.workflow)) {
     const applied = await api("POST", `/templates/${pkg.id}/apply`, { parameters: PARAMETERS[pkg.name], grants: everyTool(pkg) });
     assert.equal(applied.status, 201, `${pkg.name}: ${JSON.stringify(applied.body)}`);
     made[pkg.name] = applied.body.agent_id;
@@ -112,6 +117,7 @@ async function applyEvery(api) {
 
 test("every bundled template, applied and exported, is the template's own package: its skills and rules byte for byte, its schemas, and the manifest the apply compiled", { timeout: 300_000 }, async (t) => {
   const fakes = await standIns(t);
+  holdSecrets(t);
   const { api, baseUrl } = await serve(t, { mcpStandIns: true });
   await saveStandIns(api, fakes);
   const check = await documented(baseUrl);
@@ -119,6 +125,12 @@ test("every bundled template, applied and exported, is the template's own packag
   for (const template of readPackages()) {
     const id = made[template.name];
     const exported = await api("GET", `/agents/${id}/package`);
+    // A workflow template's agent is a workflow revision, which an export does not write (409 not_exportable, as the
+    // route documents): the rest of this test is an agentic package's.
+    if (template.workflow) {
+      assert.deepEqual([exported.status, exported.body.error?.code], [409, "not_exportable"], template.name);
+      continue;
+    }
     assert.equal(exported.status, 200, `${template.name}: ${JSON.stringify(exported.body)}`);
     check("/agents/{agent_id}/package", "get", "200", exported.body);
     const answer = exported.body;
@@ -149,8 +161,8 @@ test("every bundled template, applied and exported, is the template's own packag
     const agent = (await api("GET", `/agents/${id}`)).body.definition;
     const manifest = manifestOf(answer);
     assert.equal(manifest.approvals, template.approvals ?? "ask", `${template.name}: approvals always written, ask where the template sets none`);
-    assert.ok(manifest.model && typeof manifest.model.tier === "string", `${template.name}: the model always written`);
-    assert.equal(manifest.model.prefer, agent.model, `${template.name}: the agent's own model`);
+    assert.equal(typeof manifest.model?.tier, agent.model || template.model?.tier ? "string" : "undefined", `${template.name}: the model written where the agent or its template names one`);
+    assert.equal(manifest.model?.prefer, agent.model, `${template.name}: the agent's own model`);
     assert.deepEqual(manifest.harness, [agent.harness]);
     assert.equal(pkg.effort, template.effort);
     assert.deepEqual(pkg.budget, template.budget);
@@ -181,7 +193,10 @@ test("round trip: each export applied on another server and exported there is th
   const fakes = await standIns(t);
   const a = await serve(t, { mcpStandIns: true });
   await saveStandIns(a.api, fakes);
-  const made = await applyEvery(a.api);
+  // An export writes an agentic package only (a workflow template's agent is refused, 409: the test above), so the round
+  // trip is each agentic template's, on a server that holds none of the keys a workflow template names (a model key
+  // among them would change the model an applied package gets).
+  const made = await applyEvery(a.api, { workflows: false });
   // An agent no template made: its skill, typed input, budget and a schedule.
   const skill = "---\nname: digest\ndescription: How the weekly digest is written.\n---\nOne line per change, newest first.\n";
   const own = await a.api("POST", "/agents", {
@@ -244,7 +259,7 @@ test("an agent this server mirrors is not exported: native, CLI learning, SDK an
   assert.equal((await api("GET", "/agents/no-such-agent/package")).status, 404);
 });
 
-test("nothing of this host is in a package: no box, no computer provider, no place, no MCP or monid pin; approvals is written even when the definition has none", { timeout: 120_000 }, async (t) => {
+test("nothing of this host is in a package: no box, no computer provider, no place, no MCP or monid pin; approvals is written even when the definition has none, a model only where it names one", { timeout: 120_000 }, async (t) => {
   const server = await serve(t);
   const { api } = server;
   const mcpPin = { docs: { url: "https://docs.example/mcp", tools: [{ name: "search", inputSchema: { type: "object" } }] } };
@@ -264,7 +279,7 @@ test("nothing of this host is in a package: no box, no computer provider, no pla
     // The programs its sandbox must have travel (computer.needs as the package's needs); the box that has them does not.
     assert.deepEqual(manifest.needs, id === "boxed" ? ["ffmpeg"] : undefined, `${id}: its sandbox's needs`);
     assert.equal(manifest.approvals, "ask", `${id}: approvals, though the definition sets none`);
-    assert.ok(manifest.model && manifest.model.tier, `${id}: the model, though the definition names none`);
+    assert.equal(manifest.model, undefined, `${id}: no model where the definition names none, so the target's default runs it`);
     asPackage(exported.body);
   }
 });
@@ -393,4 +408,22 @@ test("an agent with the fal tool exports its fal models as tool_policy.fal, whic
   }
   assert.deepEqual(readPackage(dir).toolPolicy, { fal: { models } }, "read back as exported");
   assert.equal(manifestOf(exported(["read"])).tool_policy, undefined, "never without the fal tool: a package reads tool_policy.fal only beside it");
+});
+
+// An agent that names no model runs on its server's default, read at each run. Exported and applied on a server that
+// holds a model key, it still names none: the target's default, never the model that default was at the apply.
+test("an agent with no model, exported and applied on a server that holds a model key, still follows that server's default model", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { OPENROUTER_API_KEY: randomBytes(24).toString("base64url") }, ["AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_PI", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY"]);
+  const a = await serve(t);
+  const own = await a.api("POST", "/agents", { definition: { name: "Plain notes", description: "Tidies a note.", instructions: "Tidy the note you are given.", harness: "pi", tools: ["read"], learning: false } });
+  assert.equal(own.status, 201, JSON.stringify(own.body));
+  assert.equal((await agentOn(a.api, own.body.agent_id)).definition.model, undefined, "made with no model, it names none");
+  const exported = await a.api("GET", `/agents/${own.body.agent_id}/package`);
+  assert.equal(exported.status, 200, JSON.stringify(exported.body));
+  const dir = await scratch(t);
+  writeOut(dir, exported.body);
+  const b = await serve(t, { templates: dir });
+  const applied = await b.api("POST", `/templates/${exported.body.name}/apply`, {});
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+  assert.equal((await agentOn(b.api, applied.body.agent_id)).definition.model, undefined, "applied there, it still names no model");
 });

@@ -7,7 +7,7 @@
 // runs, and B, where it deploys.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -1467,4 +1467,81 @@ test("a caller or console read that never answers holds a deploy a few seconds a
   assert.equal((await daily()).enabled, false);
   assert.doesNotMatch(done.err, /in the workspace|Open it:/);
   assert.ok(took < 60_000, `the deploy took ${took} ms`);
+});
+
+// A package's samples/ files are the package's, never the agent's: a deploy sends them, outside the limits an agent's
+// files are held to (two of 600 KB, together over 1 MiB), and the target lists the package's samples.
+test("a folder's deploy sends its samples/ files, counted apart from the agent's files, and the target lists its samples", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const sample = { name: "two-notes", title: "Two long notes", files: ["samples/a.txt", "samples/b.txt"], input: { content: "Count the attached notes." } };
+  const pkg = folder(dir, { extra: [`samples: ${JSON.stringify([sample])}`] });
+  mkdirSync(join(pkg, "samples"));
+  for (const name of ["a.txt", "b.txt"]) writeFileSync(join(pkg, "samples", name), "x".repeat(600 * 1024));
+  const fake = await fakeTarget(t, ACCEPTS);
+  const sent = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(sent.code, 0, sent.err);
+  assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "samples/a.txt", "samples/b.txt", "skills/check/SKILL.md"]);
+  const b = await server(t, dir, env, "b");
+  const done = await cli(env, ["deploy", pkg, "--to", b.base, "--yes"], { AGENTRUN_API_KEY: b.token });
+  assert.equal(done.code, 0, done.err);
+  const listed = (await b.api("GET", "/templates")).body.templates.find((one) => !one.bundled);
+  assert.deepEqual(listed.samples, [{ ...sample, files: [{ path: "samples/a.txt", size: 600 * 1024 }, { path: "samples/b.txt", size: 600 * 1024 }] }]);
+});
+
+test("a workflow package's deploy sends the workflow file its manifest names beside agent.md and samples/: the target takes it as a workflow package and lists its samples", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const pkg = join(dir, "certificate-check");
+  cpSync(new URL("../../serve/templates/certificate-check/", import.meta.url).pathname, pkg, { recursive: true });
+  const paths = (await packageFiles(pkg, (_code, message) => new Error(message))).map((file) => file.path);
+  assert.ok(paths.includes("certificate.workflow.json"), `the upload leaves out the workflow agent.md names: ${paths.join(", ")}`);
+  const fake = await fakeTarget(t, ACCEPTS);
+  const sent = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(sent.code, 0, sent.err);
+  const body = fake.bodies["POST /templates/import"].files;
+  assert.deepEqual(body.map((file) => file.path), ["agent.md", "certificate.workflow.json", "samples/coi-ashgrove-vireo-labs.pdf", "samples/coi-bramblewick-tidal-instruments.pdf", "samples/coi-marrowfield-bakeworks.pdf"]);
+  assert.deepEqual(JSON.parse(body.find((file) => file.path === "certificate.workflow.json").content), JSON.parse(readFileSync(join(pkg, "certificate.workflow.json"), "utf8")));
+  const b = await server(t, dir, { ...env, TYPESAFE_API_KEY: "not-a-secret" }, "b");
+  const done = await cli(env, ["deploy", pkg, "--to", b.base, "--yes"], { AGENTRUN_API_KEY: b.token });
+  assert.equal(done.code, 0, done.err);
+  const listed = (await b.api("GET", "/templates")).body.templates.find((one) => !one.bundled);
+  assert.deepEqual(listed.samples.map((one) => one.name), ["clean", "altered", "wyoming"]);
+});
+
+test("a workflow file in a folder of the package is sent at its path; one whose folder is a symbolic link is refused with nothing read past it", async () => {
+  const { dir } = scratch();
+  const pkg = join(dir, "nested");
+  mkdirSync(join(pkg, "flows"), { recursive: true });
+  writeFileSync(join(pkg, "agent.md"), "---\nname: nested\nversion: 0.1.0\ndescription: A workflow in a folder.\nworkflow: flows/check.workflow.json\n---\n");
+  writeFileSync(join(pkg, "flows", "check.workflow.json"), "{}\n");
+  writeFileSync(join(pkg, "flows", "notes.txt"), "not part of the package\n");
+  const fail = (_code, message) => new Error(message);
+  assert.deepEqual((await packageFiles(pkg, fail)).map((file) => file.path), ["agent.md", "flows/check.workflow.json"]);
+  const elsewhere = join(dir, "elsewhere");
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, "check.workflow.json"), "{}\n");
+  rmSync(join(pkg, "flows"), { recursive: true });
+  symlinkSync(elsewhere, join(pkg, "flows"));
+  await assert.rejects(packageFiles(pkg, fail), /flows is a symbolic link/);
+});
+
+test("a workflow path that could reach past the package (a backslash, absolute on POSIX or Windows, a drive letter) refuses the deploy with nothing read or sent; flows/main.workflow.json deploys", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  writeFileSync(join(dir, "secret.json"), '{"key":"not-a-secret"}\n');
+  const pkg = join(dir, "flows-pkg");
+  mkdirSync(join(pkg, "flows"), { recursive: true });
+  writeFileSync(join(pkg, "flows", "main.workflow.json"), "{}\n");
+  const manifest = (workflow) => writeFileSync(join(pkg, "agent.md"), `---\nname: flows-pkg\nversion: 0.1.0\ndescription: A workflow in a folder.\nworkflow: ${JSON.stringify(workflow)}\n---\n`);
+  const fake = await fakeTarget(t, ACCEPTS);
+  for (const workflow of ["flows\\..\\..\\secret.json", "C:\\x.json", "C:x.json", "/etc/x.json", "flows/../../secret.json", "../secret.json"]) {
+    manifest(workflow);
+    await assert.rejects(packageFiles(pkg, (_code, message) => new Error(message)), /no path inside the package/, workflow);
+    const refused = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+    assert.equal(refused.code, 2, `${workflow}: ${refused.err}`);
+    assert.match(refused.err, /no path inside the package/, workflow);
+    assert.deepEqual(fake.seen, [], `${workflow} sent ${fake.seen.join(", ")}`);
+  }
+  manifest("flows/main.workflow.json");
+  const done = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "flows/main.workflow.json"]);
 });

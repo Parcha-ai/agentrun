@@ -31,8 +31,9 @@ export const CHATGPT_PLAN_ROW = "chatgpt:plan";
 export const PLAN_PROVIDER = "chatgpt";
 /** Where plan requests go. */
 export const PLAN_ORIGIN = "https://api.openai.com";
-/** The models listed when OpenAI's list can't be read at sign-in. */
-export const PLAN_FALLBACK_MODELS: readonly string[] = Object.freeze(["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+/** The models listed when OpenAI's list can't be read at sign-in: the OpenAI models a person may pick (model-form.ts
+ *  PICKABLE), newest first. OpenAI's Responses API takes each on a plan token. */
+export const PLAN_FALLBACK_MODELS: readonly string[] = Object.freeze(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
 /** The model a run on the plan gets when it names none. */
 export const PLAN_DEFAULT_MODEL = "gpt-6.1-terra";
 

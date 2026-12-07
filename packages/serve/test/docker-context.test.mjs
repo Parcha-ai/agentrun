@@ -47,7 +47,7 @@ test("the image's build context holds the workspace and the console's sources, a
   for (const path of dropped) assert.equal(existsSync(join(out, path)), false, `${path} is not in the context`);
 });
 
-test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
+test("every stage builds on one digest-pinned debian trixie base, its Node the verified 26.13.0 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
   assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "pack", "packed", "runtime-deps", "layout", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's, its archives' (pack, packed), the runtime dependencies' and the layout's stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
@@ -58,14 +58,14 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   for (const stage of stages) assert.equal(stage.image, on[stage.name] ?? stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
   const [, node] = dockerfile.split(/^FROM /m);
-  assert.match(node, /^ARG NODE_VERSION=24\.22\.3$/m, "Node 24.22.3, the November 2026 security release");
+  assert.match(node, /^ARG NODE_VERSION=26\.13\.0$/m, "Node 26.13.0, the official build");
   assert.match(node, /^ARG NODE_SIGNER=[0-9A-F]{40}$/m, "the signer pinned by its full fingerprint");
   assert.match(node, /^ARG NODE_RELEASE_KEYS=[0-9a-f]{40}$/m, "nodejs/release-keys pinned by commit");
   assert.match(node, /sh \/usr\/local\/sbin\/install-node\.sh "\$NODE_VERSION" "\$NODE_SIGNER" "\$NODE_RELEASE_KEYS" \/opt\/node/, "installed by the verifying script");
   const takers = dockerfile.split(/^FROM /m).slice(1).filter((stage) => /^COPY --from=node \/opt\/node\/ \/usr\/local\/$/m.test(stage)).map((stage) => /^\S+(?: AS (\S+))?/.exec(stage)?.[1] ?? "runtime");
   assert.deepEqual(takers, ["inputs", "computerd", "phoned", "deps", "runtime"], "each stage that runs node takes that Node, or starts from the deps stage, which has");
   assert.equal(dockerfile.match(/^COPY --from=node /gm)?.length, takers.length, "and only it");
-  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v24\.22\.3 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
+  const runtimeNode = /^RUN \[ "\$\(node --version\)" = v26\.13\.0 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
   assert.match(dockerfile.slice(dockerfile.lastIndexOf("\nFROM ")), runtimeNode, "the runtime fails on any other node binary");
   // A source project's capture needs git (source-sync/capture-git.ts); the image holds itself to 2.40 by its own choice, and
   // trixie's is 2.47.
@@ -189,7 +189,10 @@ async function consoleImportsOutside() {
     for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
       if (rawInTest(inApp, spec)) continue;
       const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
-      if (relative(CONSOLE, target).startsWith("..")) outside.add(relative(ROOT, target));
+      if (relative(CONSOLE, target).startsWith("..")) {
+        const source = !existsSync(target) && existsSync(`${target}.ts`) ? `${target}.ts` : target;
+        outside.add(relative(ROOT, source));
+      }
     }
   }
   return [...outside].sort();
@@ -325,9 +328,11 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
   for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
   // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
-  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole.
+  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole, or inside a
+  // folder outside it that the stage copies (the workflow views' sources).
   const content = [.../^\s*content: \[([^\]]*)\],$/m.exec(await readFile(join(ROOT, "apps/console/tailwind.config.ts"), "utf8"))[1].matchAll(/["']([^"']+)["']/g)].map(([, path]) => path);
-  assert.ok(content.length >= 2 && content.every((path) => path.startsWith("./") && !path.includes("..")), `Tailwind's content stays inside apps/console: ${content.join(", ")}`);
+  const copiedFolder = (path) => /^\.\.\/\.\.\/[^*]+\/\*\*\/[^/]+$/.test(path) && !path.slice("../../".length).includes("..") && under(path.slice("../../".length).replace(/\/\*\*\/[^/]+$/, ""), sources);
+  assert.ok(content.length >= 2 && content.every((path) => (path.startsWith("./") && !path.includes("..")) || copiedFolder(path)), `Tailwind's content stays inside apps/console or a folder the stage copies: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");
@@ -375,9 +380,10 @@ test("the image's packages are laid from the archives the release packs: packed 
     "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
-    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/",
     "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
+  assert.ok(runs(layout).includes("RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js"), "the runner's bundle, from the laid serve package, which the image's runners start from");
   assert.deepEqual([...layout.matchAll(/^COPY --from=(computerd|phoned) (\S+)/gm)].map(([, stage, path]) => `${stage} ${path}`), [
     "computerd /src/packages/computer/dist/computerd-fixture-linux-amd64",
     "phoned /src/packages/computer/dist/phoned.jar",
@@ -412,7 +418,8 @@ test("the runtime lays what changes least first: the tools, then the dependencie
     "layout --chown=root:root /src/packages /opt/agentrun/packages",
     "layout --chown=root:root /src/scripts /opt/agentrun/scripts",
     "build --chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the laid packages, the one repository script they import, then the baked harnesses");
+    "build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex",
+  ], "the laid packages, the one repository script they import, then the baked harnesses and the pane's pinned Codex");
   assert.ok(at("\nCOPY --from=layout ") > deps, "after the dependencies, by far the image's largest layer");
   assert.equal(contextCopies(runtime).length, 0, "and nothing straight from the checkout");
 });

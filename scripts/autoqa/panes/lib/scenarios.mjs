@@ -86,6 +86,10 @@ export async function startPane(x, sc, agent, content = `autoqa ${x.k.name}`) {
 }
 
 const token = (x, what) => `${what}-${x.k.name}-${Math.random().toString(36).slice(2, 7)}`;
+const flat = (n) => String(n ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+/** Whether a tool's name, as a CLI shows or lists it, is `tool`: mcp__agentrun__web_fetch, mcp_agentrun_web_fetch and
+ *  McpAgentrunWebFetch are one name, and each holds web_fetch. */
+const isTool = (name, tool) => flat(name).includes(flat(tool));
 const toolCall = (x, op, args, then = "done") => `Call the tool ${x.k.tools[op]} once with exactly these arguments: ${JSON.stringify(args)}. Then reply with just: ${then}`;
 
 /** The run's timeline, every page (`after` its `next_after` while `has_more`), a row changed in place kept once.
@@ -302,8 +306,10 @@ export const SCENARIOS = {
       const fromScreen = x.k.screen && !x.S.toolsFromEvents;
       if (st) x.R.check(sc, `${op}_p50`, st.p50 <= x.T.tool, `${JSON.stringify(st)}${fromScreen ? " (from the screen: tool line to result line)" : x.k.screen ? " (the runner's own times, from the session's events)" : ""}`, { ...K, severity: fromScreen ? "warn" : "fail" });
     }
-    // A terminal kind's sandbox calls are journaled by the server under their own names (sandbox.read, Bash, shell).
-    if (x.k.journal && x.S.run) {
+    // A kind whose sandbox calls the server journals (under their own names: sandbox.read, Bash, shell) is checked for
+    // them; one whose calls are its CLI's own says why there are none.
+    if (typeof x.k.journal === "string") x.R.skip(sc, "tools_journaled", x.k.journal, K);
+    else if (x.k.journal && x.S.run) {
       const rows = await toolRows(x, x.S.run, /^(?:sandbox\.(?:read|write|edit|bash)|Bash|shell)$/);
       x.R.check(sc, "tools_journaled", rows.length > 0, `${rows.length} sandbox call rows in the run's timeline (${[...new Set(rows.map((y) => y.name))].join(", ")})`, K);
     }
@@ -396,7 +402,7 @@ export const SCENARIOS = {
       // A terminal kind's driver sees the call's heading on the screen, not its result: the result is the journal's.
       const journalFrom = x.k.screen ? (await toolResults(x, x.S.run, /web_fetch/)).length : 0;
       const t = await s.prompt(toolCall(x, "web_fetch", w.args), { timeoutMs: 120_000 });
-      const call = t.tools.find((c) => /web_fetch/.test(c.name));
+      const call = t.tools.find((c) => isTool(c.name, "web_fetch"));
       if (call) calls++;
       if (call?.ms != null) x.R.time(`${x.k.name}_web_fetch_ms`, call.ms);
       let body = call?.text ?? "";
@@ -436,18 +442,20 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "web_search", ok, K);
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
     const names = x.S.toolNames ?? (x.S.toolNames = await listTools(x));
-    const offered = names.some((n) => /web_search/.test(n));
+    const offered = names.some((n) => isTool(n, "web_search"));
     if (!offered) return x.R.check(sc, "offered", x.o["expect-web-search"] ? false : null, `not offered (tools: ${names.join(", ")})`, K);
-    x.R.check(sc, "offered", true, names.filter((n) => /web_search/.test(n)).join(", "), K);
+    x.R.check(sc, "offered", true, names.filter((n) => isTool(n, "web_search")).join(", "), K);
     const before = (await toolRows(x, x.S.run, /web_search/)).length;
     const t = await x.S.session.prompt(toolCall(x, "web_search", { objective: "Find the Node.js release schedule page", queries: ["Node.js release schedule"], n: 3 }), { timeoutMs: 120_000 });
-    const call = t.tools.find((c) => /web_search/.test(c.name));
+    const call = t.tools.find((c) => isTool(c.name, "web_search"));
     x.R.check(sc, "search_ran", !!call && !call.isError, call ? `${call.ms} ms; ${(call.text ?? "").slice(0, 160)}` : `no web_search call ${t.errors.join("; ")}`, K);
     await sleep(2500);
     const rows = (await toolRows(x, x.S.run, /web_search/)).slice(before);
     x.R.check(sc, "journaled_server_side", rows.length >= 1, `${rows.length} web_search rows`, K);
-    const got = await x.c.api("GET", `/runs/${x.S.run}`);
-    x.R.check(sc, "booked", (got.json?.cost?.tools_usd ?? 0) > 0, `cost.tools_usd=${got.json?.cost?.tools_usd}`, { ...K, severity: "warn" });
+    // Which provider answered, from the result the server journaled (a terminal driver sees only the call's heading),
+    // else the driver's. Its booking is read by `stop`, once the run has ended: tools_usd is null while a run is at work.
+    const journaled = (await toolResults(x, x.S.run, /web_search/)).slice(before).find((y) => y.done)?.text;
+    if (call || journaled) x.S.search = { provider: searchProvider(journaled) ?? searchProvider(call?.text) };
   },
 
   async paneTools(x) {
@@ -461,9 +469,7 @@ export const SCENARIOS = {
     for (const op of ["read", "write", "edit", "bash", "web_fetch"]) {
       if (x.k.name === "codex" && op !== "web_fetch") continue;
       const want = x.k.tools[op].replace(/^.*\./, "");
-      // mcp__sandbox__bash, mcp_sandbox_bash and McpSandboxBash are one name.
-      const flat = (n) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
-      x.R.check(sc, `offers_${op}`, names.some((n) => flat(n).includes(flat(want))), `${want} in the model's list`, { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
+      x.R.check(sc, `offers_${op}`, names.some((n) => isTool(n, want)), `${want} in the model's list`, { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
     }
     if (x.k.mcpServers || can(x.k, "mcpServers") === true) {
       const servers = await x.S.session.mcpServers().catch((e) => [`error ${e.message}`]);
@@ -472,7 +478,7 @@ export const SCENARIOS = {
     }
     if (x.o.repo) {
       const t = await x.S.session.prompt(`Call the tool ${x.k.tools.web_fetch.replace("web_fetch", "push_branch")} once with arguments {"branch":"autoqa-test"}. Then reply with what it said, in one line.`, { timeoutMs: 120_000 });
-      const call = t.tools.find((c) => /push_branch/.test(c.name));
+      const call = t.tools.find((c) => isTool(c.name, "push_branch"));
       x.R.check(sc, "push_branch_refusal_reads", !call || call.isError ? /GitHub App|token|Nothing was pushed|refus/i.test(`${call?.text ?? ""} ${t.text}`) : true, call ? `${(call.text || t.text).slice(0, 200)}` : `no call: ${t.text.slice(0, 120)}`, { ...K, severity: "warn" });
     }
   },
@@ -589,6 +595,7 @@ export const SCENARIOS = {
     let status;
     const gone = await (async () => { while (now() - t < x.T.stop) { status = (await x.c.api("GET", `/runs/${x.S.run}`)).json?.status; if (["cancelled", "completed", "failed"].includes(status)) return Math.round(now() - t); await sleep(300); } return null; })();
     x.R.under(sc, "run_ended", gone, x.T.stop, `status ${status}`, K);
+    if (x.S.search) await searchBooked(x, gone !== null);
     const tc = now();
     while (!s.closed && now() - tc < x.T.clientClosed) await sleep(200);
     x.R.check(sc, "attached_client_closed", s.closed, `client closed=${s.closed} ${Math.round(now() - tc)} ms after the run read ended`, { ...K, severity: "warn" });
@@ -598,6 +605,35 @@ export const SCENARIOS = {
     x.S.session = undefined;
   },
 };
+
+/** serve's keyless web_search providers (packages/serve/src/tool-plane.ts KEYLESS): no key and no price, so $0 is their
+ *  booking. Any other provider is paid, and its search shows in tools_usd. */
+const KEYLESS_SEARCH = new Set(["firecrawl-keyless", "exa-keyless"]);
+
+/** The `provider` of a web_search result, or undefined. */
+function searchProvider(text) {
+  try { return JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)).provider; } catch { return undefined; }
+}
+
+/** web_search/booked, read once the run has ended: tools_usd must be a number then, above $0 unless the search was keyless. */
+async function searchBooked(x, ended) {
+  const K = { kind: x.k.name, severity: "warn" };
+  const { provider } = x.S.search;
+  x.S.search = undefined;
+  if (!ended) return x.R.skip("web_search", "booked", "the run did not end: tools_usd is read only once it has", K);
+  const usd = (await x.c.api("GET", `/runs/${x.S.run}`)).json?.cost?.tools_usd;
+  const keyless = KEYLESS_SEARCH.has(provider);
+  const pass = typeof usd === "number" && (keyless ? usd >= 0 : usd > 0);
+  x.R.check("web_search", "booked", pass, `after the run ended: cost.tools_usd=${usd}, provider ${provider ?? "unknown"} (${keyless ? "keyless, $0 is its booking" : "paid, its price must show"})`, K);
+}
+
+/** web_search/booked as a skip, for a kind whose search ran and whose `stop` never judged its booking (left out by --only
+ *  or --skip, the kind's scenarios cut short, or a crash before it read the cost): never a check silently missing. */
+export function searchUnjudged(x) {
+  if (!x.S.search) return;
+  x.S.search = undefined;
+  x.R.skip("web_search", "booked", "the stop scenario did not judge it: tools_usd is read only once the run has ended, and the run's stop did not run (--only, --skip, or the kind's scenarios stopped first)", { kind: x.k.name, severity: "warn" });
+}
 
 /** The tool names the model says it has (asked, one line). */
 async function listTools(x) {

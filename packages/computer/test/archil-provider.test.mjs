@@ -6,11 +6,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { gunzipSync } from "node:zlib";
 import { ARCHIL_LABEL_VALUE, DISK, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { fakeObjects } from "./fake-archil.mjs";
 
@@ -114,11 +115,13 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	assert.equal(request.name, computer.name, "the sandbox's name is the computer's");
 	assert.equal(request.baseImage, IMAGE);
 	noToken(request, "create's request");
-	// The daemon goes in compressed (ArchilHost.upload: gzip, then base64 through exec), and lands as uploaded: the fake
-	// host decodes and decompresses it, and install reads its sha256 back (create would have refused another).
+	// The daemon goes in as the adapter's one gzip of it, base64 through exec and compressed by nothing else (a gzip of
+	// that gzip saves nothing and costs a compression): install unpacks it and reads its sha256 back (create would
+	// have refused another).
 	const upload = vendor.fake.uploads.at(-1);
 	assert.equal(upload?.through, "exec", JSON.stringify(upload));
-	assert.ok(upload.gzipped > 0, `the daemon went compressed: ${JSON.stringify(upload)}`);
+	assert.equal(upload.gzipped, undefined, `the upload compressed nothing again: ${JSON.stringify(upload)}`);
+	assert.deepEqual(gunzipSync(upload.bytes), readFileSync(DAEMON_PATH), "the bytes sent are the daemon's gzip");
 	noToken(computer, "the create's answer");
 	// The helper's verbs, as root, in order, before init starts.
 	const m = vendor.machineOf(computer.id);
@@ -650,4 +653,101 @@ test("on the fake, the module's own cases, the provider group's Core cases and t
 	);
 	assert.deepEqual(report.cleanup.sweep.stillThere, []);
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
+});
+
+test("server-scoped Archil takeover leaves another server's lower epoch", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const here = "0123456789ab";
+	const there = "fedcba987654";
+	const local = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+	const foreign = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, there) }));
+	const legacy = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1) }));
+	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
+	assert.equal(vendor.records.get(local.id).status, "deleted");
+	assert.equal(vendor.records.get(legacy.id).status, "deleted");
+	assert.equal(vendor.records.get(foreign.id).status, "running");
+	made(await provider.release(current, "delete"));
+	made(await provider.release(foreign, "delete"));
+});
+
+for (const foreignEpoch of [1, 3]) {
+	test(`Archil leaves a folder held by another server at epoch ${foreignEpoch}`, async () => {
+		let mounts = 0;
+		const mount = () => mounts++ === 0 ? { exitCode: 0, output: "" } : { exitCode: 1, output: `mount failed: ${DISK}:/${FOLDER} has an outstanding delegation` };
+		const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount } } });
+		const here = "0123456789ab";
+		const there = "fedcba987654";
+		const foreign = made(await create(provider, archilSpec({ labels: runLabels(RUN, foreignEpoch, there) })));
+		// Releasing our older computer would force immediately. Without one, the held mount would force on retry.
+		if (foreignEpoch === 1) made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+		const result = await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) }));
+		assert.equal(vendor.records.get(foreign.id).status, "running");
+		assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0, "the holder's folder must not be revoked");
+		assert.equal(result.error?.code, "refused");
+		assert.ok(result.error.message.includes(FOLDER));
+		assert.match(result.error.message, /held by another server/);
+		assert.ok(!result.error.message.includes(there));
+		made(await provider.release(foreign, "delete"));
+	});
+}
+
+test("Archil can force a mount while another server holds a different run's folder", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const otherRun = "r9876543210";
+	const foreign = made(await create(provider, archilSpec({
+		labels: runLabels(otherRun, 1, "fedcba987654"),
+		mount: { ...ARCHIL_MOUNT, folder: FOLDER.replace(RUN, otherRun) },
+	})));
+	const here = "0123456789ab";
+	made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1);
+	assert.equal(vendor.records.get(foreign.id).status, "running");
+	made(await provider.release(current, "delete"));
+	made(await provider.release(foreign, "delete"));
+});
+
+test("create with an agent's workspace on a workspace disk (view): the helper mounts it, the package's view script mounts the whole disk at /ws as root (the token on its stdin alone), and attach reads both back; a held folder is taken over through the create's own takeover with this provider's listing, never forced", async () => {
+	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+	let mounts = 0;
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (mounts++ === 0 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	const asked = [];
+	const archilTakeOver = async ({ disk, folder, boxGone }) => {
+		asked.push({ disk, folder, gone: await boxGone() });
+		return { ok: true, value: undefined };
+	};
+	const spec = archilSpec({ mount: PANE });
+	assert.deepEqual(provider.check(spec), []);
+	const computer = made(await provider.create(spec, { requestId: `req-${++requests}`, archilTakeOver }));
+	assert.deepEqual(asked, [{ disk: DISK, folder: "agents/a1/workspace", gone: true }], "the listing holds only the computer being made: the holder is gone");
+	const verbs = vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb);
+	assert.deepEqual(verbs, ["preflight", "mount", "mount", "view", "serve"], "held, taken over, mounted again; never a revoke");
+	const view = vendor.fake.rootRuns.find(({ verb }) => verb === "view");
+	assert.equal(view.stdin.trim(), PANE.viewToken, "the view's own read-only token on its stdin, never the folder's");
+	assert.ok(!view.stdin.includes(TOKEN));
+	assert.ok(!JSON.stringify(view.argv).includes(PANE.viewToken), "never in its argv");
+	noToken(view.argv, "the view's argv");
+	assert.deepEqual(view.argv.slice(3), ["sh", DISK, REGION, "/ws", "/mnt/agentrun-view/disk", "/usr/bin/archil"]);
+	const attached = made(await provider.attach({ id: computer.id }));
+	assert.deepEqual({ ...attached.spec.mount, epoch: undefined, exclusive: undefined }, { kind: "archil", disk: DISK, region: REGION, folder: "agents/a1/workspace", view: true, epoch: undefined, exclusive: undefined });
+	noToken(attached.spec, "the attached spec");
+	made(await provider.release(computer, "delete"));
+
+	// A box of the same folder made without the view (before it, or apart from it) still holds the folder: boxGone is
+	// false while it is listed, whatever its label says of /ws.
+	let tries = 0;
+	const { provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+	const older = made(await p3.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+	const seen = [];
+	made(await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), { ok: true, value: undefined }) }).then(async (one) => (one.ok ? (await p3.release(one.value, "delete"), one) : one)));
+	assert.deepEqual(seen, [false], "the box without the view is listed as a holder");
+	made(await p3.release(older, "delete"));
+
+	// No takeover given: a held folder is refused, and nothing is forced.
+	const { vendor: v2, provider: p2 } = await setup({}, { host: { ...QUIET.host, archil: { mount: { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } } } });
+	const refused = await p2.create(spec, { requestId: `req-${++requests}` });
+	assert.equal(refused.ok, false);
+	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
+	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
 });

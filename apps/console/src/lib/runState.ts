@@ -1,3 +1,4 @@
+import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
@@ -30,8 +31,6 @@ export type RunView = {
   messageMode: MessageMode | null;
 };
 
-const FINAL = new Set<RunStatus>(["completed", "failed", "cancelled"]);
-
 /** The mode `POST /v2/runs/{id}/messages` takes for a run, by the contract's table: `steer` while queued or working with a
  *  live turn, `answer` when it waits on a question, `follow_up` after a stop, while parked (working, idle) or once
  *  completed; none once failed or cancelled. A mode the server turned off is not offered; a workflow run only steers,
@@ -59,9 +58,11 @@ export const needsReview = (status: RunStatus, review?: unknown) => status === "
  *  cancel). Stopped (input_required, idle), input required (input_required, waiting) and cancelled stay distinct, and so
  *  does a run that ended escalated (`error`'s code), which reads Escalated, never Failed, and a completed run with a
  *  `review`, which reads Needs review, never Completed. A queued run whose desktop or phone is starting (the run read's
- *  `computer`: the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line. */
+ *  `computer`: the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line.
+ *  An agentic run working with no live turn (working, idle) reads Between turns, never Working: nothing runs until its
+ *  next turn. */
 export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null): RunView {
-  const final = FINAL.has(status);
+  const final = isTerminalStatus(status);
   const agentic = kind === "agentic";
   const escalated = isEscalated(status, error);
   const reviewing = needsReview(status, review);
@@ -71,16 +72,19 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     : reviewing ? "Needs review"
     : starting ? "Starting"
     : status === "input_required" ? (state === "waiting" ? "Input required" : "Stopped")
+    // An agentic run working with no live turn: a pane between its person's turns, or a run its server relaunched that
+    // starts its next. A workflow run takes no turns: its nodes are its work.
+    : agentic && status === "working" && state === "idle" ? "Between turns"
     : { queued: "Queued", working: "Working", completed: "Completed", failed: "Failed", cancelled: "Cancelled", paused: "Paused" }[status];
   const tone: Tone =
     escalated || reviewing ? "warning"
     : status === "completed" ? "success" : status === "failed" ? "error" : status === "cancelled" ? "muted"
-    : status === "input_required" || status === "paused" ? "warning" : "active";
+    : isPersonWaitStatus(status) ? "warning" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);
   return {
     label,
     tone,
-    live: status === "queued" || status === "working",
+    live: isQueuedOrWorking(status),
     needsYou: status === "input_required",
     final,
     canStop: agentic && status === "working" && state === "working",

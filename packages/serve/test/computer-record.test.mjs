@@ -303,11 +303,16 @@ test("playback: real frames through this machine's ffmpeg make an H.264 file ffp
   // A phone's frames: PNG first, then JPEG, 1920x1080 (fitted to 1280x720).
   const { tv, recorder, folder } = recording({ kind: "phone" });
   await until(() => tv.watches.length === 1, "the recorder's watch");
-  for (const [format, file] of [["png", "frame.png"], ["jpeg", "frame.jpg"]]) {
+  for (const [format, file, part] of [["png", "frame.png", "recordings/c1.mp4"], ["jpeg", "frame.jpg", "recordings/c1-2.mp4"]]) {
     const bytes = readFileSync(new URL(`../docker/${file}`, import.meta.url));
     for (let i = 1; i <= 8; i += 1) {
+      const written = recorder.facts().written;
       tv.show(frame(format, bytes, 1920, 1080));
-      await sleep(120);
+      // The first JPEG waits for the PNG encoder to finish before it can be written.
+      await until(() => {
+        const facts = recorder.facts();
+        return facts.files.at(-1) === part && facts.written > written;
+      }, `frame ${i} written to ${part}`, RECORDING_LIMITS.settleMs + 5_000);
     }
   }
   await recorder.stop("ended");

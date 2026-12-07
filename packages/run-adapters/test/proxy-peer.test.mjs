@@ -78,7 +78,7 @@ const policy = {
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
  *  the test's. `answerMs`: how long the provider takes to answer. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused } = {}) {
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -88,7 +88,10 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
     log: (message, detail) => {
       logs.push(JSON.stringify([message, detail ?? null]));
-      if (detail?.event === 'model_proxy.peer') peerAt.push(Date.now());
+      if (detail?.event === 'model_proxy.peer') {
+        peerAt.push(Date.now());
+        onPeerLine?.();
+      }
     },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     fetch: async (url, init) => {
@@ -228,6 +231,26 @@ test("the pinned process, with the session's key, is admitted: over several conn
   assert.deepEqual(peerLines(), [], 'nothing to log');
 });
 
+test("a process the host names by a promise (the harness a wrapper it started forks) is admitted once the promise settles: a check waits for it, and a promise of no process admits no one", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t);
+  const harness = proc(t);
+  let tell;
+  p.admitProcess(new Promise((resolve) => (tell = resolve)));
+  await harness.run(`connect ${port}`);
+  const asked = status(harness);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sent.length, 0, 'nothing is sent while the pid is unknown');
+  tell(harness.pid);
+  assert.equal(await asked, '200');
+  assert.equal(sent.length, 1);
+
+  const none = await proxyFor(t);
+  none.p.admitProcess(Promise.resolve(undefined));
+  const outsider = await connected(t, none.port);
+  assert.equal(await status(outsider), '403');
+  assert.equal(none.sent.length, 0);
+});
+
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
   const harness = await connected(t, port);
@@ -247,6 +270,31 @@ test("another process of the same user, with the session's key, is refused, noth
   assert.match(detail.holders[0].start, /^\d+$/);
   noKeyIn(logs);
   assert.equal(await status(harness), '200', "the session's own still passes beside it");
+});
+
+test("the peer log names a holder by its program, never its arguments", { skip }, async (t) => {
+  const argument = ['sk', 'sample'.repeat(8)].join('-');
+  for (const mode of ['enforce', 'log']) {
+    let pid, comm;
+    const { p, logs, peerLines } = await proxyFor(t, {
+      key: argument,
+      mode,
+      onPeerLine: () => { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); },
+    });
+    const client = caller(p.url, argument);
+    t.after(() => client.child.kill());
+    pid = client.child.pid;
+    const pin = await pinOf(pid);
+    assert.ok(pin);
+
+    assert.equal(await client.go(), mode === 'enforce' ? '403' : '200');
+    assert.ok(logs.every((line) => !line.includes(argument)));
+    assert.ok(comm, 'the holder still has its program name when the proxy logs the verdict');
+    const lines = peerLines();
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0][1].verdict, mode === 'enforce' ? 'refused' : 'would_refuse');
+    assert.deepEqual(lines[0][1].holders, [{ ...pin, ppid: process.pid, comm }]);
+  }
 });
 
 test("a child of the pinned process (a code-mode host, a CLI's own re-exec), and its child, with the session's key, are refused", { skip }, async (t) => {
@@ -470,13 +518,15 @@ test("enforced, a verdict that admits after its waits: the body is applied while
   assert.deepEqual(peerLines(), []);
 });
 
-test("a socket the pinned process's child keeps across exec is refused at the first look, though the child lets go of it later: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
+test("a socket the pinned process's child keeps across exec is refused at the first look, with no wait: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
   const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep 400')).split(' ')[1]);
+  // The child execs into another program at once and keeps the socket until the test ends. It is refused at the first
+  // look: a proxy that waited for it would refuse after its rescans (asserted none below). A release on a timer raced the
+  // scan itself, which on a host with many processes outlasts a short one and reads a child that has let go.
+  const child = Number((await harness.run('exec-keep keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   const parent = exeOf(harness.pid);
   for (let i = 0; i < 200 && exeOf(child) === parent; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -495,9 +545,9 @@ test("a socket the pinned process's child keeps across exec and marks close-on-e
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
-  // The child execs into another program at once, keeps the socket, marks it close-on-exec as a child's copy is marked
-  // in the middle of its exec, and lets go of it 400 ms later, inside the wait.
-  const child = Number((await harness.run('exec-keep-cloexec 400')).split(' ')[1]);
+  // The child execs into another program at once, keeps the socket, and marks it close-on-exec as a child's copy is
+  // marked in the middle of its exec, and keeps it until the test ends.
+  const child = Number((await harness.run('exec-keep-cloexec keep')).split(' ')[1]);
   t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
   for (let i = 0; i < 400 && !cloexecOf(child, 9); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(cloexecOf(child, 9), "the exec'd child holds the socket close-on-exec before the request goes");

@@ -9,9 +9,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -122,17 +122,21 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       // bound), and a turn's results to what it has left, which a proxy reads from each answer.
       const budget = windowBudget(spec.contextWindow ?? options.contextWindow, spec.system);
       const turn = budget.resultBudget?.turn;
+      // The cap's cut of the turn's last answer request: the agent says only that its answer stopped at max_tokens, so a
+      // turn whose answer the run's cap limited says the cap's figures on its turn_end, as the CLI adapters' do.
+      const capCuts = keptCapCuts(io.models);
       const harness = acpHarness({
         recipe,
         tools: spec.tools.map((tool) => bridgeTool(tool)),
         ...budget,
         ...(instructions ? { instructions } : {}),
+        ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         dir,
         ...(io.cwd ? { cwd: io.cwd } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         ...(options.env ? { env: options.env } : {}),
-        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => options.proxy!({ models: io.models, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, ...(turn ? { turn } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
+        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; server: string; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, ...(turn ? { turn } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
@@ -166,11 +170,15 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         interrupted = false;
         running = (async () => {
           let outcome: { status: TurnStatus; error?: string };
-          let cut: { stopReason: "length" } | undefined;
+          let cut: { stopReason: "length"; capCut?: CapCut } | undefined;
+          capCuts.reset();
           try {
             await harness.drive(current);
             const ended = turnsIn(current).slice(before).at(-1)?.data as { status?: TurnStatus; error?: string; stopReason?: unknown } | undefined;
-            if (ended?.stopReason === "length") cut = { stopReason: "length" };
+            if (ended?.stopReason === "length") {
+              const capCut = capCuts.capCut();
+              cut = { stopReason: "length", ...(capCut ? { capCut } : {}) };
+            }
             outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
           } catch (error) {
             // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why, the recipe's keys

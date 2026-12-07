@@ -295,7 +295,12 @@ export function createWorkflowExtension(host: WorkflowTaskHost): {
         } catch (error) {
           // An abort or a close: this invocation may not decide the outcome (its commits are refused), so it only ends.
           if (runtime.signal.aborted) throw error;
-          if (!paused()) { outcome = failed(error); cause = error; }
+          if (!paused()) {
+            outcome = failed(error); cause = error;
+            // The journal holds the node the run failed at before the task ends, though nothing under it was written: a
+            // reader names it (readWorkflowRun). A refused journal is left as it is.
+            if (!isRecoveryError(error)) await driver.failed().catch(() => undefined);
+          }
         } finally {
           // A paused run stays live here until its invocation ends, so a pause handed over meanwhile is answered.
           if (!paused()) live.delete(key);

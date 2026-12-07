@@ -166,6 +166,9 @@ const MODEL_STALLED_CODE = "model_stalled";
 /** The code of the model proxy's answer to a request whose provider refused its model (the kernel's MODEL_REFUSED): its
  *  words, which name the model and never carry the provider's body, are the run's error as they are. */
 const MODEL_REFUSED_CODE = "model_refused";
+/** The code of the model proxy's answer to a request its provider refused on a safety policy (the kernel's
+ *  providerRefusalOf): its words are the kernel's CONTENT_FILTERED, which the run's end reads as moderated. */
+const CONTENT_FILTER_CODE = "content_filter";
 
 /** The model proxy's own answer in pi's error for a request (`type` "agentrun_proxy"), its code and words, read by its
  *  fields after the HTTP status pi-ai puts first (proxyCapRefusal says the two forms), or as the whole error when it came
@@ -247,6 +250,11 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** A secret granted to the run, or refused it, from the operator's vault (onepassword/resolve.ts SecretAudit): `name` (the
+ *  slot: a header's or a variable's name), `to` (where it went: `mcp:<server>`, `exec`, `tool`), `source`, `outcome`, and a
+ *  refusal's `reason`. Never the value, never the reference. One `phase` row: "Granted NAME from 1Password (to)", or
+ *  "Refused NAME (to): reason". No request, no cost. */
+export const SECRET_AUDIT = "agentrun.secret";
 const COMPACTION = "compaction";
 const isCompaction = (entry: EntryLike) => obj(entry.data)?.request === COMPACTION;
 /** Whether `entry` is pi's compaction entry answering its summary request, the one rule both journal counters read (this
@@ -1120,10 +1128,11 @@ function createProjector(options: TimelineOptions) {
       const round = metered === "continued" && answers.has(conv) ? answers.get(conv) : entry.id;
       if (metered !== "continued") answers.set(conv, entry.id);
       if (message.stopReason === "error") {
-        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, or one whose model its provider
-        // refused (the model proxy's own answer, by its code), reads in its own words alone.
+        // A ChatGPT plan's limit reached, a request stopped for its provider's silence, one whose model its provider
+        // refused, or one it refused on a safety policy (the model proxy's own answer, by its code), reads in its own
+        // words alone.
         const proxied = proxyAnswerOf(message.errorMessage);
-        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE ? proxied.message : undefined;
+        const own = proxied?.code === PLAN_LIMIT_CODE || proxied?.code === MODEL_STALLED_CODE || proxied?.code === MODEL_REFUSED_CODE || proxied?.code === CONTENT_FILTER_CODE ? proxied.message : undefined;
         const why = redactedWhy(own || (str(message.errorMessage) ?? "unknown error"));
         // One with no price of its own (a provider's refusal sends none) is a cost unknown, never $0: the provider may
         // still bill it (run-adapters answeredUnpriced). Its row says so, as the usage row counts it "not priced".
@@ -1253,6 +1262,14 @@ function createProjector(options: TimelineOptions) {
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
       if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+    } else if (entry.kind === SECRET_AUDIT) {
+      const data = obj(entry.data);
+      if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
+      const name = firstLine(str(data?.name) ?? "").slice(0, 128);
+      const to = firstLine(str(data?.to) ?? "").slice(0, 128);
+      const vault = str(data?.source) !== "1password" ? "the vault" : "1Password";
+      if (name && data?.outcome === "granted") add(make("phase", conv, base, { summary: `Granted ${name} from ${vault}${to ? ` (${to})` : ""}` }));
+      else if (name && data?.outcome === "refused") add(make("phase", conv, base, { summary: `Refused ${name}${to ? ` (${to})` : ""}: ${firstLine(str(data?.reason) ?? "no reason given")}` }));
     } else if (entry.kind === RUN_RESUMED) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;

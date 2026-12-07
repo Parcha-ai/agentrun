@@ -30,7 +30,10 @@ export const LAYERS = {
   server: ['packages/serve'],
   surface: ['apps/console', 'packages/agentrun', 'packages/computer-bench'],
   'api-client': ['packages/client'],
-  'host-extension': ['packages/eve'],
+  'host-extension': ['packages/eve', 'packages/slack'],
+  // React components a surface or a host's own app embeds (the workflow graph and editor): they draw what the subsystem
+  // libraries compute (the DSL's graph and edits) and reach no server, kernel or plug-in.
+  'ui-library': ['packages/workflow-ui'],
 };
 
 /** The layers each layer may reach, besides its own package. */
@@ -43,6 +46,7 @@ export const MAY = {
   surface: [],
   'api-client': [],
   'host-extension': ['api-client', 'subsystem'],
+  'ui-library': ['subsystem'],
 };
 
 const KERNEL_DSL = ['the kernel takes the workflow types and parameter check from the DSL', 'run workflows as a harness on the kernel, so the kernel names no workflow type'];
@@ -53,6 +57,7 @@ const CONSOLE_SERVE = [
   `@timeline: ${CONSOLE_SOURCE[0]}; @agentrun/tool-names: tool-names.ts is import-free (pinned by packages/serve/test/tool-names.test.mjs 'tool-names.ts imports nothing, so the console bundles the grammar without the server'): the grammar serve and the console must agree on`,
   `@timeline: ${CONSOLE_SOURCE[1]}; @agentrun/tool-names: none; the alternative is a copy plus a text-reading drift test`,
 ];
+const CONSOLE_VIEWS = ['the console compiles the workflow views from the package\'s source through a path alias (tsconfig paths and the Vite alias), and Tailwind reads their class names and theme there', 'the console installs the built @parcha/agentrun-workflow-ui'];
 const LAUNCHER_SERVER = ['the launcher installs the server at its own version and runs its start script', 'the server package carries its own start command'];
 
 /** Today's wrong edges: [file, the package it reaches, how many edges, why it is there, the change that removes it]. The
@@ -69,14 +74,18 @@ export const EXCEPTIONS = [
   ['packages/decisions/src/parallel.ts', 'packages/dsl', 2, ...PROVIDER_DSL],
   ['packages/jev/package.json', 'packages/dsl', 1, ...PROVIDER_DSL],
   ['packages/jev/src/index.ts', 'packages/dsl', 2, ...PROVIDER_DSL],
+  ['apps/console/src/lib/run-status.ts', 'packages/client', 1, 'the client run status constants live in an import-free leaf, and the console guard allows exactly this one import', 'generate the console status constants from the public contract'],
   ['apps/console/tsconfig.json', 'packages/dsl', 1, ...CONSOLE_SOURCE],
   ['apps/console/tsconfig.json', 'packages/pi-browser', 1, ...CONSOLE_SOURCE],
   ['apps/console/tsconfig.json', 'packages/serve', 2, ...CONSOLE_SERVE],
   ['apps/console/tsconfig.json', 'packages/web', 2, ...CONSOLE_SOURCE],
+  ['apps/console/tailwind.config.ts', 'packages/workflow-ui', 2, ...CONSOLE_VIEWS],
+  ['apps/console/tsconfig.json', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
   ['apps/console/vite.config.ts', 'packages/dsl', 1, ...CONSOLE_SOURCE],
   ['apps/console/vite.config.ts', 'packages/pi-browser', 1, ...CONSOLE_SOURCE],
   ['apps/console/vite.config.ts', 'packages/serve', 2, ...CONSOLE_SERVE],
   ['apps/console/vite.config.ts', 'packages/web', 2, ...CONSOLE_SOURCE],
+  ['apps/console/vite.config.ts', 'packages/workflow-ui', 1, ...CONSOLE_VIEWS],
   ['packages/agentrun/package.json', 'packages/serve', 1, ...LAUNCHER_SERVER],
   ['packages/agentrun/lib/start.mjs', 'packages/serve', 1, ...LAUNCHER_SERVER],
 ];
@@ -154,7 +163,7 @@ export async function edges(root, layers = LAYERS) {
   const byName = new Map(all.map((w) => [w.manifest.name, w.dir]));
   const dataFiles = await serverFiles(root, layers);
   const outsideServer = new Set([
-    ...(layers.surface ?? []), ...(layers['api-client'] ?? []), ...(layers['host-extension'] ?? []),
+    ...(layers.surface ?? []), ...(layers['api-client'] ?? []), ...(layers['host-extension'] ?? []), ...(layers['ui-library'] ?? []),
   ]);
   const owner = (abs) => all.find((w) => abs === resolve(root, w.dir) || abs.startsWith(resolve(root, w.dir) + sep))?.dir;
   const found = [];

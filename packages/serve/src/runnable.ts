@@ -202,7 +202,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     // A meta tool runs other actions by name: a grant of it could not name the action (mcp-meta.ts). Refused before
     // the harness's check, since no host setup makes it grantable.
     if (listedTool?.grantable === false) return { field, reason: "not_an_option", message: `${tool} can't be granted: ${listedTool.reason}`, host: false, notGrantable: { tool, reason: listedTool.reason! } };
-    // A workflow's nodes bind no catalog tool here (app.ts): its run would go without it, so its grant is refused.
+    // Workflow nodes cannot bind catalog tools, so refuse the grant before the run starts.
     if (revision.kind === "workflow") return refused(`${tool}: a workflow's nodes don't bind ${isMonid ? "monid endpoints" : "MCP tools"} here yet; grant it to an agentic agent.`);
     if (named && !listed) return refused(`No MCP server ${named.server} is saved on this server: add it in Settings → MCP servers first.`);
     if (named && listed && !listedTool) return refused(`The MCP server ${named.server} has no tool ${named.tool}; its tools are ${listed.map((t) => t.name).join(", ") || "none"}.`);
@@ -210,10 +210,12 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const offered: [string, Record<string, unknown>][] = isMonid
       ? Object.entries(monid ?? {}).filter(([endpoint]) => permissionKeys(endpoint).includes(tool)).map(([endpoint, { input }]) => [endpoint, input])
       : listedTool?.inputSchema ? [[tool, listedTool.inputSchema]] : [];
-    for (const [name, schema] of offered) {
-      const dropped = schemaProblems?.(wireName(name), schema)[0];
-      if (dropped) return refused(droppedWords(name, harness, dropped));
-    }
+    // Every offered endpoint the harness refuses, each with every shape it drops: one save shows all of them.
+    const dropped = offered.flatMap(([name, schema]) => {
+      const problems = schemaProblems?.(wireName(name), schema) ?? [];
+      return problems.length ? [droppedWords(name, harness, problems)] : [];
+    });
+    if (dropped.length) return refused([...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its endpoints are refused too.`] : [])].join(" "));
     // After the harness's check: a pin carried with the key gone is still held to the harness it would run on.
     if (isMonid && !env[MONID_KEY_ENV]?.trim()) return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded([MONID_KEY_ENV])}.`, host: true, missing: { tool, vars: [MONID_KEY_ENV] } };
     if (!named) return undefined;
@@ -321,9 +323,8 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   for (const tool of named.calls) {
     if (isCatalogName(tool)) continue;
     if (!allows(CALL_TOOLS, tool)) out.push({ field: "definition.workflow", reason: "not_an_option", message: `A workflow's call nodes run the tools ${CALL_TOOLS.join(", ")} here; this workflow also calls ${tool}.`, host: false, tool });
-    // A call node is the author's own step, and it cannot wait for an approval: one that calls a tool set to deny, or to
-    // ask (which it could never get), would be refused mid-run (app.ts runEffect), so the run never starts.
-    // Under approvals "never" (the agent runs unattended) a tool set to ask is allowed, so its call node runs; a deny never lifts.
+    // Refuse to start when a call node's tool is denied or requires approval. Call nodes cannot wait for approval.
+    // The "never" approval policy treats ask as allow and still enforces explicit denies.
     else if (permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "ask") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's call node calls ${tool}, which is set to ask, and a workflow's call node can't wait for an approval: set it to allow for this agent.`, host: true, asks: tool });
     else if (permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "deny") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This workflow's call node calls ${tool}, which is set to deny ${denyPlace(permissionFrom(tool, settings as never, (revision.toolSettings ?? {}) as never).from)}.`, host: true, denied: tool });
   }

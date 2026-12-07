@@ -24,8 +24,8 @@
 // run with the turn it works and its attempt at it (run_attempts, RUN_ATTEMPTS) are added the same way, and so is the
 // learning ledger (learning_ledger, learning_spend: LEARNING_LEDGER, LEARNING_SPEND), and each agent's, run's and imported
 // package's workspace (WORKSPACE_ADDED), what the launch hook told a firing's host (trigger_firings.hooked,
-// TRIGGER_FIRINGS_HOOKED), and the firing opening a trigger's conversation (trigger_conversations.opener,
-// TRIGGER_CONVERSATIONS_OPENER). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
+// TRIGGER_FIRINGS_HOOKED), the firing opening a trigger's conversation (trigger_conversations.opener,
+// TRIGGER_CONVERSATIONS_OPENER), and the fetch group a run's start named (runs.fetch_group, RUNS_FETCH_GROUP). Each imported package is keyed by its workspace and id (IMPORTED_TEMPLATES_KEYS), so each
 // workspace's package name is its own: the server makes the table again without the key on its id alone, at its open to
 // a store an earlier build of this version made (uploadKeysUpgrade). No runner reads or writes the table.
 // Conventions: every time is INTEGER epoch milliseconds; JSON is TEXT checked by json_valid; money is REAL US dollars;
@@ -187,6 +187,12 @@ export const WORKSPACE_ADDED: Readonly<Record<"agents" | "runs" | "imported_temp
   runs: "ALTER TABLE runs ADD COLUMN workspace TEXT",
   imported_templates: "ALTER TABLE imported_templates ADD COLUMN workspace TEXT",
 };
+/** The fetch group a run's start named in the AgentRun-Fetch-Group header (fetch-group.ts): the name its web_fetch reads
+ *  are counted under with other runs' when it is in no workspace (Runs.fetchScope), null for a run started without one
+ *  (every run before it). It scopes nothing: no read, list or write is held to it. In STORE_DDL, and added at a server open
+ *  to a store an earlier build of this version made, as TRIGGER_FIRINGS_HOOKED is. A runner reads it at each claim, so a
+ *  runner of this build waits for the server that adds it. */
+export const RUNS_FETCH_GROUP = "ALTER TABLE runs ADD COLUMN fetch_group TEXT";
 /** A workspace's agents and runs in the lists' order (Agents.list, Runs.listed with a workspace). */
 export const WORKSPACE_INDEXES: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS agents_by_workspace ON agents (workspace, created_at)",
@@ -368,6 +374,33 @@ export const LEARNING_ROWS: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
 ];
 
+/** A pane's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
+ *  run and CLI (`cli`: "codex"; the check admits every CLI a pane is built for, the API only the ones this build ships), where the session answers (`host`, a runner's live host, none for the server's own
+ *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
+ *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
+ *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
+ *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
+export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+    cli TEXT NOT NULL CHECK (cli IN ('codex', 'pi', 'claude', 'agy')),
+    host TEXT,
+    port INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    runner TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    PRIMARY KEY (run_id, cli)
+  ) STRICT`;
+
+/** EXPERIMENTAL (runner/pane-loop.ts): an agent's pane, at most one live at once: the run that is its agent's pane
+ *  (Runs.create `pane`). A row whose run has ended is stale: the next pane start of the agent takes its place, in the
+ *  transaction that makes its run, so no end path keeps it. A table no earlier build reads: in STORE_DDL, and made at a
+ *  server open on a store an earlier build of this version made, as AGENT_ATTACHES is. */
+export const AGENT_PANES = `CREATE TABLE IF NOT EXISTS agent_panes (
+    agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE
+  ) STRICT`;
+
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
  *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
@@ -387,8 +420,16 @@ export const RUN_ATTEMPTS = `CREATE TABLE IF NOT EXISTS run_attempts (
     from_state TEXT NOT NULL,
     journal_from INTEGER NOT NULL,
     claimed_at INTEGER NOT NULL,
+    died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone')),
     PRIMARY KEY (run_id, epoch)
   ) STRICT`;
+/** How the claim's run process died when its runner handed the run back to be resumed from its journal (store
+ *  AttemptDeath, the release's `died`, in the release's transaction); null for every other claim. A claim counts the
+ *  run's earlier ones (Claim.deaths) in its own transaction, so a run whose process dies every time ends after
+ *  RUN_DEATH_RESUMES across every runner (run-death.ts). In RUN_ATTEMPTS, and added at a server open to a run_attempts
+ *  table an earlier build of this version made, nullable, as RUNS_FETCH_GROUP is. A runner writes it at a death's
+ *  hand-back and reads it at each claim, so a runner of this build waits for the server that adds it. */
+export const RUN_ATTEMPTS_DIED = "ALTER TABLE run_attempts ADD COLUMN died TEXT CHECK (died IS NULL OR died IN ('oom-kill', 'signal', 'crash', 'hung', 'gone'))";
 
 /** The learning ledger (learn/ledger.ts): one row a run, written by each patch that leaves the run ended (applyRunPatch,
  *  in that patch's transaction) and by a healed cost: who answered it (`path`, null when its end named none), the
@@ -701,7 +742,9 @@ export const STORE_DDL: readonly string[] = [
     -- given or did gone and its cost kept, which no list shows and every total still sums. Null: not purged.
     purged_at INTEGER,
     -- WORKSPACE_ADDED.
-    workspace TEXT
+    workspace TEXT,
+    -- RUNS_FETCH_GROUP: the fetch group its start named, which its web_fetch reads are counted under; scopes nothing.
+    fetch_group TEXT
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS runs_by_agent ON runs (agent_id, started_at)`,
   `CREATE INDEX IF NOT EXISTS runs_by_revision ON runs (revision_id, started_at)`,
@@ -967,6 +1010,8 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS,
   HAND_BACKS_AT,
   HAND_BACKS_RUN,
+  AGENT_ATTACHES,
+  AGENT_PANES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   RUN_ATTEMPTS,

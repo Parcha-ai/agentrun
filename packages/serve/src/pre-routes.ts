@@ -5,7 +5,7 @@
 // is the rest of the address, empty or more (the prefix the listener checks with startsWith).
 
 /** The handlers the listener reaches before its route table. */
-export type PreRouteName = "share" | "owner" | "mcp" | "llms" | "skill" | "page" | "observations" | "live";
+export type PreRouteName = "share" | "owner" | "mcp" | "llms" | "skill" | "page" | "observations" | "fileContent" | "live";
 
 /** The console's earlier addresses, each a redirect to `/` (page.ts). */
 export const CONSOLE_MOVED: readonly string[] = ["/console", "/console/", "/setup", "/sign-in"];
@@ -21,6 +21,7 @@ export const PRE_ROUTES: readonly { name: PreRouteName; paths: readonly string[]
   { name: "skill", paths: ["/skills/agentrun-serve/SKILL.md"] },
   { name: "page", paths: ["/", "/assets/{...path}", ...CONSOLE_MOVED, "/share/{...path}"] },
   { name: "observations", paths: ["/api/v2/control", "/api/v2/control/{...path}"] },
+  { name: "fileContent", paths: ["/v2/files/{file_id}/content"] },
   { name: "live", paths: ["/v2/runs/{run_id}/computer/live/{...path}", "/v2/runs/{run_id}/browser/live/{...path}"] },
 ];
 
@@ -42,6 +43,7 @@ export const UNPUBLISHED: Readonly<Record<string, string>> = {
   "/share/{...path}": "A shared run's page in the console.",
   "/api/v2/control": "The source connector's control protocol (observation/http.ts), versioned with the connector, not part of /v2.",
   "/api/v2/control/{...path}": "The source connector's control protocol (observation/http.ts), versioned with the connector, not part of /v2.",
+  "/v2/files/{file_id}/content": "A ready upload's bytes, for a server token alone (file-content.ts): the backend in front of the server reads a run's files before it admits the run. Not an API a client calls; a client reads what a run wrote under /runs/{run_id}/files.",
   "/v2/runs/{run_id}/computer/live/{...path}": "A run's live computer view, proxied for the console's viewer behind the session GET /runs/{run_id}/computer opens.",
   "/v2/runs/{run_id}/browser/live/{...path}": "A run's live browser view, proxied for the console's viewer behind the session GET /runs/{run_id}/browser opens.",
 };

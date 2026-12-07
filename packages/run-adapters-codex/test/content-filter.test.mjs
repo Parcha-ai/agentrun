@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createHarnessRunner, HarnessRunError } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { providerRefusalOf } from '@parcha/agentrun-kernel/host';
 import { codexPolicy, filtered } from '../dist/host/policy.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
@@ -181,13 +182,12 @@ test("the policy reads a safety refusal from a failed response's error code, fro
   assert.equal(filtered('', [start(quoted)]), false, 'quoted text is no stop');
 });
 
-test("the policy's final answer to a 400 safety refusal: only OpenAI's codes, only a 400, only the turn's own request (a side call's is left to Codex), on and off a plan", () => {
-  for (const policy of [codexPolicy({ model: 'gpt-6.1-sol', tools: [] }), codexPolicy({ model: 'gpt-6.1-sol', tools: [], plan: true })]) {
-    const body = (code) => JSON.stringify({ error: { message: CYBER_WORDS, type: 'invalid_request_error', param: null, code } });
-    for (const code of ['cyber_policy', 'bio_policy']) assert.deepEqual(policy.finalError(400, body(code), { answering: true }), { message: FILTERED, code: 'content_filter' }, code);
-    assert.equal(policy.finalError(400, body('cyber_policy'), { answering: false }), undefined, 'a side call is left to its client');
-    assert.equal(policy.finalError(403, body('cyber_policy'), { answering: true }), undefined, 'only a 400');
-    assert.equal(policy.finalError(400, body('invalid_value'), { answering: true }), undefined, 'another code');
-    assert.equal(policy.finalError(400, CYBER_WORDS, { answering: true }), undefined, 'never from its words');
-  }
+test("a 400 is the provider's refusal only for OpenAI's safety codes, read from the code (the kernel's providerRefusalOf, which the model proxy applies whatever the policy)", () => {
+  const body = (code) => JSON.stringify({ error: { message: CYBER_WORDS, type: 'invalid_request_error', param: null, code } });
+  for (const code of ['cyber_policy', 'bio_policy']) assert.equal(providerRefusalOf(400, body(code)), true, code);
+  assert.equal(providerRefusalOf(403, body('cyber_policy')), false, 'only a 400');
+  assert.equal(providerRefusalOf(400, body('invalid_value')), false, 'another code');
+  assert.equal(providerRefusalOf(400, CYBER_WORDS), false, 'never from its words');
+  // Off a plan the codex policy has no final answers of its own: the refusal is the proxy's, for every policy.
+  assert.equal(codexPolicy({ model: 'gpt-6.1-sol', tools: [] }).finalError, undefined);
 });

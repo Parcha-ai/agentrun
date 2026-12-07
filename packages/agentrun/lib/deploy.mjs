@@ -1,10 +1,10 @@
 // `agentrun deploy [AGENT|DIR] --to URL`: an agent's package sent to another AgentRun and made into its agent there. The
-// package is a folder (DIR, default the current one: its agent.md, skills/, rules/ and evals/ and the answer's schema,
-// nothing else of it) or an agent of this install (AGENT, read from its export, GET /agents/{id}/package). It is
-// uploaded (POST /templates/import {files}; a plan the target refuses deletes the upload this deploy made, so nothing of
-// it is left there), its plan read (apply with dry_run) and printed, applied once confirmed (on
-// a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of the CLI's config
-// (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
+// package is a folder (DIR, default the current one: its agent.md, skills/, rules/, evals/ and samples/, the answer's
+// schema and a workflow package's workflow file, nothing else of it) or an agent of this install (AGENT, read from its
+// export, GET /agents/{id}/package). It is uploaded (POST /templates/import {files}; a plan the target refuses deletes
+// the upload this deploy made, so nothing of it is left there), its plan read (apply with dry_run) and printed, applied
+// once confirmed (on a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of
+// the CLI's config (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
 // the agent and its revision, and the package's sha256: the next deploy of the same package is up to date and sends
 // nothing that writes (unless --force, which applies it again); a changed one writes the agent's next revision; one
 // whose target was edited since the lock is refused unless --force. `deploy rollback` makes the agent's previous
@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { callerIn, configFileOf, servesCaller } from "./login.mjs";
 import { toUrl } from "./target.mjs";
@@ -24,9 +24,9 @@ import { toUrl } from "./target.mjs";
 /** What of a folder its package is, as the target reads it (its readPackage reads nothing else): agent.md, these trees,
  *  and the answer's schema file the manifest names at the folder's root. */
 const MANIFEST = "agent.md";
-const TREES = ["skills", "rules", "evals"];
+const TREES = ["skills", "rules", "evals", "samples"];
 const LOCK_DIR = ".agentrun";
-/** What an upload's body takes, all its files together, evals/ among them (the server's import limit, its
+/** What an upload's body takes, all its files together, evals/ and samples/ among them (the server's import limit, its
  *  IMPORT_LIMITS.packageBytes): refused here before anything is read past it. The limits every target's check holds a
  *  package to (each file and the files together outside evals/, and how many files) are the server's own numbers,
  *  read from its manifest module (serverReader). */
@@ -72,12 +72,27 @@ function rootSchemaOf(manifest, manifestOf) {
   return typeof schema === "string" && /^[^/\\]+$/.test(schema) && !schema.startsWith(".") && schema !== MANIFEST ? schema : undefined;
 }
 
-/** A folder's package by path, each file its bytes: agent.md, the skills/, rules/ and evals/ trees, and the answer's
- *  schema file the manifest names at the root. Nothing else of the folder is sent (a .env, a key, a README, another
- *  folder), nor a hidden file or folder inside the trees: `hidden` names each one left out, at the top or in a tree (a
- *  hidden folder once, never what it holds; this CLI's own .agentrun/ is not named). No agent.md, a symbolic link,
- *  anything that is neither a file nor a folder, or a package over a size bound every target's check holds it to,
- *  refuses the deploy with nothing sent. Only those bounds are checked here: the rest of a package is the target's to
+/** The workflow file agent.md names (`workflow:`, a workflow package's agent): a JSON file in the package, at its root or
+ *  in a folder of it, by a relative path with `/` between its parts. A path that could reach past the package (a
+ *  backslash, absolute on POSIX or Windows, a drive letter, or one that resolves outside `dir`) refuses the deploy before
+ *  anything is read. None when the manifest names none, names one the target reads no file at (hidden or with an empty
+ *  part, as templates.ts holds it), or does not parse: the target refuses it then, in its own words. */
+function workflowFileOf(manifest, manifestOf, dir, fail) {
+  const workflow = manifestOf(manifest.toString("utf8"))?.workflow;
+  if (typeof workflow !== "string") return undefined;
+  const inside = relative(resolve(dir), resolve(dir, workflow));
+  const escapes = workflow.includes("\\") || posix.isAbsolute(workflow) || win32.isAbsolute(workflow) || /^[A-Za-z]:/.test(workflow) || inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside);
+  if (escapes) throw fail(2, `agent.md names its workflow at ${JSON.stringify(workflow)}, which is no path inside the package (a relative path with / between its folders): nothing was read or sent.`);
+  const parts = workflow.split("/");
+  return workflow.endsWith(".json") && parts.every((part) => part !== "" && !part.startsWith(".")) && workflow !== MANIFEST ? workflow : undefined;
+}
+
+/** A folder's package by path, each file its bytes: agent.md, the skills/, rules/, evals/ and samples/ trees, the
+ *  answer's schema file the manifest names at the root, and the workflow file it names (a workflow package's agent).
+ *  Nothing else of the folder is sent (a .env, a key, a README, another folder), nor a hidden file or folder inside the
+ *  trees: `hidden` names each one left out, at the top or in a tree (a hidden folder once, never what it holds; this
+ *  CLI's own .agentrun/ is not named). No agent.md, a symbolic link, anything that is neither a file nor a folder, or a
+ *  package over a size bound every target's check holds it to, refuses the deploy with nothing sent. Only those bounds are checked here: the rest of a package is the target's to
  *  check, so a newer target may take what this CLI's server would refuse. */
 async function readFolder(dir, fail) {
   const { manifestOf, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES } = await serverReader(fail);
@@ -85,12 +100,13 @@ async function readFolder(dir, fail) {
   const hidden = [];
   const leftOut = (rel, entry) => hidden.push(`${rel}${entry.isDirectory() ? "/" : ""}`);
   let bytes = 0;
-  // The files an agent is given, as the target's check counts them: every file but evals/'s, and the answer's schema
-  // the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to MAX_PACKAGE_BYTES together; a
-  // file under evals/ is held to the import's MAX_BYTES alone (the target gives each its own, larger bound).
+  // The files an agent is given, as the target's check counts them: every file but evals/'s and samples/'s, and the
+  // answer's schema the manifest names wherever it is. Each is held to MAX_FILE_BYTES and all of them to
+  // MAX_PACKAGE_BYTES together; a file under evals/ or samples/ is held to the import's MAX_BYTES alone (the target gives
+  // each its own, larger bound).
   let agentBytes = 0;
   let answerSchema;
-  const agents = (rel) => !rel.startsWith("evals/") || rel === answerSchema;
+  const agents = (rel) => !(rel.startsWith("evals/") || rel.startsWith("samples/")) || rel === answerSchema;
   /** Why `rel`, of `size` bytes, takes the package past a bound (the check's own words; the import's for its body). */
   const over = (rel, size) => {
     const check = agents(rel) && size > MAX_FILE_BYTES ? `${rel}: is over ${MAX_FILE_BYTES} bytes, a package file's limit` : agents(rel) && agentBytes + size > MAX_PACKAGE_BYTES ? `the package's files are over ${MAX_PACKAGE_BYTES} bytes together, POST /v2/agents' own limit` : undefined;
@@ -131,6 +147,8 @@ async function readFolder(dir, fail) {
   const manifest = entryOf(MANIFEST);
   if (!manifest || manifest.isDirectory()) throw fail(2, `${dir} has no agent.md: a package is a folder with agent.md (its manifest in the front matter, the agent's instructions in the body), so nothing was sent.`);
   take(MANIFEST, manifest);
+  // Its path checked before any other file is read: one that reaches past the package refuses the deploy here.
+  const workflow = workflowFileOf(files.get(MANIFEST), manifestOf, dir, fail);
   const named = manifestOf(files.get(MANIFEST).toString("utf8"))?.output?.schema;
   if (typeof named === "string") answerSchema = named;
   for (const tree of TREES) {
@@ -140,6 +158,17 @@ async function readFolder(dir, fail) {
   const schema = rootSchemaOf(files.get(MANIFEST), manifestOf);
   const entry = schema === undefined ? undefined : entryOf(schema);
   if (entry && !entry.isDirectory()) take(schema, entry);
+  // A workflow package's agent is the workflow file agent.md names, wherever in the package it is. One in a tree went
+  // with it; a folder on its way that is a link is refused as take() refuses one, so no file outside the package is sent.
+  if (workflow !== undefined && !files.has(workflow)) {
+    const parts = workflow.split("/");
+    const folders = parts.slice(0, -1).map((_, at) => parts.slice(0, at + 1).join("/"));
+    const way = folders.map((rel) => [rel, entryOf(rel)]);
+    const link = way.find(([, one]) => one?.isSymbolicLink());
+    if (link) throw fail(2, `${link[0]} is a symbolic link: a package holds files and folders alone, so nothing was sent.`);
+    const file = way.every(([, one]) => one?.isDirectory()) ? entryOf(workflow) : undefined;
+    if (file && !file.isDirectory()) take(workflow, file);
+  }
   for (const one of readdirSync(dir, { withFileTypes: true })) if (one.name.startsWith(".") && one.name !== LOCK_DIR) leftOut(one.name, one);
   return { files, hidden: hidden.sort() };
 }

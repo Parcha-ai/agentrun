@@ -11,6 +11,8 @@ import { agentHomeFolder } from "../dist/workspace/index.js";
 import { ROUTES } from "../dist/server.js";
 import { CONSOLE_MOVED, PRE_ROUTES, preRouteOf, UNPUBLISHED } from "../dist/pre-routes.js";
 import { MCP_PATH } from "../dist/mcp.js";
+import { AUDIENCE, AUDIENCES, BROWSER_ONLY } from "../dist/audience.js";
+import { API_ONLY_ROUTES } from "../dist/api-only.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -167,7 +169,8 @@ test("the contract's operations are as vendored; this server's own are added and
       own.push(`${method.toUpperCase()} ${path}`);
       continue;
     }
-    let { "x-agentrun-serve-unsupported": _, "x-agentrun-serve-changed": changes, ...rest } = op;
+    // x-agentrun-audience and x-agentrun-browser-only are server marks, as x-agentrun-serve-unsupported is (checked below).
+    let { "x-agentrun-serve-unsupported": _, "x-agentrun-serve-changed": changes, "x-agentrun-audience": _audience, "x-agentrun-browser-only": _browser, ...rest } = op;
     assert.equal(op["x-agentrun-serve"], undefined);
     // examples/1: the JSON body's working examples (REQUEST_EXAMPLES), added and listed; without them, the operation is
     // what its other marks say.
@@ -301,16 +304,37 @@ test("the contract's operations are as vendored; this server's own are added and
       continue;
     }
     if (op.operationId === "createRun") {
-      // How long a run create's key replays (its description, after the contract's), and replayonly/1: the create read as
-      // what its key holds, a header parameter after the contract's own.
-      assert.deepEqual(Object.keys(changes).sort(), ["description", "parameters"]);
-      assert.deepEqual([changes.description, changes.parameters], ["runorigin/1", "replayonly/1"]);
+      // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
+      // what its key holds, a header parameter after the contract's own, fetchgroup/1: the run's fetch group, after it, and
+      // pane/2 (EXPERIMENTAL): a pane start that finds the agent's live pane answers it, 200 with the Run (Run.existing), a
+      // response the contract does not have.
+      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Fetch-Group", "description", "parameters", "responses"]);
+      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1"]);
+      assert.equal(original.responses["200"], undefined, "the contract has no 200 here");
+      const { "200": existing, ...vendoredAnswers } = op.responses;
+      assert.deepEqual(vendoredAnswers, original.responses, "every answer the contract has is as vendored");
+      assert.deepEqual([existing.headers, existing.content], [{ Location: { $ref: "#/components/headers/Location" } }, { "application/json": { schema: { $ref: "#/components/schemas/Run" } } }]);
+      assert.equal(doc.components.schemas.Run.properties.existing["x-agentrun-serve"], "pane/2");
+      assert.ok(!(doc.components.schemas.Run.required ?? []).includes("existing"), "absent on every other answer");
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"]]);
-      const { description: _a, parameters: _p, ...same } = rest;
-      const { description: _b, parameters: _q, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description and its added header");
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"]]);
+      const { description: _a, parameters: _p, responses: _r, ...same } = rest;
+      const { description: _b, parameters: _q, responses: _s, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description, its added header and its added 200");
+      continue;
+    }
+    if (op.operationId === "sendMessage") {
+      // messagequestion/1: a message naming its question (MessageCreate.question_asked_at) is 412 once that question is
+      // not the one the run waits on, a response the contract does not have; every other as vendored.
+      assert.deepEqual(changes, { responses: "messagequestion/1" });
+      const { "412": stale, ...vendoredAnswers } = op.responses;
+      assert.deepEqual([original.responses["412"], stale.$ref], [undefined, "#/components/responses/PreconditionFailed"]);
+      assert.deepEqual(vendoredAnswers, original.responses);
+      assert.equal(doc.components.schemas.MessageCreate.properties.question_asked_at["x-agentrun-serve"], "messagequestion/1");
+      const { responses: _a, ...same } = rest;
+      const { responses: _b, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its 412");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
@@ -586,10 +610,13 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
 });
 
-test("the decision providers' widening is its own addition, decisions/3 (parallel, then its route), and info lists it", async (t) => {
+test("the decision providers' widening is its own addition, decisions/4 (parallel, then its route, then its models), and info lists it", async (t) => {
   const { doc } = await served(t);
   const decisions = doc.components.schemas.Capabilities.properties.workflows.properties.decisions;
-  assert.equal(decisions["x-agentrun-serve"], "decisions/3", "a client that validates against decisions/2 refuses route, so the widening is a new mark");
+  assert.equal(decisions["x-agentrun-serve"], "decisions/4", "a client that validates against decisions/3 refuses models, so the widening is a new mark");
+  const models = decisions.properties.providers.items.properties.models;
+  assert.deepEqual([models.type, models.items], ["array", { type: "string" }]);
+  assert.deepEqual(decisions.properties.providers.items.required, ["id", "available"], "models is optional: absent where none is listed");
   assert.deepEqual(decisions.properties.providers.items.properties.route.enum, ["parallel", "openrouter"]);
   assert.deepEqual(decisions.properties.providers.items.properties.id.enum, ["jev", "parallel", "openrouter"]);
   assert.ok(doc.info["x-agentrun-serve"].fields.includes("Capabilities.workflows.decisions"), "info names it among the marked properties");
@@ -958,4 +985,31 @@ test("an MCP preview's tools are said to be the server's offer, not what the cre
   assert.match(MCP_PREVIEW_SCOPE, /refused by the MCP server/);
   assert.ok(preview.description.includes(MCP_PREVIEW_SCOPE), preview.description);
   assert.ok(preview.responses["200"].description.includes(MCP_PREVIEW_SCOPE), preview.responses["200"].description);
+});
+
+test("every operation says who it is for, from one table that names no other; only the owner's browser makes the browser-only ones", async (t) => {
+  const { doc } = await served(t);
+  const ops = operations(doc);
+  const ids = ops.map(({ op }) => op.operationId);
+  assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
+  assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), [], "no operation of this server is an operator's");
+  for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
+    const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
+    assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);
+    assert.equal(op?.["x-agentrun-browser-only"], reason, `${id} says why only the console's session makes it`);
+    // An API-only server has no owner and takes its backend's token on the routes it serves: a browser-only reason that
+    // said every token is refused would hide a call that server's backend makes.
+    if (API_ONLY_ROUTES.has(id)) assert.match(reason, /An API-only server has no owner: there its backend's own token/, `${id} says an API-only server's backend makes it`);
+    else assert.doesNotMatch(reason, /API-only/, `${id} is not an API-only server's route`);
+  }
+  // The browser-only marks: the table's, and the four written on their own operations (an MCP sign-in's start, Connect
+  // GitHub and its two returns).
+  assert.deepEqual(ops.filter(({ op }) => typeof op["x-agentrun-browser-only"] === "string").map(({ op }) => op.operationId).sort(),
+    [...Object.keys(BROWSER_ONLY), "connectGitHub", "gitHubCallback", "gitHubInstalled", "startMcpOAuth"].sort());
+  // The protocols of other programs: the source connector, the SDK's and CLI learning's run reports, computers' drivers,
+  // signed webhooks, the OAuth and GitHub returns and the health and liveness probes.
+  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
+    assert.equal(ops.find(({ op }) => op.operationId === id)?.op["x-agentrun-audience"], "machine", `${id} is a machine's`);
+  }
 });

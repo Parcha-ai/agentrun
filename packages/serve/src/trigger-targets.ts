@@ -8,7 +8,7 @@ import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { message, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
-import { type FiringHooked, RunFinal, type Store } from "./store/index.js";
+import { type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
 import type { AgentEntry } from "./agents-store.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
@@ -52,8 +52,9 @@ export interface TriggerTargetDeps {
   runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
   /** `text` as a message to run `runId` is written: cut of what the run holds now (server.ts cutHeld), read inside the
    *  turn that writes it (runWrite), as a person's message is. A run whose seal doesn't open here refuses it (ApiError
-   *  WITHHELD_MESSAGE): the firing skips with those words, never writes it uncut. */
-  cutHeld(runId: string, text: string): Promise<string>;
+   *  WITHHELD_MESSAGE): the firing skips with those words, never writes it uncut. `handed`: the values the message's
+   *  own launch secrets hand (a host's delivery, MessageHanded), cut as well. */
+  cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   /** A run's v2 status, or null for an unknown run (the run view): the trigger engine's overlap and active-run checks. */
   runStatus(runId: string): Promise<string | null>;
   /** A completed run's result.output as GET /runs/{id} serves it (cut of the secrets it holds; null when it has none), and
@@ -180,7 +181,7 @@ function carriedEntryBytes(entry: unknown): number {
  *  max_cost_usd: handedCap), the cap the hook told it for the firing (`told`: HandedStart's), and the launch secrets it
  *  carries (`sealed`: its model_key, keys and mcp_auth, sealed for the run; `keys`: the keys' names). Its effort is
  *  taken only when the target sets none. */
-export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"] };
+export type HostStart = { readonly body: Json; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"] };
 
 /** A handed run's cap: its bound (the target's cap, else the agent's default on the revision the run starts on), which a
  *  host's own may lower and never raise; with no bound, the host's. A host's value that is no number is passed on, for
@@ -190,13 +191,18 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
   return typeof host === "number" ? Math.min(bound, host) : host;
 }
 
+/** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
+ *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
+ *  text. */
+export type MessageHanded = { readonly sealed?: LaunchSealed; readonly values: readonly string[] };
+
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
 export type TriggerTargets = {
   targetIssues(target: Target): Promise<InputIssue[]>;
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: true }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded }): Promise<void | { skipped: string }>;
   statusOf(runId: string): Promise<string | null>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
@@ -220,20 +226,26 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
    *  its row and the firing marked sent in one write, within `bound`); one that completed, or that a person stopped, opens
    *  again with it as a person's follow-up does, the firing marked sent in the reopen's own write (store.runs.reopen
    *  `firing`), so a firing driven again after a stop between the two never opens it twice. */
-  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }): Promise<void | { skipped: string }> {
+  async function conversationMessage(run: RunMoment, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, conversation: string, handed?: MessageHanded): Promise<void | { skipped: string }> {
     const triggerId = (from as { trigger_id: string }).trigger_id;
+    // Either write reads the conversation again under its trigger's lock: one that no longer reaches the run (its trigger
+    // moved to another agent since) writes nothing (ConversationMoved).
+    const firing = { triggerId, key, conversation };
+    // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
-      const done = await store.triggers.message({ triggerId, key }, run.id, command, bound);
+      const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     try {
       // Its text is cut of what the run holds, read in the turn that writes it, as a trigger's message is.
-      const sent = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content)), {
+      const sent = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         answers: "question",
         origin: from,
         requestId: key,
+        ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        ...(run.terminal ? { firing: { triggerId, key } } : { queue }),
+        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        queue, ...(run.terminal ? { firing } : {}),
       }));
       if (sent.skipped !== undefined) return { skipped: sent.skipped };
     } catch (error) {
@@ -242,7 +254,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // It ended between its read and its door: read again, a run that completed opens again with the message.
       if (error instanceof RunFinal && !run.terminal) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return conversationMessage(again, input, key, from, bound);
+        if (again?.terminal) return conversationMessage(again, input, key, from, bound, conversation, handed);
       }
       throw error;
     }
@@ -310,7 +322,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key } } : {}) },
       );
       return { run_id: run.id };
     },
@@ -327,11 +339,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
       if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);
-      const conversation = options?.conversation === true;
-      if (run.waitsOnPerson && !(conversation && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
-      const owes = await targetRefusal(target);
+      const conversation = options?.conversation;
+      if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
+      // A host's delivery (`handed`) brings its own keys: they are checked in its seal (server.ts messageSeal), against
+      // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
+      // is refused for the keys the run owes.
+      const owes = options?.handed ? undefined : await targetRefusal(target);
       if (owes) throw owes;
-      if (conversation) return conversationMessage(run, input, key, from, bound);
+      if (conversation !== undefined) return conversationMessage(run, input, key, from, bound, conversation, options?.handed);
       try {
         // The firing's key is the message's id; the message answers no person (answers false), its origin the trigger's.
         // Its command row is written with its firing marked sent, in one transaction, within the trigger's bound per run
@@ -339,14 +354,15 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // is skipped in words. A firing no longer due there (already sent) writes nothing.
         const triggerId = (from as { trigger_id: string }).trigger_id;
         // Its text is cut of what the run holds, read in the turn that writes it: a firing hands no key, but its text (its
-        // content, the payload it carries) may say one the run was handed, which the run's end erases.
-        const queued = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content)), {
+        // content, the payload it carries) may say one the run was handed, which the run's end erases. A host's delivery
+        // is cut of what its own secrets hand too, and they are sealed in the queued row's own write.
+        const queued = await deps.runWrite(run.agentId, run.id, async () => message(store, run, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), options?.handed?.values), {
           answers: false,
           origin: from,
           requestId: key,
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           queue: async (command) => {
-            const done = await store.triggers.message({ triggerId, key }, run.id, command, bound);
+            const done = await store.triggers.message({ triggerId, key }, run.id, command, bound, options?.handed?.sealed);
             return done && "skipped" in done ? { skipped: done.skipped } : undefined;
           },
         }));

@@ -46,7 +46,7 @@ const until = async (done, what, ms = 60_000) => {
 /**
  * Docker's stand-in: each sandbox made over the run's folder it binds. `docker.lose(one, method)` says whether a call
  * loses the sandbox it goes to: the provider deletes it then (as a vendor's own API can), and that call and every later
- * one on its connection answer gone (or `docker.lostAnswer`, a hosted provider's not_found "was deleted" words).
+ * one on its connection answer gone (or `docker.lostAnswer`, a hosted provider's confirmed deletion).
  * Each process.start is kept in `docker.starts` as [sandbox id, argv]. `docker.attachAnswer`, when set, is what the provider's read of a machine answers
  * (a failing read, a 5xx); else a held one is found and a deleted one is not_found. Each create's request id is kept.
  * `docker.createAnswer(made)`, when it answers, is what a create answers with `made` sandboxes made so far: a refusal.
@@ -206,7 +206,7 @@ test("a new sandbox its provider refuses for capacity: the call that needed it f
 });
 
 /** A hosted provider's answer once its vendor deleted the machine (the computer package's deletedSaid), as Daytona's was. */
-const DELETED = (id) => ({ ok: false, error: { code: "not_found", message: `the computer ${id} (${id}) was deleted: Daytona no longer has it` } });
+const DELETED = () => ({ ok: false, error: { code: "gone", goneReason: "provider_deleted", message: "The instance has been withdrawn." } });
 const LOOP = "for i in $(seq 60); do echo tick >> ticks.txt; sleep 3; done";
 
 test("a sandbox deleted while a bash command runs: that command ends failed saying the computer was lost and it was not run again, it ran once, the next call runs on a new sandbox, and the run completes", { timeout: 120_000 }, async (t) => {
@@ -223,7 +223,7 @@ test("a sandbox deleted while a bash command runs: that command ends failed sayi
   const results = toolResults(requests);
   assert.deepEqual(results.map((one) => one.error), [true, false], "the cut command failed; the next ran");
   assert.match(results[0].text, /the computer c1 was lost while this call ran, and it was not run again/, results[0].text);
-  assert.doesNotMatch(results[0].text, /Daytona no longer has it/, "the provider's words are the runner log's");
+  assert.doesNotMatch(results[0].text, /instance has been withdrawn/, "the provider's words are the runner log's");
   assert.match(results[0].text, /Docker refused the sandbox, or no longer has it\. Try again, and a new one starts\./);
   const next = run.docker.starts.filter(([, argv]) => argv.at(-1).endsWith("echo next"));
   assert.deepEqual(next.map(([id]) => id), ["c2"], "the next call ran on the new sandbox");

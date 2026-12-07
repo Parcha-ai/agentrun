@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "./client.js";
 import { daemonCopy, defaultDaemonCache } from "./daemon-copy.js";
+import { daemonFix } from "./daemon-fix.js";
 import { DOCKER } from "./descriptors/docker.js";
 import { DESKTOP_GROUPS, type DesktopOptions, desktopOf, startDisplay } from "./desktop.js";
 import {
@@ -50,6 +51,7 @@ import {
 	type EgressCode,
 	egressCode,
 	egressCodeProblem,
+	egressMountArg,
 	egressNameOf,
 	egressNetworkArgs,
 	egressNetworkProblem,
@@ -84,8 +86,8 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "./provider.js";
-import { type ComputerError, type ComputerErrorCode, failFor, ok, type Result, vendorFail } from "./result.js";
-import { OWNER_LABEL, OWNER_SERVER_LABEL } from "./labels.js";
+import { type ComputerError, type ComputerErrorCode, failAs, failFor, ok, type Result, vendorFail } from "./result.js";
+import { epochOf, epochProblem, OWNER_LABEL, OWNER_SERVER_LABEL, RUN_LABEL, runProblem } from "./labels.js";
 import { CreateRequests, endedWords, otherSpecWords } from "./create-requests.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "./screen-watch.js";
 import { countTested } from "./test-connection.js";
@@ -202,25 +204,27 @@ export function dockerArch({ docker = "docker", timeoutMs = 30_000, env }: Pick<
 
 /**
  * The daemon a Docker computer binds for Docker's architecture `arch` (dockerArch): computerd-linux-<arch> in `dir`,
- * default this package's own build, and, when no such file is there, why, with the command that builds it. create()
- * takes its daemon here, and so does a server's start check of Docker, so the two can't disagree.
+ * default this package's own build, and, when no such file is there, why, with how to get it (daemonFix: build it in
+ * a checkout, else reinstall). create() takes its daemon here, and so does a server's start check of Docker, so the two
+ * can't disagree.
  */
 export function dockerDaemonOf(arch: string, dir: string = fileURLToPath(new URL(".", import.meta.url))): { path: string; missing?: string } {
 	const path = join(dir, `computerd-linux-${arch}`);
-	return fileMode(path) === undefined ? { path, missing: `no daemon for Docker's ${arch} at ${path}: run pnpm --filter @parcha/agentrun-computer run build:daemon` } : { path };
+	return fileMode(path) === undefined ? { path, missing: `no daemon for Docker's ${arch} at ${path}: ${daemonFix()}` } : { path };
 }
 
 /**
  * A DockerProvider from its options alone; it reads no environment. Without options.daemonPath it asks Docker its
- * architecture and takes this package's daemon for it (dockerDaemonOf), and says when that daemon is not built. The image
- * is an option too (default the provider's own recipe): no image name is read from the environment.
+ * architecture and takes this package's daemon for it (dockerDaemonOf), and says when that daemon is not built (an error
+ * of code no_daemon, in dockerDaemonOf's words). The image is an option too (default the provider's own recipe): no image
+ * name is read from the environment.
  */
 export async function create(options: DockerCreateOptions = {}): Promise<DockerProvider> {
 	const { timeoutMs, ...given } = options;
 	let daemonPath = given.daemonPath || undefined;
 	if (daemonPath === undefined) {
 		const daemon = dockerDaemonOf(await dockerArch({ ...(given.docker ? { docker: given.docker } : {}), ...(given.env ? { env: given.env } : {}), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
-		if (daemon.missing !== undefined) throw new Error(daemon.missing);
+		if (daemon.missing !== undefined) throw Object.assign(new Error(daemon.missing), { code: "no_daemon" satisfies ComputerErrorCode });
 		daemonPath = daemon.path;
 	}
 	return new DockerProvider({ ...given, daemonPath });
@@ -703,8 +707,8 @@ export class DockerProvider implements ComputerProvider {
 		args.push("--mount", daemonMount.value, "--entrypoint", DAEMON_IN_COMPUTER);
 		if (folderMount !== undefined) args.push("--mount", folderMount);
 		// The proxy's volume, read-only: the computer reaches its socket and cannot replace it. Its image was pulled before
-		// the volume was made, so this run never pulls.
-		if (allow !== undefined) args.push("--mount", `type=volume,src=${egressNameOf(name)},dst=${EGRESS_MOUNT},readonly`, "--pull", "never");
+		// the volume was made, so this run never pulls. The mount carries the volume's labels, for a volume this run makes.
+		if (allow !== undefined) args.push("--mount", egressMountArg(name, deadline, spec.labels ?? {}), "--pull", "never");
 		args.push("--workdir", spec.workdir ?? WORK);
 		// PID 1 ends the computer at the deadline the label holds, so a computer the janitor misses still stops. With open
 		// or an allowlist it relays its loopback port 3128 to the proxy's socket, and names that port as every program's proxy.
@@ -1249,9 +1253,11 @@ export class DockerProvider implements ComputerProvider {
 	 * once the caller says no claim holds the run, nothing at that claim makes the computer, and a later claim's computer
 	 * has another name. A part with an owner label is never removed: Docker makes no agent's computer (no persistence),
 	 * so that label is a caller's, never a run's leftover. Returns the names removed, a volume's as "<name> (volume)".
+	 * With `claimsBelow` (releaseOlder's: `labels` must name the run), a part of the run whose epoch label reads below it
+	 * is an ended claim's, whose create is over: its age is not asked. Its computer is still read, and one there keeps it.
 	 */
-	async sweepLeftovers({ labels = {}, now = new Date(), signal, mine }: { labels?: Record<string, string>; now?: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean> } = {}): Promise<Result<string[]>> {
-		const problem = filterProblem(labels);
+	async sweepLeftovers({ labels = {}, now = new Date(), signal, mine, claimsBelow }: { labels?: Record<string, string>; now?: Date; signal?: AbortSignal; mine?: (labels: Record<string, string>) => boolean | Promise<boolean>; claimsBelow?: number } = {}): Promise<Result<string[]>> {
+		const problem = filterProblem(labels) ?? (claimsBelow === undefined ? undefined : (runProblem(labels[RUN_LABEL]) ?? epochProblem(claimsBelow)));
 		if (problem) return fail("invalid", problem);
 		const filters = [`label=${EGRESS_LABEL}`, ...Object.entries(labels).map(([key, value]) => `label=${key}=${value}`)].flatMap((filter) => ["--filter", filter]);
 		const lines = (stdout: string) => stdout.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -1262,6 +1268,10 @@ export class DockerProvider implements ComputerProvider {
 			const owner = labelsOf?.[EGRESS_LABEL];
 			if (typeof owner !== "string" || !NAME.test(owner)) return undefined;
 			if (labelsOf?.[OWNER_LABEL] !== undefined || labelsOf?.[OWNER_SERVER_LABEL] !== undefined) return undefined;
+			if (claimsBelow !== undefined) {
+				const epoch = epochOf(labelsOf ?? undefined);
+				if (epoch.ok && epoch.value < claimsBelow) return owner;
+			}
 			const deadline = Date.parse(labelsOf?.[DEADLINE_LABEL] ?? "");
 			if (Number.isNaN(deadline) || deadline <= at) return owner;
 			const made = typeof created === "string" ? Date.parse(created) : Number.NaN;
@@ -1466,6 +1476,15 @@ export class DockerProvider implements ComputerProvider {
 			if (!result.ok) failures.push(result.error);
 		};
 		const parts = (verb: string): [string, string][] => [[ref.name, `docker ${verb} ${ref.name}`], ...ids.map((id): [string, string] => [id, `docker ${verb} of ${proxyWords}`])];
+		// The volume Docker made for the computer's egress mount, where its docker run found none (its create's proxy and
+		// volume were removed first: a docker run that landed after its create was cut off and its parts swept). The mount
+		// carries the volume's labels (egressMountArg), so the label's pass below and every sweep find that volume. A
+		// computer made before the mount carried them has one with no label, which the label's pass never finds: it is read
+		// off the computer's own mount before the computer goes, only when the computer has no proxy, and removed after the
+		// computer, only while unlabelled. A read that fails removes nothing: with the computer gone, no later delete could
+		// find that volume, so the computer stays for the next one.
+		const unlabelled = how === "delete" && listed.ok && ids.length === 0 ? await this.#egressMount(ref.name) : ok(undefined);
+		if (!unlabelled.ok) return failAs(unlabelled.error, `${ref.name} was not removed: its egress mount could not be read, ${unlabelled.error.message}`);
 		if (how === "delete") {
 			const all = await this.#run(["rm", "--force", "--volumes", ref.name, ...ids]);
 			if (!all.ok) add(all);
@@ -1497,9 +1516,43 @@ export class DockerProvider implements ComputerProvider {
 					else if (removed.value.exitCode !== 0) add(vendorFail("docker", `docker volume rm ${volume} failed: ${removed.value.stderr.trim()}`));
 				}
 			}
+			if (unlabelled.value !== undefined) add(await this.#removeUnlabelled(unlabelled.value));
 		}
 		const [first] = failures;
 		return first === undefined ? ok(undefined) : { ok: false, error: first };
+	}
+
+	/**
+	 * The volume of computer `name`'s egress mount, read off the computer: one of its proxy's name at EGRESS_MOUNT.
+	 * Undefined when the computer is gone or mounts none. Whether it is labelled is #removeUnlabelled's to read.
+	 */
+	async #egressMount(name: string): Promise<Result<string | undefined>> {
+		const volume = egressNameOf(name);
+		const found = await this.#inspect([name], AbortSignal.timeout(this.#settleBounds.settleMs));
+		if (!found.ok) return found;
+		const mounted = found.value.some((report) => nameOf(report) === name && (report.Mounts ?? []).some((mount) => mount.Type === "volume" && mount.Name === volume && mount.Destination === EGRESS_MOUNT));
+		return ok(mounted ? volume : undefined);
+	}
+
+	/** The volume `volume` (#egressMount's), removed once its computer is gone, and only while it carries no label: one
+	 *  Docker made at the computer's run because none was there (create labels every volume it makes). A labelled one is
+	 *  the label's pass's, gone by now. */
+	async #removeUnlabelled(volume: string): Promise<Result<void>> {
+		const bound = AbortSignal.timeout(this.#settleBounds.settleMs);
+		const read = await this.#run(["volume", "inspect", "--format", "{{json .}}", volume], bound);
+		if (!read.ok) return read;
+		if (read.value.exitCode !== 0) return /no such volume/i.test(read.value.stderr) ? ok(undefined) : vendorFail("docker", `docker volume inspect ${volume} failed: ${read.value.stderr.trim()}`);
+		let found: { Name?: unknown; Labels?: unknown };
+		try {
+			found = JSON.parse(read.value.stdout.trim());
+		} catch {
+			return vendorFail("docker", `docker volume inspect wrote a line that is not JSON: ${read.value.stdout.slice(0, 200)}`);
+		}
+		const labels = found?.Labels;
+		if (found?.Name !== volume || (labels !== null && labels !== undefined && (typeof labels !== "object" || Object.keys(labels).length > 0))) return ok(undefined);
+		const removed = await this.#run(["volume", "rm", volume], bound);
+		if (!removed.ok) return removed;
+		return removed.value.exitCode === 0 || /no such volume/i.test(removed.value.stderr) ? ok(undefined) : vendorFail("docker", `docker volume rm ${volume} failed: ${removed.value.stderr.trim()}`);
 	}
 
 	/**

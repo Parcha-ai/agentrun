@@ -10,6 +10,7 @@
 //  - an agent's Run box at desktop widths where the workspace beside the details is narrow (1024 to 1280 px) and in one
 //    column (900 px): the Attach files drop zone keeps a width its words can be read in, never a thin column with a word
 //    a line beside "Run with your coding agent"; where the row has no room for both, they stack.
+import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -173,7 +174,76 @@ export const agentRunBoxNarrow = {
       check(sized.zone >= 300, `${at}: the drop zone is ${Math.round(sized.zone)} px wide`);
       check(sized.lines <= 3, `${at}: the drop zone's words run to ${sized.lines} lines`);
     }
+
+    const run = page.getByRole("region", { name: "Start a run" });
+    const files = run.getByRole("group", { name: "Files for the run" });
+    const handoff = run.getByRole("group", { name: "Run with your coding agent options" });
+    await page.setViewportSize({ width: 639, height: 800 });
+    check(await files.isVisible(), "639 px: files are hidden");
+    check(!(await handoff.isVisible()), "639 px: the coding-agent handoff is visible on mobile");
+    await page.setViewportSize({ width: 640, height: 800 });
+    check(await handoff.isVisible(), "640 px: the coding-agent handoff is hidden");
+    await page.setViewportSize({ width: 1600, height: 800 });
+    const fileBox = await files.boundingBox();
+    const handoffBox = await handoff.boundingBox();
+    const beside = fileBox && handoffBox && handoffBox.x >= fileBox.x + fileBox.width - 1
+      && handoffBox.y < fileBox.y + fileBox.height && handoffBox.y + handoffBox.height > fileBox.y;
+    check(beside, "1600 px: the coding-agent handoff is not beside the files");
+
+    await page.setViewportSize({ width: 1600, height: 300 });
+    await handoff.getByRole("button", { name: "Run with your coding agent", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Run with your coding agent" });
+    const draft = dialog.getByRole("textbox", { name: "Prompt to copy" });
+    await draft.fill("");
+    await page.keyboard.press("Tab");
+    check(await dialog.evaluate((el) => el.contains(document.activeElement)), "Tab left the empty draft dialog");
+    await draft.fill("Review this report.");
+    await draft.evaluate((el) => { el.style.height = "720px"; });
+    const copy = dialog.getByRole("button", { name: "Copy prompt" });
+    await copy.scrollIntoViewIfNeeded();
+    check(await copy.evaluate(inView), "the copy button cannot scroll into view in a 300 px window");
   },
 };
 
-export default [phoneLandscape, playgroundHalfPage, agentLongDescription, agentRunBoxNarrow];
+export const triggerHeaderNarrow = {
+  name: "trigger-header-narrow",
+  signedIn: true,
+  // A webhook trigger's secret is sealed: a seal key made for this run alone, never printed.
+  server: () => ({ env: { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") } }),
+  async run({ page, base, api }) {
+    const agent = await api("POST", "/agents", { definition: { id: "router", name: "Router", instructions: "Say hello.", tools: [] } });
+    check(agent.status === 201, `creating the agent answered ${agent.status}`);
+    const made = await api("POST", "/triggers", { name: "stream-ring", source: { kind: "webhook", signature: "stream" }, target: { kind: "start_run", agent_id: "router", input: { content: "A note." }, max_cost_usd: 0.5 } });
+    check(made.status === 201, `making the trigger answered ${made.status}: ${JSON.stringify(made.body)}`);
+    const id = made.body.id;
+    // With the sidebar beside a pane (800, 1024) and on a phone (390): the name and its one line keep a width a person reads
+    // them in, the actions wrap under them where the row has no room for both, and nothing scrolls sideways.
+    for (const width of [800, 1024, 1440, 390]) {
+      const at = `${width}x900`;
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${base}/#/triggers/${encodeURIComponent(id)}`);
+      await page.reload();
+      // Attached, not visible: a name squeezed to no width is what this measures.
+      const title = page.locator("main h1", { hasText: "stream-ring" });
+      await title.waitFor({ state: "attached", timeout: 45_000 });
+      await page.getByRole("button", { name: "Set secret" }).waitFor({ timeout: 45_000 });
+      for (const open of [false, true]) {
+        const state = `${at}${open ? ", Set secret open" : ""}`;
+        if (open) await page.getByRole("button", { name: "Set secret" }).click();
+        const sized = await title.evaluate((h) => {
+          const line = h.nextElementSibling;
+          const column = h.closest("main").getBoundingClientRect().width;
+          const lh = parseFloat(getComputedStyle(line).lineHeight) || 20;
+          return { title: h.getBoundingClientRect().width, column, lines: Math.round(line.getBoundingClientRect().height / lh) };
+        });
+        check(sized.title >= Math.min(256, sized.column - 48), `${state}: the trigger's name is ${Math.round(sized.title)} px wide in a ${Math.round(sized.column)} px column`);
+        check(sized.lines <= 2, `${state}: the line under the name runs to ${sized.lines} lines`);
+        const action = open ? page.getByRole("textbox", { name: "Stream's signing secret" }) : page.getByRole("button", { name: "Set secret" });
+        check(await action.evaluate(inView), `${state}: ${open ? "the secret's field" : "Set secret"} is not in view`);
+        check(await page.locator("main").evaluate((m) => m.scrollWidth <= m.clientWidth + 0.5), `${state}: the page scrolls sideways`);
+      }
+    }
+  },
+};
+
+export default [phoneLandscape, playgroundHalfPage, agentLongDescription, agentRunBoxNarrow, triggerHeaderNarrow];

@@ -28,12 +28,12 @@ const OURS = new RegExp(`^mcp_(?:${MCP_SERVER}|${START_SERVER})_(.+)$`, "s");
 export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   id: "agy",
   label: "Antigravity",
-  // Google's Gemini API, on serve's model gateway alone.
+  // Google's Gemini API: serve's model gateway's, or a Gemini model OpenRouter serves, through the route's translation.
   wire: "gemini-generate",
   // ACP has no steer: a message mid-turn waits for the turn's end.
   steer: false,
-  // A call agy started is never run again: one cut off is reported interrupted, never repeated.
-  rerunsStarted: false,
+  // A call agy started and the log ended is answered from it on a resume. One cut off before its end runs again only when
+  // it is replay-safe (resumeUnstartedCalls); one that may not run twice is reported interrupted, never repeated.
   // An answer cut at the output limit (finishReason MAX_TOKENS) ends the turn.
   recoversCutAnswers: 0,
   // One run's memory, beside the run's: agy is one process (no child of its own was seen under strace), set at Cursor's
@@ -43,6 +43,8 @@ export const agyFacts: AdapterFacts = Object.freeze<AdapterFacts>({
   thinking: Object.freeze(["high"] as const),
   // Its model is one of AGY_MODELS, never the host's default for the other harnesses.
   ownModel: true,
+  // Its proxy forwards with the fetch it is handed: a Gemini model the route translates onto its wire runs on it.
+  forwardsRoute: true,
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   // Installed by its owner, never on first use: the archive the pin names, its digests checked (serve's harness-archive.ts).
   install: Object.freeze({ npmLine: AGY_INSTALL, spec: `agy@${AGY_PIN.version}`, codes: Object.freeze({ install: AGY_NOT_INSTALLED, pins: ACP_CODES.binaryMismatch }) }),

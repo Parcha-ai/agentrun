@@ -5,13 +5,10 @@
 // checker, draftProblems, as at learn time: a call node on a tool the agent was not granted or its run resolves
 // unavailable, a model node that names any tool, a code node or a shell or executor call is refused before any node
 // runs, never after earlier ones spent), then runs it with the workflow DSL's runWorkflow:
-//   - a model node (agent, decide, extract, report) on the run's model of its tier, else the run's own model (the one
-//     model the run was made with and handed the key of: app.ts), in a fresh session of its own (the host
-//     runner, workflow/host-session.ts), with no tool of its own;
-//   - a call node `via: "tool"` on the tool table's effect, as a workflow revision's (app.ts), for a tool the agent has,
-//     its paid requests booked under the tool's call (paid-calls.ts), each node's under a call of its own; web_search
-//     where it resolves native on the provider's hosted search through the run's models (hosted-search.ts), on a harness
-//     whose own search it is too (harness-app.ts gives that harness no host tool of the name).
+//   - A model node uses the run's model for its tier or falls back to the run's default model. It opens a fresh
+//     session with no tools of its own.
+//   - A call node with `via: "tool"` uses the tool table's effect for a tool the agent has. Each node books paid
+//     requests under its own call. When web search resolves to a provider's hosted search, it uses the run's models.
 //   - a decision node (judge, pick, sift, a route by question, an ask predicate, a verify: LS-07), on a run handed its
 //     decisions (`run.decisions`: its decision providers on its own keys, and the adapter loop's ledger.decisions on
 //     the run's one cap), asked of the provider it names, else the run's default, held to the run's gate under that
@@ -38,7 +35,7 @@ import { repickLabels, repickSiteOf } from "./learn/check.js";
 import { capState, REPICK_MARK, repickMarked } from "./learn/repick.js";
 import { decisionsAsked, deniedDecisionWords } from "./learn/workflow-draft.js";
 import { DEFAULT_DECISION_PROVIDER } from "./decisions.js";
-import { type LearnedWorkflow, workflowLine } from "./learning.js";
+import { DRAFT_MARK, type LearnedWorkflow, workflowLine } from "./learning.js";
 import type { ModelRef } from "./model.js";
 import { type Ledger, ledgerOf } from "./paid-calls.js";
 import { PORT_PROVIDER } from "./port-models.js";
@@ -180,8 +177,7 @@ registerOutcome(LEARNED_WORKFLOW_TOOL, (result) => {
   return line === undefined ? undefined : { failed: false, text: line };
 });
 
-/** The models a learned workflow's model nodes run on, as pi-ai's: on pi the run's own (capped and marked: app.ts), on
- *  another harness the session's port (port-models.ts). */
+/** Model nodes use the run's metered models on pi and the session's model port on other harnesses. */
 type RunModels = {
   getModel(provider: string, id: string): unknown;
   getModels(): readonly unknown[];
@@ -281,12 +277,18 @@ export const REPICK_STATE_REFUSED = "a quote re-pick's pass over the pages is no
  *  no more: one line of what the tool does (one call, by name, a JSON input with the listed fields, `*` marking a required
  *  one; what it answers: a text output as it is, to reply with unchanged, since a model handed it otherwise writes its own
  *  reply around it and a format the workflow's last node wrote is lost, #2412), then each workflow on a line of its own
- *  (workflowLine): its name, its input's fields and the line its README says what it does with. */
+ *  (workflowLine): its name, its input's fields and the line its README says what it does with. With an unchecked draft
+ *  among them (LearnedWorkflow.draft, its line marked DRAFT_MARK), one more line says what that means (DRAFT_WORDS);
+ *  with none, the description is as it was before drafts were offered, byte for byte. */
 export const learnedWorkflowDescription = (workflows: readonly LearnedWorkflow[]): string =>
   [
     "Runs a learned workflow in one call, by name, on a JSON input: fields below (* required). Text output: reply with it unchanged. Else JSON, or why it did not run.",
+    ...(workflows.some((flow) => flow.draft) ? [DRAFT_WORDS] : []),
     ...workflows.map(workflowLine),
   ].join("\n");
+
+/** What the learned_workflow tool's description tells the model of a workflow marked as an unchecked draft. */
+export const DRAFT_WORDS = `A workflow marked ${DRAFT_MARK} was learned from your earlier runs and not yet checked against your own answers: check its output against the job and your instructions before you use it, and where it is wrong or misses something, do the job yourself.`;
 
 /** A learned workflow's output as its tool hands it back: its text when it is text, a string or an object of one string
  *  field (a node's record of one field, as a last node that writes the answer gives it), so the lines its last node wrote
@@ -377,8 +379,9 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
       // pathMetrics). The entry is the call's record whatever ran (runner/workflow-calls.ts workflowCallsOf): its
       // workflow's digest, who called it (the platform's call before the agent's first turn, WORKFLOW_FIRST_CALL, or the
       // agent's own), so a refusal before any node is one call too (`refused`: it ran nothing, and the money rule counts
-      // it on no side), and a call stopped part way one with no `ended`.
-      const record = { call: ledger.call, workflow: flow.name, digest: workflowDigest(flow), caller: ledger.call === WORKFLOW_FIRST_CALL ? "platform" : "agent" };
+      // it on no side), and a call stopped part way one with no `ended`. An unchecked draft's call says so (`draft`): a run
+      // it answered alone still counts as the agent's own (learn/compile.ts agentRun).
+      const record = { call: ledger.call, workflow: flow.name, digest: workflowDigest(flow), caller: ledger.call === WORKFLOW_FIRST_CALL ? "platform" : "agent", ...(flow.draft ? { draft: true } : {}) };
       const keep = (signal: Context, ended?: LearnedEnded, refused?: true) => {
         const skipped = run.replay?.skipped;
         return api.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: LEARNED_NODES, data: { ...record, nodes: trace, ...(loops.length ? { loops } : {}), ...(skipped ? { replay_skipped: skipped } : {}), ...(ended ? { ended } : {}), ...(refused ? { refused } : {}) } as never })), signal).catch(() => undefined);
@@ -525,9 +528,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     }
     const effect = tool && allows(CALL_TOOLS, tool) && tools.includes(tool) ? toolOf(tool)?.effect : undefined;
     if (!effect) throw new Error(`call node "${node.label}": this agent runs no tool ${tool ?? `via ${node.via}`}`);
-    // The gate's one rule, read as each call node runs, as a workflow revision's call node reads it (app.ts runEffect):
-    // a tool set to deny since the call began is refused in the gate's words, one set to ask too, since a call node
-    // cannot wait for an approval. Neither runs.
+    // Refresh the gate policy for each call. A deny uses the gate's refusal message. An ask also refuses because
+    // call nodes cannot wait for approval.
     await run.refresh?.();
     const permission = run.policy(tool!);
     if (permission === "deny") throw new Error(deniedText(tool!, undefined, run.denyFrom(tool!)));

@@ -184,9 +184,42 @@ export async function runGraph(given: GraphInput) {
   // A map's items, for a map that runs once (not inside another map or loop): one cell per item of its list.
   const workflow = given.workflow as Record<string, unknown>;
   const definition = (path: string): Record<string, unknown> | undefined => path.split("/").slice(1).reduce<unknown>((value, part) => (typeof value === "object" && value !== null ? (value as Record<string, unknown>)[part.replace(/~1/g, "/").replace(/~0/g, "~")] : undefined), workflow) as Record<string, unknown> | undefined;
-  const keys = [...(pin.done ?? []), ...Object.keys(pin.states ?? {}), ...Object.keys(pin.inputs ?? {}), ...Object.keys(pin.steps ?? {}), ...Object.keys(pin.failures ?? {}), ...Object.keys(pin.decisions ?? {}), ...Object.keys(pin.routes ?? {}),
-    ...lines.flatMap((line) => (typeof line.path === "string" ? [line.path] : [])), ...receipts.map((r) => String(r.execution_path ?? ""))];
   const done = new Set(pin.done ?? []);
+  // Where the run has done something, by execution path: what it committed, asked, routed and called (never the inputs a
+  // map frames for an item before its first step, `pin.inputs`: framing asks and calls nothing).
+  const acted = [...(pin.done ?? []), ...Object.keys(pin.states ?? {}), ...Object.keys(pin.steps ?? {}), ...Object.keys(pin.failures ?? {}), ...Object.keys(pin.decisions ?? {}), ...Object.keys(pin.routes ?? {}),
+    ...lines.flatMap((line) => (typeof line.path === "string" && line.t !== "node.start" && line.t !== "node.end" ? [line.path] : [])), ...receipts.map((r) => String(r.execution_path ?? ""))];
+  // Every path it knows of: those, a node's start and end on the node log, and the inputs.
+  const keys = [...acted, ...lines.flatMap((line) => (typeof line.path === "string" && (line.t === "node.start" || line.t === "node.end") ? [line.path] : [])), ...Object.keys(pin.inputs ?? {})];
+  // The graph reads a run paused once its pause has landed (its status), when nothing is in flight: an item it framed and
+  // never asked, called or committed anything in waits, pending, until the resume. A node's start alone on the node log
+  // is not an ask: a decision node the pause stopped before its request was admitted logs one and sends nothing.
+  const paused = !given.ended && (given.run.paused || given.run.status === "paused");
+  // A judge's or pick's decision whose answer landed at `where` (some request answered, none still asked) and that the
+  // pause kept the run from committing: the resume commits that answer and asks nothing again, so nothing of the node is
+  // left to do. A route's answer only picks a branch, which has yet to run, and a sift asks its items in turns.
+  const answeredAt = (where: string, kind: string | undefined): boolean => {
+    if (kind !== "judge" && kind !== "pick") return false;
+    const requests = pin.decisions?.[where];
+    const records = isObject(requests) ? Object.values(requests).filter(isObject) : [];
+    return records.some((r) => r.status === "answered") && !records.some((r) => r.status === "requested");
+  };
+  // Where an ended run's map items failed or were cut, each by execution path. A call's (or code node's) latest attempt as
+  // the node log ends it: `failed` on its own, `stopped` when the run or a sibling's failure cut it (runEffectOf); an
+  // attempt begun and never ended leaves its start last. A decision request the driver marked failed (its own failure
+  // only, never one a cut ended), and one asked and never answered (a cut), each at a path never committed.
+  const lastCall = new Map<string, NodeLine>();
+  for (const line of lines) if ((line.t === "effect.start" || line.t === "effect.end") && typeof line.path === "string") lastCall.set(line.path, line);
+  const callsEnded = (status: string) => [...lastCall].flatMap(([path, line]) => (line.t === "effect.end" && line.status === status ? [path] : []));
+  const decisionsLeft = (status: string) => Object.entries(pin.decisions ?? {}).flatMap(([where, requests]) =>
+    !done.has(where) && isObject(requests) && Object.values(requests).some((r) => isObject(r) && r.status === status) ? [where] : []);
+  // A failure a nested map collected ended its own item only, never the item around it (readWorkflowRun's failedNodes):
+  // no mark inside a collected item, nor at a committed path, counts.
+  const collected = Object.keys(pin.failures ?? {});
+  const uncollected = (at: string) => !done.has(at) && !collected.some((item) => at === item || at.startsWith(`${item}/`));
+  const stepsFailed = Object.entries(pin.steps ?? {}).flatMap(([at, step]) => (isObject(step) && step.status === "failed" ? [at] : [])).filter(uncollected);
+  const failedAt = [...callsEnded("failed"), ...decisionsLeft("failed")].filter(uncollected);
+  const cutAt = [...callsEnded("stopped"), ...decisionsLeft("requested")];
   // The run's real input first: a map over an input list has its whole list, in order, from the start.
   const candidates = [given.input, ...Object.values(pin.states ?? {})];
   for (const node of graph.nodes.filter((n) => n.kind === "map" && graphNodeOf(graph, n.path)?.at.length === 0)) {
@@ -204,6 +237,8 @@ export async function runGraph(given: GraphInput) {
     const body = `${map}/body`;
     const steps = kinds.get(body) === "chain" ? graph.nodes.filter((n) => n.path.startsWith(`${body}/steps/`) && /^\d+$/.test(n.path.slice(`${body}/steps/`.length))).map((n) => n.path.slice(body.length)) : [""];
     const items: Item[] = [];
+    // Whether an item of this map failed by a mark of its own (never a failure the map collected, which ended that item only).
+    let marked = false;
     const routesIn = graph.nodes.filter((n) => n.kind === "route" && n.path.startsWith(`${body}/`) || n.kind === "route" && n.path === body).map((n) => n.path);
     for (let index = 0; index < count; index++) {
       const exec = `${map}/items/${index}`;
@@ -212,9 +247,17 @@ export async function runGraph(given: GraphInput) {
       if (pin.failures && Object.hasOwn(pin.failures, exec)) status = "failed";
       else if ([...interrupted].some(inside)) status = "needs_review";
       else if (own.status === "done" || steps.every((step) => done.has(`${exec}/body${step}`)) || isObject(pin.states) && (Object.hasOwn(pin.states, exec) || Object.hasOwn(pin.states, `${exec}/body`))) status = "done";
-      else if (Object.values(pin.steps ?? {}).some((step, i) => isObject(step) && step.status === "failed" && inside(Object.keys(pin.steps!)[i]!))) status = "failed";
-      else if (seen.has(index)) status = given.ended ? (own.status === "failed" ? "failed" : own.status === "escalated" ? "escalated" : "stopped") : "working";
+      else if (stepsFailed.some(inside)) status = "failed";
+      // Begun and left unfinished by an ended run: in a map that failed, failed by its own mark (a call or a decision that
+      // failed in it); else cut off by the run's end or a sibling's failure: stopped, or escalated with its map. Only a
+      // failed map's marks count: a run logged before a cut call's end said stopped ends every cut call failed.
+      // Paused with every step of the item committed or answered: nothing of it is in flight or left to ask, so it reads
+      // done, not working, while it waits for the resume to commit what was answered.
+      else if (paused && steps.every((step) => done.has(`${exec}/body${step}`) || answeredAt(`${exec}/body${step}`, kinds.get(`${body}${step}`)))) status = "done";
+      else if (paused && seen.has(index) && !acted.some(inside)) status = "pending";
+      else if (seen.has(index)) status = !given.ended ? "working" : own.status === "failed" && failedAt.some(inside) ? "failed" : own.status === "escalated" ? "escalated" : "stopped";
       else status = given.ended ? "not_run" : "pending";
+      if (status === "failed" && !(pin.failures && Object.hasOwn(pin.failures, exec))) marked = true;
       const label = labelOf(list?.[index]);
       // Each route in the body that ran for this item, and its branch: the committed decision, else the branch that ran.
       const branches: Record<string, string> = {};
@@ -226,6 +269,11 @@ export async function runGraph(given: GraphInput) {
       }
       items.push({ index, status, executionPath: exec, ...(label !== undefined ? { label } : {}), ...(Object.keys(branches).length ? { branches } : {}) });
     }
+    // A failed map with no item failed by a mark: the failure left none (an output check, a route that names no branch, the
+    // map's own check). The one item it left unfinished with nothing cut in it is where it failed, as readWorkflowRun's
+    // failedNodes reads a node; with several, none is named. An item with a cut in it is never taken for the failure.
+    const open = items.filter((item) => item.status === "stopped" && !cutAt.some((at) => at === item.executionPath || at.startsWith(`${item.executionPath}/`)));
+    if (given.ended && own.status === "failed" && !marked && open.length === 1) open[0]!.status = "failed";
     own.items = items;
   }
 
@@ -258,9 +306,8 @@ export async function runGraph(given: GraphInput) {
       const start = open.get(`${line.path}\n${line.tool}\n${line.label}`)?.shift();
       if (!start) continue;
       const effect = effects[placeOf.get(start)!]!;
-      // An error is stored whole up to 64 KB (app.ts), longer ones cut and marked; one of a log from before, cut at 2000.
-      // Whole, as logged (up to 64 KB, app.ts); `error_cut` marks one stored cut, for the server to hold its tail back
-      // (graph-served.ts, which also takes one of exactly 2000 characters, from a log made before, as cut).
+      // Copy the error as logged and mark truncation for the served graph, which also recognizes legacy errors cut
+      // to exactly 2,000 characters.
       Object.assign(effect, { status: line.status, output: line.output ?? null, error: line.error ?? null, ...(line.error_truncated === true ? { error_cut: true } : {}), endedAt: line.at });
     }
   }

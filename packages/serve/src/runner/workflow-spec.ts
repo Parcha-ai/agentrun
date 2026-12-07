@@ -66,7 +66,7 @@ import { rateOfLimits } from "../run-limits.js";
 import { cutStrings } from "../key-refusal.js";
 import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
-import { holdClaimed, mustHold, requestCut } from "./redact.js";
+import { holdClaimed, mustHold, requestCut, type HeldRedact } from "./redact.js";
 import { holdStored } from "./store-secrets.js";
 import { type DecisionDriver, type NodeToolBinding, type PauseDriver, type PollDriver, type WorkflowCap, workflowHost, type WorkflowHostDeps } from "./workflow-host.js";
 import type { Journal, Store } from "../store/store.js";
@@ -329,9 +329,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       return opened;
     };
     const read = await readClaim(deps, claim.runId);
-    // The model nodes' tools (main's app.ts:301-306): the ones the runner binds for a node (tools.ts NODE_TOOLS, the set a
-    // save and capabilities read), each through the run's ToolHost and the run's gate; a node naming one it does not bind
-    // yet (a revision stored before its save refused it) refuses the run here, before anything starts, in words naming it.
+    // Model nodes bind tools from the same NODE_TOOLS set used by workflow saves and capabilities. Each passes through
+    // the run's ToolHost and gate. A stored revision that names an unsupported tool is refused before starting.
     const nodeNames = workflowTools(workflowNodes(read.workflow, inspectWorkflow(read.workflow))).nodes;
     const unbound = nodeNames.find((name) => !NODE_TOOLS.includes(name));
     if (unbound !== undefined) throw new Error(nodeToolUnboundText(unbound));
@@ -386,9 +385,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       const node = refusal.node ?? steps.only();
       hooks.park(node === undefined ? refusal : { ...refusal, node });
     };
-    // What a model node offers its model: its `submit` and the tools its node names. The session proxy's policy drops every
-    // tool definition it is not given, so it admits this whole set by name (as pi's admits its session's tools); main's
-    // nodes send their requests straight to the provider (app.ts:117), unfiltered.
+    // The model node offers `submit` and its named tools. The session proxy admits definitions from that set by name.
     const offered = nodeOffer(read.workflow);
     for (const [tier, provider] of providers) {
       const proxy = await startModelProxy({
@@ -444,7 +441,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
 
     // The run's work folder, opened (and its inputs placed) only now, for a claim that goes on: what refuses the claim
     // above (a node tool not bound, its keys, its models) opens nothing, and on Archil takes no Archil step.
-    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, holds, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
+    const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -501,8 +498,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       models,
       workflow: claimed.workflow,
       input: claimed.input,
-      // What the host registers, as main's per-run process does (app.ts:490, the workflow's own): its call tools and its
-      // model nodes' tools.
+      // Register the workflow's call tools and model-node tools.
       tools: [...new Set([...toolsOf(claimed.workflow), ...nodeNames])],
       agentId: claimed.agentId,
       revisionId: claimed.revisionId,
@@ -875,9 +871,6 @@ function identityWorkflowCap(): WorkflowCap {
   return { node: (fn) => fn, effect: (fn) => fn, judge: (fn) => fn };
 }
 
-/** A call node `via: "tool"`: the node-tool table's effect (toolOf(tool).effect) with the run's ctx, as app.ts ran it. Its
- *  paid requests (its `llm` call) book through the run's models under the cap. A cap-held request ends the effect held
- *  (CAP_HELD), a tool failure as the tool's own (TOOL_FAILED); the loop's `failing` reads both. */
 /** What a call node's request may cost at most, judged once the engine has admitted it (holdAtEffects): a Parallel search's
  *  or extract's fee as paidRequest prices it (a fixed fee, what it may charge at most); an `llm` call's request at the
  *  cap's worst price for it (its model's tiered rates over an input bound of one token per UTF-8 byte of its prompt and
@@ -1065,15 +1058,13 @@ export const releaseCallHold = async (): Promise<void> => {
   if (held && !held.taken) await giveBack(held);
 };
 
-/** A call tool's permission now, as main's per-run process read it at each call node (app.ts:382-384, the gate's
- *  policy): the revision's tool settings and approvals over the server's, the server's read again from the store at each
- *  call, so a deny or an ask set while the run goes reaches its next call. A read that fails is unread, as the agentic
- *  gate's is (adapter-run-spec.ts storeSettings): with no good read before it every tool asks, so a call node is refused
- *  (the revision's own allow never stands alone over settings no read has seen); after one, the gate holds to that read
- *  marked unread (RunGate.serverSettings), so its denies still refuse. */
 /** `quota`: a tool quota of the run's covers the tool (tool-quotas.ts), which a workflow's node cannot keep (it counts no
  *  call and waits for no person): the call is refused after a deny, in that quota's words (quotaNodeText). */
 type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number] }>;
+
+/** Each call checks the revision's tool settings and approvals over a fresh read of server settings. A deny or ask
+ *  set during a run takes effect at its next call. If the first read fails, every tool asks and the call node is refused.
+ *  After a successful read, a failed read keeps the last settings marked unread, so their denies still apply. */
 function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed): CallPolicy {
   // Nothing read yet: unread, so a policy asked before the first read fails closed too.
   let current: Awaited<ReturnType<typeof loadToolSettings>> = { settings: {}, problems: [], unreadable: true };
@@ -1101,10 +1092,8 @@ function callEnvOf(env: NodeJS.ProcessEnv, claimed: Claimed): NodeJS.ProcessEnv 
   return claimed.plane === undefined ? { ...env, ...documents } : { ...env, ...documents, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
 }
 
-/** `cap` with a call node's recorded tool failure thrown as the node's failure, as main's `failing` (app.ts:417-420):
- *  the driver records the effect's outcome ({ TOOL_FAILED: words }) as its receipt, and this, past the driver, throws it
- *  as an EffectFailure in those words, so the call node fails and the run with it in the tool's words. Applied outside
- *  the cap's own effect wrapper, on the outcome it returns. */
+/** The driver records TOOL_FAILED in the effect receipt. Outside the cap's effect wrapper, turn that outcome into
+ *  an EffectFailure so the call node and run fail with the tool's message. */
 export function failingEffects(cap: WorkflowCap): WorkflowCap {
   return {
     ...cap,
@@ -1127,6 +1116,8 @@ type CallTracing = { readonly trace: () => RunTrace | undefined; readonly redact
 /** Whether a call node's answer is its tool's failure, as runEffectOf gives one back (TOOL_FAILED). */
 const toolFailed = (output: unknown): boolean => output !== null && typeof output === "object" && Object.hasOwn(output, TOOL_FAILED);
 
+/** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
+ *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
 function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
@@ -1135,7 +1126,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
   };
   // A line the node log could not take (the claim lost meanwhile) costs the graph a line, never the call.
   const logged = (line: NodeLine) => log(line).catch(() => undefined);
-  return (async ({ node, input, signal, executionPath, item }: { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } }) => {
+  return (async ({ node, input, signal, deadlineAt, executionPath, item }: { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; deadlineAt?: number; executionPath?: string; item?: { index: number } }) => {
     // The call's ledger: its paid request books on the run's one ledger, on the hold taken before the call (holdAtEffects)
     // when it has one. No pause: a refusal inside an admitted effect fails the call, never parks the run there.
     const held = heldBooking();
@@ -1143,12 +1134,16 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     const ledger = held ? { call: held.call, record: async () => {}, paid: held.paid } : paid ? { call: `${node.label}@${executionPath ?? ""}`, record: async () => {}, paid } : undefined;
     const effect = node.via === "tool" && node.tool ? toolOf(node.tool)?.effect : undefined;
     if (!effect) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
-    // Its start and its end on the run's node log (main's app.ts), which the run's graph lists as its effects.
+    // The run's graph reads each effect's start and end from the node log.
     const at = { path: executionPath ?? null, item: item?.index ?? null, tool: node.tool!, label: node.label };
     const call = async (): Promise<unknown> => {
+      // When its signal was aborted, on the clock its deadline is on (deadlineAt, performance.now()).
+      let abortedAt = signal.aborted ? performance.now() : undefined;
+      const onAbort = () => void (abortedAt ??= performance.now());
+      signal.addEventListener("abort", onAbort, { once: true });
       await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
-      // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
-      // and an ask too, since a call node cannot wait for an approval. Neither runs.
+      // Check permission at the call. A deny uses the gate's refusal message. An ask also refuses immediately because
+      // call nodes cannot wait for approval.
       try {
         const { permission, denyFrom, quota } = await policy(node.tool!);
         if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
@@ -1159,11 +1154,24 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         return output;
       } catch (error) {
         const message = String((error as Error)?.message ?? error);
+        // Stopped, not failed, when the run or a sibling's failure cut it: its signal was aborted, and not by either of
+        // the call's own deadlines. The interpreter aborts the signal at the call's deadline_s (dsl workflow.ts
+        // interrupt("deadline")), never before deadlineAt: armDeadline re-reads the clock and re-arms when a timer fires
+        // early, and a hold for a cap raise only moves the deadline later (deadlineNow). The durable driver keeps the
+        // effect's deadline on its own clock too, which can fire a hair before deadlineAt; dsl recovery/driver.ts
+        // wrapEffect: "it aborts with the TimeoutError AbortSignal.timeout gives, which a host reads as a deadline". So
+        // an abort before deadlineAt whose reason is no TimeoutError is a cut. Any other is taken as the deadline's and
+        // logged failed, the safe side, even for a cut that lands at or past deadlineAt during a hold. Its words are what
+        // the cut threw (the sibling's failure, the stop's reason), never read for this.
+        const timedOut = (signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
+        const cut = abortedAt !== undefined && !timedOut && (deadlineAt === undefined || abortedAt < deadlineAt);
         // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
         // marked cut.
-        await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
+        await logged({ t: "effect.end", ...at, status: cut ? "stopped" : "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
         if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
         return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
+      } finally {
+        signal.removeEventListener("abort", onAbort);
       }
     };
     // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
@@ -1354,8 +1362,7 @@ function tiersOf(workflow: Workflow): Tier[] {
  *  (runnable.ts); this holds a revision stored before that. */
 export const nodeToolUnboundText = (tool: string): string => `${nodeToolUnbound(tool)}; this run cannot start here.`;
 
-/** The model nodes' tools bound for this claim (main's app.ts:243-249, 301-302): each through `host`, the run's
- *  ToolHost on the runner (its own keys and plane, as an agentic run's non-hand tools bind). */
+/** Bind the claim's model-node tools through the run's ToolHost, using its keys and tool plane. */
 async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<Map<string, ToolBinding>> {
   const bound = new Map<string, ToolBinding>();
   for (const name of names) {
@@ -1366,10 +1373,8 @@ async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<
   return bound;
 }
 
-/** The run's gate over its model nodes' tools, as main's RunGate extension wraps them (app.ts:306), with the gate's own
- *  rule: a tool set to deny is refused in deniedText's words, one set to ask in the model-node words (a workflow's node
- *  cannot wait for a person: the gate parks no workflow call), neither run. Read through the gate's policy here rather
- *  than RunGate.extension, whose barrier is main's per-run store's: on the runner the journal's commit is the barrier. */
+/** Wrap model-node tools with the run's gate policy. A deny uses deniedText and an ask uses the model-node refusal
+ *  because workflow calls cannot wait for approval. The journal commit is the runner's barrier. */
 function nodeToolGate(names: readonly string[], policy: CallPolicy, tracing?: CallTracing): Extension {
   return defineExtension({
     name: "tool-gate",
@@ -1445,8 +1450,7 @@ export function nodeOffer(workflow: Workflow): string[] {
 }
 
 function toolsOf(workflow: Workflow): string[] {
-  // A call node's tool, as main's per-run process registers it (app.ts:490, the workflow's own): the call tools the
-  // workflow names (tools.ts CALL_TOOLS); any other was refused at its start (runnable.ts).
+  // Register the workflow's named call tools from CALL_TOOLS. Startup validation rejects unsupported names.
   return workflowTools(workflowNodes(workflow, inspectWorkflow(workflow))).calls.filter((name) => CALL_TOOLS.includes(name));
 }
 
@@ -1565,8 +1569,8 @@ type ClaimFolder = Pick<Claimed, ClaimFolderKeys>;
 
 /** The run's work folder for this claim: its folder on the run's Archil disk (diskFolderOf), else the one workFolderOf
  *  gives on this machine, as a Workspace of that folder. */
-async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
-  const disk = await diskFolderOf(deps, claim, read, holds, signal, log);
+async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder> {
+  const disk = await diskFolderOf(deps, claim, read, holds, redact, signal, log);
   if (disk !== undefined) return disk;
   const { workRoot, markOwnFolder, tempFolder } = await workFolderOf(deps, read.agentId, claim.runId, read.launch, read.documents);
   return { workRoot, work: localWorkspace(workRoot), markOwnFolder, ...(tempFolder !== undefined ? { tempFolder } : {}) };
@@ -1589,7 +1593,7 @@ async function claimFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read:
  * the disk (in the documents folder or under the machine's temporary folder, as runs on Archil did before). It keeps that
  * folder (workFolderOf).
  */
-async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
+async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: ClaimRead, holds: SpecHolds, redact: HeldRedact, signal: AbortSignal | undefined, log: (line: string) => void): Promise<ClaimFolder | undefined> {
   if (deps.data === undefined || deps.buildBefore) return undefined;
   const settings = await loadArchilSettings(deps.store, deps.env);
   if (settings === undefined) return undefined;
@@ -1607,7 +1611,7 @@ async function diskFolderOf(deps: WorkflowSpecDeps, claim: WorkflowClaim, read: 
   });
   // Each held the moment it exists: a throw after it lets it go (workflowSpecOf), as the spec's release does.
   holds.hold({ archil, keys: archil });
-  const ws = await openRunWorkspace({ mode: 2, agentId, runId, archil, log });
+  const ws = await openRunWorkspace({ mode: 2, agentId, runId, archil, redact, log });
   holds.hold({ ws });
   const workspace = mountRefused(ws.workspace);
   if (!(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, runId, workspace, filesToCopy(launch ?? {}), "", ws.rootMade === true);

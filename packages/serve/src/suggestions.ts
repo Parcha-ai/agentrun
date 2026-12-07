@@ -23,6 +23,7 @@ import { ApiError, type InputIssue, invalid } from "./errors.js";
 import type { GitHubConnectionView, RepoInstallation } from "./github-connection.js";
 import { githubCall } from "./github.js";
 import { deleteBranch, GithubWriteRefused, type NewFile, openPull, pushFiles } from "./github-pull-request.js";
+import { isPersonWaitStatus, isTerminalStatus, PERSON_WAIT, TERMINAL, type TerminalStatus } from "./run-status.js";
 import type { Settings } from "./store/index.js";
 import type { UsageEventName } from "./telemetry.js";
 import { memoryFiles, PackageError, readPackage } from "./templates.js";
@@ -58,11 +59,8 @@ const TIERS = ["fast", "balanced", "strong"] as const;
 const IMPACTS = ["high", "medium", "low"] as const;
 /** Each tier's cap on one run of a created agent, in US dollars: the owner can change it on the agent. */
 const BUDGET: Record<(typeof TIERS)[number], number> = { fast: 0.25, balanced: 0.75, strong: 2 };
-/** The run statuses a scan is over at. */
-const FINAL = new Set(["completed", "failed", "cancelled"]);
-/** A run that stopped without ending: at its cost cap or asking for input (`input_required`), or paused. Its scan is
- *  `waiting`, never `running`: a new scan starts a new run, and the stopped one is resumed or cancelled from its page. */
-const WAITING = new Set(["input_required", "paused"]);
+/** Both client snippets stop polling when the run ends or waits on a person. */
+const POLL_STOP_STATUSES = [...TERMINAL, ...PERSON_WAIT].map((status) => JSON.stringify(status)).join(", ");
 
 export type Language = keyof typeof LANGUAGES;
 export type InputField = { name: string; type: (typeof INPUT_TYPES)[number]; description: string; required: boolean };
@@ -104,7 +102,7 @@ export type Scan = {
   run_id: string;
   agent_id: string;
   started_at: number;
-  read?: { status: "completed" | "failed" | "cancelled"; at: number; app?: string; commit?: string; found: number; dropped: string[]; skipped: number; error?: string };
+  read?: { status: TerminalStatus; at: number; app?: string; commit?: string; found: number; dropped: string[]; skipped: number; error?: string };
   /** A new scan of the repository being started, on any server sharing the store; the row is that scan's once it has.
    *  `agent_id` is set when the host starts its run (`start: "host"`): the scout whose run the claim binds. */
   starting?: Claim & { agent_id?: string };
@@ -384,7 +382,7 @@ export function clientFile(s: Suggestion, repo: string, commit: string): NewFile
 
 ${types}
 
-const ENDED = ["completed", "failed", "cancelled", "input_required", "paused"];
+const ENDED = [${POLL_STOP_STATUSES}];
 ${ts ? "" : `\n/**\n * @param {${input}} input\n * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]\n * @returns {Promise<${answer}>}\n */`}
 ${cjs ? "async function" : "export async function"} ${fn}(input${t(`: ${input}`)}, options${t(": { signal?: AbortSignal; timeoutMs?: number }")} = {})${t(`: Promise<${answer}>`)} {
   const env = (globalThis${t(" as { process?: { env: Record<string, string | undefined> } }")}).process?.env ?? {};
@@ -456,7 +454,7 @@ from typing import Any, Dict, Optional, TypedDict
 ${input} = TypedDict("${input}", ${shape}, total=False)
 _REQUIRED = (${required.join(", ")}${required.length === 1 ? "," : ""})
 
-_ENDED = {"completed", "failed", "cancelled", "input_required", "paused"}
+_ENDED = {${POLL_STOP_STATUSES}}
 
 
 # urllib copies the authorization header onto a redirect to any host, http included: no redirect is followed, so the key
@@ -680,10 +678,10 @@ export class Suggestions {
     if (scan.read) return scan;
     const run = await this.deps.readRun(scan.run_id);
     if (!run) return this.mark(scan, { status: "failed", at: this.now(), found: 0, dropped: [], skipped: 0, error: "The scan's run is gone." });
-    // Stopped, not ended: said as waiting, read later if the run is resumed and completes.
-    if (WAITING.has(run.status)) return { ...scan, waiting: run.status };
-    if (!FINAL.has(run.status)) return scan;
-    if (run.status !== "completed") return this.mark(scan, { status: run.status as "failed" | "cancelled", at: run.endedAt ?? this.now(), found: 0, dropped: [], skipped: 0, ...(run.error ? { error: run.error } : {}) });
+    // A waiting run can be resumed from its page. Read its result once it ends.
+    if (isPersonWaitStatus(run.status)) return { ...scan, waiting: run.status };
+    if (!isTerminalStatus(run.status)) return scan;
+    if (run.status !== "completed") return this.mark(scan, { status: run.status, at: run.endedAt ?? this.now(), found: 0, dropped: [], skipped: 0, ...(run.error ? { error: run.error } : {}) });
     const answer = readScoutAnswer(run.output, scan.repo);
     if ("invalid" in answer) return this.mark(scan, { status: "failed", at: run.endedAt ?? this.now(), found: 0, dropped: [], skipped: 0, error: run.error ?? `The scan ended without an answer to read: ${answer.invalid}.` });
     // The row is claimed before any suggestion is written, and each write first checks the claim is still this reader's:
