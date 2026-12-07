@@ -27,6 +27,7 @@ const VENDORS = {
 		capabilities: {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: ["open"],
 			isolation: "vm",
 			os: "linux",
@@ -71,6 +72,7 @@ const VENDORS = {
 		capabilities: {
 			kind: "browser",
 			lifetime: "vendor",
+			listing: "scoped",
 			network: ["open"],
 			isolation: "vm",
 			os: "linux",
