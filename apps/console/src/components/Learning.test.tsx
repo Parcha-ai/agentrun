@@ -889,6 +889,10 @@ describe("what the next run is given", () => {
       [[promoted, record("f".repeat(16), "replaying", "2026-11-03T11:00:00Z", true), record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true)], "Fast answer", "each of its first 10 served runs audited"],
       [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("f".repeat(16), "hold", "2026-11-03T13:00:00Z", true)], "Fast answer held", "serves again"],
       [[promoted], null, ""],
+      // History: a later revision of the workflow (a person's edit) checked and promoted since; or the revision it stepped
+      // down from held since, so it does not serve again.
+      [[promoted, record("f".repeat(16), "promote", "2026-11-03T12:00:00Z", true), record("e".repeat(16), "replaying", "2026-11-03T13:00:00Z"), record("e".repeat(16), "promote", "2026-11-03T14:00:00Z")], null, ""],
+      [[promoted, record("f".repeat(16), "hold", "2026-11-03T12:00:00Z", true), record("a".repeat(16), "hold", "2026-11-03T13:00:00Z")], null, ""],
     ];
     for (const [promotions, word, title] of cases) {
       for (const learning of [{ answer_step_down: true }, { serve_after: 4 }]) {

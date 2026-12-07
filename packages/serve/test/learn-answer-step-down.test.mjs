@@ -341,6 +341,40 @@ test("its audits: every one of its first served runs is drawn, and one disagreem
   assert.equal(championOf(await w.records(), NAME)?.digest, P_DIGEST, "one disagreement is under its own bar");
 });
 
+test("its first served runs are the ones its audits began on: a disagreement on one of them holds it however late its row lands", async (t) => {
+  const w = await worldOf(t);
+  await w.promote();
+  await w.claim();
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, at: iso(2_000), decided: "promote", reason: "promoted", commit: await w.main(), step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
+  const auditDeps = { store: w.store, agentId: "a", revisionId: "rev", context: ctx, shown: async () => secretsShown([]), log: (line) => w.logs.push(line) };
+  const rows = new Map();
+  const store = { ...w.store, runs: { ...w.store.runs, get: async (one) => rows.get(one) ?? (await w.store.runs.get(one)) } };
+  const ids = Array.from({ length: 11 }, (_, i) => `slow-${i}`);
+  for (const id of ids) {
+    rows.set(id, servedRun(w, id, S_DIGEST));
+    await startAudit({ ...auditDeps, store, runId: id, launch: AUDITABLE }, { name: NAME, digest: S_DIGEST });
+  }
+  // The first served run's verdict lands last: ten others agree first.
+  for (const id of ids.slice(1)) await gradeRow({ ...auditDeps, store }, servedRun(w, id, S_DIGEST), true);
+  assert.equal((await w.records()).at(-1).decided, "promote", "ten agreeing rows hold nothing");
+  await gradeRow({ ...auditDeps, store }, servedRun(w, ids[0], S_DIGEST), false);
+  const records = await w.records();
+  assert.deepEqual([records.at(-1).digest, records.at(-1).decided], [S_DIGEST, "hold"], `${JSON.stringify(records.at(-1))}\n${w.logs.join("\n")}`);
+  assert.equal(championOf(records, NAME)?.digest, P_DIGEST);
+});
+
+test("its owner can't replay a fast-answer revision: it is checked only at a claim, and once held it is not checked again", async (t) => {
+  const { askReplay } = await import("../dist/runner/promotion.js");
+  const w = await worldOf(t);
+  await w.promote();
+  await w.claim();
+  const ask = { store: w.store, agentId: "a", context: ctx, log: (line) => w.logs.push(line), shown: async () => secretsShown([]), launchOf: async () => assert.fail("nothing is launched") };
+  await assert.rejects(askReplay(ask, NAME, S_DIGEST, "held"), (error) => error.kind === "conflict" && /fast-answer revision of/.test(error.message), "written, before any record");
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, at: iso(2_000), decided: "hold", reason: "held", commit: await w.main(), step_down: { from: P_DIGEST } }, () => true);
+  await assert.rejects(askReplay(ask, NAME, S_DIGEST, "held"), (error) => error.kind === "conflict" && /fast-answer revision of/.test(error.message), "held");
+  assert.equal((await w.records()).filter((one) => one.digest === S_DIGEST && one.decided === "replaying").length, 0, "nothing reserved");
+});
+
 test("a run's receipt says, only when opted in, that its fast-answer revision served, is being checked, or fell back", async (t) => {
   const DIGEST = "d".repeat(16);
   const FASTER = "f".repeat(16);
