@@ -16,7 +16,7 @@ import { queue, release, stores, until } from "./runner-support.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { RUN_DEATH_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES } = await import("../dist/runner/run-death.js");
 const { ReadsBusy } = await import("../dist/runner/big-reads.js");
-const { StoreDeadline } = await import("../dist/store/index.js");
+const { StoreDeadline, Unanswered } = await import("../dist/store/index.js");
 
 /** The words a run ends in when its harness session closed itself `closes` times in its turn. */
 const closedWords = (closes) => `the run's harness session closed itself ${closes} times in this turn, with no stop asked of it and no store fault seen. It was resumed from its journal after each of the first ${RUN_SELF_CLOSE_RESUMES}, so the runner ends it here rather than try it again on any runner.`;
@@ -44,8 +44,9 @@ function faultyStore(inner, failing) {
 
 /** Loops that end each claim as `plan` says, by claim (the last step repeats): `close`, a commit that lands, then the
  *  loop ends interrupted on its own (its Session closed itself); `fault`, a commit the store fails with a deadline, then
- *  the same; `death`, its process died (LoopEnd `died`); `busy`, a read with no room (ReadsBusy); `end`, the run's end
- *  committed. `starts` keeps each claim. */
+ *  the same; `death`, its process died (LoopEnd `died`); `busy`, a read with no room (ReadsBusy); `unstarted`, handed
+ *  back before its harness started for its host's own cause (LoopEnd `unstarted`: run-child-host.ts with no free slot);
+ *  `end`, the run's end committed. `starts` keeps each claim. */
 function plannedLoops(plan, failing) {
   const starts = [];
   return {
@@ -56,6 +57,7 @@ function plannedLoops(plan, failing) {
         const step = plan[Math.min(starts.length, plan.length) - 1];
         if (step === "death") return { state: "interrupted", died: "signal" };
         if (step === "busy") throw new ReadsBusy("a read of 1 bytes found no room");
+        if (step === "unstarted") return { state: "interrupted", unstarted: true };
         const journal = deps.journal(claim);
         const id = await journal.mintId();
         if (step === "end") journal.stage({ run: { state: "ended" }, effect: id });
@@ -73,18 +75,39 @@ function plannedLoops(plan, failing) {
 }
 
 /** One run on loops that follow `plan`: its row once it ended or failed, its claims, its attempts and the runner's
- *  hand-backs. */
-async function runPlan(t, plan) {
+ *  hand-backs. `seedCloses`: self-closes' hand-backs written in the run's turn before the runner starts, as other
+ *  runners' releases. `claimUnanswered`: the runner's first claims of the run land and are then answered Unanswered. */
+async function runPlan(t, plan, { seedCloses = 0, claimUnanswered = 0 } = {}) {
   const s = await stores();
   const failing = { now: false };
   const loops = plannedLoops(plan, failing);
   const events = [];
-  const runner = startRunner({ store: faultyStore(s.runners[0], failing), createLoop: loops.createLoop, name: "r1", pollMs: 20, commandPollMs: 30, leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, interruptBackoffMs: 10, onEvent: (event) => events.push(event) });
+  await queue(s.server, "run-1");
+  for (let i = 0; i < seedCloses; i++) {
+    const [claim] = await s.runners[0].runs.claimMany(`runner-seed-${i}`, 1, { leaseMs: 60_000 });
+    await s.runners[0].release(claim, { cut: "retry" });
+  }
+  const faulty = faultyStore(s.runners[0], failing);
+  let unanswered = claimUnanswered;
+  const store = new Proxy(faulty, {
+    get(target, key) {
+      if (key !== "runs") return Reflect.get(target, key, target);
+      const runs = target.runs;
+      return {
+        ...runs,
+        async claimMany(...args) {
+          const claims = await runs.claimMany(...args);
+          if (claims.length && unanswered-- > 0) throw new Unanswered("its commit", 8_000);
+          return claims;
+        },
+      };
+    },
+  });
+  const runner = startRunner({ store, createLoop: loops.createLoop, name: "r1", pollMs: 20, commandPollMs: 30, leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, interruptBackoffMs: 10, unknownBackoffMs: 10, onEvent: (event) => events.push(event) });
   t.after(async () => {
     await runner.close();
     await release(s);
   });
-  await queue(s.server, "run-1");
   const row = await until(async () => {
     const now = await s.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
@@ -147,4 +170,20 @@ test("a claim handed back for a read with no room on its runner (ReadsBusy) is c
   assert.equal(row.state, "ended", row.summary);
   assert.deepEqual(claims, [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 1]], "the busy claim's hand-back works the same turn and counts no close");
   assert.deepEqual(cuts, ["drain", "retry", null]);
+});
+
+test("a run its host handed back before its harness started (no free slot) is cut drain and counts as no close, however often", { timeout: 60_000 }, async (t) => {
+  const unstarted = Array(RUN_SELF_CLOSE_RESUMES + 1).fill("unstarted");
+  const { row, claims, cuts } = await runPlan(t, [...unstarted, "close", "end"]);
+  assert.equal(row.state, "ended", row.summary);
+  assert.deepEqual(claims.map((claim) => [claim[0], claim[3]]), [...unstarted.map(() => [1, 0]), [1, 0], [1, 1]], "the same turn throughout; only the Session's own close counted");
+  assert.deepEqual(cuts, [...unstarted.map(() => "drain"), "retry", null]);
+});
+
+test("a claim answered Unanswered that had landed is given back keeping its turn: the turn's closes still count", { timeout: 60_000 }, async (t) => {
+  const { row, claims, cuts } = await runPlan(t, ["close"], { seedCloses: 1, claimUnanswered: 1 });
+  assert.equal(row.state, "failed");
+  assert.equal(row.summary, closedWords(RUN_SELF_CLOSE_RESUMES + 1));
+  assert.deepEqual(claims.map((claim) => [claim[0], claim[3]]), [[1, 1], [1, 2]], "the given-back claim kept the turn, so its close seeded before still counts");
+  assert.deepEqual(cuts, ["retry", "drain", "retry", null], "the seeded close, the give-back, one close handed back, the close that ended it");
 });
