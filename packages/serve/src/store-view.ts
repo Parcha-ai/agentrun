@@ -970,12 +970,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps)
 }
 
 /** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
- *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore). */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; absorbedAtWork?: number | null } | undefined> {
+ *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
+ *  can't be read back here), so nothing of its learning is said beside it. */
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null } | undefined> {
   const run = await storeRunOf(store, runId, deps);
   if (!run) return undefined;
-  const view = await viewOfRun(store, runId, deps, run);
-  return run.absorbedAtWork === undefined ? { view } : { view, absorbedAtWork: run.absorbedAtWork };
+  const read = { withheld: false };
+  const view = await viewOfRun(store, runId, deps, run, read);
+  return run.absorbedAtWork === undefined ? { view, withheld: read.withheld } : { view, withheld: read.withheld, absorbedAtWork: run.absorbedAtWork };
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
