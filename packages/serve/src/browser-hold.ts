@@ -13,7 +13,7 @@ import type { WaitEndedSettings } from "./browser-wait-ended.js";
 export type BrowserHeld = { session: string; at: string };
 
 const keyOf = (runId: string) => `browser_hold:${runId}`;
-/** The settings key a run's browser take is kept under (the run's delete removes it: server.ts). */
+/** Settings key for a run's browser hold. The store's purge transaction removes it in `dropRunContent`. */
 export const browserHoldKey = keyOf;
 
 /** The run's process, as a take of its browser goes live. */
