@@ -109,8 +109,8 @@ function choice<T extends string>(args: Json, name: string, options: readonly T[
 type RunRead = { run_id: string; status: string; error?: { code?: string; message?: string; details?: { reason?: string } } | null; labels?: Record<string, string>; computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; held?: { state?: string; until?: string } } };
 
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
- *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has; null
- *  for none) and the images `image` may name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
+ *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may name (imageChoicesOf: the operator's here first; none, the kind's default alone).
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
@@ -118,7 +118,7 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   const gpu = configuration?.gpu;
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
-    gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }) },
+    gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
   };
 }
@@ -342,7 +342,7 @@ export function computerTools(deps: ComputerToolsDeps): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
-      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers, ranked by measured boot time, round trip and price). With gpu, image or isolation, only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at) and its last conformance pass; unmeasured: true is a provider with no measurement, ranked after every measured one. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, null for none) and images (the names image takes; empty: the kind's default alone). A provider whose conformance pass is older than ${MAX_AGE_DAYS} days is skipped. With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
+      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers, ranked by measured boot time, round trip and price). With gpu, image or isolation, only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at) and its last conformance pass; unmeasured: true is a provider with no measurement, ranked after every measured one. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone). A provider whose conformance pass is older than ${MAX_AGE_DAYS} days is skipped. With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
       inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS } },
       run: async (args, context) => {
         const kind = args.kind === undefined ? undefined : choice(args, "kind", HELD_KINDS);

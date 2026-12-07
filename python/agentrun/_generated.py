@@ -6142,6 +6142,7 @@ class ListComputersResponseKindsItemProvidersItemGpu(_ListComputersResponseKinds
     region: str
     perGpu: ListComputersResponseKindsItemProvidersItemGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -7196,6 +7197,7 @@ class SaveComputerKeysResponseGpu(_SaveComputerKeysResponseGpuRequired, total=Fa
     region: str
     perGpu: SaveComputerKeysResponseGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 

@@ -5342,6 +5342,7 @@ export interface operations {
               diskMb: number;
             };
             mounts?: string[];
+            images?: string[];
             fence?: "netns" | "userns-netns";
             why?: string;
           };
@@ -7496,6 +7497,7 @@ export interface operations {
           diskMb: number;
         };
         mounts?: string[];
+        images?: string[];
         fence?: "netns" | "userns-netns";
         why?: string;
       };

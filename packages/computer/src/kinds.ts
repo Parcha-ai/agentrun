@@ -96,6 +96,13 @@ export type ProviderEntry = Omit<ProviderDescriptor, "load"> & { readonly kinds:
  *  image the operator names here (namedImage), so it selects as one that names none; else the setting's. */
 export const selectingImage = (entry: Pick<ProviderEntry, "namedImage">, image: string | undefined): string | undefined => (image !== undefined && image === entry.namedImage ? undefined : image);
 
+/** The image a computer of `kind` on `entry`'s `configuration` starts from, as serve's spec names it for a vendor's
+ *  computer (computer-deps.ts computerSpecOf): the configuration's own image, else the operator's here (namedImage),
+ *  else the kind's default; undefined for a vendor that prepares its own. Not a local provider's (Docker's), whose
+ *  image is the owner's setting. */
+export const startingImage = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, configuration: Pick<KindCapabilities, "image">, kind: ComputerSettingKind): string | undefined =>
+	configuration.image ?? entry.namedImage ?? entry.defaultImage?.[kind];
+
 /** The images a setting of `kind` may name on `entry` (`serving`: its configurations that serve the kind): the operator's
  *  here first (namedImage), then the configurations' (imagesOf). */
 export const imageChoicesOf = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, serving: readonly Pick<KindCapabilities, "image">[], kind: ComputerSettingKind): string[] =>
