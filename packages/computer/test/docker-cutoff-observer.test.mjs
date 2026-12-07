@@ -35,3 +35,12 @@ test("the observer inspects the announced container after the nested fixture is 
 	assert.deepEqual(await result, { seen: true, notYet: false, atCut: ["fixture"] });
 	assert.deepEqual(checked, [{ name: "fixture", ready: true }]);
 });
+
+test("the observer rejects an announcement for a container that is already gone", async (t) => {
+	const ended = Promise.withResolvers();
+	const stdout = new PassThrough();
+	t.after(() => stdout.destroy());
+	const result = observeCutoff({ ended: ended.promise, stdout, readNames: () => ["fixture"], exists: () => false });
+	stdout.write("    # teardown-ready: fixture\n");
+	await assert.rejects(result, /fixture, but it is not a live container of this run/);
+});
