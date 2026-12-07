@@ -226,7 +226,7 @@ test("over the real providers: GPUs and an image are judged together, as the pro
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const daemonPath = join(dir, "computerd");
 	writeFileSync(daemonPath, "a stand-in for computerd\n");
-	const provider = new DaytonaProvider({ apiKey: "daytona_fake_route_key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
+	const provider = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
 	// The image serve starts a Daytona sandbox from (computer-deps.ts computerSpecOf): the operator's snapshot, else the
 	// kind's default. The router says yes exactly where check() takes that image with the GPUs, the image asked or not.
 	for (const named of [undefined, "my-snapshot", "daytona-gpu", "default"]) {
