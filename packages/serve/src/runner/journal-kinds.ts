@@ -484,7 +484,7 @@ export interface EndData {
   readonly state: FinalRunState;
   readonly summary?: string;
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
-   *  Served as the run's error's details.reason, said on the runner's run_ended line. Absent on an end of a run that did
+   *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit

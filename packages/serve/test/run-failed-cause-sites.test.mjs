@@ -39,7 +39,8 @@ const specThrows = (error) => createAdapterLoop(() => {
 test("a harness that is not installed: the run's end and error say harness_install, and its words", async (t) => {
   const { ended, error } = await failedWith(t, specThrows(new HarnessUnavailable("Codex 0.99 is not installed in /data/harnesses. Install it with: agentrun harness install codex", "install")));
   assert.deepEqual([ended.status, ended.cause], ["failed", "harness_install"], JSON.stringify(ended));
-  assert.match(ended.said, /is not installed/);
+  assert.equal(ended.said, undefined, "the end says no words of the run's");
+  assert.match(error.message, /is not installed/, JSON.stringify(error));
   assert.deepEqual(error.details, { reason: "harness_install" }, JSON.stringify(error));
 });
 
@@ -58,6 +59,6 @@ test("a record of the run that does not cross the channel to its process: protoc
   const tooLarge = () => ({ start: async () => { throw new FrameTooLarge("a call of 40000000 bytes is past the channel's 33554432"); }, command: async () => ({ later: "no" }), stop: async () => {} });
   const { ended, error } = await failedWith(t, tooLarge);
   assert.equal(ended.cause, "protocol", JSON.stringify(ended));
-  assert.match(ended.said, /does not fit the channel/);
+  assert.match(error.message, /does not fit the channel/, JSON.stringify(error));
   assert.deepEqual(error.details, { reason: "protocol" }, JSON.stringify(error));
 });

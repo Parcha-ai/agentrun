@@ -618,14 +618,6 @@ const cutWhole = (text: string, max: number): string => {
 /** pi's answer entry: the timeline reads an error answer (stopReason "error") as the run's error row. */
 const PI_ASSISTANT = "pi.assistant";
 
-/** The error the model's provider answered a run's last request with, as its last answer keeps it (pi's error answer:
- *  stopReason "error", errorMessage); undefined when that answer is no error. */
-function modelErrorOf(entries: readonly { readonly kind: string; readonly model?: unknown }[]): string | undefined {
-  const last = entries.findLast((entry) => entry.kind === PI_ASSISTANT);
-  const message = (Array.isArray(last?.model) ? last.model[0] : undefined) as { stopReason?: unknown; errorMessage?: unknown } | undefined;
-  return message?.stopReason === "error" && typeof message.errorMessage === "string" && message.errorMessage.trim() ? message.errorMessage : undefined;
-}
-
 /** A CLI turn's error as pi's own error answer, the one main's harness writes for it (harness-app.ts assistantMessage):
  *  the harness for provider and model, the error's words, $0, so the timeline shows its error row in those words. */
 const cliErrorAnswer = (harness: string, error: string, at: number) => ({
@@ -1205,10 +1197,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const unsettledCalls = new Set<() => Promise<boolean>>();
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
-  /** The words a failed end's run_ended line says when they are not its summary's (runner.ts announceEnd): a pi run's
-   *  model's provider's error, which the run's error row holds and its summary does not. Cut of every secret the runner
-   *  holds. */
-  let failedSaid: string | undefined;
   /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
    *  its session's first model request, first token and first answer, each said once (`marked`). */
   let loopMarks: StepMarks = () => {};
@@ -4004,11 +3992,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // the loop's own words.
             const said = outcome.error?.trim();
             turnFailedLine(spec.adapter.id, said ?? "", "the run ends failed");
-            // Its class: a CLI's turn ended on its harness's own error; pi's, on its model's provider's, whose words are its
-            // last answer's error (the run's error row), said on its run_ended line.
+            // Its class: a CLI's turn ended on its harness's own error; pi's, on its model's provider's (its last answer's
+            // error, the run's error row).
             data = { state: "failed", summary: said ? cutWhole(said, TURN_ERROR_MAX) : `the run gave no answer (${outcome.status})`, cause: spec.record === "loop" ? "harness_error" : "model_error" };
-            const provider = spec.record === "loop" || said ? undefined : modelErrorOf(settledEntries);
-            if (provider) failedSaid = deps.redact(provider);
             // A CLI's turn (record "loop"; pi journals its own): its error is also main's error row, pi's error answer in the
             // end's commit, cut of every secret the runner holds, so the timeline shows it as an error row with no key in it.
             if (said && spec.record === "loop") failedWith = deps.redact(said);
@@ -5214,7 +5200,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await ended;
     for (const callId of recordEnds) ends.noteEnd(callId, "refused", notRun);
     for (const callId of cutOpen) ends.noteEnd(callId, "interrupted");
-    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed", ...(data.cause ? { cause: data.cause } : {}), ...(failedSaid ? { said: failedSaid } : {}) } } : { state: data.state };
+    return data.state === "failed" ? { state: "failed", error: { code: "run-failed", message: data.summary ?? "the run failed", ...(data.cause ? { cause: data.cause } : {}) } } : { state: data.state };
   }
 
   return {
