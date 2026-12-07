@@ -3,10 +3,8 @@ import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
 import { nativeOf } from "./native/binding.js";
 import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./learning-setting.js";
-// A run's launch record: the one JSON body the server writes when it starts a run (start = INSERT run, design 2.1), and
-// the runner reads at its claim to build the run's spec. It replaces the per-run `serve.json` the old per-run process read
-// (app.ts meta.input, place, effort, cap): no process, no door, no marker file, one body written once. What a person sees
-// (the v2 start request) is unchanged; this is only where its fields live.
+// The server writes the launch record as one JSON body when it inserts the run. At claim time the runner reads it
+// to build the run spec with its input, placement, effort and spend cap.
 //
 // The input's origin keeps its fail-safe on read (#1856): a run started by a trigger keeps an origin only when it names
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else

@@ -1,6 +1,5 @@
-// The runner's pi spec (design 2.1: "the runner takes every run"). What app.ts built for a run it launched — the run's
-// workspace, its computer, its tools, its model route, its spend cap and its end metrics — built here instead, from the
-// run's launch record and its revision, and handed to the kernel's adapter loop (adapter-loop.ts) as one AdapterRunSpec.
+// Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
+// tools, model route, spend cap and end metrics to the adapter loop.
 // The dispatch switch (dispatch.ts resolve) runs a pi run on `createAdapterLoop((claim, run) =>
 // adapterRunSpecFromLaunch(launch, run, deps, claim, runner))`, and so does a harness a module adds with no adapter facts
 // of its own: the session's adapter is the run's runner's (RunnerHarness.adapter), pi's for a pi run.
@@ -1251,12 +1250,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
-  // The run's system prompt, as main's per-run process builds it (app.ts), in system-prompt.ts systemPrompt's order: the
-  // environment line first (environment.ts, as pi installs it before every other section), then the revision's
-  // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
-  // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
-  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
-  // never this process's environment). The one path for every harness.
+  // The shared system prompt builder orders the sections for every harness. This spec supplies the revision's
+  // instructions and skills, the learning section chosen for this claim and the launch record's effort guidance.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
@@ -1472,9 +1467,8 @@ export function hostToolCtxOf(run: AdapterRun, context: Context, results: ToolRe
   };
 }
 
-/** Whether a run has the learned_workflow tool, by main's rule (app.ts): its revision is agentic and its agent learned
- *  a workflow it may run (`workflows`: the claim's seed lay chose them, runner/learning-seed.ts). A revision never names
- *  the tool among its own: the run has it beside them, so the harness is told of it as of theirs. */
+/** An agentic revision gets the learned_workflow tool when the claim's seed chose at least one runnable workflow.
+ *  The harness sees it alongside the revision's granted tools. */
 export const learnsWorkflows = (kind: string, workflows: readonly LearnedWorkflow[]): boolean => kind === "agentic" && workflows.length > 0;
 
 /** A tier a learned workflow's node names, as the run has it: its model's id, or why it could not be reached. */

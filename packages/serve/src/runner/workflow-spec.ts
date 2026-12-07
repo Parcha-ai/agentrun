@@ -871,8 +871,6 @@ function identityWorkflowCap(): WorkflowCap {
   return { node: (fn) => fn, effect: (fn) => fn, judge: (fn) => fn };
 }
 
-/** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
- *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
 /** What a call node's request may cost at most, judged once the engine has admitted it (holdAtEffects): a Parallel search's
  *  or extract's fee as paidRequest prices it (a fixed fee, what it may charge at most); an `llm` call's request at the
  *  cap's worst price for it (its model's tiered rates over an input bound of one token per UTF-8 byte of its prompt and
@@ -1060,12 +1058,13 @@ export const releaseCallHold = async (): Promise<void> => {
   if (held && !held.taken) await giveBack(held);
 };
 
-/** Each call checks the revision's tool settings and approvals over a fresh read of server settings. A deny or ask
- *  set during a run takes effect at its next call. If the first read fails, every tool asks and the call node is refused.
- *  After a successful read, a failed read keeps the last settings marked unread, so their denies still apply. */
 /** `quota`: a tool quota of the run's covers the tool (tool-quotas.ts), which a workflow's node cannot keep (it counts no
  *  call and waits for no person): the call is refused after a deny, in that quota's words (quotaNodeText). */
 type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number] }>;
+
+/** Each call checks the revision's tool settings and approvals over a fresh read of server settings. A deny or ask
+ *  set during a run takes effect at its next call. If the first read fails, every tool asks and the call node is refused.
+ *  After a successful read, a failed read keeps the last settings marked unread, so their denies still apply. */
 function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed): CallPolicy {
   // Nothing read yet: unread, so a policy asked before the first read fails closed too.
   let current: Awaited<ReturnType<typeof loadToolSettings>> = { settings: {}, problems: [], unreadable: true };
@@ -1117,6 +1116,8 @@ type CallTracing = { readonly trace: () => RunTrace | undefined; readonly redact
 /** Whether a call node's answer is its tool's failure, as runEffectOf gives one back (TOOL_FAILED). */
 const toolFailed = (output: unknown): boolean => output !== null && typeof output === "object" && Object.hasOwn(output, TOOL_FAILED);
 
+/** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
+ *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
 function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
