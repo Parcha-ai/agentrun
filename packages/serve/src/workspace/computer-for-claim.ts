@@ -921,8 +921,8 @@ type Renewal = {
 /**
  * `first`, a sandbox the claim made through its provider (or took back from the run's park), held so its loss is not the
  * run's: a gone answer with reason provider_deleted, or with its provider confirming the loss on attach, marks it lost.
- * That call fails with code gone and lostInCallWords (the computer was lost while it ran, and it was not run again).
- * Callers can retry not_found as a missing program or file, for example by falling back from bash to sh. The
+ * That call fails with code gone and lostInCallWords to prevent replay. A caller that retries not_found for a missing
+ * program or file (such as the shell falling back from bash to sh) would repeat the interrupted call on the replacement. The
  * next call made inside one of the run's tool calls starts a new one in its place (`renewal.remake`, one at a time
  * however many calls ask) and goes to it: the lost one let go, the run's Timeline told (`started`). Each new one is the
  * claim's, under its epoch: a later claim lets it go as it lets any of the run's older computers go. A start that fails
