@@ -8,9 +8,11 @@
 // at the advance's end, so a jump past a deadline is a deadline that fired late by the rest of the jump.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { startRunner } from "../dist/runner/runner.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { commandRow, fakeClock, fauxLoops, observed, queue, recorder, stores, until } from "./runner-support.mjs";
+import { Fenced, Unanswered } from "../dist/store/index.js";
+import { commandRow, fakeClock, fauxLoops, observed, queue, recorder, stores, until, within } from "./runner-support.mjs";
 
 const LEASE_MS = 60_000;
 const MARGIN_MS = 5_000;
@@ -294,6 +296,132 @@ test("a deadline that fires on time loses the claim with no renew, and says it w
   assert.equal(loss.lateMs, 0);
   assert.deepEqual(renews, [], "no renew");
 });
+
+const busy = ({ runId, epoch }) => ({ kind: "busy", runId, epoch });
+const renewed = (claim, clock) => ({ ...claim, kind: "renewed", until: clock.now() + LEASE_MS });
+const REVIVE_WINDOW_MS = LEASE_MS - MARGIN_MS;
+
+for (const state of ["reviving", "ending", "killed"]) {
+  for (const event of ["renewed", "fenced", "busy", "unanswered", "window exhausted"]) {
+    test(`late renew, ${state} × ${event}`, async (t) => {
+      const clock = fakeClock();
+      const opened = await stores({ time: clock.now });
+      const base = observed(opened.runners[0], recorder());
+      const started = Promise.withResolvers();
+      const end = Promise.withResolvers();
+      const first = Promise.withResolvers();
+      const retry = Promise.withResolvers();
+      const finishing = gate();
+      const attempts = [];
+      const takes = [];
+      const events = [];
+      const normalTick = state === "reviving" && event === "busy";
+      if (normalTick) t.mock.timers.enable({ apis: ["setInterval"] });
+      let deps;
+      const runner = startRunner({
+        ...TIMING, clock, name: "runner-a", onEvent: (value) => events.push(value),
+        createLoop: (loopDeps) => {
+          deps = loopDeps;
+          return { start: (claim) => (started.resolve(claim), end.promise), stop: async () => {} };
+        },
+        store: {
+          ...base, leaseClock: opened.runners[0].leaseClock,
+          async renewMany(claims, options) {
+            attempts.push(claims[0]);
+            if (!options.revive) return claims.map(busy);
+            return attempts.length === 1 ? first.promise : retry.promise;
+          },
+          async take(claim) { takes.push(claim); },
+          async flush() { await finishing.pass(); },
+        },
+      });
+      t.after(() => {
+        runner.kill();
+        first.resolve([]);
+        retry.resolve([]);
+        finishing.open();
+        end.resolve({ state: "interrupted" });
+      });
+      await queue(opened.server, "run-1");
+      const claim = await within(started.promise, "the loop starts", WAIT_MS);
+      if (normalTick) {
+        t.mock.timers.tick(TIMING.renewEveryMs);
+        await nextTurn();
+        assert.equal(attempts.length, 1, "the regular tick tried to renew");
+        assert.equal(runner.held()[0]?.until, claim.until, "a Busy tick preserves the old lease");
+        attempts.length = 0;
+      }
+      clock.advance(claim.until - MARGIN_MS + LATE_MS - clock.now());
+      assert.equal(attempts.length, 1, "the late deadline asks for a renewal");
+      const sentAt = clock.now();
+      let gateReleased = false;
+      const refusing = deps.refuse(1, "not now").then(() => { gateReleased = true; });
+      if (state === "ending") {
+        end.resolve({ state: "interrupted" });
+        await within(finishing.entered, "the loop starts ending", WAIT_MS);
+        assert.deepEqual(runner.held(), []);
+      } else if (state === "killed") {
+        runner.kill();
+        assert.equal(deps.stillHolds(), false);
+      }
+      await nextTurn();
+      assert.equal(gateReleased, false, "refusal waits for the outstanding renewal");
+
+      let kept;
+      if (event === "renewed") {
+        kept = renewed(claim, clock);
+        first.resolve([kept]);
+      } else if (event === "fenced") {
+        first.resolve([new Fenced(claim.runId, claim.epoch)]);
+      } else if (event === "unanswered") {
+        first.reject(new Unanswered("the lease renewal", 100));
+      } else if (event === "busy" || state === "reviving") {
+        first.resolve([busy(claim)]);
+        await nextTurn();
+        if (state === "reviving") {
+          assert.equal(gateReleased, false, "Busy keeps the gate closed");
+          assert.equal(runner.held()[0]?.until, claim.until, "Busy preserves the old deadline");
+          assert.deepEqual([...revived(events), ...lost(events)], [], "Busy neither revives nor loses the claim");
+          clock.advance(1_000);
+          await nextTurn();
+          assert.equal(attempts.length, 2, "revive retries Busy inside its window");
+          if (event === "busy") {
+            kept = renewed(claim, clock);
+            retry.resolve([kept]);
+          } else {
+            retry.resolve([busy(claim)]);
+            await nextTurn();
+          }
+        }
+      }
+      if (event === "window exhausted") {
+        clock.advance(sentAt + REVIVE_WINDOW_MS - clock.now() - 1);
+        await nextTurn();
+        assert.equal(gateReleased, false, "the original window has not expired");
+        clock.advance(1);
+      }
+      await within(refusing, "the revival gate releases", WAIT_MS);
+      const revivedClaim = state === "reviving" && kept !== undefined;
+      const lostClaim = state === "reviving" && !revivedClaim;
+      assert.equal(revived(events).length, revivedClaim ? 1 : 0);
+      assert.equal(lost(events).length, lostClaim ? 1 : 0);
+      assert.deepEqual(takes.map((one) => one.until), revivedClaim ? [kept.until] : []);
+      if (revivedClaim) {
+        assert.equal(runner.held()[0]?.until, kept.until);
+        clock.advance(kept.until - MARGIN_MS - clock.now() - 1);
+        assert.equal(deps.stillHolds(), true, "the new deadline has not arrived");
+        clock.advance(1);
+        assert.equal(deps.stillHolds(), false, "the claim is lost at the new deadline");
+      } else {
+        assert.equal(deps.stillHolds(), state === "ending");
+        const now = clock.now();
+        clock.toNext();
+        assert.equal(clock.now(), now, "no new claim deadline was armed");
+      }
+      if (state !== "reviving") assert.equal(attempts.length, 1, "finishing or killed claims never retry");
+    });
+  }
+}
 
 // A row the loop took for now and refuses later (the dispatch's replay: LoopDeps.refuse) is past the run's cursor, so a
 // refusal not written then is not asked again under this claim. Like a commit, it waits for a late deadline's renew on its
