@@ -20,6 +20,8 @@ const RUN = "run-1";
 /** No poll after a runner's first (which claims the run): a close then has no claim in flight to wait on. */
 const TIMING = { ...STEADY_LEASE, pollMs: 25, commandPollMs: 20 };
 const micro = (usd) => (usd === null ? null : Math.round(usd * 1e6));
+/** Runs a dead runner's claim out: moves the stores' clock (stores' `clock`) past any lease it held on STEADY_LEASE. */
+const runOut = (clock) => void (clock.skewMs += 2 * STEADY_LEASE.leaseMs);
 
 /**
  * Loops that book `plan[n]` (USD per model request) in the n-th claim of the run, each request in the harness's session
@@ -124,14 +126,16 @@ test("a run whose turn no claim cut: one attempt, its lines billable, infra_usd 
 });
 
 test("a runner that dies mid-turn (no release) leaves its claim to lapse: the claim that takes the run over is attempt 2, cause crash", async (t) => {
-  const { server, runners: [a, b] } = await stores({ runners: 2 });
+  const { server, runners: [a, b], clock } = await stores({ runners: 2 });
   await queue(server, RUN);
   const loops = bookingLoops([{ usd: [0.01], unfinished: true }, { usd: [0.01], end: true }]);
-  const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100 };
-  const first = runnerOn(t, a, loops, "runner-a", short);
+  // runner-a holds a lease no stall outlasts (TIMING), and its claim runs out only once it is dead: on a short real lease,
+  // a loaded box could hold its renews past their deadline while it is still up, and it would say lease_lapse itself.
+  const first = runnerOn(t, a, loops, "runner-a");
   await until(() => loops.state.booked === 1, "attempt 1 booked");
   first.kill();
-  runnerOn(t, b, loops, "runner-b", short);
+  runOut(clock);
+  runnerOn(t, b, loops, "runner-b");
   await rested(server);
   const attempts = await server.runAttempts.forRun(RUN);
   assert.deepEqual(attempts.map((row) => [row.runner, row.turn, row.attempt, row.cause, row.cut]), [["runner-a", 1, 1, null, null], ["runner-b", 1, 2, "crash", null]]);
@@ -287,11 +291,14 @@ test("a lapse said while the claim taking the run over is between its read and i
 // a row on one turn, the claim that takes it over next ends it failed, its loop never started.
 
 /** Runners `names`, each on its own store, the first claiming the run: each claim books a request and holds its turn,
- *  then its runner dies (killed, no release) and the next takes the run over once its lease runs out. The last runner's
- *  claim is left to the run, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
+ *  then its runner dies (killed, no release) and the next takes the run over once its lease runs out. Each runner that
+ *  dies holds a lease no stall outlasts (STEADY_LEASE), run out by the test only once it is dead (runOut), so its claim
+ *  is cut by its death alone, read as a crash: on a short real lease a loaded box could hold its renews past their
+ *  deadline while it is still up, and it would say the lapse itself (lease_lapse). The last runner's claim is left to the
+ *  run on the short lease, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
  *  events. */
 async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }) {
-  const { server, runners } = await stores({ runners: names.length + spare });
+  const { server, runners, clock } = await stores({ runners: names.length + spare });
   await queue(server, RUN);
   const loops = bookingLoops(names.map(() => step));
   const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, ...extra };
@@ -299,13 +306,14 @@ async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastS
   let lastRunner;
   for (let i = 0; i < names.length; i++) {
     const last = i === names.length - 1;
-    const runner = runnerOn(t, last ? lastStore(runners[i]) : runners[i], loops, names[i], { ...short, ...(last ? { ...lastOptions, onEvent: (event) => events.push(event) } : {}) });
+    const runner = runnerOn(t, last ? lastStore(runners[i]) : runners[i], loops, names[i], last ? { ...short, ...lastOptions, onEvent: (event) => events.push(event) } : { ...STEADY_LEASE, ...extra });
     if (last) {
       lastRunner = runner;
       break;
     }
     await until(() => loops.state.booked === i + 1, `claim ${i + 1} booked`);
     runner.kill();
+    runOut(clock);
   }
   return { server, loops, events, runners, short, lastRunner };
 }
