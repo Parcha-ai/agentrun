@@ -691,6 +691,22 @@ for (const foreignEpoch of [1, 3]) {
 	});
 }
 
+test("Archil can force a mount while another server holds a different run's folder", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const otherRun = "r9876543210";
+	const foreign = made(await create(provider, archilSpec({
+		labels: runLabels(otherRun, 1, "fedcba987654"),
+		mount: { ...ARCHIL_MOUNT, folder: FOLDER.replace(RUN, otherRun) },
+	})));
+	const here = "0123456789ab";
+	made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1, here) }));
+	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1);
+	assert.equal(vendor.records.get(foreign.id).status, "running");
+	made(await provider.release(current, "delete"));
+	made(await provider.release(foreign, "delete"));
+});
+
 test("create with an agent's workspace on a workspace disk (view): the helper mounts it, the package's view script mounts the whole disk at /ws as root (the token on its stdin alone), and attach reads both back; a held folder is taken over through the create's own takeover with this provider's listing, never forced", async () => {
 	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
 	let mounts = 0;
