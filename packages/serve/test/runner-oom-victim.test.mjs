@@ -124,12 +124,16 @@ test("in a container out of memory, the kernel's OOM kill takes a run's process,
   //   alone the runner is the one taken;
   // - the limit is what is held plus one run and a half's growth: one run fits with half a run to spare and two are half
   //   a run past it, so the kill takes three runs and one goes on, by a margin of half a run either way;
+  // - the runs grow one at a time (the fixture tells the next once the one before has its whole size or is gone), so each
+  //   kill takes the run that holds its whole size, the largest, while it holds still, and the kernel frees its memory
+  //   before the next allocation. Four growing at once left the kill's victims still allocating: on a busy host (CI's,
+  //   or a CPU quota here) a victim not yet freed let the next allocation kill one more, and all four went;
   // - a run's score is the runner's raised by 500, which the kernel counts as half the limit (oom_score_adj is in
   //   thousandths of it): over the runner's whole RSS, so a run's process outscores the runner at any size.
   // The scope starts with room for all of it, and stays up through an OOM kill (OOMPolicy=continue: a pod has no systemd
   // to stop it), and is stopped at the end with whatever a runner the kill took left in it.
   const unit = `agentrun-oom-victim-${process.pid}-${Date.now()}`;
-  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "220", "3000"], { stdio: ["pipe", "pipe", "pipe"] });
+  const runner = spawn("systemd-run", ["--user", "--scope", "-q", `--unit=${unit}`, "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", process.execPath, FIXTURE, data, "4", "220", "500"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve({ code, signal })));
   undo.push(async () => {
     if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
