@@ -460,9 +460,9 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
  *  launch's `learning.settings`, learning-setting.ts runLearningOf), else its revision's definition's `learning`, each one
  *  left out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
  *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
- *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). `early`:
- *  whether that `learning` drafts before its check (learning-setting.ts draftsEarly). */
+ *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
 async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<{ readonly loop: CheckLoop; readonly early: boolean }> {
+  // With `early`: whether that `learning` drafts before its check (learning-setting.ts draftsEarly).
   const setting = await learningOfRevision(deps, deps.launch);
   return { loop: loopOf(setting), early: draftsEarly(setting) };
 }
@@ -513,8 +513,9 @@ const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
  *  (`unfit`, `files`). Every one of them a run of the agent's own (the named and audited ones are read by bare id, so a
  *  record naming another agent's run never makes it an input) on no named disk (one on a named disk learns nothing,
  *  learn/learning-of.ts) since the agent's learning's reset (sinceReset). Never one whose agent answered through
- *  `workflow` itself and no grade judged (`own`, how many). */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number }, audited: readonly string[], of: CheckCallers): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number }> {
+ *  `workflow` itself, unless its newest grade gives a known answer for what the check compares (trustedGrade, on `on`,
+ *  the check's agree_on) (`own`, how many). */
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number }, audited: readonly string[], of: CheckCallers, on?: readonly string[]): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number }> {
   const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
   const since = await sinceReset(deps.store, deps.agentId);
   const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
@@ -532,11 +533,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
     .filter(({ launch }) => !("caller" in of) || launch?.caller === of.caller);
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
-  // input, unless graded (its grade is a known answer of the owner's, not the draft's).
+  // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
+  // that only said it was wrong names no field under agree_on, so the draft's own answer would stand as the known one.
   const digest = workflowDigest(workflow);
   const throughIt = own.filter(({ row }) => workflowCallsIn(row.metrics).some((call) => call.caller === "agent" && call.outcome === "answered" && call.workflow === workflow.name && call.digest === digest));
-  const graded = throughIt.length ? new Set((await gradesOf(deps.store.learning, deps.agentId)).map((grade) => grade.run)) : new Set<string>();
-  const self = new Set(throughIt.filter(({ row }) => !graded.has(row.id)).map(({ row }) => row.id));
+  // The newest grade of each run (gradesOf keeps them oldest first).
+  const grades = throughIt.length ? new Map((await gradesOf(deps.store.learning, deps.agentId)).map((grade) => [grade.run, grade] as const)) : new Map();
+  const self = new Set(throughIt.filter(({ row }) => !trustedGrade(grades.get(row.id), on)).map(({ row }) => row.id));
   const out: ReplayInput[] = [];
   let files = 0;
   for (const { row, launch } of own) {
@@ -547,6 +550,17 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length).length;
   return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted };
 }
+
+/** Whether a run's newest grade gives the owner's known answer for everything a check compares on it (checkInputOf):
+ *  the answer marked right, or an expected answer with a value at every agree_on path (`on`; none, any expected answer,
+ *  written over the whole answer). A grade that only marked it wrong is none: under agree_on it names no field, and the
+ *  run's own answer would stand as the known one. */
+const trustedGrade = (grade: Parameters<typeof comparedGrade>[0], on: readonly string[] | undefined): boolean => {
+  const known = comparedGrade(grade);
+  if (!known) return false;
+  if (known.correct) return true;
+  return known.expected !== undefined && (!on?.length || on.every((path) => valueAtPath(known.expected!, path) !== undefined));
+};
 
 /** Whose runs a check reads its inputs from (checkInputs): the caller of the run whose claim starts it (run-caller.ts),
  *  or every caller's, for its owner's replay (askReplay), which no run of anyone's asked. */
@@ -603,7 +617,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     return;
   }
   const bar: CheckBar = { ...loop, attempt: attemptOf(records, workflow.name, digest) };
-  const { inputs, looked, unfit, files, own } = await checkInputs(deps, workflow, { of: [], n: loop.compile_after }, auditInputsOf(records, workflow.name, digest), { caller });
+  const { inputs, looked, unfit, files, own } = await checkInputs(deps, workflow, { of: [], n: loop.compile_after }, auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on);
   const through = own ? `${own} answered through this revision itself, never counted as the agent's own answer unless graded` : "";
   if (!inputs.length) {
     // Nothing of the agent's to check it on (a workflow landed before any run it fits): never promoted unchecked. It
@@ -1431,7 +1445,7 @@ export async function askReplay(ask: ReplayAsk, name: string, digest: string, in
   // earlier check, its last compile_after completed runs, as the claim's check picks them (startCheck), never the default's.
   const current = (await ask.store.agents.get(ask.agentId).catch(() => undefined))?.currentRevision;
   const loop = loopOf(await learningOfAgentNow(ask.store, ask.agentId, current ? await ask.store.agents.revision(current) : undefined));
-  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after }, [], { everyCaller: true });
+  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after }, [], { everyCaller: true }, loop.agree_on);
   if (!picked.length) throw new ReplayRefused("conflict", `${name} at ${digest} has no input to replay on: none of ${typeof inputs === "number" ? `the agent's newest ${plural(inputs, "completed run")}` : last ? "the runs it was last checked on" : "the agent's last completed runs"} has an input it fits. Nothing was started.`);
   const { launch, revisionId } = await ask.launchOf(picked[0]!.launch.input as Json);
   if (launch.sourceProject || sourceSyncOf((await ask.store.agents.revision(revisionId))?.body) && !ask.admitAuxiliary) throw new ReplayRefused("conflict", PROJECT_REPLAY_REFUSED);
