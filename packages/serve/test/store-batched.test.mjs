@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Fenced, openPostgresStore } from "../dist/store/index.js";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { farLink, postgresOnly, schemaOf } from "./store-target.mjs";
+import { client, farLink, postgresOnly, schemaOf } from "./store-target.mjs";
 
 /** Each way of the link to the test Postgres in the far tests: a database a few ms away, as a loaded host's is. */
 const LINK_MS = 5;
@@ -54,10 +54,53 @@ test("renewMany renews every held claim in one transaction, and answers a fenced
   await store.claim("run-2", "runner-b", { leaseMs: 60_000 });
   const results = await store.renewMany(claims, { leaseMs: 30_000 });
   assert.equal(results.length, 3);
+  assert.deepEqual(results.map((result) => result.kind), ["renewed", "fenced", "renewed"]);
   assert.equal(results[0].until, clock.now + 30_000, "run-1 renewed");
   assert.ok(results[1] instanceof Fenced && results[1].runId === "run-2", `run-2 answered Fenced: ${results[1]}`);
   assert.equal(results[2].until, clock.now + 30_000, "run-3 renewed beside it");
   assert.equal((await store.runs.get("run-2")).runner, "runner-b", "nothing written to the fenced run");
+});
+
+test("renewMany renews the other claims while a run row is locked", postgresOnly("concurrent run row locks"), async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const schema = schemaOf(file);
+  const runner = await storeOn(t, { file, clock, role: "runner" });
+  await Promise.all(["run-1", "run-2", "run-3", "run-4"].map((id) => queued(store, id)));
+  const [first, held, last, stale] = await runner.store.runs.claimMany("runner-a", 4, { leaseMs: 10_000 });
+  await store.release(stale);
+  assert.ok(await store.claim(stale.runId, "runner-b"));
+  clock.now += 1;
+  const holder = await client(schema);
+  let open = false;
+  const unlock = async () => {
+    if (!open) return;
+    open = false;
+    await holder.query("ROLLBACK");
+  };
+  await holder.query("BEGIN");
+  open = true;
+  const safety = setTimeout(() => void unlock().catch(() => undefined), 9_000);
+  try {
+    await holder.query("SELECT id FROM runs WHERE id = $1 FOR UPDATE", [held.runId]);
+    const started = performance.now();
+    const results = await runner.store.renewMany([last, held, stale, first], { leaseMs: 30_000 });
+    assert.ok(open, "the holder's transaction is still open when the batch returns");
+    assert.ok(performance.now() - started < 4_000, "the batch returns well before the store deadline");
+    assert.deepEqual(results.map((result) => [result.runId, result.kind]), [
+      [last.runId, "renewed"], [held.runId, "busy"], [stale.runId, "fenced"], [first.runId, "renewed"],
+    ]);
+    for (const claim of [last, first]) {
+      assert.equal((await store.runs.get(claim.runId)).claimedUntil, clock.now + 30_000);
+    }
+    assert.equal((await store.runs.get(held.runId)).claimedUntil, held.until, "a skipped row keeps its old lease");
+  } finally {
+    clearTimeout(safety);
+    await unlock();
+    await holder.end();
+  }
+  const [renewed] = await runner.store.renewMany([held], { leaseMs: 30_000 });
+  assert.equal(renewed.kind, "renewed", "the next batch renews the unlocked row");
+  assert.equal(renewed.until, clock.now + 30_000);
 });
 
 // SQLite bounds how deep one statement's expression may be (1,000). A renew whose statement grew with its batch failed at
