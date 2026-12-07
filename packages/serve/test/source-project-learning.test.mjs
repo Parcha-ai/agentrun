@@ -51,14 +51,14 @@ test('a read-only moved agent starts an audit through fresh auxiliary admission,
 
 test('auxiliary placement does not bypass the existing conservative audit tool policy', async t => {
   const { store } = await fixture(t), logs = [];
-  await store.agents.addRevision({ agentId: 'agent', id: 'writer-revision', kind: 'agentic', body: { instructions: 'Answer.', tools: ['read'], learning: { audit_every: 1 }, sourceSync: binding } });
+  await store.agents.addRevision({ agentId: 'agent', id: 'writer-revision', kind: 'agentic', body: { instructions: 'Answer.', tools: ['read', 'write'], learning: { audit_every: 1 }, sourceSync: binding } });
   const launch = { ...base, sourceProject: { ...placed, baselineRevision: 'writer-revision' }, learning: { seed: '0'.repeat(40), section: '', seededAt: Date.now() } };
   await store.runs.create({ id: 'served', agentId: 'agent', revisionId: 'writer-revision' }, { body: launchBody(launch) });
   await startAudit({ store, agentId: 'agent', runId: 'served', revisionId: 'writer-revision', launch, context: {},
     shown: async () => ({ text: value => value }), log: value => logs.push(value),
     admitAuxiliary: async () => assert.fail('placement must not relax the audit capability policy'),
   }, { name: check.workflow, digest: check.digest });
-  assert.match(logs.join('\n'), /audits off: read can write/);
+  assert.match(logs.join('\n'), /audits off: write can write/);
 });
 
 for (const kind of ['audit', 'replay']) test(`${kind} drains and syncs its private project but never reads or captures a publishable snapshot`, async t => {
