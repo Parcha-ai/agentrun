@@ -36,6 +36,7 @@ const SOURCES = {
   google: { model: "google/gemini-4-neon", env: () => ({ GEMINI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", calls: false, translated: true },
   xai: { model: "xai/grok-4.7", env: () => ({ XAI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/responses", calls: true, translated: true },
   deepseek: { model: "deepseek/deepseek-flash", env: () => ({ DEEPSEEK_API_KEY: KEY }), wire: "anthropic-messages", path: "/chat/completions", calls: false, translated: true },
+  trustedrouter: { model: "trustedrouter/openai/gpt-6.1-sol", env: () => ({ TRUSTEDROUTER_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
 };
 
 /** A fetch that sends each request to the gateway at `url`, on its own path: a provider's origin (OpenAI's, OpenRouter's)

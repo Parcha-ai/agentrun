@@ -25,7 +25,7 @@ async function offers(t, env) {
   return { plain, builtins: withModule.slice(0, plain.length), added: withModule.slice(plain.length) };
 }
 
-test("the example module adds its harness after the built-in ones, which are offered as before, and its key rows are Anthropic's and OpenRouter's", async (t) => {
+test("the example module adds its harness after the built-in ones, which are offered as before, and its key rows are Anthropic's, OpenRouter's and TrustedRouter's", async (t) => {
   assert.equal(ID, "goose-module");
   assert.deepEqual([...harnessIds(loaded)].slice(-1), [ID]);
   for (const env of [{}, ANTHROPIC, { OPENROUTER_API_KEY: "fake-test-key" }]) {
@@ -33,7 +33,7 @@ test("the example module adds its harness after the built-in ones, which are off
     assert.deepEqual(builtins, plain, JSON.stringify(Object.keys(env)));
     assert.deepEqual(added.map((offer) => [offer.id, offer.label, offer.steer]), [[ID, "Goose (module)", false]]);
   }
-  assert.deepEqual(model.MODEL_KEYS.filter((row) => model.keyHarnesses(row, loaded).includes(ID)).map((row) => row.id), ["anthropic", "openrouter"]);
+  assert.deepEqual(model.MODEL_KEYS.filter((row) => model.keyHarnesses(row, loaded).includes(ID)).map((row) => row.id), ["anthropic", "openrouter", "trustedrouter"]);
 });
 
 test("with no binary named, its offer says to name one and names no key, with a key saved or not", async (t) => {

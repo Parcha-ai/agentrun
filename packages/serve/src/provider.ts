@@ -2,13 +2,13 @@
 // wire's endpoint, key and price, read from the same env vars by everything that asks (the adapter, its route's keys, a
 // learning grade, a model's availability).
 //   anthropic-messages: ANTHROPIC_BASE_URL's base (an Anthropic-compatible endpoint) or api.anthropic.com, with
-//     ANTHROPIC_API_KEY as `x-api-key`, priced as Anthropic's; or OpenRouter's Messages endpoint (openRouterOnly, or a
-//     model the run names on it, `openrouter/anthropic/<model-id>`), with OPENROUTER_API_KEY as a bearer token, priced
-//     as OpenRouter's. Either way the wire carries Anthropic's own id (`claude-sonnet-5-5`). Its own settings only, but
+//     ANTHROPIC_API_KEY as `x-api-key`, priced as Anthropic's; or a router's Messages endpoint (MODEL_ROUTERS: OpenRouter's or
+//     TrustedRouter's, routerOnly, or a model the run names on it, `openrouter/anthropic/<model-id>`), with the router's
+//     key as a bearer token, priced as the router's. Either way the wire carries Anthropic's own id (`claude-sonnet-5-5`). Its own settings only, but
 //     for a Claude model of serve's gateway (pi's, model.ts gatewayWire), which goes to the gateway as on Responses.
 //   openai-responses: the gateway at AGENT_MODEL_BASE_URL's base with its key (AGENT_MODEL_API_KEY, or none), the model
-//     as model.ts chose it; OpenAI with its key, OpenAI's id; or OpenRouter's Responses API (openRouterOnly, or a model
-//     the run names on it, `openrouter/openai/<model-id>`), the model's whole id. Each key goes as a bearer token.
+//     as model.ts chose it; OpenAI with its key, OpenAI's id; or a router's Responses API (routerOnly, or a model the run
+//     names on it, `openrouter/openai/<model-id>`), the model's whole id. Each key goes as a bearer token.
 //   any wire the runner's model route translates a model's provider onto (wires.ts routed: an Ollama model of this
 //     machine on Anthropic's Messages or OpenAI's Responses): the route's own origin and fetch (runner/model-route.ts
 //     routeOf), no key, at the model's catalog price; for every harness on that wire alike.
@@ -21,6 +21,7 @@ import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODE
 import { modelWire, routed, routedId, translatesOnto, WIRES, wireOf } from "./wires.js";
 import { modelFormWhy } from "./model-form.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
+import { TRUSTEDROUTER_KEY, TRUSTEDROUTER_ORIGIN, TRUSTEDROUTER_PROVIDER } from "./trustedrouter.js";
 import { EXPIRED, PLAN_ORIGIN, PLAN_PROVIDER, planOf, SIGNED_OUT } from "./chatgpt-plan.js";
 
 // Each wire's own settings live in a leaf module (wires.ts), which the harness table reads as it loads.
@@ -41,6 +42,19 @@ export class HarnessUnavailable extends Error {
 /** OpenRouter's API: its Anthropic Messages endpoint (`<base>/v1/messages`) and its Responses API (`<base>/v1/responses`)
  *  under one base, its key taken as a bearer token. The OpenRouter key goes nowhere else. */
 export const OPENROUTER_BASE = "https://openrouter.ai/api";
+/** A model router that serves vendors' models under OpenRouter's ids (`<vendor>/<model-id>`): its provider id (a run
+ *  names a model on it as `<id>/<vendor>/<model-id>`), its base (Messages at `<base>/v1/messages`, Responses at
+ *  `<base>/v1/responses`), its key's name, taken as a bearer token and sent nowhere else, and `wires`, the wires it
+ *  serves a vendor's models on (all of them where unset). */
+export type ModelRouter = { readonly id: string; readonly label: string; readonly base: string; readonly key: string; readonly wires?: readonly Wire[] };
+/** The routers, in the order a host's key is taken when a wire's own settings name none: OpenRouter, then TrustedRouter
+ *  (https://trustedrouter.com: OpenRouter's ids and requests on its own API; not Gemini's API, which it does not serve). */
+export const MODEL_ROUTERS: readonly ModelRouter[] = Object.freeze([
+  { id: "openrouter", label: "OpenRouter", base: OPENROUTER_BASE, key: "OPENROUTER_API_KEY" },
+  { id: TRUSTEDROUTER_PROVIDER, label: "TrustedRouter", base: TRUSTEDROUTER_ORIGIN, key: TRUSTEDROUTER_KEY, wires: ["anthropic-messages", "openai-responses"] },
+]);
+/** The router a model's provider id names (`openrouter`, `trustedrouter`), else undefined. */
+export const routerNamed = (provider: string | undefined): ModelRouter | undefined => MODEL_ROUTERS.find((router) => router.id === provider);
 /** Anthropic's own origin, where pi-ai's Anthropic provider sends (a gateway is not it). */
 export const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
 /** OpenAI's own origin, where pi-ai's OpenAI provider sends. */
@@ -116,9 +130,15 @@ function onServeGateway(env: NodeJS.ProcessEnv, base: string): boolean {
  * endpoint the host names never gets the OpenRouter key.
  */
 export function openRouterOnly(wire: Wire, env: NodeJS.ProcessEnv): boolean {
-  // A harness on its own plan (Cursor's) reaches nothing through OpenRouter, nor through any route of ours.
-  if (!modelWire(wire)) return false;
-  return Boolean(env.OPENROUTER_API_KEY) && !env[WIRES[wire].base] && !env[WIRES[wire].key];
+  return routerOnly(wire, env)?.id === "openrouter";
+}
+
+/** The router `wire` reaches its vendor's models through here, as openRouterOnly says of OpenRouter: the first of MODEL_ROUTERS
+ *  whose key is set, where none of the wire's own settings is. OpenRouter's key, where set, is the one taken. */
+export function routerOnly(wire: Wire, env: NodeJS.ProcessEnv): ModelRouter | undefined {
+  // A harness on its own plan (Cursor's) reaches nothing through a router, nor through any route of ours.
+  if (!modelWire(wire) || env[WIRES[wire].base] || env[WIRES[wire].key]) return undefined;
+  return MODEL_ROUTERS.find((router) => Boolean(env[router.key]) && (!router.wires || router.wires.includes(wire)));
 }
 
 /** Whether a run on `wire` of `model` (as named, `provider/model-id`; none, the host's) sends through OpenRouter: a model
@@ -126,7 +146,8 @@ export function openRouterOnly(wire: Wire, env: NodeJS.ProcessEnv): boolean {
  *  comes first on the wire it serves. */
 export function viaOpenRouter(wire: Wire, env: NodeJS.ProcessEnv, model?: string): boolean {
   if (!modelWire(wire) || (WIRES[wire].gateway && env.AGENT_MODEL_BASE_URL)) return false;
-  return Boolean(model?.startsWith(`openrouter/${WIRES[wire].vendor}/`)) || openRouterOnly(wire, env);
+  // TrustedRouter takes OpenRouter's requests as OpenRouter does, so a harness's own search is as absent there.
+  return MODEL_ROUTERS.some((router) => (!router.wires || router.wires.includes(wire)) && Boolean(model?.startsWith(`${router.id}/${WIRES[wire].vendor}/`))) || routerOnly(wire, env) !== undefined;
 }
 
 /** OpenRouter's name for Anthropic's model `id` (Anthropic's own), as its catalog and pi-ai's list it: the version's
@@ -198,8 +219,13 @@ const onGateway = (env: NodeJS.ProcessEnv): { headers?: Readonly<Record<string, 
 
 /** OpenRouter's key, read per request, refused by name where it is not set. */
 function openRouterKey(env: NodeJS.ProcessEnv, who: string, named: string): () => string {
-  if (!env.OPENROUTER_API_KEY) throw new HarnessUnavailable(`${who} runs ${named} through OpenRouter, which needs OPENROUTER_API_KEY.`, undefined, ["OPENROUTER_API_KEY"]);
-  return () => env.OPENROUTER_API_KEY ?? "";
+  return routerKey(MODEL_ROUTERS[0]!, env, who, named);
+}
+
+/** `router`'s key, read per request, refused by name where it is not set. */
+function routerKey(router: ModelRouter, env: NodeJS.ProcessEnv, who: string, named: string): () => string {
+  if (!env[router.key]) throw new HarnessUnavailable(`${who} runs ${named} through ${router.label}, which needs ${router.key}.`, undefined, [router.key]);
+  return () => env[router.key] ?? "";
 }
 
 /** Serve's gateway (AGENT_MODEL_BASE_URL) on either wire: its base, its key (AGENT_MODEL_API_KEY, or none) as a bearer
@@ -253,19 +279,21 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
       const own = anthropicModelId(model);
       return { origin: ANTHROPIC_ORIGIN, credential: () => "", auth: "x-api-key", modelId: own, priceModel: { provider: CLAUDE_LOGIN_PROVIDER, modelId: own }, billing: "plan", login };
     }
-    if (model.provider === "openrouter" && model.modelId.startsWith("anthropic/")) {
+    const chosenRouter = routerNamed(model.provider);
+    if (chosenRouter && model.modelId.startsWith("anthropic/")) {
       const own = anthropicModelId({ provider: "anthropic", modelId: model.modelId.slice("anthropic/".length) });
-      return { origin: OPENROUTER_BASE, credential: openRouterKey(env, who, named), auth: "bearer", modelId: own, priceModel: { provider: "openrouter", modelId: `anthropic/${openRouterName(own)}` } };
+      return { origin: chosenRouter.base, credential: routerKey(chosenRouter, env, who, named), auth: "bearer", modelId: own, priceModel: { provider: chosenRouter.id, modelId: `anthropic/${openRouterName(own)}` } };
     }
     if (model.provider !== "anthropic") throw new HarnessUnavailable(`${who} runs Anthropic models; the run's model is ${named}.`);
     const own = anthropicModelId(model);
-    if (openRouterOnly(wire, env)) return { origin: OPENROUTER_BASE, credential: openRouterKey(env, who, named), auth: "bearer", modelId: own, priceModel: { provider: "openrouter", modelId: `anthropic/${openRouterName(own)}` } };
+    const only = routerOnly(wire, env);
+    if (only) return { origin: only.base, credential: routerKey(only, env, who, named), auth: "bearer", modelId: own, priceModel: { provider: only.id, modelId: `anthropic/${openRouterName(own)}` } };
     // The endpoint first: one it refuses is the reason, and no key would fix it (no `keys`). An endpoint the host names
     // takes Anthropic's key alone: OpenRouter's never goes there.
     const origin = env.ANTHROPIC_BASE_URL ? gatewayBase("ANTHROPIC_BASE_URL", env.ANTHROPIC_BASE_URL) : ANTHROPIC_ORIGIN;
     // An endpoint on serve's own gateway's origin takes each run's own key where the server holds none (run-model-key.ts):
     // the harness runs here with no standing key, and a run with no key to spend is refused at its start.
-    if (!env.ANTHROPIC_API_KEY && !onServeGateway(env, origin)) throw env.ANTHROPIC_BASE_URL ? new HarnessUnavailable(`${who} needs ANTHROPIC_API_KEY.`, undefined, ["ANTHROPIC_API_KEY"]) : new HarnessUnavailable(`${who} needs ANTHROPIC_API_KEY or OPENROUTER_API_KEY.`, undefined, ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"]);
+    if (!env.ANTHROPIC_API_KEY && !onServeGateway(env, origin)) throw env.ANTHROPIC_BASE_URL ? new HarnessUnavailable(`${who} needs ANTHROPIC_API_KEY.`, undefined, ["ANTHROPIC_API_KEY"]) : new HarnessUnavailable(`${who} needs ANTHROPIC_API_KEY, OPENROUTER_API_KEY or TRUSTEDROUTER_API_KEY.`, undefined, ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", TRUSTEDROUTER_KEY]);
     // On serve's own gateway's origin, the claim's request metadata goes with each request (request-metadata.ts).
     return { origin, credential: () => env.ANTHROPIC_API_KEY ?? "", auth: "x-api-key", modelId: own, priceModel: { provider: "anthropic", modelId: own }, ...(onServeGateway(env, origin) ? onGateway(env) : {}) };
   }
@@ -276,10 +304,13 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
     return { origin: PLAN_ORIGIN, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent) => plan.refused(sent) };
   }
   if (env.AGENT_MODEL_BASE_URL) return gatewayProvider(env, model);
-  if (model.provider === "openrouter" && model.modelId.startsWith("openai/")) return { origin: OPENROUTER_BASE, credential: openRouterKey(env, who, named), auth: "bearer", modelId: model.modelId, priceModel: model };
+  const router = routerNamed(model.provider);
+  if (router && model.modelId.startsWith("openai/")) return { origin: router.base, credential: routerKey(router, env, who, named), auth: "bearer", modelId: model.modelId, priceModel: model };
   if (model.provider !== "openai") throw new HarnessUnavailable(`${who} runs OpenAI models; the run's model is ${named}.`);
-  if (openRouterOnly(wire, env)) return { origin: OPENROUTER_BASE, credential: openRouterKey(env, who, named), auth: "bearer", modelId: named, priceModel: model };
-  if (!env.OPENAI_API_KEY) throw new HarnessUnavailable(`${who} needs OPENAI_API_KEY, OPENROUTER_API_KEY (OpenAI's models through OpenRouter), or a gateway in AGENT_MODEL_BASE_URL.`, undefined, ["OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
+  // On OpenRouter an OpenAI model is priced at OpenAI's price, as OpenRouter bills it; on TrustedRouter at its own catalog's.
+  const only = routerOnly(wire, env);
+  if (only) return { origin: only.base, credential: routerKey(only, env, who, named), auth: "bearer", modelId: named, priceModel: only.id === "openrouter" ? model : { provider: only.id, modelId: named } };
+  if (!env.OPENAI_API_KEY) throw new HarnessUnavailable(`${who} needs OPENAI_API_KEY, OPENROUTER_API_KEY or TRUSTEDROUTER_API_KEY (OpenAI's models through a router), or a gateway in AGENT_MODEL_BASE_URL.`, undefined, ["OPENAI_API_KEY", "OPENROUTER_API_KEY", TRUSTEDROUTER_KEY]);
   return { origin: OPENAI_ORIGIN, credential: () => env.OPENAI_API_KEY ?? "", auth: "bearer", modelId: model.modelId, priceModel: model };
 }
 
@@ -307,8 +338,20 @@ export type ModelChoice = { model: ModelRef; namedProvider?: string } | { why: s
  * Whether it is Anthropic's model is providerFor's to say. The Responses API: as model.ts chooses it, except where it
  * reaches OpenAI only through OpenRouter, where an OpenAI model needs no OpenAI key, only a model pi-ai's catalog lists
  * (it prices the run): OpenRouter's key is the one providerFor sends. A save, a run and capabilities all ask this.
+ * TrustedRouter's route takes the same names, and refuses a model TrustedRouter does not serve (its catalog,
+ * trustedrouter-models.ts), which it could neither run nor price.
  */
 export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | undefined, harness: string): Promise<ModelChoice> {
+  const chosen = await chooseOn(wire, env, ref, harness);
+  if (!("model" in chosen) || !modelWire(wire)) return chosen;
+  const priced = priceModelFor(wire, env, chosen.model, harness);
+  if (priced.provider !== TRUSTEDROUTER_PROVIDER) return chosen;
+  const { TRUSTEDROUTER_MODELS } = await import("./trustedrouter-models.js");
+  if (Object.hasOwn(TRUSTEDROUTER_MODELS, priced.modelId)) return chosen;
+  return { why: `${harness} runs ${priced.modelId} through TrustedRouter, which does not serve it: name one its model list serves (https://api.trustedrouter.com/v1/models), such as ${WIRES[wire].vendor === "anthropic" ? "anthropic/claude-sonnet-5.5" : "openai/gpt-6.1-terra"}.`, host: ref === undefined, needs: "model" };
+}
+
+async function chooseOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | undefined, harness: string): Promise<ModelChoice> {
   // A harness on its own plan chooses its model itself (its table entry's model): none of the host's is its.
   if (!modelWire(wire)) return { why: `${harness} runs a model of its own plan, which its own entry chooses.`, host: false };
   const { vendor, label } = WIRES[wire];
@@ -333,7 +376,7 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if ("model" in chosen || named !== undefined) return chosen;
   }
   if (wire === "openai-responses") {
-    if (env[FAUX_ENV] || !openRouterOnly(wire, env) || !named?.startsWith(`${vendor}/`)) return chooseModel(env, ref, "default", harness);
+    if (env[FAUX_ENV] || !routerOnly(wire, env) || !named?.startsWith(`${vendor}/`)) return chooseModel(env, ref, "default", harness);
     const modelId = named.slice(vendor.length + 1);
     const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
     if (!builtinModels().getModel(vendor, modelId)) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined, needs: "model" };
@@ -344,7 +387,7 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     // gatewayClaudeModel), spent on the gateway's key as pi's and codex's are.
     const gateway = wire === "anthropic-messages" ? await gatewayClaudeModel(env) : undefined;
     if (gateway) return { model: gateway };
-    return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
+    return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter, TrustedRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY, TRUSTEDROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
   }
   // A model the run names as the gateway's, behind it: the gateway's own string, sent as given (a namespaced one such as
   // fireworks/kimi-k3 included), which providerFor sends to the gateway on this wire.
@@ -355,11 +398,11 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
   // OpenRouter's name for a model is OpenRouter's provider, then the vendor's model; another vendor's is providerFor's
   // to refuse.
   const [of, id, ...more] = modelId.split("/");
-  if (provider === "openrouter" && id && !more.length) return { model: { provider, modelId: of === vendor ? `${vendor}/${openRouterName(anthropicModelId({ provider: of, modelId: id }))}` : modelId } };
+  if (routerNamed(provider) && id && !more.length) return { model: { provider, modelId: of === vendor ? `${vendor}/${openRouterName(anthropicModelId({ provider: of, modelId: id }))}` : modelId } };
   // One provider, then the model's own id: a second segment (anthropic/anthropic/<model>, once a workaround) is refused
   // by name, never sent on to fail at the provider.
   if (modelId.includes("/")) return { why: `${harness} runs a model named ${provider}/<model-id>; ${named} names more than one segment: name it ${provider}/${modelId.slice(modelId.lastIndexOf("/") + 1)}.`, host: ref === undefined };
-  if (provider === vendor && openRouterOnly(wire, env)) return { model: { provider, modelId } };
+  if (provider === vendor && routerOnly(wire, env)) return { model: { provider, modelId } };
   // Anthropic's own id from here on, so the cap's model lookup, the price and the wire all name one model the catalog
   // knows: a dotted name (OpenRouter's) would find no model under anthropic, and a cap with no model would admit nothing
   // it could price.

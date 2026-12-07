@@ -24,6 +24,7 @@ import { PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, type Provider, providerFor } from "../provider.js";
+import { TRUSTEDROUTER_PROVIDER } from "../trustedrouter.js";
 import { type KeyHeard, type KeyWatch, keyWatchOf } from "../key-refusals.js";
 import { anthropicKeyIsServers } from "../run-model-key.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
@@ -323,9 +324,9 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     // result of its history as text, and its calls read from its reply. A request with no tools goes as it is.
     const asText = target.toolsAs === "text" && (built.tools?.length ?? 0) > 0;
     const context = asText ? toolsAsText(built) : built;
-    // Keep each OpenRouter or Particle answer's end for structured failures inside a successful HTTP stream.
+    // Keep each OpenRouter, TrustedRouter or Particle answer's end for structured failures inside a successful HTTP stream.
     const network = upstream ?? (ollama ? localNetwork : undefined);
-    const tap = piOnOpenRouter(target) || particle ? tapped(network) : undefined;
+    const tap = piOnOpenRouter(target) || particle || target.provider === TRUSTEDROUTER_PROVIDER ? tapped(network) : undefined;
     const sendWith = tap?.fetch ?? network;
     const level = levelOf(body);
     // Particle's cache affinity: the session's id (the Messages hop's metadata.user_id), else this route's own; an

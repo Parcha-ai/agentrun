@@ -9,7 +9,7 @@
 // from its options alone (model.ts withoutFaux), so an operator's environment never loads a module.
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import type { AdapterFacts, AgentAdapter } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, AgentAdapter, HarnessWire as Wire } from "@parcha/agentrun-kernel";
 import type { ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 // Types only: serve loads the ACP package by name at run time (acp-package.ts), and a serve without it still runs.
 import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
@@ -26,7 +26,7 @@ import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
 import { type BakedSeen, HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
 import { chooseModel, gatewayClaudeModel, hostModel, MODEL_PROVIDER } from "./model.js";
-import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
+import { HarnessUnavailable, type ModelChoice, modelOn, priceModelFor, providerFor, MODEL_ROUTERS, routerOnly } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
 import type { SkillCheck } from "./skills.js";
 import type { RunnerHarness } from "./runner/adapters/index.js";
@@ -218,8 +218,9 @@ const PI: HarnessEntry = Object.freeze({
   refusal: async () => undefined,
 });
 
-/** Whether `id` names `vendor`'s model on OpenRouter (`openrouter/<vendor>/<model-id>`). */
-const onOpenRouter = (id: string, vendor: string): boolean => new RegExp(`^openrouter/${vendor}/[^/]+$`).test(id);
+/** Whether `id` names `vendor`'s model on a router that serves `wire` (`openrouter/<vendor>/<model-id>`,
+ *  `trustedrouter/<vendor>/<model-id>`). */
+const onRouter = (id: string, vendor: string, wire: Wire): boolean => MODEL_ROUTERS.some((router) => (!router.wires || router.wires.includes(wire)) && new RegExp(`^${router.id}/${vendor}/[^/]+$`).test(id));
 
 /** An adapter harness's entry, from its facts and the factory that builds its adapter. */
 function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden"> = {}): HarnessEntry {
@@ -238,14 +239,14 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
     facts,
     ...(installs ? { installs } : {}),
     ...extra,
-    // Its wire's vendor's model, or that vendor's on OpenRouter; behind serve's gateway, on the wire it serves, any id,
+    // Its wire's vendor's model, or that vendor's on a router (OpenRouter's, TrustedRouter's); behind serve's gateway, on the wire it serves, any id,
     // which is the gateway's own string and names no provider here, and on Messages any model the run names as the
     // gateway's (`agent-model/<id>`, a GPT or Gemini model included: the gateway takes Messages for every model it serves).
     // One that runs on a ChatGPT plan, the plan's models. A model the route translates onto its wire (wires.ts routed: an
     // Ollama model on Messages or Responses), where its proxy forwards with the route's fetch (its forwardsRoute fact),
     // except behind a gateway.
-    runs: (env, model) => (Boolean(env.AGENT_MODEL_BASE_URL) && (gateway || model.startsWith(`${MODEL_PROVIDER}/`))) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onOpenRouter(model, vendor) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
-    onWire: (env) => facts.ownModel || openRouterOnly(wire, env),
+    runs: (env, model) => (Boolean(env.AGENT_MODEL_BASE_URL) && (gateway || model.startsWith(`${MODEL_PROVIDER}/`))) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onRouter(model, vendor, wire) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
+    onWire: (env) => facts.ownModel || routerOnly(wire, env) !== undefined,
     // Where it does not run here and its model is its own, or the run names none, no model: the harness's reason says what
     // it needs. Its wire's generic "No model yet" would name keys it never runs on (an Anthropic key for codex).
     model: async (env, ref, available) => (!available && (facts.ownModel || ref === undefined) ? undefined : modelOn(wire, env, ref, id)),
@@ -302,8 +303,8 @@ function moduleAdapter(facts: AdapterFacts, build: (launch: ModuleLaunch) => Age
     if (lacks) throw new HarnessUnavailable(lacks);
     const provider = providerOf(facts.wire, env, needs, facts.id);
     // A person's Claude Code login is its CLI's alone (claude-login.ts): no request of this harness goes on it; a key of
-    // its wire's vendor's, or OpenRouter's, runs it.
-    if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, "OPENROUTER_API_KEY"]);
+    // its wire's vendor's, or a router's, runs it.
+    if (provider.login) throw new HarnessUnavailable(`${facts.label} runs on a model key: Claude Code's login on this machine is its CLI's alone.`, undefined, [wireOf(facts.wire)!.key, ...MODEL_ROUTERS.map((router) => router.key)]);
     try {
       return await build({
         model: provider.modelId,

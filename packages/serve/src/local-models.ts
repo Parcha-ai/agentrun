@@ -1,6 +1,7 @@
 import type { Api, Model, MutableModels, Provider } from "@earendil-works/pi-ai";
 import { freeModel, type ModelPrice, ROUTERS } from "@parcha/agentrun-kernel/kernel/cap";
 import { PARTICLE_1_PRICE, particleProvider } from "./particle-provider.js";
+import { trustedRouterProvider } from "./trustedrouter-provider.js";
 
 export { PARTICLE_1_PRICE } from "./particle-provider.js";
 
@@ -142,7 +143,7 @@ export function isFree(model: { id: string; api?: string; cost?: ModelPrice | nu
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }
 
-/** `models` with serve's direct Particle provider registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
+/** `models` with serve's direct Particle and TrustedRouter providers registered, PRICE_OVERRIDES and MUST_REASON on the built-in providers'
  *  entries, and ADDED_MODELS beside them. Requests, prices and capability reads use this same catalog. */
 export function withLocalModels<M extends MutableModels>(models: M): M {
   models.setProvider(particleProvider());
@@ -159,5 +160,8 @@ export function withLocalModels<M extends MutableModels>(models: M): M {
     });
     models.setProvider(listed);
   }
+  // TrustedRouter's catalog is OpenRouter's as listed here (its overrides and additions), where TrustedRouter serves it.
+  const openrouter = models.getProvider("openrouter");
+  if (openrouter) models.setProvider(trustedRouterProvider(openrouter.getModels()));
   return models;
 }

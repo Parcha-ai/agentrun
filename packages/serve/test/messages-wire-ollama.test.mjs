@@ -105,7 +105,7 @@ test("a harness module on Messages that does not say it forwards the route (no f
   assert.equal(hostModel(env, "default", MESSAGES_BARE), undefined, "nor taken as its default");
   const { model, why } = await modelOn(MESSAGES, env, undefined, MESSAGES_BARE);
   assert.equal(model, undefined, JSON.stringify(model));
-  assert.match(why, /^No model yet for messages-bare: add an OpenRouter or Anthropic key/, why);
+  assert.match(why, /^No model yet for messages-bare: add an OpenRouter, TrustedRouter or Anthropic key/, why);
   // Named, it gets no route it would not use, and words that name the fix. Before: "runs Anthropic models", which sent
   // its owner after a key.
   assert.throws(() => providerFor(MESSAGES, env, ollamaRef(TOOLS), MESSAGES_BARE), (error) => {
@@ -336,7 +336,7 @@ test("with no key and no Ollama, a harness on the wire says to start Ollama, as 
   const down = await fakeOllama(t, { down: true });
   const env = { OLLAMA_HOST: down.host, AGENTRUN_SERVE_DATA: await scratch(t) };
   const { why } = await modelOn(MESSAGES, env, undefined, "claude-agent");
-  assert.match(why, /^No model yet for claude-agent: start Ollama and pull a model with tools, or add an OpenRouter or Anthropic key/, why);
+  assert.match(why, /^No model yet for claude-agent: start Ollama and pull a model with tools, or add an OpenRouter, TrustedRouter or Anthropic key/, why);
   assert.match((await modelOn("openai-responses", env, undefined, "codex")).why, /^No model yet: start Ollama and pull a model with tools, or /, "codex, on Responses, the route's too");
 });
 

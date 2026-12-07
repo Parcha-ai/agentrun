@@ -16,7 +16,7 @@ import { LOCAL_MODEL_STALL_MS, startModelProxy } from "@parcha/agentrun-kernel/h
 import type { Journal } from "./loop-contract.js";
 import { FAUX_ENV } from "../model.js";
 import { sessionProvider } from "../port-models.js";
-import { anthropicModelId, openRouterOnly, providerFor } from "../provider.js";
+import { anthropicModelId, providerFor, routerOnly } from "../provider.js";
 import { capModelOf } from "./adapter-run-spec.js";
 import { servedProviderOfHost } from "../model-charger.js";
 import { policyFor } from "./adapters/pi.js";
@@ -173,24 +173,25 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
 }
 
 /** The ask's route for `model` (the agent's own), from the runner's one route (`routeOf`), but where this host reaches the
- *  model's vendor only through OpenRouter (provider.ts openRouterOnly):
- *  - an Anthropic model, at OpenRouter's Messages endpoint as a claude-agent run's requests go (providerFor), priced at
- *    OpenRouter's catalog price of the model;
- *  - an OpenAI model, the same model on OpenRouter (`openrouter/openai/<id>`, the route's own translation).
+ *  model's vendor only through a router, OpenRouter or TrustedRouter (provider.ts routerOnly):
+ *  - an Anthropic model, at that router's Messages endpoint as a claude-agent run's requests go (providerFor), priced at
+ *    the router's catalog price of the model;
+ *  - an OpenAI model, the same model on that router (`<router>/openai/<id>`, the route's own translation).
  *  A faux host (FAUX_ENV) and a gateway take the model as named. Every other Anthropic model goes by Anthropic's own id
  *  (anthropicModelId), so the catalog finds it. */
 export async function askRouteOf(model: string | undefined, env: NodeJS.ProcessEnv, routeOf: (model: string | undefined) => AskRoute | Promise<AskRoute>): Promise<AskRoute> {
   const slash = model?.indexOf("/") ?? -1;
   if (model === undefined || slash < 1 || env.AGENT_MODEL_BASE_URL || env[FAUX_ENV]) return routeOf(model);
   const [vendor, id] = [model.slice(0, slash), model.slice(slash + 1)];
-  if (vendor === "anthropic" && openRouterOnly("anthropic-messages", env)) {
+  if (vendor === "anthropic" && routerOnly("anthropic-messages", env)) {
     const sent = providerFor("anthropic-messages", env, { provider: "anthropic", modelId: id }, "the SDK run's learning");
     const priced = await routeOf(`${sent.priceModel.provider}/${sent.priceModel.modelId}`);
-    // Priced, capped and charged as the OpenRouter route it is sent on: a run's rates count it at that charger's.
+    // Priced, capped and charged as the router's route it is sent on: a run's rates count it at that charger's.
     const capped = { ...(priced.cost ? { cost: priced.cost } : {}), ...(priced.unpriced ? { unpriced: true } : {}), ...(priced.outputCeiling !== undefined ? { outputCeiling: priced.outputCeiling } : {}), ...(priced.chargedBy === undefined ? {} : { chargedBy: priced.chargedBy }) };
     return { model: sent.modelId, provider: { api: "anthropic-messages", origin: sent.origin, credential: sent.credential, auth: sent.auth }, ...(priced.like ? { like: priced.like } : {}), ...(priced.price ? { price: priced.price } : {}), ...capped };
   }
-  if (vendor === "openai" && openRouterOnly("openai-responses", env)) return routeOf(`openrouter/openai/${id}`);
+  const router = vendor === "openai" ? routerOnly("openai-responses", env) : undefined;
+  if (router) return routeOf(`${router.id}/openai/${id}`);
   if (vendor === "anthropic") return routeOf(`anthropic/${anthropicModelId({ provider: "anthropic", modelId: id })}`);
   return routeOf(model);
 }

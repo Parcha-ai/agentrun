@@ -100,7 +100,7 @@ test("guard: the built-in harnesses' offers in capabilities are the same with a 
   }
 });
 
-test("a module's adapter harness is offered its wire's vendor's models only, named on that vendor's key row and OpenRouter's, and defaults to the row's model for its vendor", async (t) => {
+test("a module's adapter harness is offered its wire's vendor's models only, named on that vendor's key row and the routers', and defaults to the row's model for its vendor", async (t) => {
   const dir = await scratch(t);
   const anthropic = { [HARNESS_MODULES_ENV]: JSON.stringify([acmeModule(dir)]) };
   const openai = { [HARNESS_MODULES_ENV]: JSON.stringify([acmeModule(dir, { id: "acme-oai", wire: "openai-responses" })]) };
@@ -115,8 +115,8 @@ test("a module's adapter harness is offered its wire's vendor's models only, nam
   assert.deepEqual(await modelForm.freeCandidates({ ...openai, ...keys }, "acme-oai"), [], "nor on Responses: only the Ollama here's, none in the suites");
 
   const rowsOf = (env, id) => model.MODEL_KEYS.filter((row) => model.keyHarnesses(row, env).includes(id)).map((row) => row.id);
-  assert.deepEqual(rowsOf(anthropic, "acme"), ["anthropic", "openrouter"]);
-  assert.deepEqual(rowsOf(openai, "acme-oai"), ["openai", "openrouter"]);
+  assert.deepEqual(rowsOf(anthropic, "acme"), ["anthropic", "openrouter", "trustedrouter"]);
+  assert.deepEqual(rowsOf(openai, "acme-oai"), ["openai", "openrouter", "trustedrouter"]);
 
   const routerOnly = { ...anthropic, OPENROUTER_API_KEY: keys.OPENROUTER_API_KEY };
   assert.equal(model.hostModel(routerOnly, "default", "acme"), model.hostModel(routerOnly, "default", "claude-agent"), "on OpenRouter's key alone, its vendor's default there, as claude-agent's");

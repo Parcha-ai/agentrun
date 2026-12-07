@@ -20,7 +20,7 @@ import { agent, call, client, cookieOf, FAUX, follow, harnessData, printed, scra
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
-const KEYS = ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY", "AGENTRUN_SEAL_KEY"];
+const KEYS = ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY", "TRUSTEDROUTER_API_KEY", "AGENTRUN_SEAL_KEY"];
 const PARALLEL_ROW = TOOL_KEYS.find((row) => row.id === "parallel");
 const sealKey = () => randomBytes(32).toString("base64");
 /** A throwaway value: none is a real key. */
@@ -96,7 +96,7 @@ test("a key saved by name is kept sealed over the store: GET says which fields a
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_PROJECT_ID: values.BROWSERBASE_PROJECT_ID } })).status, 204, "one field of two, the other kept");
   const listed = await api("GET", "/settings/tool-keys");
   assert.equal(listed.status, 200);
-  assert.deepEqual(fieldsOf(listed.body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: STORED, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
+  assert.deepEqual(fieldsOf(listed.body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: STORED, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, TRUSTEDROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
   // A model key's harnesses: pi and its provider's own, every one installed and with room here, none saved yet.
   assert.deepEqual(listed.body.keys.map((k) => [k.id, k.kind, k.unlocks, k.harnesses]), [
     ["firecrawl", "tool", ["web_search", "web_fetch"], ["pi", "claude-agent", "codex", "opencode"]],
@@ -113,6 +113,7 @@ test("a key saved by name is kept sealed over the store: GET says which fields a
     ["xai", "model", [], ["pi"]],
     ["deepseek", "model", [], ["pi"]],
     ["openrouter", "model", [], ["pi", "claude-agent", "codex", "opencode"]],
+    ["trustedrouter", "model", [], ["pi", "claude-agent", "codex", "opencode"]],
     // 1Password's connection: a vault, which unlocks no tool and runs no harness.
     ["onepassword", "vault", [], []],
   ], "only what this server binds: web_fetch, web_search and the browser on every harness; monid's endpoints, granted by name, on every harness, as host tools run");
@@ -126,7 +127,7 @@ test("a key saved by name is kept sealed over the store: GET says which fields a
   }
   holdsNone(storeBytes(data), keyForms(key), "the store");
   assert.equal((await api("DELETE", "/settings/tool-keys/browserbase")).status, 204);
-  assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: UNSET, BROWSERBASE_PROJECT_ID: UNSET, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
+  assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: UNSET, BROWSERBASE_PROJECT_ID: UNSET, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, TRUSTEDROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
 });
 
 test("each key unlocks only what capabilities bind, a tool or a decision provider, and runs on the union of those tools' harnesses; a name bound later shows with no edit to the key table", async (t) => {
@@ -208,13 +209,13 @@ test("before any model key is saved, a model key's row names every harness the k
       assert.deepEqual([offers["claude-agent"].available, offers.codex.available], [false, false], JSON.stringify(caps.harnesses));
       for (const offer of caps.harnesses) assert.equal("keys" in offer, false, "what a key would unlock is the key rows', never served in capabilities");
       const view = (await api("GET", "/settings/tool-keys")).body;
-      assert.deepEqual(Object.fromEntries(view.keys.filter((key) => key.kind === "model").map((key) => [key.id, key.harnesses])), { ...rows, particle: ["pi"], google: ["pi"], xai: ["pi"], deepseek: ["pi"] }, JSON.stringify(caps.harnesses.map((offer) => [offer.id, offer.reason ?? null])));
+      assert.deepEqual(Object.fromEntries(view.keys.filter((key) => key.kind === "model").map((key) => [key.id, key.harnesses])), { ...rows, particle: ["pi"], google: ["pi"], xai: ["pi"], deepseek: ["pi"], trustedrouter: rows.openrouter }, JSON.stringify(caps.harnesses.map((offer) => [offer.id, offer.reason ?? null])));
       await meetsDocument(api, view);
     });
   }
 });
 
-test("Goose installed and verified, Anthropic's and OpenRouter's rows name it among the harnesses their key runs; the rest never do", { skip: needsGoose, timeout: 120_000 }, async (t) => {
+test("Goose installed and verified, Anthropic's, OpenRouter's and TrustedRouter's rows name it among the harnesses their key runs; the rest never do", { skip: needsGoose, timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: sealKey(), AGENTRUN_SERVE_CODEX_STANDIN: await codexStandIn(t) }, [...KEYS, ...HARNESS_VARS]);
   withMemory(t, ROOMY_MIB);
   const { api } = await serve(t, { data: installGoose(join(await scratch(t), "agents")), harnesses: true });
@@ -223,7 +224,7 @@ test("Goose installed and verified, Anthropic's and OpenRouter's rows name it am
   assert.equal(goose?.available, false, "listed, and runs nothing for want of a model key");
   const view = (await api("GET", "/settings/tool-keys")).body;
   // The rows of an uninstalled Goose (OWN, the case above), with goose last where its key runs it.
-  assert.deepEqual(Object.fromEntries(view.keys.filter((key) => key.kind === "model").map((key) => [key.id, key.harnesses])), { ...OWN, anthropic: [...OWN.anthropic, "goose"], openrouter: [...OWN.openrouter, "goose"] }, JSON.stringify(goose));
+  assert.deepEqual(Object.fromEntries(view.keys.filter((key) => key.kind === "model").map((key) => [key.id, key.harnesses])), { ...OWN, anthropic: [...OWN.anthropic, "goose"], openrouter: [...OWN.openrouter, "goose"], trustedrouter: [...OWN.trustedrouter, "goose"] }, JSON.stringify(goose));
   // A tool row names the harnesses its tools run on as capabilities list them, goose among them: the host tools run on it,
   // so Monid's row (a catalog source, whose tools are host tools) names it, last.
   const tools = new Map(caps.tools.map((tool) => [tool.name, tool]));
@@ -272,7 +273,7 @@ test("a field the server is started with is the server's: GET says so, PUT and D
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_API_KEY: made() } })).status, 409);
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_PROJECT_ID: made() } })).status, 204);
   const view = (await api("GET", "/settings/tool-keys")).body;
-  assert.deepEqual(fieldsOf(view), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: { set: true, source: "server" }, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: { set: true, source: "server" }, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
+  assert.deepEqual(fieldsOf(view), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: { set: true, source: "server" }, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: { set: true, source: "server" }, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, GEMINI_API_KEY: UNSET, XAI_API_KEY: UNSET, DEEPSEEK_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, TRUSTEDROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET, OP_SERVICE_ACCOUNT_TOKEN: UNSET });
   for (const value of Object.values(server)) holdsNone(JSON.stringify(view) + JSON.stringify(refused.body), formsOf(value), "an answer");
   assert.equal((await api("DELETE", "/settings/tool-keys/browserbase")).status, 204, "its stored field goes; the server's stays");
   assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body).BROWSERBASE_PROJECT_ID, UNSET);
@@ -592,7 +593,7 @@ test("a key a harness reads, saved later, makes the harness available with no re
   // Its data holds Claude Code, as a first use installs it.
   const base = { PATH: process.env.PATH, HOME: process.env.HOME, AGENTRUN_SERVE_DATA: await harnessData(t) };
   const claude = async () => (await readingOf(base, 4, stored)).caps.harnesses.find((offer) => offer.id === "claude-agent");
-  assert.deepEqual([(await claude()).available, (await claude()).reason], [false, "claude-agent needs ANTHROPIC_API_KEY or OPENROUTER_API_KEY."]);
+  assert.deepEqual([(await claude()).available, (await claude()).reason], [false, "claude-agent needs ANTHROPIC_API_KEY, OPENROUTER_API_KEY or TRUSTEDROUTER_API_KEY."]);
   saved = ["not-a-secret", "anthropic"].join("-");
   // How many fit at once is this host's memory (admission.test.mjs).
   const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = await claude();

@@ -19,6 +19,7 @@ import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
 import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
+import { TRUSTEDROUTER_PROVIDER } from "./trustedrouter.js";
 import { authContextOf } from "./secrets.js";
 import { EXPIRED, PLAN_DEFAULT_MODEL, PLAN_ORIGIN, PLAN_PROVIDER, planOf, signedIn, SIGNED_OUT } from "./chatgpt-plan.js";
 import { LOGIN_DEFAULT_MODEL, onClaudeLogin } from "./claude-login.js";
@@ -72,7 +73,7 @@ export const MODEL_NODES = ["agent", "decide", "extract", "report"] as const;
  *  from, each with the model a run gets on its key when neither its revision nor the host names one: the provider's
  *  capable everyday model, not its dearest (Claude Sonnet 5.5, $2 in and $10 out per million tokens, and GPT-6.1 Terra,
  *  $1 in and $5 out). `harnesses`: those that run on the key, pi on any model of it and the harnesses that talk to that
- *  provider's own API (OpenAI's: codex and opencode); OpenRouter's runs them all. `models`: a harness's own default on the
+ *  provider's own API (OpenAI's: codex and opencode); OpenRouter's and TrustedRouter's run them all. `models`: a harness's own default on the
  *  key where it is not `model`. On OpenRouter:
  *  pi's is GPT-6.1 Terra on pi-ai's openrouter provider (/chat/completions, the key as a bearer token, as OpenRouter's docs
  *  name it; its Anthropic models go to /v1/messages with the key in x-api-key, which the docs do not), claude-agent's
@@ -90,6 +91,9 @@ export const MODEL_KEYS: readonly { id: string; label: string; field: string; mo
   { id: "deepseek", label: "DeepSeek", field: "DEEPSEEK_API_KEY", model: "deepseek/deepseek-flash", harnesses: onVendor("deepseek") },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
   { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
+  // TrustedRouter takes OpenRouter's model ids and serves the same wires on its own API (trustedrouter-provider.ts,
+  // provider.ts MODEL_ROUTERS): every harness runs on its key, after OpenRouter's where both are set.
+  { id: "trustedrouter", label: "TrustedRouter", field: "TRUSTEDROUTER_API_KEY", model: "trustedrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
 ]);
 
 /** pi, and the built-in adapter harnesses whose wire (their facts') runs `vendor`'s models: those that talk to its own API. */
@@ -110,7 +114,8 @@ export function keyHarnesses(row: (typeof MODEL_KEYS)[number], env: NodeJS.Proce
   });
   return [...row.harnesses, ...added.filter((id) => {
     const facts = factsOf(env, id);
-    return facts !== undefined && modelWire(facts.wire) && (row.id === "openrouter" || WIRES[facts.wire].vendor === row.id);
+    // TrustedRouter serves Anthropic's Messages and OpenAI's Responses, not the wires OpenRouter's route translates onto.
+    return facts !== undefined && modelWire(facts.wire) && (row.id === "openrouter" || (row.id === "trustedrouter" && ["anthropic", "openai"].includes(WIRES[facts.wire].vendor)) || WIRES[facts.wire].vendor === row.id);
   })];
 }
 
@@ -428,6 +433,7 @@ export const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> = {
   "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
   radius: ["RADIUS_API_KEY"],
   together: ["TOGETHER_API_KEY"],
+  trustedrouter: ["TRUSTEDROUTER_API_KEY"],
   typesafe: ["TYPESAFE_API_KEY"],
   "vercel-ai-gateway": ["AI_GATEWAY_API_KEY"],
   xai: ["XAI_API_KEY"],
@@ -1024,7 +1030,7 @@ function catalogEntries(catalog: ReadonlyMap<string, readonly Listed[]>, id: str
   const own = catalog.get(id);
   const listed = own ? listedPrice(own, named) : undefined;
   if (listed) return listed;
-  const flipped = flippedForms(id).flatMap((form) => (catalog.get(form) ?? []).filter(({ cost }) => cost.input + cost.output > 0));
+  const flipped = flippedForms(id).flatMap((form) => (catalog.get(form) ?? []).filter((entry) => entry.cost.input + entry.cost.output > 0 && pricesFor(entry, named)));
   if (flipped.length) {
     const base = ({ input, output, cacheRead, cacheWrite }: ModelCost) => JSON.stringify([input, output, cacheRead, cacheWrite]);
     const one = base(flipped[0]!.cost);
@@ -1049,13 +1055,18 @@ function vendorPrice(catalog: ReadonlyMap<string, readonly Listed[]>, id: string
   return listedPrice(chosen.flatMap((key) => catalog.get(key) ?? []), undefined);
 }
 
+/** Whether `entry` may price a model named on `named`: TrustedRouter's entries (OpenRouter's ids at TrustedRouter's
+ *  price, trustedrouter-provider.ts) only a model named on TrustedRouter, never one a gateway or another provider serves
+ *  under the same id. */
+const pricesFor = (entry: Listed, named: string | undefined): boolean => entry.provider !== TRUSTEDROUTER_PROVIDER || named === TRUSTEDROUTER_PROVIDER;
+
 /** A gateway model's catalog price from `entries`: the metered (paid) entry of the provider its ref names, when the
  *  catalog lists one. Else, as the gateway does not say whose model answers (a named provider is a hint), the highest
  *  paid entry any provider lists, so the estimate and a cap on it err high: one entry's whole price, the one with the
  *  most input plus output (the first of equals). A $0 entry (a plan's, a free tier's) never prices it: with no paid
  *  entry the price is unknown (undefined), never $0. */
 function listedPrice(entries: readonly Listed[], named: string | undefined): ModelCost | undefined {
-  const paid = entries.filter(({ cost }) => cost.input + cost.output > 0);
+  const paid = entries.filter((entry) => entry.cost.input + entry.cost.output > 0 && pricesFor(entry, named));
   if (!paid.length) return undefined;
   const own = named === undefined ? undefined : paid.find((entry) => entry.provider === named);
   if (own) return own.cost;

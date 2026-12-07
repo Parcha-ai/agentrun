@@ -7,7 +7,7 @@ import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
 import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
-import { modelWire, openRouterOnly, WIRES } from "./provider.js";
+import { modelWire, routerNamed, routerOnly, WIRES } from "./provider.js";
 import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
@@ -35,7 +35,7 @@ export function runKeyOf(env: NodeJS.ProcessEnv, harness: string = DEFAULT_HARNE
   // claude-agent's default behind the gateway is the gateway's Claude model (model.ts gatewayClaudeModel), on the
   // gateway's key: named by its prefix, or the default where nothing else names one (no key of its own held).
   if (env.AGENT_MODEL_BASE_URL && wire === "anthropic-messages" && (provider === MODEL_PROVIDER || (named === undefined && env.AGENT_MODEL))) return gateway;
-  if (wire) return row(provider === "openrouter" || openRouterOnly(wire, env) ? "openrouter" : WIRES[wire].vendor);
+  if (wire) return row((routerNamed(provider) ?? routerOnly(wire, env))?.id ?? WIRES[wire].vendor);
   return provider === undefined ? undefined : row(provider);
 }
 

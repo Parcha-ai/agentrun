@@ -88,17 +88,20 @@ const vendorsOf = (env: NodeJS.ProcessEnv, harness: string): readonly string[] =
   return settings ? [settings.vendor] : [];
 };
 
-/** A vendor's name in OpenRouter's ids where it is not the vendor's own. */
+/** A vendor's name in OpenRouter's ids (TrustedRouter takes the same ids) where it is not the vendor's own. */
 const OPENROUTER_VENDOR: Readonly<Record<string, string>> = Object.freeze({ particle: "particle-ai", xai: "x-ai" });
 /** A model's id on OpenRouter where it is not the vendor's own (Anthropic's dotted names aside: openRouterName), by
  *  `vendor/id`: DeepSeek's API names its current Flash `deepseek-flash`, OpenRouter by its version. */
 const OPENROUTER_ID: Readonly<Record<string, string>> = Object.freeze({ "deepseek/deepseek-flash": "deepseek-v4.1-flash" });
 
 /** `vendor`'s model `id` in the form this server runs it: `vendor/id` on the vendor's own key, or through OpenRouter
- *  (`openrouter/vendor/id`, Anthropic's id in OpenRouter's dotted name) when OpenRouter's key is the only one here. */
+ *  (`openrouter/vendor/id`, Anthropic's id in OpenRouter's dotted name) when OpenRouter's key is here and the vendor's is
+ *  not, else through TrustedRouter, which takes OpenRouter's ids (`trustedrouter/vendor/id`), when its key is. */
 export function formOf(env: NodeJS.ProcessEnv, vendor: string, id: string): string {
   const row = MODEL_KEYS.find((r) => r.id === vendor);
-  if (row && !env[row.field] && env.OPENROUTER_API_KEY) return `openrouter/${OPENROUTER_VENDOR[vendor] ?? vendor}/${vendor === "anthropic" ? openRouterName(id) : OPENROUTER_ID[`${vendor}/${id}`] ?? id}`;
+  const routed = `${OPENROUTER_VENDOR[vendor] ?? vendor}/${vendor === "anthropic" ? openRouterName(id) : OPENROUTER_ID[`${vendor}/${id}`] ?? id}`;
+  if (row && !env[row.field] && env.OPENROUTER_API_KEY) return `openrouter/${routed}`;
+  if (row && !env[row.field] && env.TRUSTEDROUTER_API_KEY && vendor !== "particle") return `trustedrouter/${routed}`;
   return `${vendor}/${id}`;
 }
 
@@ -193,7 +196,8 @@ export function modelShape(env: NodeJS.ProcessEnv, harness: string): string {
   if (!first || !id) return `On ${harness}, a model is ${harness}/<model id> (one ${facts?.label ?? harness} lists for your key), like ${harness}/${CURSOR_DEFAULT_MODEL}`;
   const key = MODEL_KEYS.find((r) => r.id === first.vendor)?.field;
   const own = Boolean(key && env[key]);
-  const router = Boolean(env.OPENROUTER_API_KEY);
-  const shown = [...(own || !router ? [`${first.vendor}/${id}`] : []), ...(router || !own ? [`openrouter/${OPENROUTER_VENDOR[first.vendor] ?? first.vendor}/${first.vendor === "anthropic" ? openRouterName(id) : id}`] : [])];
+  // The router this server's key names (OpenRouter's, else TrustedRouter's), else OpenRouter as the example.
+  const router = env.OPENROUTER_API_KEY ? "openrouter" : env.TRUSTEDROUTER_API_KEY ? "trustedrouter" : undefined;
+  const shown = [...(own || !router ? [`${first.vendor}/${id}`] : []), ...(router || !own ? [`${router ?? "openrouter"}/${OPENROUTER_VENDOR[first.vendor] ?? first.vendor}/${first.vendor === "anthropic" ? openRouterName(id) : id}`] : [])];
   return `On ${harness}, a model is <provider>/<model id>, like ${shown.join(" or ")}`;
 }

@@ -64,6 +64,9 @@ export const KEY_CHECKS: Record<string, (key: string, env: NodeJS.ProcessEnv) =>
   // Particle bills inference tokens; its authenticated model listing performs no generation
   // (https://docs.particle.ai/models, https://docs.particle.ai/pricing).
   particle: (key) => ({ url: "https://api.particle.ai/v1/models", headers: { authorization: `Bearer ${key}` } }),
+  // TrustedRouter's record of the key, as OpenRouter's: TrustedRouter bills tokens, never this read
+  // (https://trustedrouter.com/docs/agentrun).
+  trustedrouter: (key) => ({ url: "https://api.trustedrouter.com/v1/key", headers: { authorization: `Bearer ${key}` } }),
 };
 
 /** A key not checked, by key id, and why: OpenAI answers 401 (missing_scope) to a restricted key that works but may not

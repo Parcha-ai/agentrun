@@ -20,6 +20,7 @@ describe("KeyForm, where to get a model provider's key", () => {
     ["openai", "OpenAI", "OPENAI_API_KEY", "https://platform.openai.com/api-keys", shape("sk")],
     ["openrouter", "OpenRouter", "OPENROUTER_API_KEY", "https://openrouter.ai/keys", shape("sk", "or")],
     ["particle", "Particle", "PARTICLE_API_KEY", "https://platform.particle.ai/", shape("pai")],
+    ["trustedrouter", "TrustedRouter", "TRUSTEDROUTER_API_KEY", "https://trustedrouter.com/console/api-keys", shape("sk", "tr", "v1")],
   ])("%s: names the provider, links to its keys page in a new tab, and shows a key's shape", (id, label, field, url, hint) => {
     const h = html(row(id, label, field));
     expect(h).toContain(label);

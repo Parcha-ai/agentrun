@@ -2046,8 +2046,9 @@ An agentic revision names its model as `provider/model-id` (`"model"` in its def
 this host's default, `AGENT_MODEL`. With no `AGENT_MODEL`, a model provider's key, the server's own or saved as a
 [tool key](#tool-keys), gives the default, the first of: `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`,
 `openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, `google/gemini-4-neon`
-with `GEMINI_API_KEY`, `xai/grok-4.7` with `XAI_API_KEY`, `deepseek/deepseek-flash` with `DEEPSEEK_API_KEY`, then
-`openrouter/openai/gpt-6.1-terra` with `OPENROUTER_API_KEY`. With none of those, pi's default is the first model of this
+with `GEMINI_API_KEY`, `xai/grok-4.7` with `XAI_API_KEY`, `deepseek/deepseek-flash` with `DEEPSEEK_API_KEY`,
+`openrouter/openai/gpt-6.1-terra` with `OPENROUTER_API_KEY`, then `trustedrouter/openai/gpt-6.1-terra` with
+`TRUSTEDROUTER_API_KEY` ([TrustedRouter](#trustedrouter)). With none of those, pi's default is the first model of this
 machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle, Gemini, xAI and DeepSeek run on pi;
 claude-agent takes the Anthropic one and codex the OpenAI one. A workflow revision names no model: each model node names a tier (`fast`, `default`
 or `strong`), and the host maps it, `fast` to `AGENT_MODEL_FAST` and `strong` to `AGENT_MODEL_STRONG`, each falling back
@@ -2574,6 +2575,31 @@ with nothing to set. `AGENTRUN_CLAUDE_CODE_LOGIN` overrides the default. `off` t
 it available past loopback, but a server with more than one API token still refuses it, and so does the API-only
 profile. While the mode is off, the row is gone and every route above answers `404` naming its operation. A turn-on
 saved earlier is dropped when the server starts, and claude-agent runs on the model keys.
+
+### TrustedRouter
+
+[TrustedRouter](https://trustedrouter.com) is a model router that takes OpenRouter's model ids and request shapes on its
+own API ([its AgentRun guide](https://trustedrouter.com/docs/agentrun)). Save a key in **Settings → Model keys → TrustedRouter**,
+or set `TRUSTEDROUTER_API_KEY` where AgentRun starts. Get one in
+[TrustedRouter's console](https://trustedrouter.com/console/api-keys). Saving it checks `GET /v1/key`, which performs no
+generation. It uses the same sealed storage and provider-scoped handover as every model key.
+
+Pi, claude-agent, codex and opencode run on the key. Pi names a model as `trustedrouter/<vendor>/<model-id>` (`trustedrouter/openai/gpt-6.1-terra`,
+its default on this key, or `trustedrouter/anthropic/claude-sonnet-5.5`) and sends it to TrustedRouter's Chat Completions
+(`https://api.trustedrouter.com/v1/chat/completions`) or, for a Claude model, its Messages endpoint, in the request pi-ai
+sends OpenRouter: the same reasoning object, cache marks and session affinity header. claude-agent, codex and opencode go
+through it as they go through OpenRouter ([models](#models)), where the host sets no key or endpoint of their own and no
+OpenRouter key: OpenRouter's key, where both are set, is the one taken. A model TrustedRouter does not serve is refused
+when it is saved, by name. Gemini's API (agy) does not go through it.
+
+Pi's TrustedRouter catalog is serve's OpenRouter catalog (pi-ai's, with this server's additions) for the models
+TrustedRouter serves, at TrustedRouter's context window, output ceiling and price: `src/trustedrouter-models.ts`, written
+by `scripts/trustedrouter-models.mjs` from TrustedRouter's public model list (`GET https://api.trustedrouter.com/v1/models`,
+no key). A cache write TrustedRouter's list does not price is held at OpenRouter's catalog price scaled by
+TrustedRouter's input price, never at $0. A run's cost is that estimate: TrustedRouter's bill is the record, and a
+key's own spend limits in TrustedRouter's console are a hard cap beside a run's `max_cost_usd`. Regenerate the file after
+a pi-ai update or a TrustedRouter price change (`pnpm run build && node scripts/trustedrouter-models.mjs` in
+`packages/serve`).
 
 ### On this machine's Ollama
 
@@ -3406,10 +3432,10 @@ A tool's key comes from one of two places. The server's own environment, through
 the first key their `auto` asks, `parallel`
 `PARALLEL_API_KEY`, `monid` `MONID_API_KEY`, `browserbase` `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`,
 `kernel` `KERNEL_API_KEY`, `typesafe` `TYPESAFE_API_KEY`, which unlocks Jev's decisions, `decisions.jev`), and `DELETE` forgets it. A model
-provider's key is saved the same way (`anthropic`, `openai`, `particle` and `openrouter`, each `kind: "model"`, the others
+provider's key is saved the same way (`anthropic`, `openai`, `particle`, `openrouter` and `trustedrouter`, each `kind: "model"`, the others
 `"tool"`): a run gets only its model providers' keys, and with no `AGENT_MODEL` a key gives the
 default model ([models](#models)); its `harnesses` are pi and the harnesses that talk to that provider's API (OpenAI's:
-codex and opencode; Particle's, Pi only; OpenRouter's, all four), of
+codex and opencode; Particle's, Pi only; OpenRouter's and TrustedRouter's, all four), of
 those this server runs or would run once the key is set, so a row names them before it is saved: one left out is one
 this server cannot run for another reason (not installed, not the pinned build, more than this host's memory). `GET
 /v2/settings/tool-keys` lists each key, what it unlocks and the harnesses that run that, and each field's `set` and
@@ -5739,6 +5765,10 @@ than one segment after its provider (`anthropic/anthropic/claude-sonnet-5.5`) is
 that refuses the run's key (401) fails the run naming the key and where to set it ("OpenRouter refused
 OPENROUTER_API_KEY (401: User not found): set it where AgentRun starts, or save it in Settings → Model keys."), on every
 harness, with the provider's first sentence only.
+With `TRUSTEDROUTER_API_KEY` and neither OpenRouter's key nor the harness's own settings, the same goes through
+TrustedRouter (`https://api.trustedrouter.com`, the key as a bearer token), on the same defaults
+(`trustedrouter/openai/gpt-6.1-terra` for pi), each request priced and charged as TrustedRouter's
+([TrustedRouter](#trustedrouter)). A model named `trustedrouter/<vendor>/<model>` goes through TrustedRouter on each of those harnesses.
 Every request to OpenRouter carries AgentRun's app attribution (`HTTP-Referer: https://github.com/Parcha-ai/agentrun`, `X-OpenRouter-Title: AgentRun`), so a self-hosted server's usage on its own key counts toward AgentRun's listing on OpenRouter; `AGENTRUN_OPENROUTER_ATTRIBUTION=off` where AgentRun starts sends none.
 
 **Claude Code through a gateway.** Set `ANTHROPIC_BASE_URL` to a gateway that speaks Anthropic Messages, such as

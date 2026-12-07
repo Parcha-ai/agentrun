@@ -32,7 +32,7 @@ test("an added model never takes its sibling's toolsAs: a stub sibling that take
   const sibling = { id: "inclusionai/ling-3.1-flash", provider: "openrouter", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, toolsAs: "text" };
   const own = { id: "openrouter", getModels: () => [sibling] };
   let listed;
-  withLocalModels({ getProvider: (id) => (id === "openrouter" ? own : undefined), setProvider: (provider) => void (listed = provider) });
+  withLocalModels({ getProvider: (id) => (id === "openrouter" ? own : undefined), setProvider: (provider) => void (provider.id === "openrouter" && (listed = provider)) });
   const copy = listed.getModels().find((m) => m.id === FREE);
   assert.deepEqual([copy.toolsAs, copy.cost], [undefined, ZERO]);
 });
