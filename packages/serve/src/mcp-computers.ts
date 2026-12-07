@@ -19,7 +19,7 @@
 // retry with that key moves the same start on; computers_list lists the starts still on their way as stored, moving none;
 // computers_call asks the computer to wait EXEC_MS at most; computers_release answers its release requested once it
 // outlives startMs.
-import { DEFAULT_EXPECT_MS, ISOLATION_NEEDS, MAX_SETTLE_MS, SET_HOLD_MS } from "@parcha/agentrun-computer";
+import { batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK, WALK_MS } from "./computers-held.js";
@@ -33,8 +33,6 @@ import { isObject, type Json } from "./validate.js";
 export const EXEC_MS = WAIT_MS;
 /** How long exec.run's guard waits after SIGTERM before SIGKILL (computerd's execrun.KillGrace). */
 const KILL_GRACE_S = 2;
-/** The input actions whose ms is a duration (the computer package's actions.ts TIMED). */
-const TIMED_ACTIONS: ReadonlySet<unknown> = new Set(["wait", "hold", "long_press", "swipe", "pinch"]);
 /** A run's statuses once it ended. */
 const ENDED: ReadonlySet<unknown> = new Set(["completed", "failed", "cancelled"]);
 
@@ -165,13 +163,12 @@ async function listRun(context: Context): Promise<Json> {
 }
 
 /** computers_call's params as sent: an exec.run with no timeoutMs gets EXEC_MS, and one over it is refused; a
- *  process.wait's timeoutMs over EXEC_MS is capped there, `note` saying so; an input.actions batch whose timed actions
- *  add up to more than EXEC_MS, and a ui.act whose steps, settle and expect do (actBudget), are refused: an act is never
- *  cut short partway, its steps having changed the screen. Each refusal names params.<field>, and nothing is sent. */
+ *  process.wait's timeoutMs over EXEC_MS is capped there, `note` saying so; an input.actions batch that takes more than
+ *  EXEC_MS by the drivers' count (batchMs: its durations, and theirs where it names none), and a ui.act whose steps,
+ *  settle and expect do (actBudget), are refused: an act is never cut short partway, its steps having changed the
+ *  screen. Each refusal names params.<field>, and nothing is sent. */
 function cappedParams(method: string, given: Json | undefined): { params: Json | undefined; note?: string } {
   const over = (ms: unknown): ms is number => typeof ms === "number" && ms > EXEC_MS;
-  const timedMs = (list: unknown, timed: (one: Json) => boolean): number =>
-    (Array.isArray(list) ? list : []).reduce<number>((sum, one) => sum + (isObject(one) && timed(one) && typeof one.ms === "number" ? one.ms : 0), 0);
   if (method === "exec.run") {
     if (given?.timeoutMs === undefined) return { params: { ...given, timeoutMs: EXEC_MS } };
     if (over(given.timeoutMs)) throw new ArgumentError("params.timeoutMs", "out_of_range", `exec.run waits ${EXEC_MS} ms at most here (a client such as Claude Code cuts a tool call that answers nothing for 60 s), and a command still running then is killed: run a longer command with computers_exec, which starts it in the background, and wait for it with process.wait`);
@@ -180,8 +177,12 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
   if (method === "process.wait" && over(given?.timeoutMs)) {
     return { params: { ...given, timeoutMs: EXEC_MS }, note: `timeoutMs was capped at ${EXEC_MS} (a client such as Claude Code cuts a tool call that answers nothing for 60 s); the process is not stopped: while running is true, call process.wait again` };
   }
-  if (method === "input.actions" && timedMs(given?.actions, (one) => TIMED_ACTIONS.has(one.type)) > EXEC_MS) {
-    throw new ArgumentError("params.actions", "too_long", `the batch's timed actions add up to more than ${EXEC_MS} ms, longer than a call here waits (a client such as Claude Code cuts a tool call that answers nothing for 60 s): split it into batches of ${EXEC_MS} ms or less`);
+  if (method === "input.actions") {
+    const takes = batchMs(given?.actions);
+    if (takes > EXEC_MS) {
+      const { long_press, swipe, pinch } = DEFAULT_ACTION_MS;
+      throw new ArgumentError("params.actions", "too_long", `the batch takes ${takes} ms, more than the ${EXEC_MS} ms a call here waits (a client such as Claude Code cuts a tool call that answers nothing for 60 s): its waits, holds and the ms its actions name, and where ms is left out the computer's own (a long_press ${long_press} ms, a swipe ${swipe}, a pinch ${pinch}), plus ${TAP_GAP_MS} ms in a double tap and ${KEY_SETTLE_MS} ms before an action that follows a key. Nothing was sent: split it into batches of ${EXEC_MS} ms or less`);
+    }
   }
   if (method === "ui.act") {
     const budget = actBudget(given);
@@ -194,17 +195,17 @@ function cappedParams(method: string, given: Json | undefined): { params: Json |
   return { params: given };
 }
 
-/** How long a ui.act may take, its parts one after the other: its drags' ms (0 when left out, as the computer counts
- *  them), one settle (MAX_SETTLE_MS) and a set's hold (SET_HOLD_MS) after its steps, and its expect's timeoutms
+/** How long a ui.act may take, its parts one after the other: its drags' ms (DEFAULT_DRAG_MS when left out, as a phone
+ *  takes them), one settle (MAX_SETTLE_MS) and a set's hold (SET_HOLD_MS) after its steps, and its expect's timeoutms
  *  (DEFAULT_EXPECT_MS when left out). */
 function actBudget(given: Json | undefined): { steps: number; settle: number; expect: number; total: number; words: string } {
   const steps = Array.isArray(given?.steps) ? given.steps.filter(isObject) : [];
-  const drags = steps.reduce<number>((sum, one) => sum + ("drag" in one && typeof one.ms === "number" ? one.ms : 0), 0);
+  const drags = steps.reduce<number>((sum, one) => sum + ("drag" in one ? (typeof one.ms === "number" ? one.ms : DEFAULT_DRAG_MS) : 0), 0);
   const settle = MAX_SETTLE_MS + (steps.some((one) => "set" in one) ? SET_HOLD_MS : 0);
   const expect = isObject(given?.expect) ? given.expect : undefined;
   const wait = expect === undefined ? 0 : typeof expect.timeoutMs === "number" ? expect.timeoutMs : DEFAULT_EXPECT_MS;
   const said = expect === undefined ? "no expect" : `expect ${wait} ms${typeof expect.timeoutMs === "number" ? "" : " (its default)"}`;
-  return { steps: drags, settle, expect: wait, total: drags + settle + wait, words: `drags ${drags} ms, settling up to ${settle} ms, ${said}` };
+  return { steps: drags, settle, expect: wait, total: drags + settle + wait, words: `drags ${drags} ms (${DEFAULT_DRAG_MS} for each that names no ms), settling up to ${settle} ms, ${said}` };
 }
 
 /** An exec.run's answer, said when its timeoutMs stopped the command: what was killed, and where longer work goes. */
@@ -435,7 +436,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions timed past ${EXEC_MS} ms in all is refused: split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose drags, settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
+      description: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose drags (${DEFAULT_DRAG_MS} ms each when ms is left out), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
         type: "object", required: ["id", "method"],
         properties: {

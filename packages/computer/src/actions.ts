@@ -39,6 +39,35 @@ export const MAX_TYPE_CHARACTERS = 64 << 10;
 /** The actions whose ms is a duration, checked by shapeOf and summed toward MAX_BATCH_WAIT_MS. */
 const TIMED: ReadonlySet<InputAction["type"]> = new Set(["wait", "hold", "long_press", "swipe", "pinch"]);
 
+/** How long a long press, a swipe and a pinch take when they name no ms: phoned's LONG_PRESS_MS, SWIPE_MS and
+ *  PINCH_MS (daemon-android Actions.java). A test reads them there. */
+export const DEFAULT_ACTION_MS: Readonly<Record<"long_press" | "swipe" | "pinch", number>> = { long_press: 800, swipe: 300, pinch: 400 };
+/** The pause between the two taps of a double tap: phoned's TAP_GAP_MS (Actions.java). */
+export const TAP_GAP_MS = 60;
+/** How long a batch waits before an action that follows a key action: computerd's keySettle (daemon/internal/desktop
+ *  input.go). */
+export const KEY_SETTLE_MS = 100;
+/** How long a ui.act drag step takes when it names no ms: phoned's DRAG_MS (UiDriver.java); a Mac's takes 0. */
+export const DEFAULT_DRAG_MS = 300;
+
+/** How long a batch of input actions takes at least, the most any driver waits by its own count: each timed action's
+ *  ms, or DEFAULT_ACTION_MS when it names none (a wait or hold without one is refused), TAP_GAP_MS in a double tap,
+ *  and KEY_SETTLE_MS before each action that follows a key action. Not counted: the moves, presses and keystrokes
+ *  themselves, and the few ms a driver paces them by. An entry that is not an action counts 0. */
+export function batchMs(actions: unknown): number {
+	if (!Array.isArray(actions)) return 0;
+	return actions.reduce<number>((sum, action, index) => {
+		if (typeof action !== "object" || action === null) return sum;
+		const { type, ms, count } = action as Record<string, unknown>;
+		const before = actions[index - 1] as Record<string, unknown> | null | undefined;
+		const settle = typeof before === "object" && before?.type === "key" ? KEY_SETTLE_MS : 0;
+		const own = TIMED.has(type as InputAction["type"])
+			? typeof ms === "number" ? ms : (DEFAULT_ACTION_MS[type as keyof typeof DEFAULT_ACTION_MS] ?? 0)
+			: type === "tap" && count === 2 ? TAP_GAP_MS : 0;
+		return sum + settle + own;
+	}, 0);
+}
+
 /** Whether key is a name in KEYS or one printable ASCII character (0x21-0x7e). */
 export function isKey(key: unknown): boolean {
 	if (typeof key !== "string") return false;
