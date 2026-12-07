@@ -304,7 +304,12 @@ takes the runs, and its next run it fits asks one recompile with those disagreem
 answer (a grade's where one was given, else the agent's); S3a's check decides it on its usual inputs plus the
 disagreeing shadows' ones. A second audit hold within `learning.stop_window` (100) served runs of the first stops it
 instead (`audit.stopped`, reason "stopped: the workflow disagreed with the known answer twice"): no compile is asked. The graded hold is gone: a grade is one more row. The money rule
-still stops a workflow that costs more than the agent by hand.
+still stops a workflow that costs more than the agent by hand. It compares like with like: its served side is what
+serving a run cost, the job and its look-back (`runner/workflow-first.ts` costLineOf, `learn/ledger.ts` RunFigures
+`serving_usd`). A run's audit shadow is a cost of checking the workflow, never of serving it: it stays on the run's
+bill, its learning cost and the cost series, and the money rule leaves it out, so auditing more (a hold window, a
+smaller `learning.audit_every`) never stops a workflow that still saves. A served run whose shadow is queued or
+running is read at its serving cost, not left out.
 
 ## The caps
 

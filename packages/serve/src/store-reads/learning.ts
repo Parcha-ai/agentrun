@@ -519,8 +519,9 @@ type RunRecord = NonNullable<Awaited<ReturnType<Store["runs"]["get"]>>>;
  *  summarize over `listed`, its runs as runs.list read them, newest first): of its newest PAST_RUNS runs on no named disk
  *  (learn/learning-of.ts: one on a named disk learns nothing), those since its learning's reset (`since`,
  *  learn/compile.ts sinceReset: a workflow before it is not the one it learned after, whatever its name), each series
- *  run among them with its all-in cost as the series reads it (RunFigures.series_total_usd; a served run cut at its cap,
- *  at its bound), and the by-hand side over
+ *  run among them with what serving it cost (RunFigures.serving_usd: the series' all-in less its audit's shadow, which
+ *  is a cost of checking the workflow, never of serving it; a served run cut at its cap, at its bound), and the by-hand
+ *  side over
  *  those same runs: the mean job's own $ (RunFigures.usd: no compile turn, follow-up or shadow) of the ones on the
  *  `agent` path, with the ones its mean left out (cost unknown or only a bound). The served side and the by-hand side
  *  read one set of runs: the cost page and a run's launch read the same window (pastRunsOverStore). */
@@ -529,10 +530,10 @@ export function pastRunsOf(out: Summarized, listed: readonly RunRecord[], since:
   const runs = scope.flatMap((run) => {
     const figures = out.figures.get(run.id);
     if (!figures) return [];
-    // A served run cut at its cap reads at its bound with its shadow: it can only overstate the side that stops.
+    // A served run cut at its cap reads at its bound: it can only overstate the side that stops.
     const served = SERVED_PATHS.includes((run.metrics as { path?: RunPath } | null)?.path as RunPath);
-    const bound = served && typeof run.costAtMostUsd === "number" && figures.shadow_usd !== null ? noiseOff(run.costAtMostUsd + figures.shadow_usd) : null;
-    return [{ metrics: run.metrics, startedAt: run.startedAt, allInUsd: figures.series_total_usd ?? bound }];
+    const bound = served && typeof run.costAtMostUsd === "number" ? noiseOff(run.costAtMostUsd) : null;
+    return [{ metrics: run.metrics, startedAt: run.startedAt, servingUsd: figures.serving_usd ?? bound }];
   });
   const ids = new Set(scope.map((run) => run.id));
   const byHand = out.runs.filter((run) => ids.has(run.run_id) && run.path === "agent");
@@ -556,7 +557,7 @@ async function pastRunsRead(store: Store, agentId: string, out: Summarized, list
 /** What the money rule reads for agent `agentId` at a run's launch (pastRunsOf), bounded whatever the agent's history:
  *  its newest PAST_RUNS runs on no named disk (one runs.list page), the ledger of those runs alone (Learning.ledger with
  *  their ids), and each one's launch or rounds read only where its row needs them (no ledger row, a stale one, or no
- *  path). Summed with no revision records: the money rule reads each run's own all-in and job $, never a revision's
+ *  path). Summed with no revision records: the money rule reads what serving each run cost and its job $, never a revision's
  *  share. The cost page reads the same window of the same figures (agentCostOverStore). */
 export async function pastRunsOverStore(store: Store, agentId: string): Promise<PastRuns> {
   const listed = (await store.runs.list({ agentId, disk: null, limit: PAST_RUNS })).filter((run) => run.agentId === agentId);

@@ -2,7 +2,8 @@
 // own: GET /stats and its analytics count it in no run count, no state, no time or token figure and no agent's runs,
 // while its known cost stays in the dollars spent, and one at work or of unknown cost leaves the run it audits of unknown
 // cost (learn/ledger.ts shadowUsdOf, the ledger's rule), never $0; and the money rule's read at a claim (pastRunsOverStore) finds each
-// run's shadow in the page of runs it already listed, never with a read of its own a run.
+// run's shadow in the page of runs it already listed, never with a read of its own a run, and leaves the shadow's cost
+// off what serving the run cost (a cost of checking the workflow, on the run's bill).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
@@ -113,7 +114,7 @@ test("a shadow at work, or one that ended at an unknown cost, leaves the run it 
   assert.deepEqual(await read(), { stats: { usd: 0.5, known: 1, unknown: 0, basis: "estimate" }, analytics: [1, 0, 500_000] }, "its cost known: the run's all-in is");
 });
 
-test("the money rule's read at a claim finds each run's shadow in the page it listed: no read of its own a run, its all-in the same", async (t) => {
+test("the money rule's read at a claim finds each run's shadow in the page it listed: no read of its own a run, the shadow off its served side", async (t) => {
   const store = await audited(t);
   const gets = [];
   const counted = new Proxy(store, {
@@ -123,6 +124,6 @@ test("the money rule's read at a claim finds each run's shadow in the page it li
     },
   });
   const past = (await pastRunsOverStore(counted, "agent-1")).runs;
-  assert.deepEqual(past.map((one) => one.allInUsd).sort(), [0.5, 0.5, 1], "each served run all in with its shadow's");
+  assert.deepEqual(past.map((one) => one.servingUsd).sort(), [0.1, 0.1, 1], "each served run at what serving it cost: its shadow's $0.40 is on its bill, never on the money rule's served side");
   assert.deepEqual(gets.filter((id) => id.startsWith("audit.")), [], `no shadow read one at a time: ${JSON.stringify(gets)}`);
 });

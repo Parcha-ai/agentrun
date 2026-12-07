@@ -215,7 +215,9 @@ export type Shadow = "open" | "ended";
 
 /** A run's figures (figuresOf), null when unknown: `series_*` are the cost series', the rest GET /runs/{id}'s.
  *  `check_usd` is the replays of a check it started on its own model key (`ofRun` check rows): its learning, as its
- *  shadow is, never their revision's; 0 for none. */
+ *  shadow is, never their revision's; 0 for none. `serving_usd` is the money rule's served side
+ *  (runner/workflow-first.ts costLineOf): what serving the run cost, `series_total_usd` less its audit's shadow. The
+ *  shadow is a cost of checking the workflow, never of serving it: it stays in every other figure here. */
 export type RunFigures = {
   readonly usd: number | null;
   readonly compile_usd: number | null;
@@ -225,6 +227,7 @@ export type RunFigures = {
   readonly share_usd: number | null;
   readonly series_learning_usd: number | null;
   readonly series_total_usd: number | null;
+  readonly serving_usd: number | null;
   readonly learning_usd: number | null;
   readonly all_in_usd: number | null;
 };
@@ -241,7 +244,7 @@ export function figuresOf(row: Pick<LedgerRow, "path" | "jobUsd" | "lookBackUsd"
   const learning = learns ? sumOf([followup, shadow, check, share]) : 0;
   return {
     usd: row.jobUsd, compile_usd: compile, followup_usd: followup, shadow_usd: shadow, check_usd: check, share_usd: learns ? share : 0,
-    series_learning_usd: seriesLearning, series_total_usd: sumOf([row.jobUsd, seriesLearning]),
+    series_learning_usd: seriesLearning, series_total_usd: sumOf([row.jobUsd, seriesLearning]), serving_usd: sumOf([row.jobUsd, back, check]),
     learning_usd: learning, all_in_usd: learns ? sumOf([row.jobUsd, learning]) : 0,
   };
 }

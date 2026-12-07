@@ -11,11 +11,12 @@
 // `workflow_first`) forces the agent path. A handback is an escalation, never a failure: it asks for no revision (one run
 // is one sample; a revision is asked only of a workflow its promotion holds), and never keeps the workflow from serving.
 // One money rule does (costLineOf): a workflow
-// serves while its all-in cost a run over its last COST_WINDOW served runs at its digest stays under the agent's by-hand
-// cost. Both are the cost page's own (store-reads/learning.ts, over learn/ledger.ts summarize): the served side reads a
-// run's all-in (its booked cost, the workflow and any handback's agent work together, and every learning round booked
-// for it), and the by-hand cost is the job's own cost of the agent's runs on its own path among the same runs (its newest
-// PAST_RUNS on no named disk since its learning's reset; with none there, the newest COST_WINDOW before them), so a
+// serves while what serving a run cost over its last COST_WINDOW served runs at its digest stays under the agent's by-hand
+// cost. Both are the cost page's own (store-reads/learning.ts, over learn/ledger.ts summarize): the served side reads what
+// serving a run cost (its booked cost, the workflow and any handback's agent work together, and every learning round
+// booked for it; never its audit's shadow, a cost of checking the workflow that stays on the run's bill), and the
+// by-hand cost is the job's own cost of the agent's runs on its own path among the same runs (its newest PAST_RUNS on no
+// named disk since its learning's reset; with none there, the newest COST_WINDOW before them), so a
 // compile turn is never by hand: it is its revision's spend. A run
 // whose cost is unknown is left out of its side's mean and counted, never read as 0. Over that line it stops, whoever
 // made its calls: it no longer runs first, the agent's own learned_workflow tool leaves it out (toolStopsOf), the run's
@@ -74,8 +75,8 @@ export type WorkflowFirstData =
   | { readonly workflow: string; readonly digest: string; readonly promotion?: number; readonly revision: string | null; readonly call: string; readonly outcome: "answered" | "handed_back" }
   | ({ readonly workflow: string; readonly digest: string; readonly revision: string | null; readonly outcome: "needs_revision" } & Omit<Revise, "workflow" | "digest">);
 
-/** A workflow the money rule stopped from running first: its digest, and its all-in cost a run over its last `runs`
- *  served runs against the agent's by-hand cost a run, each rounded to 1e-6. */
+/** A workflow the money rule stopped from running first: its digest, and what serving a run cost over its last `runs`
+ *  served runs (PastRun.servingUsd) against the agent's by-hand cost a run, each rounded to 1e-6. */
 export interface Revise {
   readonly workflow: string;
   readonly digest: string;
@@ -84,10 +85,10 @@ export interface Revise {
   readonly runs: number;
 }
 
-/** One of the agent's runs as the money rule reads it: its record's path fields, its all-in cost (the cost series'
- *  `total_usd`, learn/ledger.ts RunFigures: the job, its look-back and its audit's shadow; null when any part is
- *  unknown), when it started. */
-export type PastRun = { readonly metrics: unknown; readonly allInUsd: number | null; readonly startedAt: number };
+/** One of the agent's runs as the money rule reads it: its record's path fields, what serving it cost (learn/ledger.ts
+ *  RunFigures `serving_usd`: the job and its look-back, the cost series' `total_usd` less its audit's shadow, which is a
+ *  cost of checking the workflow, never of serving it; null when any part is unknown), when it started. */
+export type PastRun = { readonly metrics: unknown; readonly servingUsd: number | null; readonly startedAt: number };
 /** A mean over `runs` runs, rounded to 1e-6. */
 type Mean = { readonly runs: number; readonly mean_usd: number };
 /** What the money rule reads of the agent (store-reads/learning.ts pastRunsOf): of its newest PAST_RUNS runs on no named
@@ -103,7 +104,7 @@ const usd = (value: number) => Math.round(value * 1e6) / 1e6;
 /** The mean of `costs`, rounded to 1e-6; null for none. */
 export const meanOf = (costs: readonly number[]): Mean | null => (costs.length ? { runs: costs.length, mean_usd: usd(costs.reduce((a, b) => a + b, 0) / costs.length) } : null);
 
-/** The calls a run's all-in is charged to, of those its record keeps (`metrics.workflow_calls`, learning-cost.ts
+/** The calls a run's serving cost is charged to, of those its record keeps (`metrics.workflow_calls`, learning-cost.ts
  *  workflowCallsIn) that ran (one refused before any node ran ran nothing): the platform's, when it served the run first
  *  (the run is that workflow's alone, whatever the agent called after it handed back), else each the agent called. A
  *  record that keeps no calls (a run that ended before they were kept) is charged as its path says, the rule calls
@@ -120,22 +121,23 @@ const chargedCallsIn = (metrics: unknown): WorkflowCall[] => {
   return first.length ? first : ran;
 };
 
-/** The money rule's two sides for workflow `name` at `digest`, over the agent's runs (`past`): `served`, the mean all-in
- *  of its newest COST_WINDOW runs charged to it at that digest (their record's `workflow_calls`, chargedCallsIn: the
- *  platform's call before the agent's first turn, else the agent's own) whose all-in is known
- *  (the cost page's `after` side reads the same figure); `by_hand`, as given (PastRuns: the job's own $ over the same
+/** The money rule's two sides for workflow `name` at `digest`, over the agent's runs (`past`): `served`, the mean of what
+ *  serving a run cost (PastRun.servingUsd: its audit's shadow left out) over its newest COST_WINDOW runs charged to it at
+ *  that digest (their record's `workflow_calls`, chargedCallsIn: the platform's call before the agent's first turn, else
+ *  the agent's own) whose serving cost is known (the cost page's `after` side reads the all-in, the shadow included,
+ *  as the owner's bill does); `by_hand`, as given (PastRuns: the job's own $ over the same
  *  runs, never a second baseline here); `unknown_runs`, the runs either side would have read that it left out for an
  *  unknown cost (the cost page's rule: left out and counted). */
 export function costLineOf(past: PastRuns, name: string, digest: string): { served: Mean | { runs: 0; mean_usd: null }; by_hand: Mean | null; unknown_runs: number } {
   const newest = [...past.runs].sort((a, b) => b.startedAt - a.startedAt);
-  const known = (run: PastRun) => typeof run.allInUsd === "number" && Number.isFinite(run.allInUsd);
+  const known = (run: PastRun) => typeof run.servingUsd === "number" && Number.isFinite(run.servingUsd);
   const called = (run: PastRun) => chargedCallsIn(run.metrics).some((call) => call.workflow === name && call.digest === digest);
   // Newest first, until COST_WINDOW known: an unknown one met before the window filled is one it left out.
   const served: number[] = [];
   let servedUnknown = 0;
   for (const run of newest.filter(called)) {
     if (served.length >= COST_WINDOW) break;
-    if (known(run)) served.push(run.allInUsd as number);
+    if (known(run)) served.push(run.servingUsd as number);
     else servedUnknown += 1;
   }
   return { served: meanOf(served) ?? { runs: 0, mean_usd: null }, by_hand: past.by_hand, unknown_runs: servedUnknown + past.by_hand_unknown };
@@ -160,7 +162,7 @@ export const costStopOf = (past: PastRuns): CostStop => (workflow, digest) => st
 
 /** Each learned workflow one of the agent's runs (`past`) is charged to (its record's `workflow_calls`, chargedCallsIn),
  *  at the digest its newest such call ran, with the money rule's two sides there, the runs they left out for an unknown
- *  all-in, and where it stands: `serving`, or `needs_revision` with why once the money rule stops it (stopReasonOf, the
+ *  cost, and where it stands: `serving`, or `needs_revision` with why once the money rule stops it (stopReasonOf, the
  *  launch's decision). What the agent's cost per run shows its owner. */
 export function workflowCostsOf(past: PastRuns): { workflow: string; digest: string; state: "serving" | "needs_revision"; reason: CostStopReason | null; served: Mean | null; by_hand: Mean | null; unknown_cost_runs: number }[] {
   const newest = new Map<string, string>();
@@ -415,7 +417,7 @@ export function firstChoice(facts: FirstFacts): FirstAsk | FirstChosen {
 function stopOf(name: string, digest: string, line: ReturnType<typeof costLineOf>): { stop: Revise; words: string } {
   const stop = { workflow: name, digest, served_usd: line.served.mean_usd!, by_hand_usd: line.by_hand!.mean_usd, runs: line.served.runs };
   const unknown = line.unknown_runs ? ` (${line.unknown_runs} run${line.unknown_runs === 1 ? "" : "s"} of unknown cost left out)` : "";
-  return { stop, words: `${name} cost $${stop.served_usd} a run over its last ${stop.runs} served runs, at or over $${stop.by_hand_usd} by hand (served all-in, by hand the job's own, over the same runs)${unknown}` };
+  return { stop, words: `${name} cost $${stop.served_usd} a run over its last ${stop.runs} served runs, at or over $${stop.by_hand_usd} by hand (served the job and its look-back, its audit shadow left out; by hand the job's own; over the same runs)${unknown}` };
 }
 
 /** The money rule over the learned workflows a run's own learned_workflow tool runs (`flows`, runner/promotion.ts

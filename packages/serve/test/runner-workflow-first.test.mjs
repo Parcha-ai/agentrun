@@ -878,7 +878,7 @@ test("learned_workflow set to ask: declined, the step ran nothing: the agent tak
   assert.deepEqual(row.metrics?.workflow_calls?.map(({ usd: _usd, ...call }) => call), [{ workflow: "answer", digest, caller: "platform", outcome: "refused" }], JSON.stringify(row.metrics));
   assert.deepEqual([row.metrics.path, row.metrics.workflow ?? null, row.metrics.workflow_digest], ["agent", null, undefined], JSON.stringify(row.metrics));
   // Ten such runs, at the agent's all-in: none on the workflow's served side, so they never stop it.
-  const past = { runs: Array.from({ length: 10 }, (_, i) => ({ metrics: row.metrics, allInUsd: 2, startedAt: i })), by_hand: { runs: 10, mean_usd: 1 }, by_hand_unknown: 0 };
+  const past = { runs: Array.from({ length: 10 }, (_, i) => ({ metrics: row.metrics, servingUsd: 2, startedAt: i })), by_hand: { runs: 10, mean_usd: 1 }, by_hand_unknown: 0 };
   assert.deepEqual(costLineOf(past, "answer", digest).served, { runs: 0, mean_usd: null });
   assert.deepEqual(workflowCostsOf(past), []);
 });
@@ -1129,7 +1129,7 @@ test("money rule, all-in: a workflow whose runs are cheap but whose learning pus
   assert.equal(gateway.requests.filter(isNode).length, 0, "the workflow never ran");
   const revise = entries.findLast((entry) => entry.kind === WORKFLOW_FIRST)?.data;
   assert.deepEqual([revise?.outcome, revise?.served_usd, revise?.by_hand_usd, revise?.runs], ["needs_revision", 0.5, 0.2, COST_WINDOW], "served all-in, by hand the job's own");
-  assert.ok(logs.some((line) => /answer cost \$0\.5 a run over its last 10 served runs, at or over \$0\.2 by hand \(served all-in, by hand the job's own/.test(line)), JSON.stringify(logs));
+  assert.ok(logs.some((line) => /answer cost \$0\.5 a run over its last 10 served runs, at or over \$0\.2 by hand \(served the job and its look-back, its audit shadow left out; by hand the job's own/.test(line)), JSON.stringify(logs));
 });
 
 test("money rule, all-in: a served run whose learning's cost is unknown is left out of the mean and counted, never read as 0", async (t) => {
@@ -1166,7 +1166,7 @@ test("money rule: under the by-hand cost, a new digest or fewer than 10 served r
 
 test("costLineOf: the newest 10 served runs at the digest against the by-hand side as given (one baseline, over the same runs)", () => {
   const at = Date.UTC(2026, 10, 12);
-  const run = (i, metrics, allInUsd) => ({ metrics, allInUsd, startedAt: at - i * 60_000 });
+  const run = (i, metrics, servingUsd) => ({ metrics, servingUsd, startedAt: at - i * 60_000 });
   // Every other one the agent's own call: the money rule counts it alike.
   const served = (i, usd, digest = "d") => run(i, { path: i % 2 ? "workflow" : "handed_back", workflow: "answer", workflow_digest: digest, ...calledOnce("answer", digest, "answered", i % 2 ? "platform" : "agent") }, usd);
   const BY_HAND = { runs: 2, mean_usd: 0.2 };
@@ -1389,7 +1389,7 @@ test("workflowFirstOf fails closed: past runs it can't read, or no by-hand cost 
   assert.deepEqual([serve, reason], [undefined, "past_unread"], "it does not serve");
   assert.ok(logs.some((line) => /money rule could not read/.test(line) && line.includes("the store is gone") && line.includes("does not run first, the agent takes this run")), JSON.stringify(logs));
   // COST_WINDOW served runs at its digest and no run by hand since the reset, in the window or before it: no revision asked.
-  const served = Array.from({ length: COST_WINDOW }, (_, i) => ({ metrics: { path: "workflow", workflow: "answer", workflow_digest: workflowDigest(flow) }, allInUsd: 0.1, startedAt: i }));
+  const served = Array.from({ length: COST_WINDOW }, (_, i) => ({ metrics: { path: "workflow", workflow: "answer", workflow_digest: workflowDigest(flow) }, servingUsd: 0.1, startedAt: i }));
   const none = [];
   assert.deepEqual(await workflowFirstOf("agentic", [flow], launch, (line) => none.push(line), async () => ({ runs: served, by_hand: null, by_hand_unknown: 0 })), { reason: "no_by_hand_cost" }, "no by-hand side: the agent takes it");
   assert.ok(none.some((line) => /no by-hand cost to hold answer to/.test(line) && /the agent takes this run/.test(line)), JSON.stringify(none));
