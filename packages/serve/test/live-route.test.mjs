@@ -102,8 +102,10 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
   // the store's own (claim, close) or of one of its parts (agents.get, runs.list).
   let broken = false;
   const calls = [];
+  const { promise: feedRead, resolve: feedReadStarted } = Promise.withResolvers();
   const deny = (what) => {
     calls.push(what);
+    if (what === "runs.changedSince") feedReadStarted();
     throw new Error(`the store was called: ${what}`);
   };
   const guarded = (what, fn, self) => (...args) => (broken ? deny(what) : fn.apply(self, args));
@@ -126,15 +128,25 @@ test("GET /v2/live reads no store: with a store that throws on every call, healt
     });
   };
   if (PG_URL) await onPostgresSchema(4);
-  const server = await serve(t, { runner: false, openStore: throwing });
+  const listener = await listenFirst({ host: "127.0.0.1", port: 0, data: tmpdir(), env: {} });
+  assert.ok(listener);
+  const server = await serve(t, { runner: false, openStore: throwing, listener }).catch((error) => {
+    listener.close();
+    throw error;
+  });
+  const [handle] = listener.listeners("request");
+  listener.off("request", handle);
+  listener.on("request", (req, res) => {
+    if (req.url !== "/v2/live") return handle(req, res);
+    // Hold the live request while the run-change feed reads the broken store.
+    broken = true;
+    void feedRead.then(() => handle(req, res));
+  });
   assert.equal((await get(server, "/v2/health")).status, 200, "health reads the store while it works");
-  broken = true;
   try {
-    for (let i = 0; i < 5; i++) {
-      const live = await get(server, "/v2/live");
-      assert.equal(live.status, 200, JSON.stringify(live.body));
-      assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
-    }
+    const live = await get(server, "/v2/live");
+    assert.equal(live.status, 200, JSON.stringify(live.body));
+    assert.deepEqual(live.body, { status: "ok", checks: { event_loop: "ok" } });
     assert.deepEqual(calls, [], "live called nothing of the store");
     // The same double is the server's store: health, which reads it, fails.
     const health = await get(server, "/v2/health");
