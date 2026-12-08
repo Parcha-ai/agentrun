@@ -22,6 +22,7 @@ const classes = {
   alnum: /[A-Za-z0-9]/,
   word: /[A-Za-z0-9_]/,
   part: /[A-Za-z0-9_.-]/,
+  jwt: /[A-Za-z0-9_-]/,
   "alnum-dash": /[A-Za-z0-9-]/,
 };
 const bodies = {
@@ -37,40 +38,48 @@ const runEnd = (text, from, pattern, limit = text.length) => {
   return end;
 };
 
-function namedEnd(text, at, row, prefix) {
+const namedResult = (end, at, prefix, next = at + Math.max(1, prefix.length)) => ({ end, next });
+
+function namedMatch(text, at, row, prefix) {
   if (row.id === "private-key-block") {
     const found = /^-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/.exec(text.slice(at, at + 150));
-    return found ? at + found[0].length : -1;
+    return namedResult(found ? at + found[0].length : -1, at, prefix);
   }
   if (row.id === "agentrun-api-key") {
     const from = at + prefix.length;
     const end = runEnd(text, from, classes.part);
     const body = text.slice(from, end);
-    return body.length >= 43 && /[A-Z0-9]/.test(body) ? end : -1;
+    return namedResult(body.length >= 43 && /[A-Z0-9]/.test(body) ? end : -1, at, prefix);
   }
   if (row.id === "jwt") {
-    const found = /^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.exec(text.slice(at));
-    return found ? at + found[0].length : -1;
+    const first = runEnd(text, at + 3, classes.jwt);
+    if (first - (at + 3) < 8 || text[first] !== ".") return namedResult(-1, at, prefix, Math.max(at + 1, first - 2));
+    if (text[first + 1] !== "e" || text[first + 2] !== "y" || text[first + 3] !== "J") return namedResult(-1, at, prefix, first + 1);
+    const second = runEnd(text, first + 4, classes.jwt);
+    if (second - (first + 4) < 8 || text[second] !== ".") return namedResult(-1, at, prefix, Math.max(at + 1, second - 2));
+    const third = runEnd(text, second + 1, classes.jwt);
+    const complete = third - (second + 1) >= 8;
+    return namedResult(complete ? third : -1, at, prefix, complete ? first + 1 : Math.max(at + 1, third - 2));
   }
   if (row.id === "webhook-secret") {
     const found = /^whsec_[A-Za-z0-9+/]{24,}={0,2}/.exec(text.slice(at));
-    return found ? at + found[0].length : -1;
+    return namedResult(found ? at + found[0].length : -1, at, prefix);
   }
   if (row.id === "url-password") {
     const found = /^:\/\/[^\s"'\x60<>/:@]+:[^\s"'\x60<>/@]+@/.exec(text.slice(at));
-    return found ? at + found[0].length : -1;
+    return namedResult(found ? at + found[0].length : -1, at, prefix);
   }
   if (row.id === "bearer-token") {
-    if (at > 0 && classes.word.test(text[at - 1])) return -1;
+    if (at > 0 && classes.word.test(text[at - 1])) return namedResult(-1, at, prefix);
     const found = /^bearer\s{1,3}([A-Za-z0-9._~+\/-]{20,}={0,2})/i.exec(text.slice(at));
-    return found && /\d/.test(found[1]) ? at + found[0].length : -1;
+    return namedResult(found && /\d/.test(found[1]) ? at + found[0].length : -1, at, prefix);
   }
   if (row.id === "url-credential") {
     const found = /^[?&]([A-Za-z_-]{1,20})=([^&#"'\x60<>\\[\]]{16,})/.exec(text.slice(at));
     const names = new Set(["apikey", "api_key", "api-key", "accesstoken", "access_token", "access-token", "authtoken", "auth_token", "auth-token", "idtoken", "id_token", "id-token", "refreshtoken", "refresh_token", "refresh-token", "clientsecret", "client_secret", "client-secret", "x-amz-signature", "x-amz-security-token", "x-goog-signature", "token", "secret", "password", "passwd", "signature", "sig"]);
-    return found && names.has(found[1].toLowerCase()) ? at + found[0].length : -1;
+    return namedResult(found && names.has(found[1].toLowerCase()) ? at + found[0].length : -1, at, prefix);
   }
-  return -1;
+  return namedResult(-1, at, prefix);
 }
 
 function endAt(text, at, row, prefix) {
@@ -84,7 +93,6 @@ function endAt(text, at, row, prefix) {
     const end = runEnd(text, from, classes[row.chars]);
     return end - from >= row.min ? end : -1;
   }
-  if (row.scan === "named") return namedEnd(text, at, row, prefix);
   const previous = text[at - 1];
   if (alnum(previous) && !(text[at - 2] === "\\" && "nrt".includes(previous))) return -1;
   const from = at + prefix.length;
@@ -97,6 +105,17 @@ function endAt(text, at, row, prefix) {
 export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
   const found = [];
   for (const row of families) {
+    const alternate = boundary === "source" && row.sourcePattern
+      ? [row.sourcePattern, row.sourceFlags]
+      : boundary === "archive" && row.archivePattern
+        ? [row.archivePattern, row.archiveFlags]
+        : undefined;
+    if (alternate) {
+      const flags = alternate[1].includes("g") ? alternate[1] : alternate[1] + "g";
+      const matches = [...text.matchAll(new RegExp(alternate[0], flags))];
+      for (const match of matches) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      if (row.scan === "release" || matches.length > 0) continue;
+    }
     if (row.scan === "release") {
       const source = boundary === "source" && row.sourcePattern ? row.sourcePattern : row.pattern;
       const rawFlags = boundary === "source" && row.sourceFlags ? row.sourceFlags : row.flags;
@@ -111,9 +130,11 @@ export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary
       for (;;) {
         const at = hay.indexOf(prefix, from);
         if (at < 0) break;
-        const end = endAt(text, at, row, text.slice(at, at + literal.length));
+        const actual = text.slice(at, at + literal.length);
+        const named = row.scan === "named" ? namedMatch(text, at, row, actual) : undefined;
+        const end = named?.end ?? endAt(text, at, row, actual);
         if (end >= 0) found.push({ id: row.id, name: row.name, start: at, end });
-        from = at + Math.max(1, literal.length);
+        from = named?.next ?? at + Math.max(1, literal.length);
       }
     }
   }

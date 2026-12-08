@@ -26,7 +26,13 @@ export function portableSecretShapes(rows) {
     } else if (row.scan === "fixed") {
       formats.push({ ...common(row), chars: row.chars, count: row.count });
     } else if (row.scan === "named") {
-      formats.push({ ...common(row), ...(row.cut ? { cut: row.cut } : {}), ...(row.ci ? { ci: true } : {}) });
+      formats.push({
+        ...common(row),
+        ...(row.cut ? { cut: row.cut } : {}),
+        ...(row.ci ? { ci: true } : {}),
+        ...(row.sourcePattern ? { sourcePattern: row.sourcePattern.source, sourceFlags: row.sourcePattern.flags } : {}),
+        ...(row.archivePattern ? { archivePattern: row.archivePattern.source, archiveFlags: row.archivePattern.flags } : {}),
+      });
     } else {
       formats.push({
         ...common(row),

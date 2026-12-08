@@ -31,6 +31,8 @@ type Named = Scanned & {
   readonly id: NamedFormat;
   readonly cut?: "label";
   readonly ci?: true;
+  readonly sourcePattern?: RegExp;
+  readonly archivePattern?: RegExp;
 };
 
 type Credential = Scanned & {
@@ -82,8 +84,9 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "slack-token", name: "Slack token", prefixes: [..."abposre"].map((letter) => `xox${letter}-`).concat("xapp-"), scan: "run", chars: "alnum-dash", min: 10, display: true },
   { kind: "format", id: "jwt", name: "JWT", prefixes: ["eyJ"], scan: "named", display: true },
   { kind: "format", id: "webhook-secret", name: "webhook signing secret", prefixes: ["whsec_"], scan: "named", display: true },
-  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label" },
-  { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true },
+  // Boundary patterns retain the release gates' older, broader checks without widening served-text redaction.
+  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", sourcePattern: /https?:\/\/[^\s/:]+:[^\s/@]+@/, archivePattern: /https?:\/\/[^\s/:]+:[^\s/@]+@/ },
+  { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true, sourcePattern: /\bBearer\s+[A-Za-z0-9._-]{24,}/ },
   { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label" },
 
   { kind: "format", id: "huggingface-token", name: "Hugging Face token", prefixes: ["hf_"], scan: "credential", tail: /^[A-Za-z0-9]{30,64}/, look: 64, body: "alnum", display: true, sharePatternName: "HF_TOKEN" },
