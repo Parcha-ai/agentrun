@@ -16,7 +16,7 @@ const CUSTOMER = [
   "applyTemplate", "archiveAgent", "archiveRun", "bindSourceTool", "callMcp", "callRunComputer", "cancelRun",
   "connectNative", "createAgent", "createFile", "createInlineRun", "createQuote", "createRun",
   "createRunComputerViewer", "createSuggestedAgent", "createTrigger", "deleteAgent", "deleteAgentArchil",
-  "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger",
+  "deleteAgentLearning", "deleteFile", "deleteHomeFile", "deleteRun", "deleteTemplate", "deleteTrigger", "deleteWorkspaceDiskFile",
   "discardSuggestion", "disconnectNative", "discoverNative", "ensureWorkspaceDisk", "fireTrigger", "forgetSignIn", "getAgent",
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
@@ -34,7 +34,7 @@ const CUSTOMER = [
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
   "verifyNative", "writeHomeFile", "writeWorkspaceDiskFile",
   // The held computers (computers-held.ts): a computer for an API user's code or coding agent.
-  "callHeldComputer", "execHeldComputer", "getHeldComputer", "listComputerProviders", "listHeldComputers",
+  "callHeldComputer", "execHeldComputer", "getHeldComputer", "getHeldComputerExec", "listComputerProviders", "listHeldComputers",
   "releaseHeldComputer", "startHeldComputer",
 ];
 
@@ -44,7 +44,7 @@ const OWNER = [
   "deleteModelGateway", "deleteSlack", "deleteToolKey", "deleteWebhook", "deleteWorkspaceArchil", "disconnectGitHub",
   "enrollCliLearning", "enrollRemoteConnector", "finishChatGPTSignIn", "getAgentPackage", "getAuthSession",
   "getCalendar", "getChatGPTSignIn", "getClaudeLogin", "getEmailAccount", "getGitHubConnection", "getLocalModel",
-  "getMcpPrivateHosts", "getMcpServer", "getSecretGrants", "putSecretGrants", "getModelGateway", "getPrices", "getRunBrowser", "getRunComputer", "getSlack",
+  "getMcpPrivateHosts", "getMcpServer", "getMcpServerComposioId", "getSecretGrants", "putSecretGrants", "getModelGateway", "getPrices", "getRunBrowser", "getRunComputer", "getSlack",
   "getToolSettings", "getWebhook", "getWorkspaceArchil", "handBackRunBrowser", "listApiKeys", "listCliLearning",
   "listComposioEvents", "listComposioToolkits", "listComposioTools", "listComposioTriggers", "listComputerChoices",
   "listComputers", "listFalModels", "listGitHubRepositories", "listHarnessKeys", "listMcpServerNames", "listMcpServers",

@@ -7,7 +7,7 @@
 // the rows) by the run's handed sign-ins.
 import type { Context } from "@earendil-works/chord/context";
 import { type ImportedFrom, type RunLabels, type RunRow, type Store, stoppedByPerson } from "../store/store.js";
-import { spendOverStore, spendReads } from "./cap.js";
+import { type SpendJournal, spendOverStore, spendReads } from "./cap.js";
 import { type CostBasis, storedBasisOf } from "../runner/metrics.js";
 
 /** A revision's kind, as the row names it. */
@@ -97,7 +97,7 @@ function viewOf(run: RunRow, agentArchivedAt: number | null, kind: RevisionKind,
 }
 
 /** A per-call reader of agents' archive times and revisions' kinds (each looked up once) and a run's cost. */
-function joins(store: Store, context: Context) {
+function joins(store: Store, context: Context, journal?: SpendJournal) {
   const agentArchived = new Map<string, number | null>();
   const kinds = new Map<string, RevisionKind>();
   return {
@@ -107,7 +107,7 @@ function joins(store: Store, context: Context) {
       // A run that has not ended shows what it has spent so far over the journal (spentOverStore: never the hold of a step
       // still running), since cost_usd is written only at the end; an ended run shows its stored cost (costOfRun), its
       // basis as its end stored it (an imported run's catalog estimate reads as an estimate: storedBasisOf).
-      const spend = runReadState(run, kinds.get(run.revisionId)!) === "running" ? await spendOverStore(store, run.id, context) : { usd: costOfRun(run), basis: undefined };
+      const spend = runReadState(run, kinds.get(run.revisionId)!) === "running" ? await spendOverStore(store, run.id, context, journal) : { usd: costOfRun(run), basis: undefined };
       return viewOf(run, agentArchived.get(run.agentId)!, kinds.get(run.revisionId)!, spend.usd, spend.basis);
     },
   };
@@ -129,24 +129,25 @@ export async function listRuns(store: Store, filter: { agent?: string; revision?
   return views;
 }
 
-/** One run with its agent's name; undefined for an unknown run. */
-export async function readRun(store: Store, runId: string, context: Context): Promise<(RunRowView & { agentName: string }) | undefined> {
+/** One run with its agent's name; undefined for an unknown run. `journal`: how a running run's spend reads its journal
+ *  (cap.ts SpendJournal; the fixed floor's light read when not given). */
+export async function readRun(store: Store, runId: string, context: Context, journal?: SpendJournal): Promise<(RunRowView & { agentName: string }) | undefined> {
   const run = await store.runs.get(runId);
   if (!run) return undefined;
   const agent = await store.agents.get(run.agentId);
-  const view = await joins(store, context).of(run);
+  const view = await joins(store, context, journal).of(run);
   return { ...view, agentName: agent?.name ?? run.agentId };
 }
 
 /** The reads readRun makes of run `runId`, made and nothing summed: its row, its agent, its revision, and a running run's
  *  spend's reads (spendReads), for a read-ahead (read-ahead.ts outsideSnapshot) whose build calls readRun, so the build
  *  finds each kept and a running run's spend is summed after the snapshot commits, never inside it. */
-export async function readRunReads(store: Store, runId: string, context: Context): Promise<{ agent: string; revision: string } | undefined> {
+export async function readRunReads(store: Store, runId: string, context: Context, journal?: SpendJournal): Promise<{ agent: string; revision: string } | undefined> {
   const run = await store.runs.get(runId);
   if (!run) return undefined;
   await store.agents.get(run.agentId);
   const kind = ((await store.agents.revision(run.revisionId))?.kind as RevisionKind) ?? "agentic";
-  if (runReadState(run, kind) === "running") await spendReads(store, runId, context);
+  if (runReadState(run, kind) === "running") await spendReads(store, runId, context, journal);
   return { agent: run.agentId, revision: run.revisionId };
 }
 

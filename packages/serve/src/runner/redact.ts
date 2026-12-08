@@ -4,6 +4,7 @@
 // function made here, which puts "[redacted]" in place of every secret value the runner holds, in every form a value
 // can take in text (key-refusal.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
 import { isUtf8 } from "node:buffer";
+import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
 import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
@@ -723,9 +724,9 @@ export const leftOutNote = (bytes: number): string => `[${bytes} bytes in all; t
 /** The UTF-8 bytes of `text`, counted without encoding it. */
 export const bytesOf = (text: string): number => Buffer.byteLength(text, "utf8");
 
-/** The widest form a value of `values` takes in text (key-refusal.ts redactedLive's tail: 6 times its length, plus 16):
- *  a value that starts in a stretch of text ends within this many characters past it, in every form a cut finds. */
-export const widestForm = (values: readonly string[]): number => 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16;
+/** The widest form a value of `values` takes in text (held-form.ts): a value that starts in a stretch of text ends within
+ *  this many characters past it, in every form a cut finds. */
+export { widestForm };
 
 /** The most characters past a shown head's bound that a secret found by its shape alone, with no value held for it
  *  (redact/match.ts SECRET_SHAPES: a key by its prefix and fixed length, a JWT, a URL's password), needs read for its

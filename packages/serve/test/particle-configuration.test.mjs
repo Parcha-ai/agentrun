@@ -22,12 +22,12 @@ test("a Particle key selects its direct model on Pi alone, and its OpenRouter fo
   assert.equal(hostModel({ ...env, OPENROUTER_API_KEY: ROUTER }), REF, "a direct key precedes OpenRouter");
   assert.deepEqual(await chooseModel(env, REF), { model: { provider: "particle", modelId: "particle-1" } });
   assert.match((await chooseModel({}, REF)).why, /No Particle key.*PARTICLE_API_KEY/);
-  assert.ok(pickerCandidates(env, "pi").includes(REF));
-  assert.ok(pickerCandidates({ OPENROUTER_API_KEY: ROUTER }, "pi").includes("openrouter/particle-ai/particle-1"));
+  assert.ok((await pickerCandidates(env, "pi")).includes(REF));
+  assert.ok((await pickerCandidates({ OPENROUTER_API_KEY: ROUTER }, "pi")).includes("openrouter/particle-ai/particle-1"));
   for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.equal(hostModel(env, "default", harness), undefined, harness);
     assert.equal(harnessRuns(env, REF, harness), false, harness);
-    assert.ok(!pickerCandidates(env, harness).some((id) => id.includes("particle")), harness);
+    assert.ok(!(await pickerCandidates(env, harness)).some((id) => id.includes("particle")), harness);
   }
 });
 

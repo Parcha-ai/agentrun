@@ -32,6 +32,7 @@ import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
 import { type FalMeterName, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
@@ -286,6 +287,9 @@ export interface McpGatewayOptions {
   upload?: MediaUploader;
   /** For tests: the clock a meter's prices are kept by. */
   now?: () => number;
+  /** For tests: where a fal meter reads the length rules fal's OpenAPI gives (fal-length-rule.ts). None: fal's own
+   *  OpenAPI, the readings every meter shares. */
+  falLengths?: FalLengthRules;
   /** The run's id: what a meter scopes a server's keys to (McpMeter.keys). None: no key is scoped. */
   run?: string;
   /** The file setting of a server's tool, read from the agent's own tool settings (filed-tool.ts filedBy): each answer
@@ -363,7 +367,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  another account connects again, so no session made as one account carries another's calls. */
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
-  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run })] as const));
+  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
    *  before it sent its own request (its connect). (An address refusal is never kept here: it is read from each call's

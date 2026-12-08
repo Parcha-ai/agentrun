@@ -21,7 +21,7 @@
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { SECRET_AUDIT } from "../timeline/index.js";
+import { HOST_PHASE, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -41,6 +41,7 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -52,6 +53,7 @@ import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { failureOf } from "./failure-of.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -61,7 +63,7 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
-import { PANE_STATE, PANE_STATE_BUDGET, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
+import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -164,26 +166,28 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let writeCtx = ctx;
           let rooted = false;
           let sequence = Promise.resolve();
-          // Entries of `kind`, each of `datas`, in one commit: all of them or none (a state take's pieces and its files'
-          // records). The patch and the command taken are the last entry's.
-          const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => {
+          // `entries` in one commit: all of them or none (a state take's pieces and its files' records, and the words its
+          // mirror said of it). The patch and the command taken are the last entry's.
+          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number) => {
             const write = async () => {
               const writes: StorageWrite[] = [];
               if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
               let id: Awaited<ReturnType<typeof journal.mintId>> | undefined;
-              for (const data of datas) {
+              for (const { kind, data } of entries) {
                 id = await journal.mintId();
-              writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
+                writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               }
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
-              if (!result.stored) throw result.refused;
+              if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
             const written = sequence.then(write);
             sequence = written.catch(() => undefined);
             return written;
           };
+          // Entries of `kind`, each of `datas`, in one commit (commitEntries).
+          const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
           const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
@@ -306,7 +310,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // snapshot of each.
             const stateRecords = previous.filter((entry) => entry.kind === PANE_STATE).map((entry) => (entry.data ?? {}) as Record<string, unknown>);
             const acp = driver.state ? await import("@parcha/agentrun-harness-acp") : undefined;
-            if (driver.state && acp) acp.restoreState(sessionHome, stateRecords);
+            // Past a claim's budget, its files come back as of the last take the journal holds, never none.
+            if (driver.state && acp) acp.restoreState(sessionHome, stateRecords, { lastGood: true });
             // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
             await mkdir(sessionHome, { recursive: true, mode: 0o700 });
             const sessionHomeReal = await realpath(sessionHome);
@@ -532,6 +537,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
+              // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
+              // read-only (workspace/desk-write.ts).
+              ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
               journal: (kind, data) => append(kind, data),
               // A web call or a call of the agent's server is the session's work while it runs, as a model request is.
               work: clock.work,
@@ -685,7 +693,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   const held = flying.get(at)?.holdUsd;
                   const stoppedPrice = stoppedPrices.get(at);
                   const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}) }) : undefined;
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true, ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  // One request, as a headless run's runner books it (runner.ts): how its proxy priced it, a price table's
+                  // (`estimated`) or the provider's own figure with the table's kept beside it (`tableUsd`), so the run's
+                  // basis says `reported` when every request carried the provider's figure. Never `aggregate`: that is a
+                  // native or SDK task's one booking for the whole task, which every reader takes as an estimate.
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
                   stoppedPrices.delete(at);
@@ -770,22 +782,45 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // stored. A take whose append failed is forgotten (the mirror made again from what was stored), so the next
             // take sends its pieces again.
             const stored = [...stateRecords];
+            // This claim's start: its mirror's budget counts from here (STATE_BASE), so a run woken or moved again and
+            // again keeps its conversation. One that can't be written leaves the budget counting the run's whole journal.
+            if (driver.state && acp) {
+              try {
+                await append(PANE_STATE, acp.STATE_BASE);
+                stored.push(acp.STATE_BASE);
+              } catch (error) {
+                host.log?.(`pane ${claim.runId}: the state's claim base could not be written; this claim's budget counts the run's whole journal: ${(error as Error)?.message ?? error}`);
+              }
+            }
+            // Its log line names the run and the bytes; its words (the budget or the run's ceiling passed) go in the run's
+            // timeline too, once: the mirror stops at either. They are said during the take, and committed with its records
+            // (snap): both are stored, or neither and the take, words and all, is made again.
+            const stateLog = (message: string, fields?: Record<string, unknown>) => host.log?.(`pane ${claim.runId}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+            let stateSaid: string[] = [];
+            const stateSay = (words: string) => {
+              host.log?.(`pane ${claim.runId}: ${words}`);
+              stateSaid.push(words);
+            };
             const stateMirror = () =>
               driver.state && acp
-                ? new acp.StateMirror(sessionHomeReal, driver.state.paths, new Set(driver.state.skip ?? []), stored, (message) => host.log?.(`pane ${claim.runId}: ${message}`), (words) => host.log?.(`pane ${claim.runId}: ${words}`), PANE_STATE_BUDGET)
+                ? new acp.StateMirror(sessionHomeReal, driver.state.paths, new Set(driver.state.skip ?? []), stored, stateLog, stateSay, PANE_STATE_BUDGET, PANE_STATE_CEILING)
                 : undefined;
             let snapshot = stateMirror();
             const snap = async () => {
               if (!snapshot) return;
               const taken: Record<string, unknown>[] = [];
+              stateSaid = [];
               snapshot.take({ append: (_stream: string, data: unknown) => taken.push(data as Record<string, unknown>) > 0 });
               if (!taken.length) return;
+              const said = stateSaid.map((summary) => ({ kind: HOST_PHASE, data: { summary, at: Date.now() } }));
               try {
-                await appendAll(PANE_STATE, taken);
+                await commitEntries([...taken.map((data) => ({ kind: PANE_STATE, data })), ...said]);
                 stored.push(...taken);
               } catch (error) {
                 snapshot = stateMirror();
                 throw error;
+              } finally {
+                stateSaid = [];
               }
             };
             // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
@@ -840,8 +875,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (sessionEnd !== undefined) {
               const message = redact(sessionEnd);
               host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
-              await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, ...patch });
-              return { state: "failed" as const, error: { code: "pane_ended", message } };
+              // Its class, kept on the end the run's error is served from: the pane's CLI session ended on its own.
+              await append(KINDS.end, { state: "failed", error: message, cause: "harness_error" as const }, { state: "failed", outcome: null, summary: message, ...patch });
+              return { state: "failed" as const, error: { code: "pane_ended", message, cause: "harness_error" as const } };
             }
             const summary = `Nothing used the session for ${Math.round(idleMs / 60_000)} min: attach to wake it.`;
             await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
@@ -861,8 +897,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             // Said in the runner's log as well as on the run's row: a pane that never came up has no other trace there.
             host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
-            await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
-            return { state: "failed" as const, error: { code: "pane_failed", message } };
+            // Its class by what it caught (failure-of.ts), else the pane's CLI's own.
+            const cause = failureOf(error, "harness_error");
+            await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
+            return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.

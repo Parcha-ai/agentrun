@@ -1,15 +1,25 @@
-// The fal models an agent can pick from (GET /settings/fal/models): a short featured order first, then fal's own model
-// catalog (api.fal.ai/v1/models), searched by name or by category. The catalog is public and is read with no key: this
-// server sends none, so no fal key is ever read for a listing. Only image, video and audio models are offered (the fal
-// tool saves those), never a training endpoint. A pick is an id: the agent's price for each model stays the owner's to
-// write (tool_settings.fal.models, fal-gateway-models.ts), and nothing here reads or suggests a price.
+// The fal models an agent can pick from (GET /settings/fal/models), priced models alone: an agent never prices a job.
+//  - On the model gateway (AGENT_MODEL_BASE_URL), the operator's price list (AGENT_FAL_PRICES, the server's config), each
+//    model with the price of one job, read from this process's settings and nothing else: fal is not asked, and a
+//    model the operator did not price is never offered.
+//  - On a server's own fal key (FAL_KEY), a short featured order, then fal's own model catalog (api.fal.ai/v1/models),
+//    searched by name or by category, each model one serve can price (falPricedBy): its rate decided, and, for a video
+//    model, the input that sets the length fal bills it by named. Each job is priced at fal's list price for its input
+//    when it is made; a model priced by its count (`priced_by: "count"`) is priced only where fal bills it per image,
+//    megapixel, audio or 1000 characters, which only fal's pricing (read with a key, when a job is made) says. The catalog is public and is read with no key: this
+//    server sends none. Only image, video and audio models are offered (the fal tool saves those), never a training
+//    endpoint.
+//  - On a server with neither, nothing, and a note saying why.
+// A pick is an id (tool_settings.fal.models, fal-gateway-models.ts): nothing here takes a price.
 //
 // fal limits unkeyed reads (a 429 names a Retry-After of about a minute), so each answer is kept CACHE_MS by its query,
 // and a 429 is answered as fal's catalog being busy, with the wait it named, never as an empty list.
 import { textUpTo } from "./answer-text.js";
 import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { falModelIdIssue } from "./fal-gateway-models.js";
+import { FAL_KEY_ENV, falRouteOf, falStartWords } from "./fal-gateway.js";
+import { FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
+import { falPricedBy } from "./fal-price.js";
 
 /** fal's public model catalog. */
 export const FAL_CATALOG = "https://api.fal.ai/v1/models";
@@ -34,20 +44,20 @@ const DATE = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/;
 /** One model offered: its id (as the fal tool and tool_settings.fal.models take it), its name and category as fal's
  *  catalog gives them, `featured` for one of FAL_FEATURED, and fal's retirement date and replacement where it names them. */
 export type FalCatalogModel = { id: string; name: string; category: string; featured?: true; retires_at?: string; replacement?: string };
+/** A catalog model as the listing offers it on a server's own fal key, with how serve prices a job of it (falPricedBy):
+ *  `length`, from the input that sets the length fal bills; `count`, from the count its input states. */
+export type FalOfferedModel = FalCatalogModel & { priced_by: "length" | "count" };
 export type FalCatalogPage = { models: FalCatalogModel[]; next_cursor?: string };
 
-/** The featured order, led by the picker: one or two of each kind, every one fal lists and serve prices (its rate is
- *  decided in fal-price.ts, or fal states it in a unit a job's input counts). A choice of what to show first, nothing
- *  more: any model fal's catalog offers can be picked. */
+/** The featured order, led by the picker on a server's own fal key: one or two of each kind, every one fal lists and serve
+ *  prices end to end: its unit is decided in fal-price.ts's table or read in its test, and a minimal job of it is held. A choice of what to show first, nothing more: any model
+ *  fal's catalog offers whose rate is decided can be picked. */
 export const FAL_FEATURED: readonly Omit<FalCatalogModel, "featured">[] = [
   { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image" },
   { id: "fal-ai/nano-banana-2", name: "Nano Banana 2", category: "text-to-image" },
-  { id: "blackforestlabs/flux-3.1/text-to-image", name: "Flux 3.1 Image", category: "text-to-image" },
   { id: "fal-ai/nano-banana-2/edit", name: "Nano Banana 2", category: "image-to-image" },
   { id: "fal-ai/veo3.1/fast", name: "Veo 3.1 Fast", category: "text-to-video" },
-  { id: "fal-ai/kling-video/v3/standard/text-to-video", name: "Kling Video v3 Text to Video [Standard]", category: "text-to-video" },
-  { id: "fal-ai/kling-video/v3/standard/image-to-video", name: "Kling Video v3 Image to Video [Standard]", category: "image-to-video" },
-  { id: "fal-ai/stable-audio-25/text-to-audio", name: "Stable Audio 2.5", category: "text-to-audio" },
+  { id: "fal-ai/kling-video/v3/pro/image-to-video", name: "Kling Video v3 Image to Video [Pro]", category: "image-to-video" },
   { id: "fal-ai/elevenlabs/music", name: "Elevenlabs Music", category: "text-to-audio" },
   { id: "fal-ai/elevenlabs/tts/eleven-v3", name: "Elevenlabs Tts Eleven V3", category: "text-to-audio" },
 ];
@@ -136,7 +146,7 @@ async function catalogPage(query: { q?: string; category?: string; cursor?: stri
   return page;
 }
 
-/** GET /settings/fal/models: one page of fal's image, video and audio models. The first page of a listing with no search
+/** One page of fal's image, video and audio models, as fal's catalog lists them. The first page of a listing with no search
  *  text leads with FAL_FEATURED (of its category, where it names one), each marked `featured`, and leaves them out of the
  *  catalog's models after it and on its later pages; fal's own entry for a featured model gives its name, category and retirement where it lists
  *  one on that page. */
@@ -153,4 +163,71 @@ export async function falCatalogModels(params: URLSearchParams, deps: FalCatalog
     models: [...featured.map((model): FalCatalogModel => ({ ...model, ...listed.get(model.id), featured: true })), ...page.models.filter((model) => !ids.has(model.id))],
     ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
   };
+}
+
+/** A model the operator prices on the model gateway: its id and the USD of one job (AGENT_FAL_PRICES). */
+export type FalPricedModel = { id: string; price_usd: number };
+/** GET /settings/fal/models: the server's route to fal (falRouteOf), how each job on it is priced (`pricing`, absent on
+ *  `none`), the models offered, `next_cursor` on a catalog page with more after it, and `note` where nothing can be
+ *  offered (no operator prices that read, or no route to fal). */
+export type FalModelOptions =
+  | { route: "gateway"; pricing: string; models: FalPricedModel[]; note?: string }
+  | { route: "direct"; pricing: string; models: FalOfferedModel[]; next_cursor?: string }
+  | { route: "none"; models: []; note: string };
+
+/** A catalog model as offered on a server's own fal key, or none where serve can't price a job of it: its rate is not
+ *  decided, or it is a video model (fal bills a video by its length or per video) whose length no input is known to set,
+ *  so its every job would be refused. */
+export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
+  const by = falPricedBy(model.id);
+  if (!by || (by === "count" && model.category.endsWith("-to-video"))) return undefined;
+  return { ...model, priced_by: by === "count" ? "count" : "length" };
+}
+
+/** How a job on the gateway is priced, and on a server's own fal key. */
+export const GATEWAY_PRICING = `each job is held and booked at the operator's price for its model (${FAL_PRICES_ENV}, this server's config), the model gateway's price for its route`;
+export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
+/** Why a server with no route to fal offers nothing. */
+export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
+
+/** The operator's list's query: `q` alone, searched in its ids. 422 for `category` or `cursor`, which a list of ids and
+ *  prices has none of, and for any other. */
+export function falGatewayQuery(params: URLSearchParams): { q?: string } {
+  const issues = [];
+  const q = params.get("q")?.trim() || undefined;
+  if (q && q.length > QUERY_MAX_CHARS) issues.push({ field: "q", reason: "too_long", message: `q is at most ${QUERY_MAX_CHARS} characters` });
+  for (const name of new Set(params.keys())) {
+    if (name === "q") continue;
+    if (name === "category") issues.push({ field: name, reason: "not_allowed", message: `category is not a query of this server's listing: its fal models are the operator's price list (${FAL_PRICES_ENV}), which names no categories; q searches its ids` });
+    else if (name === "cursor") issues.push({ field: name, reason: "not_allowed", message: `cursor is not a query of this server's listing: the operator's price list (${FAL_PRICES_ENV}) is answered whole, on one page` });
+    else issues.push({ field: name, reason: "not_allowed", message: `${name} is not a query of this listing: q is` });
+  }
+  if (issues.length) throw invalid(issues);
+  return q ? { q } : {};
+}
+
+/** GET /settings/fal/models on a server whose `env` reaches fal as falRouteOf says: on the gateway, the operator's priced
+ *  models (sorted by id, `q` searching the ids), never a call to fal, and none with a `note` (the server's start line,
+ *  falStartWords) where its prices are unset or do not read; on a server's own fal key, one page of fal's catalog
+ *  (falCatalogModels) less every model serve can't price (offerOf); with neither, none and a note.
+ *  Stores nothing, and never takes a price. */
+export async function falModelOptions(params: URLSearchParams, env: NodeJS.ProcessEnv, deps: FalCatalogDeps = {}): Promise<FalModelOptions> {
+  const route = falRouteOf(env)?.route;
+  if (route === "gateway") {
+    const { q } = falGatewayQuery(params);
+    const read = falOperatorPrices(env);
+    if (!read || "issue" in read) return { route, pricing: GATEWAY_PRICING, models: [], note: falStartWords(env)?.line ?? NO_ROUTE };
+    const needle = q?.toLowerCase();
+    const models = [...read.prices]
+      .filter(([id]) => !needle || id.toLowerCase().includes(needle))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([id, price_usd]) => ({ id, price_usd }));
+    return { route, pricing: GATEWAY_PRICING, models };
+  }
+  if (route === "direct") {
+    const page = await falCatalogModels(params, deps);
+    return { route, pricing: DIRECT_PRICING, models: page.models.flatMap((model) => offerOf(model) ?? []), ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
+  }
+  falCatalogQuery(params);
+  return { route: "none", models: [], note: NO_ROUTE };
 }

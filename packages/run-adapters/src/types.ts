@@ -598,6 +598,9 @@ export interface AdapterFacts {
    *  input read at an allowance); `live`, the harness's own live search, booked per call. None: it has no search of
    *  its own. */
   readonly webSearch?: "native" | "live";
+  /** Why its own search (`webSearch`) is not offered to `model` (the run's model as the host names it), in a sentence;
+   *  undefined where it is. A host never picks that search for such a model. Absent: offered on every model. */
+  readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no

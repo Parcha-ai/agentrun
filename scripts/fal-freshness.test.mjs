@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -166,7 +166,7 @@ test('the report: what is listed keeps the issue open, a check not configured is
   assert.match(listed.text, /refused under a cap until its rate is decided: `fal-ai\/veo3\.1\/ultra`\./);
   assert.match(listed.text, /Refused as whole families, by decision: `ideogram\/v4` \(2\)\./);
   assert.match(listed.text, /3 image, video or audio models/);
-  assert.match(listed.text, /Not checked \(no FAL_KEY\)\./);
+  assert.match(listed.text, /Skipped \(no FAL_KEY\)\./);
   assert.match(listed.text, /fal lists 3 image, video and audio models that the table does not name/);
   assert.doesNotMatch(listed.text, /fal prices/);
 
@@ -190,7 +190,7 @@ test('the report: what is listed keeps the issue open, a check not configured is
 test('the issue: opened or rewritten while anything is listed or a check failed, closed only when every check passes with nothing listed', () => {
   const runUrl = 'https://github.com/o/r/actions/runs/1';
   assert.deepEqual(issuePlan({ behind: false, text: 't', runUrl }), { action: 'none' });
-  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The weekly fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
+  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The daily fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
   const opened = issuePlan({ behind: true, text: 'the list', runUrl });
   assert.equal(opened.action, 'open');
   assert.match(opened.body, /A change to the table's prices, units or rates is a money change/);
@@ -200,4 +200,101 @@ test('the issue: opened or rewritten while anything is listed or a check failed,
   assert.equal(failed.action, 'update', 'a failed check never closes it');
   assert.match(failed.body, /could not finish/);
   assert.match(issuePlan({ behind: true, failed: true, text: 't', runUrl }).body, /More may be listed once they pass\./);
+});
+
+test('with FAL_KEY set, the script runs the price check: serve, which it imports, takes secret-named variables out of the environment', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'fal-freshness-'));
+  const catalog = join(dir, 'catalog.json');
+  writeFileSync(catalog, JSON.stringify({ read_at: '2026-12-07T06:41:00.000Z', models: [{ id: 'fal-ai/flux/schnell', category: 'text-to-image' }] }));
+  // fal's pricing API, faked in the child before the script loads: it says whether a key was sent, never the key.
+  const fake = `globalThis.fetch = async (url, init) => { if (String(url).startsWith(${JSON.stringify(FAL_PRICING)})) process.stderr.write('pricing asked, keyed: ' + /^Key ./.test(init?.headers?.authorization ?? '') + '\\n'); return new Response(JSON.stringify({ prices: [], has_more: false }), { status: 200, headers: { 'content-type': 'application/json' } }); };`;
+  const run = (env) => spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(fake)}`, new URL('./fal-freshness.mjs', import.meta.url).pathname, '--catalog', catalog], { encoding: 'utf8', env: { PATH: process.env.PATH, ...env } });
+  const keyed = run({ FAL_KEY: 'fal-test-key' });
+  assert.equal(keyed.status, 0, keyed.stderr);
+  assert.match(keyed.stderr, /pricing asked, keyed: true/);
+  assert.doesNotMatch(keyed.stdout, /Skipped \(no FAL_KEY\)/);
+  assert.ok(!keyed.stdout.includes('fal-test-key') && !keyed.stderr.includes('fal-test-key'), 'the key is never printed');
+  const bare = run({});
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.match(bare.stdout, /Skipped \(no FAL_KEY\)\./);
+  assert.doesNotMatch(bare.stderr, /pricing asked/);
+});
+
+test('a batch fal answers 404 (an id it does not know) is asked again in halves: each unknown id is unpriced, every other read, within the deadline', async () => {
+  const ids = Array.from({ length: 120 }, (_, i) => `fal-ai/m${i}`);
+  const unknown = new Set(['fal-ai/m7', 'fal-ai/m8', 'fal-ai/m99']);
+  let asked = 0;
+  const fal = async (url) => {
+    asked += 1;
+    const named = new URL(url).searchParams.getAll('endpoint_id');
+    if (named.some((id) => unknown.has(id))) return json({ detail: 'Not Found' }, 404);
+    return json({ prices: named.map((endpoint_id) => ({ endpoint_id, unit_price: 0.01, unit: 'images', currency: 'USD' })), has_more: false });
+  };
+  const unpriced = new Set();
+  const prices = await readPrices(ids, 'k', priceIn, { fetch: fal, ...clock(), unpriced });
+  assert.deepEqual([...unpriced].sort(), [...unknown].sort());
+  assert.equal(prices.size, 117);
+  assert.ok(!['fal-ai/m7', 'fal-ai/m8', 'fal-ai/m99'].some((id) => prices.has(id)));
+  assert.ok(asked < 40, `the halves ask a few times more, never once per id: ${asked}`);
+  // Each request, the halves' too, within the deadline: a clock each request moves past it ends the read in words.
+  let at = NOW;
+  await assert.rejects(readPrices(ids, 'k', priceIn, { fetch: async (url) => { at += 60_000; return fal(url); }, now: () => at, wait: async () => {}, deadlineMs: 5 * 60_000 }), /was not read within 5 minutes/);
+  // A 404 for every id alone is a wrong request, never all unpriced.
+  await assert.rejects(readPrices(ids.slice(0, 5), 'k', priceIn, { fetch: async () => json({}, 404), ...clock(), unpriced: new Set() }), /answered 404 for each of the 5 ids alone/);
+  // ...whether or not the caller asks for the unpriced ids.
+  await assert.rejects(readPrices(ids.slice(0, 2), 'k', priceIn, { fetch: async () => json({}, 404), ...clock() }), /answered 404 for each of the 2 ids alone/);
+  // A read that starts within the deadline and ends past it is late, never a success; each request has at most what is left.
+  let now = 0;
+  const signals = [];
+  const slow = async (_url, init) => { signals.push(init.signal); now += 4 * 60_000; return json({ prices: [] }); };
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: slow, now: () => now, wait: async () => {}, deadlineMs: 3 * 60_000 }), /was not read within 3 minutes/);
+  assert.equal(signals.length, 1);
+  // A request cut by the time left (its signal's timeout) past the deadline is late too.
+  now = 0;
+  const cut = async () => { now += 3 * 60_000; throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: cut, now: () => now, wait: async () => {}, deadlineMs: 3 * 60_000 }), /was not read within 3 minutes/);
+  // 404 on a later page is no unknown id: an error.
+  const paged = [json({ prices: [], has_more: true, next_cursor: 'p2' }), json({}, 404)];
+  await assert.rejects(readPrices(['fal-ai/m0'], 'k', priceIn, { fetch: async () => paged.shift(), ...clock() }), /answered 404/);
+});
+
+test('the report names an unpriced endpoint as unpriced, and counts the unpriced offers', () => {
+  const table = { endpoints: [{ endpoint: 'fal-ai/a', named: [] }, { endpoint: 'fal-ai/b', named: [] }], families: [], countedBefore: ['images'] };
+  const shape = priceShape(table, new Map([['fal-ai/b', { unit: 'images', unitPrice: 0.01 }]]), new Set(['fal-ai/a']));
+  assert.deepEqual(shape, [{ endpoint: 'fal-ai/a', unpriced: true }]);
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: [], offer: [{ id: 'fal-ai/x' }, { id: 'fal-ai/y' }] };
+  const { text, behind } = report({ table, diff, readAt: '2026-12-07T12:00:00.000Z', shape, priced: 1, unpricedOffers: 1 });
+  assert.equal(behind, true);
+  assert.match(text, /- `fal-ai\/a`: unpriced: fal's pricing API does not know it \(404 for it alone\)\./);
+  assert.match(text, /1 of them are unpriced: fal's pricing API does not know them \(404 for each alone\)\./);
+});
+
+test('per-second models with a length rule from fal\'s OpenAPI are counted, and a new one is not listed as new', async () => {
+  const { falLengthRuleOf } = await import('../packages/serve/dist/fal-length-rule.js');
+  const { readFileSync } = await import('node:fs');
+  const docs = JSON.parse(readFileSync(new URL('../packages/serve/test/fixtures/fal-openapi.json', import.meta.url), 'utf8'));
+  const read = async (id) => { if (!Object.hasOwn(docs, id)) throw new Error('404'); return docs[id]; };
+  const ids = ['kling/v4/flash/text-to-video', 'kling/v4/text-to-video', 'fal-ai/not-recorded'];
+  const readings = await lengthRules(ids, { read, ruleOf: falLengthRuleOf });
+  assert.deepEqual(Object.fromEntries(readings), { 'kling/v4/flash/text-to-video': 'derived', 'kling/v4/text-to-video': 'refused', 'fal-ai/not-recorded': 'unread' });
+  // Past the deadline, nothing more is read: each left is unread.
+  let at = 0;
+  const late = await lengthRules(ids, { read: async (id) => { at += 10; return read(id); }, ruleOf: falLengthRuleOf, now: () => at, deadlineMs: 5, concurrency: 1 });
+  assert.deepEqual([...late.values()], ['derived', 'unread', 'unread']);
+
+  const diff = { retired: [], undecided: [], refusedFamilies: [], fresh: ['fal-ai/flux-3/pro', 'kling/v4/flash/text-to-video'], offer: [] };
+  const { diff: kept, lengths } = withLengths(diff, ids, readings);
+  assert.deepEqual(kept.fresh, ['fal-ai/flux-3/pro']);
+  assert.deepEqual(lengths, { perSecond: 3, derived: 1, refused: 1, unread: 1, freshDerived: 1 });
+  const { text } = report({ table: TABLE, diff: { ...kept, offer: [{ id: 'x' }] }, readAt: 'x', shape: [], priced: 0, lengths });
+  assert.match(text, /1 image, video or audio models: `fal-ai\/flux-3\/pro`\.\n1 more, priced per second, are not listed: fal's OpenAPI gives each a length rule serve prices it by\./);
+  assert.match(text, /fal prices 3 of them per second: 1 have a length rule from fal's OpenAPI, so a job is priced at the duration it names; 1 have none and are refused under a cap; 1 could not be read\./);
+  // Every new model priced per second with a rule: nothing new is listed, and nothing keeps the issue open for it.
+  const quiet = withLengths({ ...diff, fresh: ['kling/v4/flash/text-to-video'] }, [], readings);
+  const current = report({ table: TABLE, diff: { ...quiet.diff, retired: [], offer: [] }, readAt: 'x', shape: [], lengths: quiet.lengths });
+  assert.equal(current.behind, false);
 });

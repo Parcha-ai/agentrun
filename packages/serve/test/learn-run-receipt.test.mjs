@@ -252,6 +252,23 @@ test("a compiled draft is said written only when its round saved it; one whose s
   assert.deepEqual(await receipt("unsaved-1"), { text: "Learning kept nothing from this run: a run it started from was deleted.", items: [{ kind: "dropped", reason: "purged_since_seed" }] });
 });
 
+test("learning's runaway bound is said: a round that kept nothing for it, and one that merged a correction while the bound stopped its workflow, never as a draft that failed its checks", async (t) => {
+  const { end, receipt } = await world(t, { compile_after: 5 });
+  const words = "Not kept: learning reached this run's safety bound for it (Not sent: this run has $0.00 left of its $3.00 cap).";
+  const compiled = { workflow: "(unnamed)", attempts: [{ ok: false, errors: [words] }], stopped: "learning_bound" };
+  // The compile's outcome as the reflect hook keeps it at the bound: refused, learning_bound.
+  const compile = { outcome: "refused", reason: "learning_bound" };
+  // What it learned, never the count toward the next compile both carry after it.
+  const learned = (one) => ({ items: one.items.filter((item) => item.kind !== "runs_until") });
+  await end("bound-1", { kept: { state: "dropped", reason: "learning_bound", detail: words, compiled, compile } });
+  assert.deepEqual(learned(await receipt("bound-1")).items, [{ kind: "dropped", reason: "learning_bound" }, { kind: "compile", ...compile }]);
+  // Said once: the dropped item says it, so the compile's sentence is left out.
+  assert.match((await receipt("bound-1")).text, /^Learning kept nothing from this run: learning reached its safety bound for this run\. (?!I did not write)/);
+  await end("bound-2", { kept: { ...merged(1), compiled, compile } });
+  assert.deepEqual(learned(await receipt("bound-2")).items, [{ kind: "corrections_added", count: 1 }, { kind: "compile", ...compile }]);
+  assert.match((await receipt("bound-2")).text, /^Learned 1 correction\. I did not write my workflow: learning reached its safety bound for this run\./);
+});
+
 test("money rule: a workflow stopped for costing as much as the agent by hand says both sides", async (t) => {
   const { end, receipt } = await world(t, true);
   await end("by-hand", { costUsd: 0.61 });
@@ -271,4 +288,75 @@ test("money rule: a workflow stopped for costing as much as the agent by hand sa
   // A stop for no by-hand cost to hold it to says so, though a by-hand cost is known since.
   await end("unheld-1", { body: learns(["answer"]), costUsd: 0.5, metrics: { path: "agent", workflow_calls: [], first_choice: "no_by_hand_cost" }, kept: null });
   assert.equal((await receipt("unheld-1")).text, "My workflow `answer` is held: no run by hand has a known cost to hold it to.");
+});
+
+// What became of the compile a run's end could ask (its learning row's `compile`, runner/reflect-hook.ts): the receipt
+// carries it as a `compile` item (codes and counts, never an error's words) and says it only where no other item does;
+// GET /runs/{id}/learning has it whole.
+const COMPILE_RUNS = (compiled) => [
+  ["nd-1", { kept: { ...dropped, compile: { outcome: "not_due", reason: "runs", runs: 1, compile_after: 5 } } }],
+  ["nc-1", { body: (({ caller: _, ...rest }) => rest)(learns()), kept: { ...dropped, compile: { outcome: "not_due", reason: "no_caller" } } }],
+  ["secret-1", { kept: { ...dropped, compile: { outcome: "refused", reason: "secret_in_prompt" } } }],
+  ["budget-1", { kept: { state: "dropped", reason: "no_budget", detail: "Not kept.", compile: { outcome: "refused", reason: "no_budget" } } }],
+  ["errored-1", { kept: { ...dropped, compile: { outcome: "errored", reason: "its facts could not be read: the errored-canary folder is gone" } } }],
+  ["failed-1", { kept: { state: "dropped", reason: "checker", detail: "Not kept.", draft_errors: ["workflows/answer/workflow.json: its dry run failed"], compiled: { workflow: "answer", attempts: [{ ok: false, errors: ["workflows/answer/workflow.json: its dry run failed"] }] }, compile: { outcome: "kept_nothing", drafts: 4, first_error: "workflows/answer/workflow.json: its dry run failed" } } }],
+  ["kept-1", { kept: { ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled, compile: { outcome: "kept", workflow: "answer", digest: DIGEST } } }],
+];
+/** `kept` less its `compile`, as a server before it kept one. */
+const withoutCompile = (kept) => (kept ? (({ compile: _, ...rest }) => rest)(kept) : kept);
+
+test("what became of the compile: each outcome is a receipt item, said only where no other item says it, and whole on the run's learning read", async (t) => {
+  const { api, end, receipt, baseUrl } = await world(t, { compile_after: 5 });
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  for (const [id, options] of COMPILE_RUNS({ workflow: "answer", attempts: [{ ok: true, errors: [] }], digest: DIGEST })) await end(id, options);
+  const expected = {
+    "nd-1": { text: "4 more runs until I write my workflow.", items: [{ kind: "compile", outcome: "not_due", reason: "runs", runs: 1, compile_after: 5 }, { kind: "runs_until", what: "compile", n: 4 }] },
+    "nc-1": { text: "No workflow is written from this run: it names no caller.", items: [{ kind: "compile", outcome: "not_due", reason: "no_caller" }] },
+    "secret-1": { text: "I did not write my workflow: what it would be told holds a secret. 3 more runs until I write my workflow.", items: [{ kind: "compile", outcome: "refused", reason: "secret_in_prompt" }, { kind: "runs_until", what: "compile", n: 3 }] },
+    "budget-1": { text: "Learning kept nothing from this run: its cap left too little to learn. 2 more runs until I write my workflow.", items: [{ kind: "dropped", reason: "no_budget" }, { kind: "compile", outcome: "refused", reason: "no_budget" }, { kind: "runs_until", what: "compile", n: 2 }] },
+    "errored-1": { text: "My workflow compile failed; the run's learning says why. 1 more run until I write my workflow.", items: [{ kind: "compile", outcome: "errored" }, { kind: "runs_until", what: "compile", n: 1 }] },
+    "failed-1": { text: "Learning kept nothing from this run: the checks refused what it learned. My draft of workflow `answer` failed its checks.", items: [{ kind: "dropped", reason: "checker" }, { kind: "workflow_compiled", workflow: "answer", kept: false }, { kind: "compile", outcome: "kept_nothing", drafts: 4 }] },
+    "kept-1": { text: "Wrote my workflow `answer`; it serves once its check passes.", items: [{ kind: "workflow_compiled", workflow: "answer", kept: true }, { kind: "compile", outcome: "kept", workflow: "answer", digest: DIGEST }] },
+  };
+  const learningSchema = doc.paths["/runs/{run_id}/learning"].get.responses["200"].content["application/json"].schema;
+  for (const [id, { kept }] of COMPILE_RUNS()) {
+    assert.deepEqual(await receipt(id), expected[id], id);
+    const read = await api("GET", `/runs/${id}/learning`);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.deepEqual(schemaProblems(doc, learningSchema, read.body), [], JSON.stringify(read.body));
+    assert.deepEqual(read.body.compile, kept.compile, `${id}: the learning read has it whole`);
+  }
+  assert.ok(!JSON.stringify(await receipt("errored-1")).includes("errored-canary"), "an error's words are never in the receipt");
+  assert.ok(!JSON.stringify(await receipt("failed-1")).includes("dry run"), "a draft's errors are never in the receipt");
+  // A run kept before the server recorded it reads null.
+  await end("old-1");
+  assert.equal((await api("GET", "/runs/old-1/learning")).body.compile, null);
+  // A follow-up's round kept a newer revision: the item names it, as workflow_compiled does; a later round that asked
+  // nothing leaves it.
+  const keptRound = (digest) => ({ ...merged(0), corrections: undefined, workflows: [{ file: "workflows/answer/workflow.json", name: "answer" }], compiled: { workflow: "answer", attempts: [{ ok: true, errors: [] }], digest }, compile: { outcome: "kept", workflow: "answer", digest } });
+  await end("rounds-1", { kept: [keptRound(DIGEST), keptRound(DRAFT), { ...dropped, compile: { outcome: "not_due", reason: "has_workflow" } }] });
+  assert.deepEqual((await receipt("rounds-1")).items.find((item) => item.kind === "compile"), { kind: "compile", outcome: "kept", workflow: "answer", digest: DRAFT });
+});
+
+test("what became of the compile changes no bill, ledger or money-rule figure: the agent's cost read and each run's cost read as they do without it", async (t) => {
+  /** What the cost reads give over the same runs, `strip` taking each run's `compile` off first (as main kept them). */
+  const reads = async (strip) => {
+    const { api, end } = await world(t, { compile_after: 5 });
+    // A compile's spend, as its end keeps it: look_back_usd on its round, the run's cost its job's and the turn's.
+    const spent = (kept) => (kept ? { ...kept, answered_at: "2026-11-09T05:00:00.000Z", job_cost_usd: 0.04, look_back_usd: 0.02 } : kept);
+    for (const [id, { kept, ...options }] of COMPILE_RUNS({ workflow: "answer", attempts: [{ ok: true, errors: [] }], digest: DIGEST })) await end(id, { ...options, costUsd: 0.06, kept: spent(strip ? withoutCompile(kept) : kept) });
+    const cost = await api("GET", "/agents/source/learning/cost");
+    assert.equal(cost.status, 200, JSON.stringify(cost.body));
+    const runs = {};
+    for (const [id] of COMPILE_RUNS()) runs[id] = (await api("GET", `/runs/${id}`)).body.cost;
+    // Times differ between the two servers; every figure is compared.
+    const figures = (value) => JSON.parse(JSON.stringify(value, (key, one) => (/(^|_)at$|^started|^ended|^read/.test(key) ? undefined : one)));
+    return { cost: figures(cost.body), runs: figures(runs) };
+  };
+  const now = await reads(false);
+  const before = await reads(true);
+  assert.deepEqual(now, before);
+  assert.equal(now.runs["errored-1"].learning_usd, 0, "a compile that kept no draft is no run's learning");
+  assert.equal(now.runs["errored-1"].compile_usd, 0.02, "the compile spend it triggered is beside, as compile_usd");
+  assert.ok(now.cost.bill.unattributed_usd > 0, JSON.stringify(now.cost.bill));
 });

@@ -30,6 +30,11 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
+// With no size asked its create sizes the computer at serve's box size, 2 CPUs and 4 GiB (modal.ts create:
+// `req.cpus ?? DEFAULT_CPUS`, `req.memoryMb ?? DEFAULT_MEMORY_MB`, drift.ts; route-size.test.mjs holds the two
+// equal): that is its default. A descriptor imports no adapter module, so the numbers are written here.
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } }, default: { name: "default", cpus: 2, memoryGb: 4 } };
+
 export const MODAL = defineProvider({
 	id: "modal",
 	label: "Modal",
@@ -46,6 +51,10 @@ export const MODAL = defineProvider({
 	],
 	connect: "either",
 	metered: true,
+	// Each sandbox and desktop sized as asked (modal.ts create: the CPUs as half as many physical cores, the memory in
+	// MiB, both limits), up to Modal's allocation ceilings, which can be lower on some hardware and for a GPU computer.
+	// Source: modal.com/docs/guide/sandbox-scale#sandbox-bursting (size catalog 12-07).
+	sizes: { sandbox: MODAL_SIZES, desktop: MODAL_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: ["archil"],
