@@ -61,28 +61,72 @@ const URL_PARTS = /^(https?:\/\/)(?:[^@/?#]*@)?([^/?#]*)([^?#]*)(?:\?([^#]*))?/i
 const INNER_USERINFO = /(https?:\/\/)[^@/?#\s]*@/gi;
 const ALNUM = /[A-Za-z0-9]/;
 
+/** @internal Characters of text the URL scrub has read (scrubUrls, scrubbedCut), which a test bounds by what a row
+ *  shows, never by what a tool returned. */
+export const scrubRead = { chars: 0 };
+
 /**
  * Every http(s) URL in `text` keeps its origin, its path and its query keys. Query values, the fragment and the
  * userinfo are dropped, the rule pi-browser applies to the URLs a model sees.
  */
 export function scrubUrls(text: string): string {
-  return text.replace(SCRUBBED_URL, (raw) => {
-    // A URL that starts after nothing but punctuation holding an apostrophe is the next of a compact quoted list
-    // (`'https://a','https://b'`): each is scrubbed alone. Never one past a "?" or "#" of the URL before it: that one is
-    // in its query or fragment (`?next='https://b/...'`), a value dropped with it. Each look back stops at a letter or a
-    // digit, and the scan for "?" and "#" goes once through `raw`, so this is linear.
-    const starts = [0];
-    let [scanned, valued] = [0, false];
-    for (const found of raw.matchAll(SCHEME)) {
-      if (found.index === 0) continue;
-      for (; scanned < found.index; scanned++) valued ||= raw[scanned] === "?" || raw[scanned] === "#";
-      if (valued) continue;
-      let quoted = false;
-      for (let i = found.index - 1; i > starts.at(-1)! && !ALNUM.test(raw[i]!); i--) quoted ||= raw[i] === "'";
-      if (quoted) starts.push(found.index);
+  scrubRead.chars += text.length;
+  return text.replace(SCRUBBED_URL, scrubFound);
+}
+
+/** Where a URL SCRUBBED_URL finds can start: its scheme and one character it runs on with. */
+const URL_START = new RegExp(SCRUBBED_URL.source.replace(/\+$/, ""), "i");
+/** SCRUBBED_URL, read from one place alone (its lastIndex set there). */
+const URL_AT = new RegExp(SCRUBBED_URL.source, "iy");
+
+/**
+ * `cut(scrubUrls(text), max)`, character for character, reading only as far into `text` as the cut shows: the head
+ * scrubUrls would make, URL by URL, until it is longer than `max`. A row shows a tool's result cut (CAPS.preview), and a
+ * result can be megabytes: scrubbing all of it to show the first few hundred characters held the event loop for seconds.
+ * The scrub's output is its text between URLs as it came and each URL scrubbed alone (scrubFound), in order, so a head
+ * of it longer than the cut decides the cut. Each URL is read whole, wherever it ends, as scrubUrls reads it.
+ */
+export function scrubbedCut(text: string, max: number): string {
+  let out = "";
+  let at = 0;
+  while (at < text.length && out.length <= max) {
+    // What still decides the cut: one character past `max`. A URL that starts inside that stretch is found whole: the
+    // stretch's search runs 8 characters on, the longest scheme and the character after it.
+    const need = max + 1 - out.length;
+    const found = text.slice(at, at + need + 8).search(URL_START);
+    if (found < 0 || found >= need) {
+      out += text.slice(at, at + need);
+      scrubRead.chars += Math.min(need + 8, text.length - at);
+      at += need;
+      break;
     }
-    return starts.map((start, i) => scrubUrl(raw.slice(start, starts[i + 1] ?? raw.length))).join("");
-  });
+    out += text.slice(at, at + found);
+    URL_AT.lastIndex = at + found;
+    const raw = URL_AT.exec(text)![0];
+    out += scrubFound(raw);
+    scrubRead.chars += found + raw.length;
+    at += found + raw.length;
+  }
+  return cut(out, max);
+}
+
+/** One URL scrubUrls found (SCRUBBED_URL), as it shows it. */
+function scrubFound(raw: string): string {
+  // A URL that starts after nothing but punctuation holding an apostrophe is the next of a compact quoted list
+  // (`'https://a','https://b'`): each is scrubbed alone. Never one past a "?" or "#" of the URL before it: that one is
+  // in its query or fragment (`?next='https://b/...'`), a value dropped with it. Each look back stops at a letter or a
+  // digit, and the scan for "?" and "#" goes once through `raw`, so this is linear.
+  const starts = [0];
+  let [scanned, valued] = [0, false];
+  for (const found of raw.matchAll(SCHEME)) {
+    if (found.index === 0) continue;
+    for (; scanned < found.index; scanned++) valued ||= raw[scanned] === "?" || raw[scanned] === "#";
+    if (valued) continue;
+    let quoted = false;
+    for (let i = found.index - 1; i > starts.at(-1)! && !ALNUM.test(raw[i]!); i--) quoted ||= raw[i] === "'";
+    if (quoted) starts.push(found.index);
+  }
+  return starts.map((start, i) => scrubUrl(raw.slice(start, starts[i + 1] ?? raw.length))).join("");
 }
 
 /**
