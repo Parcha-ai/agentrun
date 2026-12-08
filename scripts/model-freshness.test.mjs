@@ -108,7 +108,7 @@ test('a gateway with no /model/info: its /v1/models, which names no mode, is rea
 const NOW = Date.UTC(2026, 11, 8, 12);
 const DAY = 86_400;
 const ago = days => Math.floor(NOW / 1000) - days * DAY;
-const orModel = (id, days, prompt, completion, { open = false, out = ['text'] } = {}) => ({ id, created: ago(days), is_open_weight: open, pricing: { prompt, completion }, architecture: { output_modalities: out } });
+const orModel = (id, days, prompt, completion, { open = false, out = ['text'], expires = null } = {}) => ({ id, created: ago(days), is_open_weight: open, expiration_date: expires, pricing: { prompt, completion }, architecture: { output_modalities: out } });
 const OPENROUTER = {
   data: [
     orModel('meta/muse-ember', 29, '0.0000001', '0.0000005'),
@@ -121,7 +121,12 @@ const OPENROUTER = {
     orModel('stealth/tinsel-alpha', 0, '0', '0'),
     orModel('google/gemini-omni-1.2-flash', 2, '0.000001', '0.000004', { out: ['text', 'image'] }),
     orModel('x-ai/grok-4.8', 20, '0.000002', '0.000006'),
-    orModel('openai/gpt-5.6-sol', 60, '0.0000055', '0.000033'),
+    orModel('openai/gpt-5.6-sol', 60, '0.0000055', '0.000033', { expires: '2026-12-11' }),
+    orModel('openai/gpt-4o-2024-05-13', 900, '0.000005', '0.000015', { expires: '2027-01-13' }),
+    orModel('meta/muse-ember-1.2:free', 1, '0', '0'),
+    orModel('meta/muse-ember:free', 3, '0', '0'),
+    orModel('openai/gpt-7-preview', 2, '0', '0'),
+    orModel('google/gemma-5-it', 30, '0', '0'),
     orModel('z-ai/glm-5.1', 90, '0.00000085', '0.0000027', { open: true }),
     orModel('~anthropic/claude-fable-latest', 40, '0.000008', '0.00004'),
     orModel('deepseek/deepseek-flash', 50, '0.000000303', '0.0000012'),
@@ -132,18 +137,19 @@ const OPENROUTER = {
 };
 const CATALOG = {
   anthropic: ['claude-opus-5-5'], google: ['gemini-4-neon'], meta: ['muse-ember-1.0'], openai: ['gpt-6.1-sol'], deepseek: ['deepseek-flash'],
-  openrouter: ['meta/muse-ember', 'openai/gpt-5.6-sol', 'z-ai/glm-5.1', '~anthropic/claude-fable-latest', 'deepseek/deepseek-flash', 'aion-labs/aion-3'],
+  openrouter: ['meta/muse-ember', 'openai/gpt-5.6-sol', 'z-ai/glm-5.1', '~anthropic/claude-fable-latest', 'deepseek/deepseek-flash', 'aion-labs/aion-3', 'google/gemma-5-it'],
 };
 const COSTS = {
   'meta/muse-ember': { input: 0.1, output: 0.5 }, 'openai/gpt-5.6-sol': { input: 5, output: 30 }, 'z-ai/glm-5.1': { input: 1.4, output: 4.4 },
   '~anthropic/claude-fable-latest': { input: 8, output: 40 }, 'deepseek/deepseek-flash': { input: 0.3, output: 1.2 },
-  'aion-labs/aion-3': { input: 1, output: 2 },
+  'aion-labs/aion-3': { input: 1, output: 2 }, 'google/gemma-5-it': { input: 0.1, output: 0.2 },
 };
 
 test('OpenRouter\'s answer is read as ids, dates and per-1M prices; a router\'s -1 is no fixed price', () => {
   const models = readOpenRouter(OPENROUTER);
   assert.equal(models.length, OPENROUTER.data.length);
-  assert.deepEqual(models.find(m => m.id === 'meta/muse-ember'), { id: 'meta/muse-ember', created: ago(29), chat: true, openWeight: false, input: 0.1, output: 0.5 });
+  assert.deepEqual(models.find(m => m.id === 'meta/muse-ember'), { id: 'meta/muse-ember', created: ago(29), chat: true, openWeight: false, input: 0.1, output: 0.5, expires: null });
+  assert.equal(models.find(m => m.id === 'openai/gpt-5.6-sol').expires, '2026-12-11');
   assert.deepEqual(models.find(m => m.id === 'openrouter/auto').input, null);
   assert.equal(models.find(m => m.id === 'google/gemini-omni-1.2-flash').chat, false);
 });
@@ -163,6 +169,7 @@ test('a malformed OpenRouter answer is refused whole, and what it says is never 
   assert.throws(() => readOpenRouter(bad(m => { m.created = NOW * 1000; })), /no valid date/, 'a date in microseconds cannot be printed');
   assert.equal(readOpenRouter(bad(m => { m.created = 1e10; })).length, OPENROUTER.data.length, 'the year 2286 can');
   assert.throws(() => readOpenRouter(bad(m => { m.architecture.output_modalities = 'text'; })), /no valid output/);
+  assert.throws(() => readOpenRouter(bad(m => { m.expiration_date = 'soon](https://evil.test)'; })), error => /meta\/muse-ember-1\.1 has no valid expiration date/.test(error.message) && !/evil/.test(error.message));
 });
 
 test('OpenRouter\'s new models: listed in the last 8 days, from a vendor the catalog covers, chat, under an id the catalog lacks however it is spelled', () => {
@@ -187,6 +194,28 @@ test('the vendors OpenRouter is read for are data, and each maps to providers th
   assert.ok(providers.has('openrouter'));
 });
 
+test('a free or preview listing (an id ending :free, or a price of 0) is told on its own line, never as new and priced, nor as a price mismatch', () => {
+  const { added, free, repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(free.map(m => m.id), ['meta/muse-ember-1.2:free', 'openai/gpt-7-preview']);
+  assert.ok(!added.some(m => free.some(f => f.id === m.id)));
+  assert.ok(!repriced.some(m => m.id === 'google/gemma-5-it'), 'a catalog model OpenRouter lists at 0 is no price mismatch');
+  const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added, free, repriced, expiring: [] } });
+  assert.match(text, /^Free or preview, not priced:\n- `meta\/muse-ember-1\.2:free`: listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.2:free\n- `openai\/gpt-7-preview`: listed 2026-12-06\. https:\/\/openrouter\.ai\/openai\/gpt-7-preview$/m);
+});
+
+test('a catalog model OpenRouter will stop serving (its expiration_date) is told with the date', () => {
+  const { expiring } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
+  assert.deepEqual(expiring, [{ id: 'openai/gpt-5.6-sol', expires: '2026-12-11' }]);
+  const { behind, text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring } });
+  assert.equal(behind, true);
+  assert.match(text, /^Expiring on OpenRouter, though serve's catalog lists them:\n- `openai\/gpt-5\.6-sol`: expires 2026-12-11\. https:\/\/openrouter\.ai\/openai\/gpt-5\.6-sol$/m);
+});
+
+test('OpenRouter is the first check in the issue', () => {
+  const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring: [] } });
+  assert.ok(text.startsWith('## OpenRouter\n'), text.slice(0, 40));
+});
+
 test('a catalog model OpenRouter prices otherwise is told with both prices per 1M, from any vendor; an open-weight model, priced by its host, is not compared', () => {
   const { repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
   assert.deepEqual(repriced, [
@@ -199,12 +228,12 @@ test('the report lists OpenRouter\'s new and repriced models, one line each, wit
   const openrouter = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
   const { behind, failed, text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter });
   assert.deepEqual([behind, failed], [true, false]);
-  assert.match(text, /\n## OpenRouter\n/);
+  assert.match(text, /^## OpenRouter\n/);
   assert.match(text, /^- `meta\/muse-ember-1\.1`: \$0\.1 in, \$0\.5 out per 1M tokens, listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.1$/m);
   assert.match(text, /^- `openai\/gpt-5\.6-sol`: OpenRouter \$5\.5 in, \$33 out per 1M tokens; the catalog \$5 in, \$30 out\. https:\/\/openrouter\.ai\/openai\/gpt-5\.6-sol$/m);
-  const current = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], repriced: [] } });
+  const current = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], free: [], repriced: [], expiring: [] } });
   assert.deepEqual([current.behind, current.failed], [false, false]);
-  assert.match(current.text, /## OpenRouter\nNo new model in the last 8 days that serve's catalog lacks, and every catalog model it prices is at the catalog's price\./);
+  assert.match(current.text, /## OpenRouter\nNo new model in the last 8 days that serve's catalog lacks, none of its models expiring, and every one it prices at the catalog's price\./);
 });
 
 test('an OpenRouter read that fails is a failed check, never nothing new: the issue stays open with the failure', async () => {
