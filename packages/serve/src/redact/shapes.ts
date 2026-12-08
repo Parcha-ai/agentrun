@@ -33,12 +33,13 @@ type Named = Scanned & {
   readonly ci?: true;
 };
 
-type ShareFormat = Prefix & {
-  readonly kind: "format";
-  readonly scan: "share";
-  readonly display: true;
-  readonly patternName: string;
-  readonly pattern: RegExp;
+type Credential = Scanned & {
+  readonly scan: "credential";
+  readonly tail: RegExp;
+  readonly look: number;
+  readonly body?: "alnum" | "base64" | "dotted" | "signed";
+  readonly extend?: "part";
+  readonly sharePatternName?: string;
 };
 
 type DisplayOnly = Prefix & {
@@ -56,7 +57,7 @@ type Money = Prefix & {
   readonly digits?: true;
 };
 
-export type ShapeRow = PrefixRun | PrefixFixed | Named | ShareFormat | DisplayOnly | Money;
+export type ShapeRow = PrefixRun | PrefixFixed | Named | Credential | DisplayOnly | Money;
 
 /** In matcher order. A display prefix is public format text that can appear in a cut description. */
 export const SHAPE_ROWS: readonly ShapeRow[] = [
@@ -74,17 +75,40 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true },
   { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label" },
 
-  // The share scrubber keeps its existing bounded matches and the same cut descriptions.
-  { kind: "format", id: "huggingface-token", prefixes: ["hf_"], scan: "share", display: true, patternName: "HF_TOKEN", pattern: /hf_[A-Za-z0-9]{30,64}/g },
-  { kind: "format", id: "digitalocean-token", prefixes: ["dop_v1_", "doo_v1_", "dor_v1_"], scan: "share", display: true, patternName: "DIGITALOCEAN_TOKEN", pattern: /do[opr]_v1_[a-f0-9]{64}/g },
-  { kind: "format", id: "pypi-token", prefixes: ["pypi-AgEIcHlwaS5vcmc"], scan: "share", display: true, patternName: "PYPI_TOKEN", pattern: /pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{32,4096}/g },
-  { kind: "format", id: "sendgrid-key", prefixes: ["SG."], scan: "share", display: true, patternName: "SENDGRID_KEY", pattern: /SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g },
+  { kind: "format", id: "huggingface-token", name: "Hugging Face token", prefixes: ["hf_"], scan: "credential", tail: /^[A-Za-z0-9]{30,64}/, look: 64, body: "alnum", display: true, sharePatternName: "HF_TOKEN" },
+  { kind: "format", id: "digitalocean-token", name: "DigitalOcean token", prefixes: ["dop_v1_", "doo_v1_", "dor_v1_"], scan: "credential", tail: /^[a-f0-9]{64}/, look: 64, display: true, sharePatternName: "DIGITALOCEAN_TOKEN" },
+  { kind: "format", id: "pypi-token", name: "PyPI token", prefixes: ["pypi-AgEIcHlwaS5vcmc"], scan: "credential", tail: /^[A-Za-z0-9_-]{32,4096}/, look: 4096, extend: "part", display: true, sharePatternName: "PYPI_TOKEN" },
+  { kind: "format", id: "sendgrid-key", name: "SendGrid key", prefixes: ["SG."], scan: "credential", tail: /^[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/, look: 66, body: "dotted", display: true, sharePatternName: "SENDGRID_KEY" },
+  { kind: "format", id: "stripe-key", name: "Stripe key", prefixes: ["sk_live_", "rk_live_", "sk_test_", "rk_test_"], scan: "credential", tail: /^[A-Za-z0-9]{24,128}/, look: 128, body: "alnum" },
+  { kind: "format", id: "gitlab-token", name: "GitLab token", prefixes: ["glpat-"], scan: "credential", tail: /^[A-Za-z0-9_-]{20,128}/, look: 128, display: true },
+  { kind: "format", id: "npm-token", name: "npm token", prefixes: ["npm_"], scan: "credential", tail: /^\w{36}/, look: 36, display: true },
+  { kind: "format", id: "linear-token", name: "Linear token", prefixes: ["lin_api_"], scan: "credential", tail: /^\w{32,128}/, look: 128 },
+  { kind: "format", id: "groq-key", name: "Groq key", prefixes: ["gsk_"], scan: "credential", tail: /^[A-Za-z0-9]{52}/, look: 52, body: "alnum" },
+  { kind: "format", id: "tailscale-key", name: "Tailscale key", prefixes: ["tskey-"], scan: "credential", tail: /^[a-z]{2,20}-\w{8,40}-\w{16,60}/, look: 122 },
+  { kind: "format", id: "notion-token", name: "Notion token", prefixes: ["ntn_"], scan: "credential", tail: /^\d{11}[A-Za-z0-9]{35}/, look: 46 },
+  { kind: "format", id: "onepassword-token", name: "1Password token", prefixes: ["ops_"], scan: "credential", tail: /^eyJ[A-Za-z0-9+/]{48,1021}={0,2}/, look: 1026, body: "base64" },
+  { kind: "format", id: "vault-service-token", name: "Vault service token", prefixes: ["hvs."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,256}/, look: 256 },
+  { kind: "format", id: "vault-batch-token", name: "Vault batch token", prefixes: ["hvb."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,512}/, look: 512 },
+  { kind: "format", id: "vault-recovery-token", name: "Vault recovery token", prefixes: ["hvr."], scan: "credential", tail: /^[A-Za-z0-9_-]{24,256}/, look: 256 },
+  { kind: "format", id: "vercel-token", name: "deployment token", prefixes: ["vcp_", "vci_", "vca_", "vcr_", "vck_"], scan: "credential", tail: /^[A-Za-z0-9]{20,60}/, look: 60, body: "alnum" },
+  { kind: "format", id: "databricks-token", name: "Databricks token", prefixes: ["dapi"], scan: "credential", tail: /^[A-Fa-f0-9]{32}(?:-\d)?/, look: 34 },
+  { kind: "format", id: "figma-token", name: "Figma token", prefixes: ["figd_"], scan: "credential", tail: /^[A-Za-z0-9_-]{40,200}/, look: 200 },
+  { kind: "format", id: "shopify-token", name: "Shopify token", prefixes: ["shppa_", "shpca_", "shpat_", "shpss_"], scan: "credential", tail: /^[A-Za-z0-9]{32,64}/, look: 64, body: "alnum" },
+  { kind: "format", id: "grafana-cloud-token", name: "Grafana Cloud token", prefixes: ["glc_"], scan: "credential", tail: /^[A-Za-z0-9+/]{32,400}={0,2}/, look: 402, body: "base64" },
+  { kind: "format", id: "grafana-service-token", name: "Grafana service token", prefixes: ["glsa_"], scan: "credential", tail: /^[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}/, look: 41 },
+  { kind: "format", id: "sentry-organization-token", name: "Sentry organization token", prefixes: ["sntrys_eyJ"], scan: "credential", tail: /^[A-Za-z0-9+/]{8,509}={0,2}_[A-Za-z0-9_-]{43}/, look: 555, body: "signed" },
+  { kind: "format", id: "sentry-user-token", name: "Sentry token", prefixes: ["sntryu_", "sntrya_"], scan: "credential", tail: /^[A-Fa-f0-9]{64}/, look: 64 },
+  { kind: "format", id: "doppler-token", name: "Doppler token", prefixes: ["dp.pt.", "dp.st.", "dp.sa.", "dp.said.", "dp.ct.", "dp.scim.", "dp.audit."], scan: "credential", tail: /^(?:[A-Za-z0-9_-]{1,64}\.)?[A-Za-z0-9]{40,64}/, look: 129, body: "dotted" },
+  { kind: "format", id: "supabase-access-token", name: "Supabase access token", prefixes: ["sbp_oauth_", "sbp_v0_", "sbp_"], scan: "credential", tail: /^[a-f0-9]{40}/, look: 40 },
+  { kind: "format", id: "supabase-secret-key", name: "Supabase secret key", prefixes: ["sb_secret_"], scan: "credential", tail: /^[A-Za-z0-9_-]{30,80}/, look: 80 },
+  { kind: "format", id: "replicate-token", name: "Replicate token", prefixes: ["r8_"], scan: "credential", tail: /^[A-Za-z0-9]{37,40}/, look: 40, body: "alnum" },
+  { kind: "format", id: "rubygems-token", name: "RubyGems token", prefixes: ["rubygems_"], scan: "credential", tail: /^[a-f0-9]{48}/, look: 48 },
+  { kind: "format", id: "postman-key", name: "Postman key", prefixes: ["PMAK-"], scan: "credential", tail: /^[a-f0-9]{24}-[a-f0-9]{34}/, look: 59 },
+  { kind: "format", id: "age-key", name: "age private key", prefixes: ["AGE-SECRET-KEY-1"], scan: "credential", tail: /^[023456789ACDEFGHJKLMNPQRSTUVWXYZ]{58}/, look: 58 },
 
   // Existing cut descriptions for values found by another rule.
   { kind: "format", id: "age-key", prefixes: ["AGE-SECRET-KEY-"], scan: "display", display: true },
   { kind: "format", id: "model-api-key", prefixes: ["sk-ant-", "sk-proj-"], scan: "display", display: true },
-  { kind: "format", id: "gitlab-token", prefixes: ["glpat-"], scan: "display", display: true },
-  { kind: "format", id: "npm-token", prefixes: ["npm_"], scan: "display", display: true },
 
   // Learning-only numbers take their meaning from the words before them.
   // Account numbers have at least six digits. A count before the word, a date, a year, or a card's last four stays.
@@ -115,4 +139,15 @@ export const DISPLAY_PREFIXES = SHAPE_ROWS
   .flatMap((row) => row.prefixes)
   .sort((a, b) => b.length - a.length);
 
-export const SHARE_FORMATS = SHAPE_ROWS.filter((row) => row.scan === "share");
+export const CREDENTIAL_FORMATS = SHAPE_ROWS.filter((row) => row.scan === "credential");
+
+export function literalPrefixes(prefixes: readonly string[]): string {
+  return prefixes.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+}
+
+/** These share rules keep their original boundaries and precedence. */
+export const SHARE_FORMATS = CREDENTIAL_FORMATS.flatMap(({ id, prefixes, tail, sharePatternName }) => {
+  if (!sharePatternName) return [];
+  const starts = literalPrefixes(prefixes);
+  return [{ id, patternName: sharePatternName, pattern: new RegExp(`(?:${starts})${tail.source.slice(1)}`, "g") }];
+});
