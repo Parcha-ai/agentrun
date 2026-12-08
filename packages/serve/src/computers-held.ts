@@ -1225,11 +1225,11 @@ const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promis
   ...(isEnded(run) ? await endedOf(deps, run) : {}),
 });
 
-/** Whether computer `run` came up and was let go: ended, and live before it: its hold says why it went (a release, a
- *  cancel of its run, its cap, its idle minutes, a lost runner), which only a hold that came up can, or its provider
- *  made it a computer (an interval: deps.intervals). An attempt that never came up has neither. */
-const cameUpAndWent = async (deps: ComputersDeps, run: RunRead): Promise<boolean> =>
-  isEnded(run) && (run.computer?.held?.why !== undefined || (await deps.intervals(run.run_id)).length > 0);
+/** Whether computer `run` came up and was let go: ended, its hold saying why it went (a release, a cancel of its run, its
+ *  cap, its idle minutes, a lost or failed run: computer-held-routes.ts heldField), which only a hold that came up does.
+ *  An attempt that never came up says none, even one whose provider made it a computer it never connected to (an
+ *  interval proves its create, not that it was ready): its start goes on to the next provider. */
+const cameUpAndWent = (run: RunRead): boolean => isEnded(run) && run.computer?.held?.why !== undefined;
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
  *  with where it is; once up, its computer's read (`id` the run of the provider it came up on) with `tried`; once over,
@@ -1238,7 +1238,7 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
   const run = await heldRunOf(call, runId);
   if (!walkFirst(run)) return { status: 200, body: await readOf(call, deps, run) };
   const last = (await walkOf(call, runId)).attempts.at(-1)!;
-  if (await cameUpAndWent(deps, last)) return { status: 200, body: await readOf(call, deps, last) };
+  if (cameUpAndWent(last)) return { status: 200, body: await readOf(call, deps, last) };
   const at = await stepOf(call, deps, runId, false);
   if (at.state === "over") throw at.refusal;
   if (at.state === "starting") return { status: 202, body: await startingAnswer(deps, run, String(run.computer?.kind ?? ""), at) };
@@ -1273,7 +1273,7 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
-      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !(await cameUpAndWent(deps, run)))) continue;
+      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
       held.push({
         id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), size: sizedOf(run), ...(await jobOf(deps, run)),
         ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
