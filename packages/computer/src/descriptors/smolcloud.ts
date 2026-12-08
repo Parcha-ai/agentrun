@@ -10,6 +10,10 @@ export const SMOLCLOUD = defineProvider({
 	label: "smol cloud",
 	keys: [{ name: "SMOLCLOUD_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Each machine sized as asked, its create's resources.cpus and memoryMb (smolcloud.ts create): 1 to 32 whole vCPUs,
+	// 256 MiB to 32 GiB, the top self-serve plan's bounds; a lower plan's account has lower ceilings. Source:
+	// www.smolmachines.com/docs/cloud/api-reference (size catalog 12-07).
+	sizes: { sandbox: { range: { cpus: { least: 1, most: 32, whole: true }, memoryGb: { least: 0.25, most: 32 } } } },
 	mounts: [],
 	unmounted: { sync: "smol cloud binds each machine's own storage disk at /workspace, and a synced folder can be held only where nothing is mounted there" },
 	// All three are ours: root in the guest makes a network namespace, so init's fence holds none and its egress proxy

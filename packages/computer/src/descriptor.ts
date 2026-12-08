@@ -8,6 +8,7 @@ import type { ComputerKind } from "./protocol.js";
 import type { Isolation, NetworkForm } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
+import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
 
 /** One key a provider takes in Settings: its serve-side name, the create() option it fills, and whether it is needed. */
 export interface DescriptorKey {
@@ -96,6 +97,16 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly sized?: boolean;
 	/**
+	 * The sizes its create gives a sandbox and a desktop, by kind, as its adapter honors them (sizes.ts ComputerSizes): a
+	 * range, named sizes it picks by the CPUs and memory asked, the size it gives with none asked. With the size of each
+	 * exact type among its configurations (KindCapabilities.size), a kind's catalog (sizeCatalog), which the router fits
+	 * a requested size to. A kind absent, with no sized type: a computer of it is the size the vendor makes, and a
+	 * request for a size skips it.
+	 */
+	readonly sizes?: ProviderSizes;
+	/** Why a computer of it can't be sized as asked, in one sentence naming no field (E2B's template fixes it). */
+	readonly unsized?: string;
+	/**
 	 * The mount kinds its computers take beside the synced folder, bind or archil; [] for none. sync is never listed: it
 	 * is derived (syncs, derivedMounts), and capabilities().mount declares both.
 	 */
@@ -150,6 +161,15 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * provider's own check() still judges the image. Absent: its images are its defaultImage alone.
 	 */
 	readonly imageEnv?: string;
+	/**
+	 * The images a caller may start its sandboxes from beyond its configurations' (a held computer's needs.image, an
+	 * agent's setting image; kinds.ts imageChoice): `names`, what a name is here, in words (a registry ref, the vendor's
+	 * own image id or name), which its check() judges; `builds`, true where it builds an image from a spec (image-spec.ts:
+	 * FROM a registry ref, build steps, env) at the vendor, its built providers' buildImage(). Absent: its configurations'
+	 * images alone, and a spec is refused in words. `refused`: never a descriptor's; a server whose machines of it dial
+	 * it says why none of them is taken there (dialImages).
+	 */
+	readonly images?: { readonly names: string; readonly builds: boolean; readonly refused?: string };
 	/**
 	 * How the server reaches its machines, where they may dial it (MachineHost facts.connect "dial": every connection goes
 	 * over the socket the machine's computerd dials, which the server's attach hub takes). "dial": always (Fly Machines,
@@ -227,6 +247,8 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	problems.push(...providerSizesProblems(d.sizes));
+	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");
 	if (!Array.isArray(d.mounts) || d.mounts.some((kind) => kind !== "bind" && kind !== "archil")) problems.push("mounts is not a list of mount kinds (bind, archil): sync is derived, never listed");
 	if (d.unmounted !== undefined) {
@@ -247,10 +269,21 @@ export function descriptorProblems(value: unknown): string[] {
 	else {
 		if (d.capabilities.some((one) => !(ISOLATIONS as readonly unknown[]).includes(one.isolation))) problems.push(`each configuration says its isolation: ${ISOLATIONS.join(", ")}`);
 		const images = new Set<string>();
+		const types = new Set<string>();
 		for (const one of d.capabilities) {
 			if (one.image !== undefined && (typeof one.image !== "string" || one.image.trim() === "" || one.image !== one.image.trim())) problems.push(`a configuration's image ${JSON.stringify(one.image)} is not a name`);
 			else if (one.image !== undefined && images.has(`${one.kind} ${one.image}`)) problems.push(`two ${one.kind} configurations have the image ${one.image}`);
 			else if (one.image !== undefined) images.add(`${one.kind} ${one.image}`);
+			if (one.type !== undefined) {
+				if (typeof one.type !== "string" || one.type.trim() === "" || one.type !== one.type.trim()) problems.push(`a configuration's type ${JSON.stringify(one.type)} is not a name`);
+				else if (one.image === undefined) problems.push(`the ${one.kind} type ${one.type} needs a named image`);
+				else if (types.has(`${one.kind} ${one.type}`)) problems.push(`two ${one.kind} configurations have the type ${one.type}`);
+				else types.add(`${one.kind} ${one.type}`);
+			}
+			if (one.size !== undefined) {
+				if (one.type === undefined) problems.push(`a ${one.kind} configuration's size needs its exact type`);
+				else problems.push(...sizesProblems({ default: { ...one.size, name: one.type } }).map((problem) => problem.replace("sizes.default", `the ${one.kind} type ${one.type}'s size`)));
+			}
 			if (one.options !== undefined && (typeof one.options !== "object" || one.options === null || Array.isArray(one.options))) problems.push("a configuration's options are an object, as create() takes them");
 		}
 	}
@@ -276,6 +309,9 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
 	if (d.secrets !== undefined && (typeof d.secrets?.option !== "string" || d.secrets.option === "")) problems.push("secrets names the option it fills");
 	if (d.imageEnv !== undefined && (typeof d.imageEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(d.imageEnv))) problems.push("imageEnv is an environment variable name (capital letters, digits and underscores)");
+	if (d.images !== undefined && (typeof d.images?.names !== "string" || d.images.names.trim() === "" || typeof d.images.builds !== "boolean")) problems.push("images is { names, builds }: what an image's name is here, in words, and whether it builds a spec");
+	else if (d.images !== undefined && !(Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.kind === "linux"))) problems.push("images is a sandbox's: no configuration is of kind linux");
+	else if (d.images?.refused !== undefined) problems.push("images.refused is a server's (dialImages), never a descriptor's");
 	if (d.hostEnv !== undefined && (!Array.isArray(d.hostEnv) || d.hostEnv.some((name) => typeof name !== "string" || name === ""))) problems.push("hostEnv is a list of environment variable names");
 	if (d.hostCommand !== undefined) {
 		const { command, from, builds } = (d.hostCommand ?? {}) as Partial<HostCommand>;
@@ -339,6 +375,20 @@ export function syncs(descriptor: Pick<ProviderDescriptor, "mounts" | "unmounted
 export function derivedMounts(descriptor: Pick<ProviderDescriptor, "mounts" | "unmounted" | "capabilities">): MountKind[] {
 	const sync = !descriptor.mounts.includes("sync") && descriptor.capabilities.some((one) => syncs(descriptor, one));
 	return [...descriptor.mounts, ...(sync ? (["sync"] as const) : [])];
+}
+
+/**
+ * `descriptor`'s caller images (images) on a server whose machines of it dial the server: each refused, saying why. A
+ * machine that dials runs the box image's agentrun-dial, which no caller's image has, by name, by its vendor id or built
+ * from a spec (a build layers in none: buildImage refuses on dial), so it would end instead of dialing. The words name
+ * the server setting that selects the connect, and exec, on which the same images start. Nothing for a provider that
+ * takes none.
+ */
+export function dialImages(descriptor: Pick<ProviderDescriptor, "label" | "images" | "settings">): { images?: NonNullable<ProviderDescriptor["images"]> } {
+	if (descriptor.images === undefined) return {};
+	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
+	const fix = setting === undefined ? "its machines on exec take them" : `set ${setting} to exec to start one`;
+	return { images: { ...descriptor.images, refused: `${descriptor.label}'s machines here dial this server, which starts them with the box image's agentrun-dial: a caller's own image, by name, by id or built from a spec, has none, so its machine would end instead of dialing. Start from ${descriptor.label}'s own image, or ${fix}` } };
 }
 
 /**

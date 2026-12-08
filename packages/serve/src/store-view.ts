@@ -15,7 +15,8 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
@@ -26,6 +27,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
+import { forgetKeptAnswers } from "./kept-answers.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -66,7 +68,7 @@ import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -96,6 +98,7 @@ import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import type { RecordingView } from "./run-recordings.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
+import { readAudits } from "./learn/audit.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
 import { ByteLru } from "./byte-lru.js";
@@ -166,16 +169,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   return out;
 }
 /** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
- *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
- *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
- *  (agent-delete.ts). What it dropped, by slot and key. */
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
+ *  whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of
+ *  this process (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
-  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
+  const answers = forgetKeptAnswers(store, runId) ? [`answers ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...answers, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -234,7 +238,8 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
  *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
  *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
- *  for capacity (computer-capacity.ts capacityEnd), the one retryable failure, `details.reason` `capacity`; every other failure is run_failed. */
+ *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`; every other failure is run_failed. */
 const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -242,6 +247,12 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
   const capacity = capacityEndMessage(summary);
   if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
+  // A computer whose provider was not reached past its launch's tries (computer-capacity.ts unreachedEnd): retryable too.
+  const unreached = unreachedEndMessage(summary);
+  if (unreached !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unreached, retryable: true, details: { reason: UNREACHED_REASON } };
+  // A computer this server can't offer (its machines' dial it can't take, computer-unoffered.ts): computer_unavailable.
+  const unoffered = unofferedEndMessage(summary);
+  if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
@@ -356,6 +367,9 @@ interface StoreRun {
   /** Whether its end stored its cost unknown while this read, which reads its cost from its booking (an ended agentic run
    *  not native, or workflow, not imported), found no booked request: the end could not read the booking, nor can this. */
   readonly endUnread?: boolean;
+  /** How many of its model requests its end booked cut (metrics.ts endCutsOf): still out when the end could wait no
+   *  longer, each counted at its hold, or unknown with none. Absent for none. */
+  readonly endCuts?: number;
   /** The cost its store's unknown one heals to (Runs.healCost), at the end it was read at: set while its stored cost is
    *  null with no bound and its booking gives a figure, written by the end's own rule (endCostOf: a bound when a cut
    *  request's hold is counted in it). */
@@ -742,6 +756,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // rule its end will store it by, and nothing is healed.
   const endSaidCost = endCost && !lookingBack ? endSaid !== undefined : false;
   const endUnread = !lookingBack && bookedCost !== undefined && !endCost && endSaid === null;
+  // The requests its end booked cut, read where its cost is its booking's (endCost).
+  const endCuts = endCost ? endCutsOf(records.entries as never) : 0;
   const heal = lookingBack ? undefined : healOf(endCost, runRow);
   const factory: StoreRun["factory"] = deps.factory ? {
     lifecycle_version: await store.runs.changesHead(),
@@ -751,7 +767,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -811,6 +827,9 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   const unread = run.endUnread && usd === null && words.unpriced === undefined && !words.upper_bound ? { unknown: "booking_unread" as const } : undefined;
   const counted = words.so_far_usd !== undefined && words.unpriced !== undefined ? { so_far_usd: words.so_far_usd, unpriced: words.unpriced } : undefined;
   const upper = words.upper_bound ? { upper_bound: true as const } : undefined;
+  // The requests its end booked cut (still out when it could wait no longer): counted at their hold in a bound, or among
+  // the unpriced with none, and said, so neither reads as a figure with no reason.
+  const endCut = run.endCuts ? { cut_at_end: run.endCuts } : undefined;
   // A request billed to a person's plan costs no dollars, however it ended (the kernel's turnCostOf): every reader counts it
   // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on the
   // login's harness was on Claude Code's login (claude-login.ts), any other on the ChatGPT sign-in. Read with its model
@@ -825,7 +844,7 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   const tokens = tokensOfView(run);
   // The budgets the cap is split into, as given (run-limits.ts): none on a run started without them.
   const limits = run.view.meta.limits;
-  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}),...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
+  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}), ...(endCut ?? {}), ...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
 }
 
 /** What run `runId`'s paid tool calls cost, the run read's `cost.tools_usd` (server.ts allInViewOf): the charges its
@@ -1128,6 +1147,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
     ...(launch?.effort ? { effort: launch.effort } : {}),
+    // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
+    // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.
+    ...(launch?.pane ? { pane: launch.pane } : {}),
     created_at: iso(runRow.startedAt),
     updated_at: iso(run.updatedAtMs),
     ended_at: endedAtMs === null ? null : iso(endedAtMs),
@@ -1146,7 +1168,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     audit_of: launch?.audit?.of ?? null,
     // The learning work the run started beside its turn (its compile turn, its check's replays, its audit's shadow), what
     // a caller revokes the run's own key on once the run is terminal and this is not running (learning-work.ts).
-    learning_work: await learningWorkOf(store, runId, run.ownLearning),
+    // Its audit's shadow listed from its start, its verdict the ledger's row of this run once written.
+    learning_work: await learningWorkOf(store, runId, run.ownLearning, async (shadowRun) => (await readAudits(store.learning, row.agent)).findLast((one) => one.source === "shadow" && one.run === runId && one.shadow_run === shadowRun)?.agreed ?? null),
     // The path it took and the learned workflow that served it, as its record keeps them: the read the cost per run makes
     // (store-reads/learning.ts pathViewOf).
     ...pathViewOf(runRow, row.kind, launch ? learningStartOf(launch) : undefined),

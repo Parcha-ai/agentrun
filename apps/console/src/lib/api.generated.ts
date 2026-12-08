@@ -340,6 +340,7 @@ export interface components {
       rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
+    cut_at_end?: number;
     tokens?: {
       input: number;
       output: number;
@@ -357,6 +358,18 @@ export interface components {
     shadow_usd?: number | null;
     check_usd?: number | null;
     share_usd?: number | null;
+    learning_spend?: {
+      room_usd: number | null;
+      billable_usd: number | null;
+      absorbed_usd: number | null;
+      bill_usd: number | null;
+      lines: {
+        kind: "compile" | "followup" | "check" | "shadow";
+        usd: number | null;
+        billable_usd: number | null;
+        absorbed_usd: number | null;
+      }[];
+    };
     plan?: {
       requests: number;
       tokens: number;
@@ -437,11 +450,17 @@ export interface components {
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
       provider?: string;
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       persistent?: boolean;
       surface?: "code" | "tools";
       exec?: boolean;
@@ -965,6 +984,7 @@ export interface components {
     cost: components["Cost"];
     poll_after_ms: number;
     existing?: true;
+    pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1114,23 +1134,29 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       at: string;
       workflows?: {
@@ -1209,10 +1235,16 @@ export interface components {
       deadline_at: string | null;
       dropped?: {
         kind: "replay" | "shadow";
-        reason: "no_budget";
+        reason: "learning_bound" | "no_budget";
         at: string;
         detail: string;
       }[];
+      shadow?: {
+        run_id: string;
+        state: "running" | "completed" | "failed" | "cancelled" | "lost";
+        agreed: boolean | null;
+        cost_usd: number | null;
+      };
     };
     learning_receipt?: {
       text: string;
@@ -1221,7 +1253,7 @@ export interface components {
         why: "agent" | "server" | "use" | "other_disk";
       } | {
         kind: "dropped";
-        reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+        reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
       } | {
         kind: "corrections_added";
         count: number;
@@ -1230,6 +1262,7 @@ export interface components {
         workflow: string | null;
         kept: boolean;
         draft?: true;
+        check?: "started";
       } | {
         kind: "workflow_served";
         workflow: string;
@@ -1238,6 +1271,11 @@ export interface components {
       } | {
         kind: "workflow_handed_back";
         workflow: string;
+      } | {
+        kind: "workflow_audited";
+        workflow: string;
+        ended: boolean;
+        agreed: boolean | null;
       } | {
         kind: "workflow_called";
         workflow: string;
@@ -1271,7 +1309,7 @@ export interface components {
       } | {
         kind: "compile";
         outcome: "refused";
-        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+        reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
       } | {
         kind: "compile";
         outcome: "errored";
@@ -1425,7 +1463,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
     };
     limit?: "usd" | "requests";
   };
@@ -1449,6 +1487,18 @@ export interface components {
     next_cursor: string | null;
     scope?: "active" | "review";
     observed_at?: string;
+    working?: {
+      run_id: string;
+      agent_id: string;
+      status: "working";
+      state: string;
+      cost: {
+        usd: number | null;
+        cap_usd: number | null;
+      };
+      behind: boolean;
+      held: boolean;
+    }[];
   };
   RunResult: {
     output: unknown;
@@ -1477,17 +1527,23 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -1606,7 +1662,7 @@ export interface components {
     error?: components["RunError"] | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       workflows?: {
         file: string;
@@ -1813,7 +1869,7 @@ export interface components {
     tool_result_text?: string | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
     };
   };
@@ -2806,6 +2862,10 @@ export interface operations {
       image?: string;
     };
   };
+  deleteWorkspaceDiskFile: {
+    body: never;
+    answer: never;
+  };
   discardSuggestion: {
     body: never;
     answer: {
@@ -3128,6 +3188,7 @@ export interface operations {
           by: "person" | "run";
           at: string;
         };
+        needs_runs?: number;
       }[];
       log: {
         items: {
@@ -3364,13 +3425,31 @@ export interface operations {
       id: components["Id"];
       provider: string | null;
       kind: string | null;
-      state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+      state: "starting" | "waiting" | "ended" | null;
+      ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
       } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       run_status: components["RunStatus"];
       tried?: {
         provider: string;
@@ -3380,11 +3459,27 @@ export interface operations {
         reason?: string;
         left?: string;
       }[];
+      processes?: {
+        process_id: string;
+        exit_code: number | null;
+        signal: string | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
+      }[];
     } | {
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];
@@ -3393,6 +3488,34 @@ export interface operations {
         reason?: string;
         left?: string;
       }[];
+    };
+  };
+  getHeldComputerExec: {
+    body: never;
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      running: boolean;
+      argv: string[];
+      started_at: number;
+      ended_at: number | null;
+      exit_code: number | null;
+      signal: string | null;
+      ended_by: "itself" | "release" | "cap" | "idle" | null;
+      kept_until: number | null;
+      stdout: {
+        size: number;
+        from: number;
+        data: string;
+        encoding: "base64";
+      };
+      stderr: {
+        size: number;
+        from: number;
+        data: string;
+        encoding: "base64";
+      };
+      unread?: true;
     };
   };
   getLearnedWorkflowReplay: {
@@ -3670,6 +3793,13 @@ export interface operations {
         labels?: string[];
         checked_at: string;
       };
+    };
+  };
+  getMcpServerComposioId: {
+    body: never;
+    answer: {
+      name: string;
+      composio_server_id: string | null;
     };
   };
   getModelGateway: {
@@ -4021,7 +4151,7 @@ export interface operations {
     answer: {
       run: string;
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       at: string;
       seed: string | null;
@@ -4054,6 +4184,7 @@ export interface operations {
         }[];
         digest: string | null;
         promoted: boolean | null;
+        stopped?: "learning_bound";
       } | null;
       draft_errors: string[];
       compile: {
@@ -4066,7 +4197,7 @@ export interface operations {
         first_error: string | null;
       } | {
         outcome: "refused";
-        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+        reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
       } | {
         outcome: "errored";
         reason: string;
@@ -5467,6 +5598,49 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
+        sizes: {
+          range: {
+            cpus: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb_per_cpu?: number;
+          } | null;
+          types: {
+            name: string;
+            via: "type" | "configuration" | "default";
+            cpus: number;
+            memory_gb: number;
+            disk_gb?: number;
+          }[];
+          gpus: {
+            type: string;
+            max: number;
+            per_gpu: {
+              cpus: number;
+              memory_gb: number;
+              disk_gb: number;
+            } | null;
+          }[];
+          unsized: string | null;
+        } | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
       }[];
       skipped: {
         provider: string;
@@ -5495,6 +5669,49 @@ export interface operations {
             images?: string[];
           } | null;
           images: string[];
+          own_images: {
+            names: string;
+            builds: boolean;
+          } | null;
+          sizes: {
+            range: {
+              cpus: {
+                least: number;
+                most: number;
+                whole: boolean;
+              };
+              memory_gb: {
+                least: number;
+                most: number;
+                whole: boolean;
+              };
+              memory_gb_per_cpu?: number;
+            } | null;
+            types: {
+              name: string;
+              via: "type" | "configuration" | "default";
+              cpus: number;
+              memory_gb: number;
+              disk_gb?: number;
+            }[];
+            gpus: {
+              type: string;
+              max: number;
+              per_gpu: {
+                cpus: number;
+                memory_gb: number;
+                disk_gb: number;
+              } | null;
+            }[];
+            unsized: string | null;
+          } | null;
+          size: {
+            via: "range" | "type" | "configuration" | "default";
+            name?: string;
+            cpus?: number;
+            memory_gb?: number;
+            disk_gb?: number;
+          } | null;
         }[];
         skipped: {
           provider: string;
@@ -5668,8 +5885,22 @@ export interface operations {
         id: components["Id"];
         provider: string | null;
         kind: string | null;
-        state: string;
+        state: "starting" | "waiting" | "ended";
+        ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
         until: string | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
+        name: string | null;
+        limits: {
+          max_seconds: number;
+        } | null;
+        age_s: number | null;
+        gpu_seconds: number;
       }[];
     };
   };
@@ -5728,7 +5959,7 @@ export interface operations {
         shadow_cost: number | null;
         at: string;
         turn?: string;
-        skipped?: "no allowance";
+        skipped?: "learning_bound" | "no allowance";
         parked?: true;
       }[];
     };
@@ -7390,6 +7621,12 @@ export interface operations {
       id: components["Id"];
       released: true;
       run_status: components["RunStatus"];
+      processes: {
+        process_id: string;
+        exit_code: number | null;
+        signal: string | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
+      }[];
     };
   };
   releaseRunComputer: {
@@ -8277,25 +8514,52 @@ export interface operations {
           type: string;
           count: number;
         };
-        image?: string;
+        image?: string | {
+          from: string;
+          build?: string[];
+          env?: Record<string, string>;
+        };
         isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+        size?: string;
+        cpus?: number;
+        memory_gb?: number;
       };
       prefer?: "fast" | "cheap";
       region?: string;
       hold_minutes?: number;
-      max_cost_usd?: number;
       wait?: boolean;
+      name?: string;
+      limits?: {
+        max_seconds?: number;
+      };
     };
     answer: {
       id: components["Id"];
       provider: string;
       kind: "sandbox" | "desktop" | "phone";
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
       } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
+      size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       why: {
         provider: string;
         unmeasured: boolean;
@@ -8316,6 +8580,49 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
+        sizes: {
+          range: {
+            cpus: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb_per_cpu?: number;
+          } | null;
+          types: {
+            name: string;
+            via: "type" | "configuration" | "default";
+            cpus: number;
+            memory_gb: number;
+            disk_gb?: number;
+          }[];
+          gpus: {
+            type: string;
+            max: number;
+            per_gpu: {
+              cpus: number;
+              memory_gb: number;
+              disk_gb: number;
+            } | null;
+          }[];
+          unsized: string | null;
+        } | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
       } | "named" | "replayed";
       tried: {
         provider: string;
@@ -8330,6 +8637,16 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];

@@ -4,16 +4,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable, Writable } from "node:stream";
 import { answerOf, logged } from "./agents.js";
+import type { Agentless } from "./computer-held.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { type Answered, type Call, MAX_ANSWER } from "./mcp-tool.js";
 
 /** On a request made here, never one off the wire: its POST /runs makes a computer held with no agent (runs-over-store.ts
- *  StartOptions.agentless). A symbol, so no client's header or body can say it; set only on a route's own call that asks
- *  for it (Call.agentless: the held computers' start, computers-held.ts), never on an MCP tool's. */
+ *  StartOptions.agentless), with its cap where it has one. A symbol, so no client's header or body can say it; set only on
+ *  a route's own call that asks for it (Call.agentless: the held computers' start, computers-held.ts), never on an MCP
+ *  tool's. */
 export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
 
-/** Whether `req` is one of this process's own calls that makes a computer held with no agent (AGENTLESS). */
-export const agentlessCall = (req: IncomingMessage): boolean => (req as IncomingMessage & { [AGENTLESS]?: true })[AGENTLESS] === true;
+/** The computer held with no agent `req`, one of this process's own calls, makes (AGENTLESS); undefined for any other. */
+export const agentlessCall = (req: IncomingMessage): Agentless | undefined => (req as IncomingMessage & { [AGENTLESS]?: Agentless })[AGENTLESS];
 
 /** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
 export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
@@ -83,7 +85,7 @@ export function inProcess(route: Route, caller: IncomingMessage, requestId: stri
     const target = `/v2${call.path}${search.size ? `?${search}` : ""}`;
     const body = call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
     const headers = { ...from, accept: "application/json", ...(call.body === undefined ? {} : { "content-type": "application/json" }), ...call.headers };
-    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(call.agentless && where === "request" ? { [AGENTLESS]: true } : {}) }) as unknown as IncomingMessage;
+    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
     const res = new Answer(limit, requestId);
     try {
       await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);

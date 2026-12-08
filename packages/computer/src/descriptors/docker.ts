@@ -8,6 +8,9 @@ export const DOCKER = defineProvider({
 	label: "Docker",
 	keys: [],
 	metered: false,
+	// Its create sets a cgroup's CPU quota and memory (docker.ts), but no catalog bounds a host's: past its CPUs or memory a
+	// run is refused at start, so no size is offered until the server reads its host's (size catalog 12-07: no range).
+	unsized: "a Docker computer has the size this server's operator sets for every one (AGENTRUN_BOX_CPUS, AGENTRUN_BOX_MEMORY)",
 	mounts: ["bind"],
 	// None, open, or an allowlist through the server's egress proxy.
 	network: ["none", "open", "allow"],

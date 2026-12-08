@@ -5,9 +5,11 @@
 //    server matches arguments by equality), one endpoint a call, kept PRICE_TTL_MS.
 //  - The units are read from the job's input (unitsBefore). Nothing is guessed: an input that leaves out the size or
 //    length its model would default is unpriceable, and a length is read only from the field that sets it on the
-//    endpoints known to take one (NAMED_LENGTH). A job billed by its media's length reads that media first, at the length
-//    it plays; media on another host is copied to fal's storage and the call leaves naming the copy (McpQuote.args), so
-//    fal processes the bytes priced. A talking head reads its voice alone (TALKING_HEADS).
+//    endpoints known to take one (NAMED_LENGTH), or, on an endpoint billed per second that no rule here names, from the
+//    one field fal's OpenAPI for it leaves to set it (fal-length-rule.ts; a rule here always wins). A job billed by its
+//    media's length reads that media first, at the length it plays; media on another host is copied to fal's storage
+//    and the call leaves naming the copy (McpQuote.args), so fal processes the bytes priced. A talking head reads its
+//    voice alone (TALKING_HEADS).
 //  - fal's reply states no cost, so the charge is this estimate (chargeOfJob).
 //  - A job submit_job or submit_jobs leaves running (accepted, not finished) is no charge yet: its step stays open
 //    (McpQuote.openOf) until a later wait_for_jobs or get_submission answer says how it ended (falEnded), and is
@@ -20,6 +22,7 @@ import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
+import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules } from "./fal-length-rule.js";
 import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
@@ -91,21 +94,29 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
 }
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
- *  (read 2026-11-23): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  Stable Audio's `seconds_total`, and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
- *  these are read: on another endpoint a length its input names may be a field fal ignores, or none it has, while fal
- *  bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. A listed endpoint
- *  whose input names no length is not priced at the model's default either. */
-const NAMED_LENGTH: ReadonlyMap<string, "duration" | "seconds_total" | "music_length_ms"> = new Map([
-  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
-  ["fal-ai/stable-audio-25/text-to-audio", "seconds_total"],
+ *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  these are read by hand: on another endpoint a length its input names may be a field fal ignores, or none it has, while
+ *  fal bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. Another
+ *  endpoint billed per second is read only where fal's OpenAPI for it leaves one reading of its length
+ *  (fal-length-rule.ts, derivesLength). A listed endpoint whose input names no length is not priced at the model's
+ *  default either. */
+// Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
+// like any other audio model and a per-second price for it is refused, never held at seconds_total.
+const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
+  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
 ]);
 
-/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number, seconds_total,
+/** The endpoints whose input may also split the video into shots (`multi_prompt`, each shot with its own duration), from
+ *  fal's OpenAPI for each (read 2026-12-08): Kling v3's text- and image-to-video. It does not say whether such a video is
+ *  billed at `duration` or at its shots' sum, so a job with shots is priced from neither. */
+const MULTI_SHOT: ReadonlySet<string> = new Set(["fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video"]);
+
+/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number,
  *  or music_length_ms; a music job with a composition plan is read by planSeconds. "bad" when it names one that is not
  *  above 0; `why`, in words, when what it names can't be the length fal bills. */
-function namedSeconds(input: Record<string, unknown>, field: "duration" | "seconds_total" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
+function namedSeconds(input: Record<string, unknown>, field: "duration" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
   if (field === "music_length_ms" && input.composition_plan !== undefined && input.composition_plan !== null) return planSeconds(input);
   const given = input[field];
   if (given === undefined) return undefined;
@@ -341,7 +352,8 @@ export function falRateDecided(endpoint: string): boolean {
  *  where serve names what sets the length fal bills it by (NAMED_LENGTH's field, BY_INPUT_MEDIA's media, a talking head's
  *  voice, compose's timeline); `count`, for any other whose rate is decided, priced only where fal bills it per image,
  *  megapixel, audio or 1000 characters and its input states how many (billed by a length, per video or another unit,
- *  its every job is refused); undefined where its rate is not decided (falRateDecided). */
+ *  its every job is refused, but one billed per second whose length fal's OpenAPI gives a rule for, read when a job is
+ *  priced: derivesLength); undefined where its rate is not decided (falRateDecided). */
 export function falPricedBy(endpoint: string): { length: string } | "count" | undefined {
   if (!falRateDecided(endpoint)) return undefined;
   if (TALKING_HEADS.has(endpoint)) return { length: "the voice at its audio_url" };
@@ -349,6 +361,14 @@ export function falPricedBy(endpoint: string): { length: string } | "count" | un
   if (endpoint === COMPOSE) return { length: "its timeline" };
   const field = NAMED_LENGTH.get(endpoint);
   return field ? { length: field } : "count";
+}
+
+/** Whether a job of `endpoint`, billed in `unit`, has its length read by a rule derived from fal's OpenAPI
+ *  (fal-length-rule.ts): billed per second, and named by no rule here that sets its length (NAMED_LENGTH, BY_INPUT_MEDIA,
+ *  TALKING_HEADS, compose), which always win, nor priced by its settings here (RATE_TIERS): a derived length goes only
+ *  with get_pricing's one rate. */
+export function derivesLength(endpoint: string, unit: string): boolean {
+  return unit === "seconds" && !NAMED_LENGTH.has(endpoint) && !BY_INPUT_MEDIA.has(endpoint) && !TALKING_HEADS.has(endpoint) && endpoint !== COMPOSE && !RATE_TIERS.has(endpoint);
 }
 
 /** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
@@ -476,8 +496,10 @@ function composeSeconds(input: Record<string, unknown>): number | undefined {
 }
 const COMPOSE = "fal-ai/ffmpeg-api/compose";
 
-/** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. */
-export function unitsBefore(endpoint: string, unit: string, input: unknown): Units {
+/** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
+ *  rule fal's OpenAPI gives an endpoint whose length no rule here reads (derivesLength), or why it gives none; none read,
+ *  such an endpoint's length is not read. */
+export function unitsBefore(endpoint: string, unit: string, input: unknown, derived?: FalDerived): Units {
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
   if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
@@ -519,7 +541,15 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown): Uni
       return media.length ? { media } : { unknown: `${bills} of the media it is given, and this job's input has no audio_url or video_url` };
     }
     const field = NAMED_LENGTH.get(endpoint);
+    if (!field && derived && "rule" in derived) {
+      const named = derivedSeconds(input, derived.rule);
+      return "why" in named ? { unknown: `${bills}, and this job's input ${named.why}` } : { units: named.seconds / per, from: named.from };
+    }
+    if (!field && derived && "why" in derived) return { unknown: `${bills}, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it ${derived.why}, so a length it names is not read` };
     if (!field) return { unknown: `${bills}, and no input of this endpoint is known to set the length fal bills, so a length it names is not read` };
+    if (MULTI_SHOT.has(endpoint) && Array.isArray(input.multi_prompt) && input.multi_prompt.length > 0) {
+      return { unknown: `${bills}, and this job's multi_prompt splits it into ${input.multi_prompt.length} shots, each with its own duration: fal's OpenAPI does not say whether such a video is billed at its duration or at its shots' sum, so it is priced only as one shot (multi_prompt left out)` };
+    }
     const named = namedSeconds(input, field);
     if (named === "bad") return { unknown: `${bills}, and the length this job's input names is not a number above 0` };
     if (named && "why" in named) return { unknown: `${bills}, and this job's input ${named.why}` };
@@ -766,8 +796,9 @@ export const falResults: McpResults = {
  *  for it: none, such a file is not copied); the call leaves naming fal's copy (McpQuote.args), so fal processes the
  *  bytes that were priced, never a second fetch from a host that can serve other bytes. A copy that fails leaves the job
  *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
- *  copied (a server's own fal key, fal-gateway.ts). */
-export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
+ *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
+ *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -866,7 +897,9 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }
     // The rate its settings are billed at, before any media is read for a job that can't be priced.
     const rate = rateOf(job.endpoint, price.unit, job.input);
     if ("unknown" in rate) return { job, why: rate.unknown };
-    let units = unitsBefore(job.endpoint, price.unit, job.input);
+    // An endpoint billed per second whose length no rule here reads has it read from fal's OpenAPI (derivesLength).
+    const derived = derivesLength(job.endpoint, price.unit) && isObject(job.input) ? await lengths.ruleFor(job.endpoint, signal) : undefined;
+    let units = unitsBefore(job.endpoint, price.unit, job.input, derived);
     let copies: ReadonlyMap<string, string> | undefined;
     if ("media" in units) {
       const elsewhere = onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;

@@ -18,8 +18,8 @@ never submits an approval or grants permission to use an identity.
 file disagrees with them, they win: fix this file in the same session.
 
 Machine-specific facts (where credentials live, each credential wrapper, the approval command and
-approving identities, which owner answers for which App author, a shared slot for paid runs, a model
-gateway) live outside the repository: in the file `SHIP_PR_LOCAL` names, else
+approving identities, which owner answers for which App author and to what approval bar, a shared slot
+for paid runs, a model gateway) live outside the repository: in the file `SHIP_PR_LOCAL` names, else
 `local.md` beside this file, which is gitignored. Read it first when it exists; it never enters a commit.
 
 ## Repo facts (re-check when a step disagrees)
@@ -132,6 +132,14 @@ Every thread is fixed or declined with reasons, answered, and resolved. The revi
 pull request opens or is marked ready; ask it again (`@greptile-apps please review again`) only after
 a push that fixed a P0 or P1, or when it has not reviewed after 15 minutes, at most twice per pull
 request.
+
+An owner can set a higher approval bar for their App author's pull requests in `local.md`: a minimum
+Greptile confidence score for the latest finished review, and findings fixed rather than declined.
+Under that bar, a finding gets a commit and a reply on its thread naming that commit; a thread
+resolved without one still counts as open. A push that fixed the findings of a review below the
+minimum earns a re-review too, within the same two. A score still below the minimum after the second
+re-review, or a finding the pull request keeps on purpose, goes to the owner as a question, and the
+pull request stays out of the batch until they answer. The batch line names the score and the bar.
 
 ## Step 6: stack trial
 

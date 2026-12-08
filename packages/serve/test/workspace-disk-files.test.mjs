@@ -108,3 +108,64 @@ test("a write outside desk/ and an agent's folder is refused in words, and nothi
   assert.equal((await env.raw("GET", "/workspace/disk/files/desk/.hidden")).status, 403, "a dot-name is not served");
   assert.equal((await env.raw("GET", "/workspace/disk/files/desk/none.md")).status, 404);
 });
+
+test("a file under desk/ or an agent's folder is deleted (204), then gone; elsewhere, a folder or a file not there is refused, and nothing is removed", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  const none = await env.raw("DELETE", "/workspace/disk/files/desk/probe.sh");
+  assert.equal(none.status, 404, "no disk yet");
+  assert.match(none.text, /POST \/v2\/workspace\/disk/);
+
+  const agent = await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } });
+  const agentId = agent.body.agent_id;
+  const made = await env.api("POST", "/workspace/disk");
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const disk = env.disks.get(made.body.workspace_disk.disk_id);
+  const agentFolder = agentInstructionsKey(agentId).replace(/AGENTS\.md$/, "");
+  for (const path of ["desk/probe.sh", "desk/notes/plan.md", "desk/notes/keep.md", `${agentFolder}scratch.md`]) assert.equal((await env.raw("PUT", `/workspace/disk/files/${path}`, "x\n")).status, 200, path);
+
+  for (const path of ["desk/probe.sh", "desk/notes/plan.md", `${agentFolder}scratch.md`]) {
+    const gone = await env.raw("DELETE", `/workspace/disk/files/${path}`);
+    assert.equal(gone.status, 204, `${path}: ${gone.text}`);
+    assert.equal(gone.text, "");
+    assert.equal((await env.raw("GET", `/workspace/disk/files/${path}`)).status, 404, `${path} is gone`);
+    const again = await env.raw("DELETE", `/workspace/disk/files/${path}`);
+    assert.equal(again.status, 404, `${path} again: ${again.text}`);
+    assert.equal(again.json.error.code, "not_found");
+  }
+  const listed = (await env.api("GET", "/workspace/disk/files")).body.files.map((file) => file.path);
+  assert.deepEqual(listed, [agentInstructionsKey(agentId), "desk/AGENTS.md", "desk/notes/keep.md"].sort((a, b) => a.localeCompare(b)), "the rest is kept");
+
+  // Elsewhere is refused as a write is, in the same words; a folder is no file; nothing is removed.
+  await disk.putObject("wt/pane-a/x.txt", Buffer.from("pane\n"));
+  await disk.putObject("repos/next/HEAD", Buffer.from("ref\n"));
+  const before = new Set(disk.files.keys());
+  const refusals = {
+    "wt/pane-a/x.txt": /written by its own pane alone/,
+    "repos/next/HEAD": /only the server updates/,
+    "AGENTS.md": /the disk's root holds its folders only/,
+    "agents/AGENTS.md": /agents\/<agent>\/<file>/,
+  };
+  for (const [path, words] of Object.entries(refusals)) {
+    const answer = await env.raw("DELETE", `/workspace/disk/files/${path}`);
+    assert.equal(answer.status, 403, `${path}: ${answer.text}`);
+    assert.equal(answer.json.error.code, "system_file_forbidden");
+    assert.equal(answer.json.error.details.reason, "not_written_here");
+    assert.match(answer.json.error.message, /is not removed through the API/, path);
+    assert.match(answer.json.error.message, words, path);
+  }
+  const folder = await env.raw("DELETE", "/workspace/disk/files/desk/notes");
+  assert.equal(folder.status, 400, folder.text);
+  assert.equal(folder.json.error.code, "invalid_file_path");
+  for (const path of ["desk/../wt/pane-a/x.txt", "desk/.git/config"]) {
+    const answer = await env.raw("DELETE", `/workspace/disk/files/${path}`);
+    assert.ok([400, 403].includes(answer.status), `${path}: ${answer.status} ${answer.text}`);
+  }
+  assert.deepEqual(new Set(disk.files.keys()), before, "nothing removed");
+
+  // A disk that fails (gone at Archil, here) is 424 upstream_failed in words, never a 500: its listing as much as its remove.
+  disk.gone = { region: "aws-us-east-1", words: "disk not found" };
+  const failed = await env.raw("DELETE", "/workspace/disk/files/desk/notes/keep.md");
+  assert.equal(failed.status, 424, failed.text);
+  assert.equal(failed.json.error.code, "upstream_failed");
+  assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
+});

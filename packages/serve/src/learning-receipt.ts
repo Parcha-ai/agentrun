@@ -22,6 +22,8 @@ import { CORRECTED_HOLD } from "./runner/promotion.js";
 import { isTerminalStatus } from "./run-status.js";
 import { runEntries } from "./store-reads/journal.js";
 import { sdkBindingOf } from "./sdk/runtimes.js";
+import { learningChildrenOf } from "./learning-work.js";
+import { readAudits } from "./learn/audit.js";
 
 /** Why a run of an agent that would learn learned nothing by design: `agent`, its definition turned learning off
  *  (`learning: false`); `server`, this server's learning is off; `use`, its start asked to use what its agent learned
@@ -34,7 +36,7 @@ export type ReceiptOff = "agent" | "server" | "use" | "other_disk";
 export type ReceiptHeld = "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
 /** The learning ends a receipt says kept nothing for a reason a person acts on (a plain `empty`, a cancel and `use` are
  *  not said this way). */
-export const RECEIPT_DROPPED = ["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"] as const;
+export const RECEIPT_DROPPED = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"] as const;
 export type ReceiptDropped = (typeof RECEIPT_DROPPED)[number];
 
 /** One fact of a receipt. */
@@ -42,9 +44,10 @@ export type ReceiptItem =
   | { readonly kind: "off"; readonly why: ReceiptOff }
   | { readonly kind: "dropped"; readonly reason: ReceiptDropped }
   | { readonly kind: "corrections_added"; readonly count: number }
-  | { readonly kind: "workflow_compiled"; readonly workflow: string | null; readonly kept: boolean; readonly draft?: true }
+  | { readonly kind: "workflow_compiled"; readonly workflow: string | null; readonly kept: boolean; readonly draft?: true; readonly check?: "started" }
   | { readonly kind: "workflow_served"; readonly workflow: string; readonly served_usd: number | null; readonly by_hand_usd: number | null }
   | { readonly kind: "workflow_handed_back"; readonly workflow: string }
+  | { readonly kind: "workflow_audited"; readonly workflow: string; readonly ended: boolean; readonly agreed: boolean | null }
   | { readonly kind: "workflow_called"; readonly workflow: string; readonly checked: boolean }
   | { readonly kind: "workflow_checking"; readonly workflow: string }
   | { readonly kind: "workflow_held"; readonly workflow: string; readonly reason: ReceiptHeld; readonly recompiling: boolean; readonly agreed?: number; readonly disagreed?: number; readonly of?: number; readonly served_usd?: number; readonly by_hand_usd?: number }
@@ -61,7 +64,7 @@ export type ReceiptCompile =
   | { readonly kind: "compile"; readonly outcome: "errored" }
   | { readonly kind: "compile"; readonly outcome: "not_due"; readonly reason?: CompileNotDue; readonly runs?: number; readonly compile_after?: number };
 export type ReceiptKind = ReceiptItem["kind"];
-export const RECEIPT_KINDS = ["off", "dropped", "corrections_added", "workflow_compiled", "workflow_served", "workflow_handed_back", "workflow_called", "workflow_checking", "workflow_held", "answer_step_down", "runs_until", "learning_cost_usd", "compile"] as const satisfies readonly ReceiptKind[];
+export const RECEIPT_KINDS = ["off", "dropped", "corrections_added", "workflow_compiled", "workflow_served", "workflow_handed_back", "workflow_audited", "workflow_called", "workflow_checking", "workflow_held", "answer_step_down", "runs_until", "learning_cost_usd", "compile"] as const satisfies readonly ReceiptKind[];
 /** Where a workflow's step-down (learning.answer_step_down, learn/step-down.ts) stood for a run it served: `served`, its
  *  fast-answer revision answered it; `checking`, the revision it steps down from answered it while that one is checked;
  *  `fell_back`, that revision answered it because the fast-answer one is held. */
@@ -82,6 +85,7 @@ const OFF_WORDS: Record<ReceiptOff, string> = {
 };
 const DROPPED_WORDS: Record<ReceiptDropped, string> = {
   seed_failed: "what I learned could not be read",
+  learning_bound: "learning reached its safety bound for this run",
   no_budget: "its cap left too little to learn",
   unknown_cost: "its cost was not known",
   crashed: "it crashed",
@@ -108,7 +112,7 @@ function compileSentence(item: ReceiptCompile, items: readonly ReceiptItem[]): s
         unknown_cost: "I did not write my workflow: its cost was not known.",
         secret_in_prompt: "I did not write my workflow: what it would be told holds a secret.",
         hook_withheld: "I did not revise my workflow: the launch hook's host did not keep it.",
-        safety_bound: "I stopped writing my workflow at a safety bound.",
+        learning_bound: "I did not write my workflow: learning reached its safety bound for this run.",
       }[item.reason];
     case "errored": return has((one) => one.kind === "dropped" && one.reason === "reflect_failed") ? undefined : "My workflow compile failed; the run's learning says why.";
     case "not_due":
@@ -129,6 +133,8 @@ function sentenceOf(item: ReceiptItem, items: readonly ReceiptItem[]): string | 
       // A draft written before its check (`draft`: draft_after under serve_after) is said to be one. The same words for
       // a managed agent, whose learned_workflow tool offers it from its next run, and a connected SDK agent, whose starts
       // are given promoted workflows alone: what it waits for is its check.
+      // Its check started at this run's end (promotion.ts checkWritten): it serves from the run after the check passes.
+      if (item.kept && item.check === "started") return `Wrote my ${item.draft ? "draft " : ""}workflow ${named(item.workflow ?? "")} and started its check; it serves once the check passes.`;
       if (item.kept) return `Wrote my ${item.draft ? "draft " : ""}workflow ${named(item.workflow ?? "")}; it serves once its check passes.`;
       return item.workflow ? `My draft of workflow ${named(item.workflow)} failed its checks.` : "My workflow draft failed its checks.";
     case "workflow_served": {
@@ -136,6 +142,9 @@ function sentenceOf(item: ReceiptItem, items: readonly ReceiptItem[]): string | 
       return `Served by my workflow ${named(item.workflow)}${cost}.`;
     }
     case "workflow_handed_back": return `My workflow ${named(item.workflow)} handed this run back to me.`;
+    case "workflow_audited":
+      if (!item.ended) return "An audit is checking this job's answer.";
+      return item.agreed === null ? "An audit reran this job and reached no verdict." : `An audit reran this job and ${item.agreed ? "agreed" : "disagreed"} with the answer.`;
     case "workflow_called": return item.checked ? `Called my workflow ${named(item.workflow)}.` : `Called my draft workflow ${named(item.workflow)} (not checked yet).`;
     case "workflow_checking": return `My workflow ${named(item.workflow)} is being checked; I answered this run myself.`;
     case "workflow_held": {
@@ -267,25 +276,41 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   const rounds = await roundsOf(store, runId).catch(() => []);
   let corrections = 0;
   let saved: ReceiptItem | undefined;
+  let savedAt: { readonly workflow: string; readonly digest: string } | undefined;
   let failed: ReceiptItem | undefined;
   let drafted = false;
   // What became of its compile asks: the newest a round kept (the revision `workflow_compiled` names), else its newest
-  // round's.
+  // round's. A compile learning's runaway bound refused says so there (`refused`, `learning_bound`), never as a draft
+  // that failed its checks: its record (`stopped`) is no draft here.
   let asked: LearningCompile | undefined;
   for (const round of rounds) {
     const kept = (round.proposal ?? {}) as { state?: unknown; corrections?: unknown; compiled?: unknown; draft_errors?: unknown; compile?: unknown };
     const compile = compileKept(kept.compile);
     if (compile && (compile.outcome === "kept" || asked?.outcome !== "kept")) asked = compile;
     if (kept.state === "merged" && typeof kept.corrections === "number" && Number.isInteger(kept.corrections) && kept.corrections > 0) corrections += kept.corrections;
-    const record = kept.compiled as { workflow?: unknown; digest?: unknown } | undefined;
-    if (record && typeof record === "object" && typeof record.workflow === "string") {
+    const record = kept.compiled as { workflow?: unknown; digest?: unknown; stopped?: unknown } | undefined;
+    if (record && typeof record === "object" && record.stopped === "learning_bound") {
+      // No draft: its compile's `refused` says it.
+    } else if (record && typeof record === "object" && typeof record.workflow === "string") {
       drafted = true;
       if (typeof record.digest !== "string") failed = { kind: "workflow_compiled", workflow: name(record.workflow), kept: false };
-      else if (kept.state === "merged") saved = { kind: "workflow_compiled", workflow: name(record.workflow), kept: true, ...(early ? { draft: true as const } : {}) };
+      else if (kept.state === "merged") {
+        saved = { kind: "workflow_compiled", workflow: name(record.workflow), kept: true, ...(early ? { draft: true as const } : {}) };
+        savedAt = { workflow: record.workflow, digest: record.digest };
+      }
     } else if (Array.isArray(kept.draft_errors) && kept.draft_errors.length) {
       drafted = true;
       failed = { kind: "workflow_compiled", workflow: null, kept: false };
     }
+  }
+  // A revision this run wrote whose check started at this run's end (promotion.ts checkWritten): a record of its digest
+  // whose replay runs are this run's learning work (learning-work.ts), whenever it was written (its learning ends after
+  // its row does). One whose check waits for more runs (an early draft) is said by runs_until below, as before.
+  const children = await learningChildrenOf(store.settings, runId).catch(() => []);
+  const replays = new Set(children.flatMap((child) => (child.kind === "replay" && child.run !== null ? [child.run] : [])));
+  if (saved && savedAt && replays.size) {
+    const all = await promotionsOf(store.learning, agentId).catch(() => []);
+    if (all.some((one) => one.workflow === savedAt.workflow && one.digest === savedAt.digest && one.runs?.some((run) => replays.has(run)))) saved = { ...saved, check: "started" } as ReceiptItem;
   }
   // Its newest round's reason it kept nothing, said only when no round of it kept anything (a follow-up's round that
   // was refused leaves what an earlier round kept).
@@ -313,6 +338,15 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
       items.push({ kind: "workflow_served", workflow: name(servedName), served_usd: view.cost?.upper_bound === true ? null : usdOf(view.cost?.usd), by_hand_usd: past?.by_hand?.mean_usd ?? null });
       const down = answerStepDownOf(setting) ? stepDownOf(await promotions(), servedName, (row.metrics as { workflow_digest?: unknown } | null)?.workflow_digest) : undefined;
       if (down) items.push({ kind: "answer_step_down", workflow: name(servedName), state: down });
+      // Its audit's shadow, once the run named it (learning-work.ts): over once the ledger's row of this run is written (its
+      // verdict, or none), or once its shadow failed, was cancelled or is gone (no verdict comes).
+      const shadow = children.find((child) => child.kind === "shadow" && child.run !== null);
+      if (shadow?.run) {
+        const audit = (await readAudits(store.learning, agentId).catch(() => [])).findLast((one) => one.source === "shadow" && one.run === runId && one.shadow_run === shadow.run);
+        const shadowRow = audit ? undefined : await store.runs.get(shadow.run).catch(() => undefined);
+        const ended = audit !== undefined || !shadowRow || shadowRow.state === "failed" || shadowRow.state === "stopped";
+        items.push({ kind: "workflow_audited", workflow: name(servedName), ended, agreed: audit?.agreed ?? null });
+      }
     } else if (view.path === "handed_back") items.push({ kind: "workflow_handed_back", workflow: name(servedName) });
   }
   const own = new Map<string, boolean>();

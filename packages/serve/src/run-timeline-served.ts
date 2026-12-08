@@ -18,6 +18,7 @@ import { withDroppedWork, withLearning } from "./learning-run.js";
 import { droppedWorkOf, learningChildrenOf } from "./learning-work.js";
 import { runLearningEnd } from "./store-reads/learning.js";
 import { heldNumber, redactedCall } from "./key-refusal.js";
+import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
@@ -96,7 +97,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);
-      const decisionShown = { redact, hold: 6 * values.reduce((most, value) => Math.max(most, value.length), 0) + 16 };
+      const decisionShown = { redact, hold: widestForm(values) };
       const own = receipts === null || receipts.length ? withDecisions(rows, receipts, decisionShown, { ended, costWords }) : rows;
       // The run's learning end, once its learning merged or dropped (runLearningEnd), and each piece of its learning work
       // that dropped before it started (learning-work.ts: its cap left too little for it).

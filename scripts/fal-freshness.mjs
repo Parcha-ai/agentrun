@@ -1,4 +1,4 @@
-// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every week
+// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every day
 // (.github/workflows/fal-freshness.yml). serve prices a fal job by the table in packages/serve/src/fal-price.ts (falTable):
 // the endpoints whose length or settings set what fal bills, each with the unit and rate it was decided in. Against that
 // table, the report lists:
@@ -10,7 +10,9 @@
 // - price shape, with FAL_KEY in the environment: each named endpoint whose unit or base rate on fal's pricing API is not
 //   the one the table decided, or that has no price there.
 // It also counts the image, video and audio models fal lists that the table does not name, which serve could offer, and
-// with FAL_KEY how many of those fal prices in a unit serve counts from a job's input alone.
+// with FAL_KEY how many of those fal prices in a unit serve counts from a job's input alone, and of those it prices per
+// second, how many have a length rule from fal's public OpenAPI (fal-length-rule.ts), which serve prices them by with
+// no table entry. A new model priced per second that has one is not listed as new: serve already prices it.
 // Changing the table's prices, units or rates is a money change: this only reports.
 //
 // fal's catalog (api.fal.ai/v1/models) is public, and is read with no key: `--catalog-out` writes what the report needs
@@ -31,7 +33,7 @@ import { isMain } from './is-main.mjs';
 export const ISSUE_TITLE = 'fal models: new, retired or repriced against serve\'s table';
 export const FAL_MODELS = 'https://api.fal.ai/v1/models';
 export const FAL_PRICING = 'https://api.fal.ai/v1/models/pricing';
-/** How far back a model fal dates counts as new: a week and a day, so a weekly run misses none. */
+/** How far back a model fal dates counts as new: a week and a day, so a model stays listed for a week of daily runs and a missed run misses none. */
 export const NEW_DAYS = 8;
 /** The longest the catalog read may take, waits for the rate limit included. */
 export const READ_DEADLINE_MS = 25 * 60_000;
@@ -39,6 +41,8 @@ export const READ_DEADLINE_MS = 25 * 60_000;
 export const PRICING_BATCH = 50;
 /** fal's catalog categories of the image, video and audio models the fal tool makes and saves. */
 export const MEDIA = new Set(['text-to-image', 'image-to-image', 'text-to-video', 'image-to-video', 'video-to-video', 'audio-to-video', 'text-to-audio', 'audio-to-audio', 'video-to-audio', 'text-to-speech', 'speech-to-speech', 'speech-to-text', 'audio-to-text', 'video-to-text']);
+/** The longest the OpenAPI reads for the length rules may take in all. */
+export const LENGTH_DEADLINE_MS = 5 * 60_000;
 /** How many ids a list shows before it says how many more. */
 const SHOWN = 40;
 /** A fal endpoint id, as serve checks one (fal-gateway-models.ts falModelIdIssue): <owner>/<app>[/<path>]. */
@@ -220,9 +224,41 @@ export function priceShape(table, prices, unpriced = new Set()) {
 /** How many of `offer` fal prices (`prices`) in a unit serve counts from a job's input alone (`countedBefore`). */
 export const pricedOffers = (offer, prices, countedBefore) => offer.filter((model) => countedBefore.includes(prices.get(model.id)?.unit)).length;
 
+/** Each of `ids` as fal's OpenAPI for it reads (serve's readFalOpenApi as `read`, falLengthRuleOf as `ruleOf`): 'derived'
+ *  where it gives a length rule, 'refused' where it gives none, 'unread' where it can't be read or the deadline passed
+ *  first. `concurrency` reads at a time. */
+export async function lengthRules(ids, { read, ruleOf, now = Date.now, deadlineMs = LENGTH_DEADLINE_MS, concurrency = 4 }) {
+  const deadline = now() + deadlineMs;
+  const readings = new Map();
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      const left = deadline - now();
+      if (left <= 0) { readings.set(id, 'unread'); continue; }
+      try {
+        readings.set(id, 'rule' in ruleOf(await read(id, AbortSignal.timeout(Math.min(30_000, left))), id) ? 'derived' : 'refused');
+      } catch {
+        readings.set(id, 'unread');
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
+  return readings;
+}
+
+/** `diff` with each new model whose reading (`readings`, lengthRules) is 'derived' left out of `fresh`, and `lengths`: of
+ *  `perSecond` (the offered models fal prices per second, as read), how many are derived, refused and unread, and how
+ *  many new ones were left out. */
+export function withLengths(diff, perSecond, readings) {
+  const count = (state) => perSecond.filter((id) => readings.get(id) === state).length;
+  const fresh = diff.fresh.filter((id) => readings.get(id) !== 'derived');
+  return { diff: { ...diff, fresh }, lengths: { perSecond: perSecond.length, derived: count('derived'), refused: count('refused'), unread: count('unread'), freshDerived: diff.fresh.length - fresh.length } };
+}
+
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers }) {
+export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -251,6 +287,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
       behind = true;
       lines.push(`${diff.fresh.length} image, video or audio models: ${listed(diff.fresh)}.`);
     }
+    if (lengths?.freshDerived) lines.push(`${lengths.freshDerived} more, priced per second, are not listed: fal's OpenAPI gives each a length rule serve prices it by.`);
   }
   lines.push('', '## Price shape (fal\'s pricing API)');
   if (shape.skipped) lines.push(`Skipped (${shape.skipped}).`);
@@ -264,6 +301,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
   if (offerable !== undefined) {
     lines.push('', '## Could offer');
     lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}${unpricedOffers ? ` ${unpricedOffers} of them are unpriced: fal's pricing API does not know them (404 for each alone).` : ''}`);
+    if (lengths?.perSecond) lines.push(`fal prices ${lengths.perSecond} of them per second: ${lengths.derived} have a length rule from fal's OpenAPI, so a job is priced at the duration it names; ${lengths.refused} have none and are refused under a cap${lengths.unread ? `; ${lengths.unread} could not be read` : ''}.`);
   }
   return { behind, failed, text: lines.join('\n'), offerable };
 }
@@ -271,7 +309,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
 /** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. Closed only when every
  *  configured check succeeded and nothing is listed; a failed check keeps it open, or opens it, with the failure in it. */
 export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
-  const head = `The weekly fal model check ([run](${runUrl}))`;
+  const head = `The daily fal model check ([run](${runUrl}))`;
   if (!behind && !failed) return open === undefined ? { action: 'none' } : { action: 'close', number: open, body: `${head} finds serve's fal table current with fal's catalog.` };
   const failure = 'Some of its checks failed; each failure is below.';
   const says = behind
@@ -296,7 +334,8 @@ if (isMain(import.meta)) {
   // loads (secrets.ts), FAL_KEY among them, so a read after the import finds none.
   const falKey = process.env.FAL_KEY;
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const { falTable, priceIn } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-price.js')).href);
+  const { falTable, priceIn, derivesLength, falRateDecided } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-price.js')).href);
+  const { falLengthRuleOf, readFalOpenApi } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-length-rule.js')).href);
   const table = falTable();
   const given = argOf(args, '--catalog');
   let catalog, catalogFailed;
@@ -305,21 +344,26 @@ if (isMain(import.meta)) {
   } catch (error) {
     catalogFailed = error.code === 'ENOENT' ? 'the step that reads it wrote nothing' : error.message;
   }
-  const diff = catalog && diffTable(table, catalog.models, Date.now());
-  let shape, priced, unpricedOffers;
+  let diff = catalog && diffTable(table, catalog.models, Date.now());
+  let shape, priced, unpricedOffers, lengths;
   if (falKey) {
     try {
-      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id)])];
+      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id), ...(diff?.fresh ?? [])])];
       const unpriced = new Set();
       const prices = await readPrices(ids, falKey, priceIn, { unpriced });
       shape = priceShape(table, prices, unpriced);
       if (diff) {
         priced = pricedOffers(diff.offer, prices, table.countedBefore);
         unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
+        // The models fal prices per second whose length serve reads from fal's OpenAPI (derivesLength), each read once.
+        const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
+        const perSecond = perSecondOf(diff.offer.map((model) => model.id));
+        const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
+        ({ diff, lengths } = withLengths(diff, perSecond, readings));
       }
     } catch (error) { shape = { failed: error.message }; }
   }
-  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers });
+  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';

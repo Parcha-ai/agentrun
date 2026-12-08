@@ -12,7 +12,7 @@ import { dropLease } from "../onepassword/lease.js";
 import { hostname } from "node:os";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId, EntryId, StorageWrite } from "@earendil-works/pi-durable";
+import { type EntryId, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import { COMMAND_KINDS, type CommandSink, endedReason, sendCommand } from "./commands.js";
 import { COMPUTER_CALL } from "../computer-channel.js";
 import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js";
@@ -1219,11 +1219,8 @@ export function startRunner(options: RunnerOptions): Runner {
       if (!root) mayWithdraw = false;
       neverSent = !root;
       const writes: StorageWrite[] = [];
-      let conversationId = root?.id;
-      if (conversationId === undefined) {
-        conversationId = (await journal.mintId()) as unknown as ConversationId;
-        writes.push({ type: "conversation", value: { id: conversationId } } as StorageWrite);
-      }
+      const conversationId = root?.id ?? ROOT_CONVERSATION_ID;
+      if (root === undefined) writes.push({ type: "conversation", value: { id: conversationId } });
       // A stopped end withdraws every call still waiting for its answer (an ask with no answer), in this commit: the
       // approval card of a run whose loop could not start reads answered, never waiting for good.
       if (data.state === "stopped" && root) {

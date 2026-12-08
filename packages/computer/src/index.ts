@@ -120,7 +120,7 @@ export {
 // Local Chrome's provider class is on its provider id's subpath (@parcha/agentrun-computer/local-chrome), as every
 // provider's is; the Chrome helpers it runs on are not a provider and stay here.
 export { CHROME_ENV, CHROME_FLAGS, checkChrome, chromeFence, findChrome, killTree, NO_CHROME } from "./chrome.js";
-export { DAEMON_IN_COMPUTER, helloDrift, type HelloExpected } from "./drift.js";
+export { DAEMON_IN_COMPUTER, helloDrift, type HelloExpected, WORK } from "./drift.js";
 export { drift, hostOf, inspectDrift, mountOf, networkOf, type DockerHost, type DockerInfo, type DockerInspect, type DriftExpected } from "./docker/inspect.js";
 export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, releaseUnheld, runServerMatches, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
 export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, runHash, runLabels, runProblem } from "./labels.js";
@@ -139,7 +139,7 @@ export {
 	type ProviderOptions,
 	providers,
 } from "./providers.js";
-export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
+export { connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,
@@ -181,6 +181,7 @@ export {
 	kindServed,
 	type ProviderEntry,
 	PROVIDERS,
+	imageChoice,
 	selectingImage,
 	serves,
 	servingRefusals,
@@ -189,6 +190,8 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
-export { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { BUILT_IMAGE_PREFIX, builtImageName, type CallerImage, callerImageKey, IMAGE_ENV_FILE, IMAGE_SPEC_FIELDS, imageEnvStep, type ImageSpec, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec } from "./image-spec.js";
+export { ISOLATION_NEEDS, ISOLATION_RANK, offerOf, offerRefusal, providerSizes, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, type RouteSkip } from "./route.js";
+export { asksSize, type ComputerSizes, type ProviderSizes, SIZED_KINDS, type SizedKind, type SizeAsk, type SizeBounds, type SizeCatalog, type SizeFit, type SizeGpu, type SizeType, sizeCatalog, sizeFit, sizeWords } from "./sizes.js";
 export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";

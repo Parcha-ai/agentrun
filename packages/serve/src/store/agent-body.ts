@@ -13,6 +13,7 @@ import { nativeBindingOf } from "../native/binding.js";
 import { isNativeRuntime, type NativeRuntime } from "../native/runtimes.js";
 import { type LearningSetting, learningSettingIssue, learningSettingOf } from "../learning-setting.js";
 import { needsIssues } from "../computer-needs.js";
+import { type CallerImage, imageSpecIssues, isImageSpec, keptImageSpec } from "@parcha/agentrun-computer";
 import { agentRepoIssue } from "../run-repo.js";
 
 /** A revision's body the store refuses: its content is not one the store keeps. The server maps it to an input refusal. */
@@ -58,7 +59,7 @@ export type RevisionPlace = { mode: string; box?: string };
  *  sandbox's GPUs, a type its provider names and how many; `place` is its v2 view. `image`: one the provider offers for
  *  the kind, absent for its default. A desktop's or a phone's surface and exec: how the agent drives it, and whether it
  *  may run programs on it, and whether each run records a video of its screen. */
-export type RevisionComputer = { kind: string; provider?: string; image?: string; gpu?: { type: string; count: number }; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[] };
+export type RevisionComputer = { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[] };
 /** A revision's tool settings as its body keeps them: a map of a tool's key to its settings ({provider?, permission?,
  *  pin?}), checked and made canonical by the caller (agents-store.ts, through tool-plane's settingsIssues +
  *  canonicalToolSettings, the one copy). The store body holds it as it is given; this validator never reimplements it. */
@@ -99,27 +100,32 @@ function placeOf(place: unknown): RevisionPlace {
 const GPU_TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** The keys a body's computer keeps. */
-const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "persistent", "surface", "exec", "record", "needs"]);
+const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "cpus", "memory_mb", "persistent", "surface", "exec", "record", "needs"]);
 
 /** A computer as a body keeps it: `{kind, provider?, image?, gpu?, persistent?, surface?, exec?, record?, needs?}`,
- *  nothing else: kind and provider ids, image a name with no spaces around it, gpu `{type, count}`, a GPU type name and a
- *  whole count from 1, persistent, exec and record booleans, surface code or tools, and needs a list of program names. */
+ *  nothing else: kind and provider ids, image a name with no spaces around it or a spec to build (image-spec.ts), gpu
+ *  `{type, count}`, a GPU type name and a whole count from 1, persistent, exec and record booleans, surface code or
+ *  tools, and needs a list of program names. */
 function computerOf(computer: unknown): RevisionComputer {
   const image = isObject(computer) ? computer.image : undefined;
   const named = (value: unknown) => typeof value === "string" && value !== "" && value === value.trim();
+  const imaged = (value: unknown) => named(value) || (isImageSpec(value) && imageSpecIssues(value, "image").length === 0);
   const flag = (value: unknown) => value === undefined || typeof value === "boolean";
   const surface = isObject(computer) ? computer.surface : undefined;
-  if (!isObject(computer) || !hostId(computer.kind) || (computer.provider !== undefined && !hostId(computer.provider)) || (image !== undefined && !named(image)) || !flag(computer.persistent) || !flag(computer.exec) || !flag(computer.record) || (surface !== undefined && surface !== "code" && surface !== "tools") || Object.keys(computer).some((key) => !COMPUTER_KEYS.has(key))) invalid("the computer is not {kind, provider?, image?, gpu?, persistent?, surface?, exec?, record?}, kind and provider each an id (lowercase letters, digits and dashes), image a name, persistent a boolean, surface code or tools, exec a boolean, record a boolean");
-  const ok = computer as { kind: string; provider?: string; image?: string; gpu?: unknown; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean };
+  if (!isObject(computer) || !hostId(computer.kind) || (computer.provider !== undefined && !hostId(computer.provider)) || (image !== undefined && !imaged(image)) || !flag(computer.persistent) || !flag(computer.exec) || !flag(computer.record) || (surface !== undefined && surface !== "code" && surface !== "tools") || Object.keys(computer).some((key) => !COMPUTER_KEYS.has(key))) invalid("the computer is not {kind, provider?, image?, gpu?, persistent?, surface?, exec?, record?}, kind and provider each an id (lowercase letters, digits and dashes), image a name or a spec {from, build?, env?}, persistent a boolean, surface code or tools, exec a boolean, record a boolean");
+  const ok = computer as { kind: string; provider?: string; image?: CallerImage; gpu?: unknown; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean };
   const gpu = ok.gpu;
   if (gpu !== undefined && (!isObject(gpu) || Object.keys(gpu).some((key) => key !== "type" && key !== "count") || typeof gpu.type !== "string" || !GPU_TYPE.test(gpu.type) || !Number.isSafeInteger(gpu.count) || (gpu.count as number) < 1)) {
     invalid("the computer's gpu is not {type, count}: a GPU type name (letters, digits, dots, underscores and dashes) and a whole count from 1");
   }
+  const { cpus, memory_mb: memoryMb } = computer as { cpus?: unknown; memory_mb?: unknown };
+  if (cpus !== undefined && !(typeof cpus === "number" && Number.isFinite(cpus) && cpus > 0)) invalid("the computer's cpus is not a number of CPUs above 0");
+  if (memoryMb !== undefined && !(Number.isSafeInteger(memoryMb) && (memoryMb as number) > 0)) invalid("the computer's memory_mb is not a whole number of MiB above 0");
   const needs = (computer as { needs?: unknown }).needs;
   const needsIssue = needs === undefined ? undefined : needsIssues(needs, "the computer's needs")[0];
   if (needsIssue) invalid(needsIssue.message);
   const kept = gpu as { type: string; count: number } | undefined;
-  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: ok.image } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}) };
+  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}) };
 }
 
 /** The body of a new revision and the text of each skill it names (path to text), everything checked here, before any
