@@ -69,3 +69,13 @@ test("a provider's own 400, and a proxy refusal with no cap code, keep their Mod
   const other = rowsOf([user("go"), started(), proxyRefused({ message: CAP_BODY.message, type: "agentrun_proxy" })]);
   assert.equal(failedRows(other).length, 1, "matched by the body's fields, never its words");
 });
+
+// A run its computer's start stopped (paid-calls.ts stopRun) is refused in that end's words, whose own code leads them
+// (computer-capacity.ts unreachedEnd): its row says the words alone, the way the cap's are said, its text keeps both codes.
+test("a refusal in a computer end's words shows those words without its code, its text kept whole", () => {
+  const END = "Daytona could not start a sandbox computer: Daytona couldn't be reached. Try again, or pick another place in Settings.";
+  const error = `spend_cap_reached: computer_unavailable: ${END}`;
+  const rows = rowsOf([user("go"), custom(REQUEST_STARTED, { capRefused: true }), assistant([], 0, { stopReason: "error", errorMessage: error, usage: { input: 0, output: 0, cost: { total: 0 } } })]);
+  const shown = rows.filter((row) => row.kind === "error");
+  assert.deepEqual(shown.map((row) => [row.summary, row.text]), [[`Not sent: ${END}`, error]], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+});
