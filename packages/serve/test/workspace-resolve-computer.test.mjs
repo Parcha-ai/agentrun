@@ -251,6 +251,37 @@ test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's fol
   assert.equal("gpu" in plain.launched[0][1], false, "no GPUs asked, none handed");
 });
 
+test("a sandbox's size (cpus, memory_mb): held to its provider's sizes in their words, and handed to the launch as its fit; none asked, none handed", async () => {
+  const pick = "Change the size or the provider for this agent's computer in Settings → Computers.";
+  assert.deepEqual(await resolve({ kind: "sandbox", provider: "e2b", cpus: 1 }, 2, scratch(), SAVED, KINDS), {
+    refused: `An E2B sandbox can't have this agent's size: E2B gives each computer the size it makes: an E2B sandbox has the size its template was built with, and its create takes no other. ${pick}`,
+  });
+  assert.match((await resolve({ kind: "sandbox", provider: "docker", cpus: 2 }, 1, scratch(), SAVED, KINDS)).refused, /^A Docker sandbox can't have this agent's size: Docker gives each computer the size it makes: .*AGENTRUN_BOX_CPUS/);
+  assert.deepEqual(await resolve({ kind: "sandbox", provider: "daytona", cpus: 2 }, 2, scratch(), SAVED, KINDS), {
+    refused: 'A Daytona sandbox of this agent\'s size is its daytona-medium type, which starts from its own image: set image "daytona-medium", or change the size, for this agent\'s computer in Settings → Computers.',
+  });
+  const root = scratch();
+  const side = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal", cpus: 8, memory_mb: 16384 }, 2, KINDS, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.deepEqual(side.launched[0][1].size, { cpus: 8, memoryMb: 16384 }, "a range gives the size asked");
+  const fixed = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal", cpus: 0.1 }, 2, KINDS, fixed)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.deepEqual(fixed.launched[0][1].size, { cpus: 0.25 }, "raised to the least the range gives");
+  const plain = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, plain)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.equal("size" in plain.launched[0][1], false, "no size asked, none handed");
+});
+
+test("an agent's size is fitted to the configuration its image and GPUs select, as the router fits it: a bigger exact type, or a GPU's own size, holds a smaller ask", async () => {
+  const held = (setting) => resolveComputer(setting, 2, KINDS, claim(scratch()), { noFolder: true });
+  const large = await held({ kind: "sandbox", provider: "daytona", image: "daytona-large", cpus: 2 });
+  assert.equal(large.refused, undefined, JSON.stringify(large.refused));
+  const h100 = await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 8 });
+  assert.equal(h100.refused, undefined, JSON.stringify(h100.refused));
+  assert.match((await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 32 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona gives no computer of 32 CPUs or more: its sizes are 1xH100 \(16 CPUs, 100 GB, 400 GB disk\)/);
+  assert.match((await held({ kind: "sandbox", provider: "daytona", image: "daytona-small", cpus: 2 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona's sandbox image "daytona-small" is its "daytona-small" type, which is not the size asked/);
+});
+
 test("noFolder (a computer held with no agent): no run's folder in either mode on any provider, Docker included; a vendor's sandbox resolves in Mode 1, Docker's in Mode 2; its GPUs are checked for themselves alone; its start mints no mount and launches with none", async () => {
   const held = (setting, mode, kinds = KINDS, saved = SAVED) => resolveComputer(setting, mode, kinds, claim(scratch(), saved), { noFolder: true });
   const SANDBOX = { mounts: false, ports: ["files", "exec", "processes"] };

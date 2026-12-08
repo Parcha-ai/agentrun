@@ -40,6 +40,7 @@ export const ENTRIES = {
   "runner/run-child-oom": "serveFile: a run's process takes it by --import before run-child's chunks (run-child-host.ts childArgv)",
   "runner/run-cut-worker": "serveFile",
   secrets: "serveFile",
+  "stall-profile-worker": "serveFile",
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",
   "cli-learning/entry": "serveFile: the Claude Code and Codex hooks `learning connect` writes run it",

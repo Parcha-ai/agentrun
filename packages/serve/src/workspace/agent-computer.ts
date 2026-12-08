@@ -1,9 +1,9 @@
 // An agent's own computer: the one its computer setting asks for with `persistent: true`, kept between its runs. The
 // provider keeps it under an owner (the computer package's spec.owner: this server's id and the agent's), and this
 // server keeps one record per agent in its store's settings (agent_computer:<agent id>): the provider, the
-// configuration's image, the computer, and whether a run holds it. The claim writes the record (computer-for-claim.ts),
+// configuration's image, the size its setting asked, the computer, and whether a run holds it. The claim writes the record (computer-for-claim.ts),
 // the agent's view shows it (GET /agents/{agent_id}'s own_computer), and reconcileAgentComputer deletes the computer
-// once the agent has no use for it: archived, persistent turned off, or a setting on another provider or image. The
+// once the agent has no use for it: archived, persistent turned off, or a setting on another provider, image or size. The
 // janitor asks the same question of an owner it lists (ownerGoneOf). Nothing here knows a vendor: a provider is made by the caller.
 import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
@@ -28,8 +28,15 @@ export async function serverIdOf(store: { settings: Pick<Store["settings"], "put
  *  delete failed). */
 export type AgentComputerState = "held" | "detached" | "deleting";
 
-/** An agent's computer as this server records it. `image`: the configuration's, absent for the provider's default. */
-export interface AgentComputerRecord {
+/** The size an agent's computer setting asks for (its cpus and memory_mb), each absent where it names none. */
+export interface AgentComputerSize {
+  readonly cpus?: number;
+  readonly memory_mb?: number;
+}
+
+/** An agent's computer as this server records it. `image`: the configuration's, absent for the provider's default.
+ *  `cpus` and `memory_mb`: the size its setting asked for, absent where it asked none. */
+export interface AgentComputerRecord extends AgentComputerSize {
   readonly v: 1;
   readonly provider: string;
   readonly image?: string;
@@ -56,7 +63,7 @@ export async function agentComputerOf(store: { settings: Pick<Store["settings"],
   return row as AgentComputerRecord;
 }
 
-type Computer = { readonly provider: string; readonly image?: string | undefined; readonly id: string; readonly name: string };
+type Computer = AgentComputerSize & { readonly provider: string; readonly image?: string | undefined; readonly id: string; readonly name: string };
 
 /** The record of `computer` in `state` now: held by `run`, or detached or deleting with none. */
 function recordOf(computer: Computer, state: AgentComputerState, extra: { readonly run?: string; readonly why?: string } = {}): AgentComputerRecord {
@@ -64,6 +71,8 @@ function recordOf(computer: Computer, state: AgentComputerState, extra: { readon
     v: 1,
     provider: computer.provider,
     ...(computer.image === undefined ? {} : { image: computer.image }),
+    ...(computer.cpus === undefined ? {} : { cpus: computer.cpus }),
+    ...(computer.memory_mb === undefined ? {} : { memory_mb: computer.memory_mb }),
     id: computer.id,
     name: computer.name,
     state,
@@ -250,23 +259,29 @@ function configurationImage(provider: string, kind: string, image: string | unde
   return configurationOf(entry.capabilities.filter((one) => serves(one, settingKind)), image, entry.defaultImage?.[settingKind])?.image ?? image;
 }
 
-/** The persistent setting the agent's current revision asks for (its provider and the image of the configuration it
- *  selects), or undefined when it asks for none (or the agent is archived, or this store has no such agent). */
-async function wantedSetting(store: Agents, agentId: string): Promise<{ readonly provider: string; readonly image?: string } | undefined> {
+/** The size a computer setting asks for, as the claim records it (AgentComputerSize). */
+export function agentComputerSize(computer: { readonly cpus?: unknown; readonly memory_mb?: unknown }): AgentComputerSize {
+  return { ...(typeof computer.cpus === "number" ? { cpus: computer.cpus } : {}), ...(typeof computer.memory_mb === "number" ? { memory_mb: computer.memory_mb } : {}) };
+}
+
+/** The persistent setting the agent's current revision asks for (its provider, the image of the configuration it
+ *  selects, and its size), or undefined when it asks for none (or the agent is archived, or this store has no such
+ *  agent). */
+async function wantedSetting(store: Agents, agentId: string): Promise<({ readonly provider: string; readonly image?: string } & AgentComputerSize) | undefined> {
   const agent = await store.agents.get(agentId);
   if (!agent || agent.archivedAt != null || agent.currentRevision === null) return undefined;
-  const body = (await store.agents.revision(agent.currentRevision))?.body as { computer?: { kind?: string; provider?: string; image?: string; persistent?: boolean } } | undefined;
+  const body = (await store.agents.revision(agent.currentRevision))?.body as { computer?: { kind?: string; provider?: string; image?: string; persistent?: boolean; cpus?: number; memory_mb?: number } } | undefined;
   const computer = body?.computer;
   if (computer?.persistent !== true || typeof computer.provider !== "string" || typeof computer.kind !== "string" || computer.kind === "none") return undefined;
   const image = configurationImage(computer.provider, computer.kind, computer.image);
-  return { provider: computer.provider, ...(image === undefined ? {} : { image }) };
+  return { provider: computer.provider, ...(image === undefined ? {} : { image }), ...agentComputerSize(computer) };
 }
 
-/** Whether the agent still has a use for a computer of `provider` and `image`: it is here, not archived, and its current
- *  setting is persistent on that provider and image. */
-export async function wantsComputer(store: Agents, agentId: string, provider: string, image: string | undefined): Promise<boolean> {
+/** Whether the agent still has a use for `computer` (its provider, image and size): it is here, not archived, and its
+ *  current setting is persistent on that provider and image, at that size. */
+export async function wantsComputer(store: Agents, agentId: string, computer: Pick<AgentComputerRecord, "provider" | "image" | "cpus" | "memory_mb">): Promise<boolean> {
   const wanted = await wantedSetting(store, agentId);
-  return wanted !== undefined && wanted.provider === provider && wanted.image === image;
+  return wanted !== undefined && wanted.provider === computer.provider && wanted.image === computer.image && wanted.cpus === computer.cpus && wanted.memory_mb === computer.memory_mb;
 }
 
 type Runs = { readonly runs?: Pick<Store["runs"], "get"> | undefined };
@@ -334,7 +349,7 @@ type Reconciled = { readonly deleted: string } | { readonly failed: string };
 /** The agent's record, where the agent has no use for its computer any more; else undefined. */
 async function unwantedRecord(store: Settings & Agents, agentId: string): Promise<AgentComputerRecord | undefined> {
   const record = await agentComputerOf(store, agentId);
-  return record && !(await wantsComputer(store, agentId, record.provider, record.image)) ? record : undefined;
+  return record && !(await wantsComputer(store, agentId, record)) ? record : undefined;
 }
 
 /** reconcileAgentComputer's delete, once the caller holds the agent's computer: the record read again under the hold. */

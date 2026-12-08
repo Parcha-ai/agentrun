@@ -658,6 +658,22 @@ test("archiving the agent, or turning persistent off, deletes its computer and f
   }
 });
 
+test("a saved size change is as an image change: the agent's computer of the old size is deleted and forgotten, so its next run makes one of the new size; the same size is kept", async () => {
+  const SIZED = { ...PERSISTENT, cpus: 2, memory_mb: 8192 };
+  const { store, computers, calls, provider, claim } = await setup(SIZED);
+  await (await claim("run-1")).release();
+  const record = await agentComputerOf(store, "agent-1");
+  assert.deepEqual([record.cpus, record.memory_mb], [2, 8192], "the record keeps the size its setting asked");
+  assert.equal(calls.find(([verb]) => verb === "create")[1].cpus, 2, "made at the size asked");
+  store.agents.setComputer({ ...SIZED });
+  assert.equal(await reconcileAgentComputer(store, "agent-1", async () => provider), undefined, "the same size: kept");
+  store.agents.setComputer({ ...SIZED, cpus: 4, memory_mb: 16384 });
+  assert.deepEqual(await reconcileAgentComputer(store, "agent-1", async () => provider), { deleted: "computer-c-1" });
+  assert.deepEqual(calls.at(-1), ["release", "c-1", "delete"]);
+  assert.equal(computers.size, 0);
+  assert.equal(await agentComputerOf(store, "agent-1"), undefined);
+});
+
 test("a delete that fails keeps the record as deleting, with the provider's words", async () => {
   const { store, provider, claim } = await setup();
   await (await claim("run-1")).release();

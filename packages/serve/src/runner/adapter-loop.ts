@@ -19,7 +19,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
@@ -27,6 +27,7 @@ import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, endsTurn, HOST_PHASE, MESSAGE_O
 import { raiseFollowUpId } from "../run-view.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { absorbedProviders } from "../prices.js";
+import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
@@ -63,7 +64,8 @@ import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redac
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
+import { END_CUT_FIELD } from "./metrics.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -77,7 +79,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
-import { CAP_TOLERANCE, capReachOf, DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -218,6 +220,9 @@ export interface AdapterRunSpec {
   /** How long a park waits for the calls pi started beside the parked one (siblingsSettled) before it seals. Default
    *  PARK_SIBLINGS_MS. */
   readonly parkSiblingsMs?: number;
+  /** How long the run's end waits for the model requests still out beside its last answer (endSiblingsSettled) before it
+   *  books each cut at its hold (cutAtEnd). Default END_SIBLINGS_MS. */
+  readonly endSiblingsMs?: number;
   /** The run's agent: named to the end-of-run step (endOfRun, below), which a spec without it cannot be asked. */
   readonly agentId?: string;
   /** The learned workflow the run starts on, before its agent's first turn (runner/workflow-first.ts workflowFirstOf):
@@ -261,6 +266,9 @@ export interface AdapterRunSpec {
   /** The most a booking whose write has begun is waited for before an answer's cost, a park or the end goes on without
    *  it. Default BOOKING_WRITE_MS. */
   readonly bookingWriteMs?: number;
+  /** For tests: awaited once the end's cut of the requests still out (cutAtEnd) has read the session's bookings, before
+   *  it claims them: what lets a request answer in between. */
+  readonly endCutRead?: () => Promise<void>;
   /** Handed the run's own Harness commit once it opens (and after each restart's re-open): what a mark of the run's
    *  commits through, so a commit after the claim is lost is refused by the fence like any other. */
   readonly harnessReady?: (commit: Harness["commit"]) => void;
@@ -314,6 +322,10 @@ export interface AdapterRunSpec {
    *  raise of its cap, a person's answer) it ends failed at once in these words, saying what it would wait on, every call
    *  still waiting withdrawn in the end's commit (parkClaim). Absent: it parks. */
   readonly neverWaits?: string;
+  /** The run is a learning child of another run (a check's replay, an audit's shadow): its cap is already its share of
+   *  that run's learning bound, so its own end-of-run step (its grader's request) is held to its cap, never given
+   *  learning's runaway bound past it again (capAdmitting). Absent: a run of the job. */
+  readonly learningChild?: true;
   /** The session runs on its owner's own sign-in, a plan-billed recipe's claim having laid not every key saved for it
    *  (cli-run-spec.ts): a trigger's message is refused in these words, never sent into it (steer). Absent: taken. */
   readonly personOnly?: string;
@@ -1367,8 +1379,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  resumed may send its next request while the step still reads an earlier answer. */
   let reflecting = false;
   /** A cap refusal of a request of the end-of-run turn, until that turn's ask reads it: the run has answered, so it parks
-   *  nothing; the ask fails in the refusal's words, and the learning is dropped as the cap's short room drops it
-   *  (reflect-hook.ts CAP_REFUSAL: no_budget). An answered run never parks on learning spend. */
+   *  nothing; the ask fails in the refusal's words, and the learning is dropped visibly (reflect-hook.ts CAP_REFUSAL:
+   *  learning_bound). Its requests are admitted under learning's ceiling (capAdmitting), never the run's cap alone. An
+   *  answered run never parks on learning spend. */
   let learningRefused: Refusal | undefined;
   /** While the run's end waits for a person to hand its desktop or phone back (#2134): a steer is left for the end, as
    *  in the end-of-run turn, so no turn starts that the end, written after the hand-back, would cut. */
@@ -1496,6 +1509,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  never lets the end, or an answer's cost, go ahead of it. */
   let bookingsWriting = 0;
   let writtenAll: (() => void)[] = [];
+  /** The turns of those requests (their tickets'), admitted and not yet booked: what the end books cut when it cannot wait
+   *  for them (cutAtEnd). */
+  const openTurns = new Set<number>();
+  /** The turns the end booked cut: their own booking, should their answer still come, is never written beside it (a
+   *  request is booked once). */
+  const endCutTurns = new Set<number>();
+  /** Books every request in openTurns cut, at its hold, in the session's booking, with its end mark on the root for a pi
+   *  run (cutAtEnd's body, bound to the open session's writer): how many it booked. Undefined before a session opens. */
+  let cutOpenNow: ((on: Harness) => Promise<number>) | undefined;
+  /** The end went on without cutOpenNow (past its bound): a cut it had not claimed yet is never written. */
+  let cutLate = false;
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. */
   const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; ceiling?: { usd: number | undefined }; keyUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
@@ -1507,6 +1531,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let raisedCapUsd: number | undefined;
   /** The run's cap now: the newest raise's, else the spec's. */
   const capNow = (): number | undefined => raisedCapUsd ?? specNow?.runCap.capUsd();
+  /** What a request is admitted under now: the run's cap (capNow), or, while the run learns (`reflecting`: its end-of-run
+   *  step, its compile turn's requests), learning's ceiling over it (learning-work.ts learningCeilingOf). The cap bounds
+   *  the agent's work, never its learning: a run that spent its whole cap still sends its compile turn, held only by
+   *  learning's runaway bound, and what it spends past the cap is the server's (the run read's `cost.learning_spend`). A
+   *  learning child (AdapterRunSpec.learningChild: a replay, a shadow) is held to its own cap, already learning's share. */
+  const learnsPastCap = (): boolean => reflecting && specNow?.learningChild !== true;
+  const capAdmitting = (): number | undefined => {
+    const cap = capNow();
+    return cap !== undefined && learnsPastCap() ? learningCeilingOf(cap) : cap;
+  };
   /** The ceiling the run goes on under after a raise (ceiling/1, journal-kinds.ts ceilingNowOf): the newest raise's, none
    *  when it named none; read and kept as raisedCapUsd is. Undefined until a raise or a claim's read: the spec's (its
    *  launch's) holds. */
@@ -2200,13 +2234,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // holds no key of its own (the spec's reads undefined). A host that grows the key with a raise (a ceiling above
           // the cap) has a request the key cannot hold park the run for that raise.
           const launchedKey = config.modelKeyUsd;
-          const keyed = launchedKey ? { modelKeyUsd: () => (launchedKey() === undefined ? undefined : (raisedKeyUsd ?? launchedKey())) } : {};
+          // While the run learns, the key holds learning's runaway bound past what it holds for the job (the host's side of
+          // the same rule: a run's key is minted with that room, never only the cap).
+          const keyNow = (): number | undefined => {
+            const key = launchedKey!() === undefined ? undefined : (raisedKeyUsd ?? launchedKey!());
+            const cap = capNow();
+            return key !== undefined && cap !== undefined && learnsPastCap() ? key + learningOverCapOf(cap) : key;
+          };
+          const keyed = launchedKey ? { modelKeyUsd: keyNow } : {};
           const keyGrows = (): boolean => {
             const cap = capNow();
             const ceiling = ceilingNow();
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE;
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...keyed, keyGrows, judged, capUsd: capNow, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...keyed, keyGrows, judged, capUsd: capAdmitting, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);
@@ -2504,7 +2545,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // raise (the rule's refusal for room, with its figures), and a turn that ended with its answer ends as it ended.
           // A paid call settled above its hold (`settled`) still stops it, as on any run.
           if (spec.runCap.capPricing === "expected" && !settled) return undefined;
-          const cap = capNow();
+          // While the run learns, learning's ceiling (capAdmitting): its compile turn passing the cap is never over it.
+          const cap = capAdmitting();
           if (cap === undefined) return undefined;
           // What was spent beside the run on its behalf counts as its other sessions' spend does. On a run with rates, every
           // figure at its provider's rate (capSessions), as the cap counts it.
@@ -2521,11 +2563,23 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (settled) {
             const own = sessionSpendOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed)).chargedUsd;
-            return own === null ? undefined : overCapEnd(others + own, cap);
+            return own === null ? undefined : endPast(others + own, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
-          return overCapOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed), others, cap);
+          const records = withoutAbsorbed(await capSessions.read(spec.session.key), absorbed);
+          if (!learnsPastCap()) return overCapOf(records, others, cap);
+          const own = sessionSpendOf(records).spentUsd;
+          return own === null ? undefined : endPast(others + own, cap);
+        };
+        /** overCapEnd of `spentUsd` at `ceiling`; while the run learns past its cap (learnsPastCap), said as learning's
+         *  bound, never "its cap": `ceiling` is then its cap and learning's runaway bound past it, and the cap a reader set
+         *  is the run's own. Same code, spend_cap_reached; the end-of-run step drops it as `learning_bound`. */
+        const endPast = (spentUsd: number, ceiling: number): string | undefined => {
+          const words = overCapEnd(spentUsd, ceiling);
+          const runCapUsd = capNow();
+          if (words === undefined || !learnsPastCap() || runCapUsd === undefined) return words;
+          return `${OVER_CAP_END}${centsMoney(spentUsd)}, past learning's safety bound of ${centsMoney(ceiling)}: its cap of ${centsMoney(runCapUsd)} and ${centsMoney(learningOverCapOf(runCapUsd))} past it.`;
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
@@ -3174,6 +3228,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const port = booking.models;
         unbooked = 0;
         bookingsWriting = 0;
+        openTurns.clear();
+        endCutTurns.clear();
+        cutLate = false;
         // The conversation each request of this claim was asked in, by its turn, where its client named one.
         const askedIn = new Map<number, string>();
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
@@ -3206,6 +3263,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               else carried = undefined;
             }
             unbooked += 1;
+            if (ticket) openTurns.add(ticket.turn);
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
             // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
@@ -3267,11 +3325,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // An answer the model gave, not the provider's error inside one (a stream ended in an error event, a translated
             // route's failure in words included: the client drops it and asks again).
             const row = held && ended?.end === "answered" && ended.label !== "error" ? tell(held) : undefined;
+            // One the run's end booked cut already (cutAtEnd) is booked once: its own booking is never written beside that one.
+            const cutByEnd = ticket !== undefined && endCutTurns.has(ticket.turn);
+            if (ticket) openTurns.delete(ticket.turn);
             // Its booking has begun: waited for past CLOSE_MS, as long as its write takes (bookingsSettled).
             bookingsWriting += 1;
             try {
-              await hooks.beforeBooking?.();
-              await port.afterRequest(usage, ticket, ended);
+              if (!cutByEnd) {
+                await hooks.beforeBooking?.();
+                await port.afterRequest(usage, ticket, ended);
+              }
             } finally {
               bookingsWriting = Math.max(0, bookingsWriting - 1);
               if (row) await row();
@@ -3307,6 +3370,67 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             askedIn.delete(turn);
           }
           return booking.usd;
+        };
+        // The run's end, for each request of this claim still out once it can wait no longer (cutAtEnd): booked cut, at
+        // its hold, the most it can have cost (the kernel's CUT_AT_HOLD, as a lost claim's request is booked), and marked
+        // as the end's (END_CUT_FIELD), before the end reads the run's cost. The provider may well have billed it (a pi
+        // compaction cut at the end had its answer's headers), so it is never left open, read unpriced with no word of
+        // why, and never $0. One with no hold (a run with no cap, or a model listed at $0, which may still bill: a stop's
+        // own booking reads it unknown too) is booked cut at no known cost, said the same way; one billed to a plan at the
+        // plan's $0, as bookCut books it. Its own
+        // booking, should its answer come after all, is never written (endCutTurns). A pi run's request marked on the
+        // root as it left gets its end mark there too, as the booking's request_end would write it.
+        const sessionWriter = writer;
+        const runId = claim.runId;
+        const piMarks = spec.record !== "loop";
+        cutOpenNow = async (on: Harness): Promise<number> => {
+          const turns = [...openTurns].filter((turn) => !endCutTurns.has(turn));
+          if (turns.length === 0) return 0;
+          const records = await sessionWriter.read();
+          const requests = new Map<number, Record<string, unknown>>();
+          const answered = new Set<number>();
+          for (const record of records) {
+            const data = (record.data ?? {}) as Record<string, unknown>;
+            if (typeof data.turn !== "number") continue;
+            if (record.kind === RUNNER_RECORDS.request) requests.set(data.turn, data);
+            if (record.kind === RUNNER_RECORDS.turn) answered.add(data.turn);
+          }
+          await specNow?.endCutRead?.();
+          // Checked again after the read, and claimed with no await between the check and the claim: a request that
+          // answered during the read has left openTurns (its own booking begun), and one still in it finds endCutTurns
+          // when it answers, so its booking is never written beside this one.
+          const cut = cutLate ? [] : turns.filter((turn) => openTurns.has(turn) && !endCutTurns.has(turn) && !answered.has(turn));
+          if (cut.length === 0) return 0;
+          for (const turn of cut) endCutTurns.add(turn);
+          const holdOf = (data: Record<string, unknown> | undefined): number | undefined => {
+            const hold = data?.heldUsd;
+            return typeof hold === "number" && Number.isFinite(hold) && hold > 0 && data?.paid !== true ? hold : undefined;
+          };
+          const booked = cut.map((turn) => {
+            const data = requests.get(turn);
+            const own = { turn, cut: true, [END_CUT_FIELD]: true };
+            const host = data?.host;
+            if (billedToPlan(data)) return { host, mark: {}, data: { ...own, usd: null, bookedUsd: 0, rule: CUT_AT_HOLD, billing: "plan" } };
+            const hold = holdOf(data);
+            return hold === undefined ? { host, mark: {}, data: { ...own, usd: null } } : { host, hold, mark: { atMostUsd: hold }, data: { ...own, usd: null, bookedUsd: hold, rule: CUT_AT_HOLD, atMost: true } };
+          });
+          try {
+            await sessionWriter.append(booked.map((one) => ({ kind: RUNNER_RECORDS.turn, data: one.data as unknown as SessionRecord["data"] })));
+          } catch (error) {
+            // Not booked: an answer that still comes books itself.
+            for (const turn of cut) endCutTurns.delete(turn);
+            throw error;
+          }
+          const unheld = booked.filter((one) => !("bookedUsd" in one.data)).length;
+          console.warn(`[runner] ${runId}: ${cut.length} model request(s) still out at the run's end, booked cut${unheld ? `, ${unheld} with no hold at no known cost` : " at their hold"}`);
+          if (piMarks && gate && !gate.sealed && !cutLate) {
+            const conversation = root ?? (await on.root(context));
+            const marks = booked.filter((one) => one.host === undefined).map((one) => one.mark);
+            if (marks.length) await on.commit(async (tx) => {
+              for (const data of marks) await tx.appendEntry(conversation.id, { kind: REQUEST_ENDED, data: data as unknown as JsonValue });
+            }, context).catch(() => undefined);
+          }
+          return cut.length;
         };
         // The gate a CLI's tool bridge asks before anything of a call: a call it refuses never reaches its host tool, so its
         // start and its end, refused in the gate's words, go on the record here, as pi writes a refused call and its error
@@ -4850,16 +4974,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         turnStatus = end.status;
         await theRecord?.answered(requestId, prompt, end.status);
       }
-      // A turn the cap refused a request of (this claim's, or the one a takeover found open: lookingBackOpen) fails in the
-      // refusal's words: the learning is dropped for the cap's room (reflect-hook.ts CAP_REFUSAL), the run never parked.
+      // A turn the cap rule refused a request of (this claim's, or the one a takeover found open: lookingBackOpen), at
+      // learning's ceiling (capAdmitting), the run's key or its free-request limit, fails in the refusal's words: the
+      // learning is dropped visibly (reflect-hook.ts CAP_REFUSAL: learning_bound), the run never parked.
       const capped = prior?.status === "done" ? undefined : learningRefused;
       if (capped) {
         learningRefused = undefined;
         return withKept({ failed: { code: "refused", message: capped.refuse } });
       }
       // The run's booked spend once this turn's settled (its cut requests at their worst case, an earlier claim's too): past
-      // the cap, the turn fails in the cap's words (overCap), and the learning is dropped as a refusal drops it
-      // (reflect-hook.ts CAP_REFUSAL: no_budget), its spend still booked. The run keeps the end its job's turn gave it.
+      // learning's ceiling (overCap reads capAdmitting while the run learns, never the run's cap), the turn fails in the
+      // cap's words, and the learning is dropped as a refusal drops it (reflect-hook.ts CAP_REFUSAL: learning_bound), its
+      // spend still booked. The run keeps the end its job's turn gave it.
       await bookingsSettled();
       const passed = await over();
       if (passed) return withKept({ failed: { code: "refused", message: passed } });
@@ -5075,13 +5201,64 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([new Promise<void>((resolve) => bookedAll.push(resolve)), new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
     clearTimeout(timer);
-    // A booking whose write has begun (its request answered) is waited for as long as its write takes, bounded
-    // (BOOKING_WRITE_MS): written after the end, it would be fenced and lost, and the run's cost read unknown for good.
+    await bookingWritesSettled();
+  }
+
+  /** A booking whose write has begun (its request answered) is waited for as long as its write takes, bounded
+   *  (bookingWriteMs, BOOKING_WRITE_MS): written after the end, it would be fenced and lost, and the run's cost read
+   *  unknown for good. */
+  async function bookingWritesSettled(): Promise<void> {
     if (bookingsWriting === 0) return;
+    let timer: NodeJS.Timeout | undefined;
     const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
     const written = await Promise.race([new Promise<boolean>((resolve) => writtenAll.push(() => resolve(true))), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
     clearTimeout(timer);
     if (!written) console.warn(`[runner] ${bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
+  }
+
+  /** The run's end, before it reads the run's cost: every model request of the session still out beside the last answer
+   *  (pi's context compaction, which pi starts with a turn's request and does not wait on, so the final answer can come
+   *  while it streams) is waited for, at most the spec's endSiblingsMs (END_SIBLINGS_MS), and booked as it answers, at
+   *  what it reported. A person's stop or cancel, a lost claim or a shutdown waits for none (nor cuts this wait short
+   *  only to wait again): what they leave out is booked cut by cutAtEnd. */
+  async function endSiblingsSettled(): Promise<void> {
+    const cutting = AbortSignal.any([deps.signal, stopAbort.signal]);
+    if (unbooked === 0 || cutting.aborted) return;
+    specNow?.hooks?.awaitingBookings?.();
+    let timer: NodeJS.Timeout | undefined;
+    let onCut: (() => void) | undefined;
+    await Promise.race([
+      new Promise<void>((resolve) => bookedAll.push(resolve)),
+      new Promise<void>((resolve) => (timer = setTimeout(resolve, specNow?.endSiblingsMs ?? END_SIBLINGS_MS))),
+      new Promise<void>((resolve) => cutting.addEventListener("abort", (onCut = () => resolve()), { once: true })),
+    ]);
+    clearTimeout(timer);
+    if (onCut) cutting.removeEventListener("abort", onCut);
+  }
+
+  /** The run's end, once it can wait no longer (endSiblingsSettled, then bookingsSettled): each model request of the
+   *  session still out is booked cut at its hold before the end reads the run's cost (cutOpenNow), so the run's cost is
+   *  a bound that says so (`upper_bound`, `cut_at_end`), never an unpriced request left open with no word of why, nor $0.
+   *  A booking that fails (a lost claim's fence) leaves the request open, as before, read cut. Bounded as a booking's write
+   *  is (the spec's bookingWriteMs, BOOKING_WRITE_MS): past it the end goes on, and a cut not yet claimed is never written
+   *  (cutLate); one whose write is under way lands before the end or is fenced with the claim. */
+  async function cutAtEnd(on: Harness): Promise<void> {
+    if (openTurns.size === 0 || !cutOpenNow) return;
+    const boundMs = specNow?.bookingWriteMs ?? BOOKING_WRITE_MS;
+    let timer: NodeJS.Timeout | undefined;
+    const cutting = cutOpenNow(on).then(
+      () => true,
+      (error: unknown) => (console.warn(`[runner] the requests still out at the run's end could not be booked cut: ${said(error)}`), true),
+    );
+    const done = await Promise.race([cutting, new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
+    clearTimeout(timer);
+    if (!done) {
+      cutLate = true;
+      console.warn(`[runner] the requests still out at the run's end not booked cut after ${boundMs / 1000} s; going on without them: the run's cost reads unknown`);
+    }
+    // A request that answered while the cut read the bookings was left to its own booking (cutOpenNow): its write is
+    // waited for as any other.
+    await bookingWritesSettled();
   }
 
   /** The phase row naming a claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the
@@ -5138,7 +5315,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The end is the run's release: nothing of this claim lands after it, so the tool host is let go first (its writes in
     // their own commits, the end's patch reading the cost they book), and its requests' bookings come first.
     await releaseHost(on);
+    // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
+    // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
+    await endSiblingsSettled();
     await bookingsSettled();
+    await cutAtEnd(on);
     let projectCheckpoint: ProjectCheckpoint | undefined;
     if (specNow?.projectCheckpoint) {
       const project = specNow.projectCheckpoint;

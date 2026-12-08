@@ -41,6 +41,11 @@ export const STOP_SETTLE_MS = 30_000;
 /** How long a park waits, by default, for the calls already running beside the parked one to end before it seals: as long
  *  as a stop gives a turn to settle, the loop's one bound for calls already under way. Past it, what still runs is cut. */
 export const PARK_SIBLINGS_MS = 30_000;
+/** How long a run's end waits, by default, for the model requests still out beside its last answer (a context
+ *  compaction pi started with the final turn's request) to be answered and booked before the end is written: the same
+ *  bound as a park's for the calls beside it. Past it, or at once on a stop, each one still out is booked cut at its
+ *  hold, the most it can have cost, before the end reads the run's cost (adapter-loop.ts cutAtEnd). */
+export const END_SIBLINGS_MS = PARK_SIBLINGS_MS;
 /** The most a cut run's end-of-run step (a store read) may take before the end is written without it. */
 export const CUT_STEP_MS = 2_000;
 /** The most the end's patch (the run's cost and metrics, read from its journal and the store) may take before the end is

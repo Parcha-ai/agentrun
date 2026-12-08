@@ -242,6 +242,17 @@ export interface ListedFilter {
   /** Only runs in this workspace (Runs.workspace: the run's own, else its agent's). */
   readonly workspace?: string;
 }
+/** A run as the light list reads it (Runs.lastWorking): what its kept listing says of it, and whether that is behind. */
+export interface LastWorkingRun {
+  readonly id: string;
+  readonly agentId: string;
+  readonly state: string;
+  readonly costUsd: number | null;
+  readonly capUsd: number | null;
+  readonly behind: boolean;
+  /** A runner holds the run now. */
+  readonly held: boolean;
+}
 /** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
 export interface ListedRun {
   readonly row: RunRow;
@@ -1412,6 +1423,11 @@ export interface Runs {
    *  another's from its listing); `going` keeps only runs still going whose listing is behind; `orStale` adds them to a
    *  `status` filter. A built-in learning run and an audit's shadow run are never listed. */
   listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean }>;
+  /** The unarchived runs last listed `working`, newest first, `offset` on, at most `limit`, in one read of the rows: no
+   *  journal is read and nothing is built. A run is here only while its row says it is still going (queued, running or
+   *  parked), and, when its listing is behind, only while a runner holds it: one let go since (it waits on a person, or
+   *  its runner was lost) may read otherwise now, and the lister builds it next. `workspace` as `listed` takes it. */
+  lastWorking(filter: { limit: number; offset?: number; workspace?: string }): Promise<{ readonly rows: readonly LastWorkingRun[]; readonly more: boolean }>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
