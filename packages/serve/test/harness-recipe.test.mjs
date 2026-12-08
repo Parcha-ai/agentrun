@@ -1974,15 +1974,17 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   const { store } = server;
   const launch = "Reply with the word ready.";
   const ownerText = "Continue with the word finished.";
-  const prepare = async (name) => (await startRun(server.api, name, launch, { harness: "model-agent", model: "model-agent/default" })).run_id;
+  const takeoverLaunch = "Reply with the word takeover.";
+  const prepare = async (name, input = launch) => (await startRun(server.api, name, input, { harness: "model-agent", model: "model-agent/default" })).run_id;
   const fresh = { trigger: await prepare("fresh-trigger"), owner: await prepare("fresh-owner") };
   const old = { trigger: await prepare("old-trigger"), owner: await prepare("old-owner") };
   const existing = await prepare("existing-root");
   const completed = await prepare("old-completed");
+  const takenOver = await prepare("old-taken-over", takeoverLaunch);
   const stopped = { state: "stopped", outcome: "stopped", summary: "stopped by a person" };
 
   // The old stop recorded a single end on a minted, ownerless conversation rather than on the durable root.
-  for (const runId of [...Object.values(old), completed]) {
+  for (const runId of [...Object.values(old), completed, takenOver]) {
     const claim = await store.claim(runId, "fixture", { leaseMs: 60_000 });
     const journal = store.journal(claim);
     const conversationId = await journal.mintId();
@@ -2006,6 +2008,11 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
 
   const releases = new Map([...Object.values(fresh), existing].map((runId) => [runId, Promise.withResolvers()]));
   for (const runId of releases.keys()) await sendCommand(store, runId, { kind: "stop", body: {} });
+  const takeoverCommand = await store.runs.reopen(takenOver, { kind: "steer", body: TRIGGER_MESSAGE });
+  // The first claimant died with no input placed. Its expired lease makes the next claim a takeover.
+  const lost = await store.claim(takenOver, "lost-fixture", { leaseMs: -1 });
+  assert.equal(lost.from, "running");
+  const beforeTakeover = (await store.runAttempts.forRun(takenOver)).length;
   // Closed here, before serve()'s own teardown (its after-hook runs first).
   const runner = await startInProcessRunner(server.data, { data: server.data, faux: FAUX, mcpOwn: server.own, harnessRecipes: [file], harnessSignIn: true, childRuns, runnerTiming: FAST_BEATS, onEvent: (event) => {
     if (event.type === "released" && event.end === "stopped") releases.get(event.runId)?.resolve();
@@ -2021,12 +2028,22 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   };
   try {
     await Promise.all([...releases.values()].map(({ promise }) => promise));
-    assert.equal(origin.messages().length, 0, "the queued stop sent no request before the reopen");
+    const sentWithoutTakeover = origin.messages().filter(({ body }) => !JSON.stringify(body.messages).includes(takeoverLaunch));
+    assert.equal(sentWithoutTakeover.length, 0, "the queued stop sent no request before the reopen");
     for (const runId of [...Object.values(fresh), existing]) assert.equal((await store.runs.get(runId)).outcome, "stopped");
     await t.test("queued stops use the canonical root, including one already present", async () => {
       const roots = async (runId) => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).map(({ kind, conversationId }) => [kind, conversationId]);
       assert.deepEqual(await roots(existing), [["agentrun.phase", ROOT_CONVERSATION_ID], ["agentrun.end", ROOT_CONVERSATION_ID]]);
       assert.deepEqual(await roots(fresh.trigger), [["agentrun.end", ROOT_CONVERSATION_ID]]);
+    });
+    await t.test("a replacement runner restores an old queued stop after refusing the trigger", async () => {
+      const { claims, row, run } = await claimsAfterRow(store, takenOver, takeoverCommand.id, beforeTakeover, runner.beats);
+      assert.equal(claims, 1);
+      const takeover = (await store.runAttempts.forRun(takenOver)).at(-1);
+      assert.deepEqual([takeover.epoch, takeover.from, takeover.cause], [lost.epoch + 1, "running", "crash"]);
+      assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
+      assert.deepEqual(origin.messages().map(({ body }) => body.messages), [], "the refused takeover sent no request to the vendor");
+      assert.deepEqual([run.state, run.outcome], ["stopped", "stopped"]);
     });
     for (const [layout, runs] of Object.entries({ fresh, old })) {
       await t.test(`${layout} layout, a refused trigger sends no request and restores the stop`, async () => {
