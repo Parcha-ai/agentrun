@@ -185,7 +185,9 @@ export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
-export const GATEWAY_PRICING = `each job is held and booked at the operator's price for its model (${FAL_PRICES_ENV}, this server's config), the model gateway's price for its route`;
+export const GATEWAY_PRICING = `each job is held at the operator's price for its model where its list names one (${FAL_PRICES_ENV}, this server's config), else at fal's list price for its input, read through the model gateway when it is made`;
+/** Why the gateway's listing offers no model where its operator lists none. */
+export const GATEWAY_UNLISTED = `this server's operator lists no fal models (${FAL_PRICES_ENV}): each fal job on the model gateway is priced at fal's list price for its input, and this listing offers the operator's list alone`;
 export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
 /** Why a server with no route to fal offers nothing. */
 export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
@@ -216,7 +218,7 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
   if (route === "gateway") {
     const { q } = falGatewayQuery(params);
     const read = falOperatorPrices(env);
-    if (!read || "issue" in read) return { route, pricing: GATEWAY_PRICING, models: [], note: falStartWords(env)?.line ?? NO_ROUTE };
+    if (!read || "issue" in read) return { route, pricing: GATEWAY_PRICING, models: [], note: falStartWords(env)?.line ?? GATEWAY_UNLISTED };
     const needle = q?.toLowerCase();
     const models = [...read.prices]
       .filter(([id]) => !needle || id.toLowerCase().includes(needle))

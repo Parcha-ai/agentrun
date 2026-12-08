@@ -64,7 +64,10 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *    and Composio's triggers stay refused;
  *  - the launch hook's host (the backend in front of this server) releases a firing it took and will start no run for
  *    (releaseTriggerFiring, triggers.ts release), so its trigger's room frees at once; with no launch hook the route is
- *    the route's own 422. */
+ *    the route's own 422;
+ *  - the backend that charges for its users' fal jobs on its own fal key asks the price of each (quoteFalJob, fal-quote.ts):
+ *    serve's pricer at the fal price it read, with its own token alone (never in a workspace: WORKSPACE_ROUTES leaves it
+ *    out), stores nothing and holds no fal key. */
 export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "createRun", "createInlineRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
@@ -78,7 +81,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "getCapabilities", "getCaller", "revokeCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getMcpServerComposioId", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
-  "listComposioToolkits", "listComposioTools",
+  "listComposioToolkits", "listComposioTools", "quoteFalJob",
   "listTriggers", "getTrigger", "listTriggerFirings", "getTriggerFiring", "getTriggerConversation", "updateTrigger",
   // Refused in its own words (403): it reads the machine's session files, which a server behind a backend does not have to give.
   "getWrapped",

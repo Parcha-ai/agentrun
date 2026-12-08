@@ -69,11 +69,13 @@ import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, ag
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
-import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
+import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
+import { publicMedia } from "./fal-price.js";
+import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -960,6 +962,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
   // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
+  // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
+  { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -7587,6 +7591,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const controller = new AbortController();
         req.once("close", () => controller.abort());
         return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
+      }
+      case "quoteFalJob": {
+        // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
+        // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
+        if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
+        const body = await bodyOf(req);
+        const done = new AbortController();
+        res.once("close", () => done.abort());
+        // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
+        const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
+        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal }), { "cache-control": "no-store" });
       }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.

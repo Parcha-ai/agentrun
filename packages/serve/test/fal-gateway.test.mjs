@@ -558,16 +558,21 @@ test("gateway: a job is held and booked at the operator's price for its model; a
   assert.ok(book.settles.length === 1 && near(book.settles[0][1], 0.003), JSON.stringify(book.settles));
 });
 
-test("gateway: a model the operator prices no job of is refused unsent, nothing booked: none set, a list that does not read, or one without it", async () => {
-  for (const [prices, words] of [
-    [undefined, /^refused: this server's operator sets no prices for fal jobs on the model gateway \(AGENT_FAL_PRICES\), so it sends none\. Nothing was sent\.$/],
-    ["{not json", /^refused: this server's price list for fal jobs does not read \(AGENT_FAL_PRICES is not JSON/],
-    [{ "fal-ai/flux/dev": 0.025 }, /^refused: this server's operator lists no price for fal-ai\/flux\/schnell \(AGENT_FAL_PRICES\), so it sends no job on it\. Nothing was sent\.$/],
-  ]) {
+test("gateway: an operator price list that does not read refuses every job unsent, nothing booked", async () => {
+  const { answer, book, gw } = await boundJob([MODEL], "{not json");
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.match(answer.refused, /^refused: this server's price list for fal jobs does not read \(AGENT_FAL_PRICES is not JSON/);
+  assert.equal(gw.calls.length, 0, "nothing sent");
+  assert.equal(book.admits.length, 0, "nothing booked");
+});
+
+test("gateway: a model the operator prices no job of (none set, or a list without it) is priced at fal's price, read through the gateway; one it can't price is refused unsent", async () => {
+  for (const prices of [undefined, { "fal-ai/flux/dev": 0.025 }]) {
+    // This gateway serves no price for the model: the read fails, and the job is refused, never sent at a guess.
     const { answer, book, gw } = await boundJob([MODEL], prices);
     assert.equal(answer.ok, false, JSON.stringify(answer));
-    assert.match(answer.refused, words);
-    assert.equal(gw.calls.length, 0, "nothing sent");
+    assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .* Nothing was sent\.$/);
+    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && call.url.startsWith(`${BASE}/fal-pricing?`)), JSON.stringify(gw.calls));
     assert.equal(book.admits.length, 0, "nothing booked");
   }
 });
