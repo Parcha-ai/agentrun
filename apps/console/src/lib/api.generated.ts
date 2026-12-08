@@ -980,6 +980,7 @@ export interface components {
     cost: components["Cost"];
     poll_after_ms: number;
     existing?: true;
+    pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;

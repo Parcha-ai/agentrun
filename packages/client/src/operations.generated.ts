@@ -759,6 +759,7 @@ export type Run = {
   cost: Cost;
   poll_after_ms: number;
   existing?: true;
+  pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
