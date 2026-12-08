@@ -500,6 +500,7 @@ __all__ = [
     "GetLocalModelResponsePull",
     "GetLocalModelResponseRecommended",
     "GetMcpPrivateHostsResponse",
+    "GetMcpServerComposioIdResponse",
     "GetMcpServerResponse",
     "GetMcpServerResponseAuth",
     "GetMcpServerResponseComposioAccount",
@@ -6132,6 +6133,11 @@ class _GetLocalModelResponsePullRequired(TypedDict):
 
 class GetLocalModelResponsePull(_GetLocalModelResponsePullRequired, total=False):
     error: str
+
+
+class GetMcpServerComposioIdResponse(TypedDict):
+    name: str
+    composio_server_id: str | None
 
 
 class GetModelGatewayResponse(TypedDict):
@@ -13967,6 +13973,7 @@ OPERATIONS: dict[str, Operation] = {
     "getEmailAccount": Operation(method="GET", path="/settings/email", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getGitHubConnection": Operation(method="GET", path="/integrations/github", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getMcpServerComposioId": Operation(method="GET", path="/settings/mcp-servers/{name}/composio-id", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14559,6 +14566,10 @@ class LocalResource(Group):
     def get_local_model(self, *, timeout: float | None = None) -> GetLocalModelResponse:
         """This machine, its Ollama, the free local model recommended for them, and the pull here (GET /settings/local-model)."""
         return self._call("getLocalModel", (), None, None, timeout=timeout)
+
+    def get_mcp_server_composio_id(self, name: str, *, timeout: float | None = None) -> GetMcpServerComposioIdResponse:
+        """The Composio identity of one saved MCP server (GET /settings/mcp-servers/{name}/composio-id)."""
+        return self._call("getMcpServerComposioId", (name,), None, None, timeout=timeout)
 
     def get_model_gateway(self, *, timeout: float | None = None) -> GetModelGatewayResponse:
         """The model gateway in force: the environment's, the one saved here, or none (GET /settings/model-gateway)."""

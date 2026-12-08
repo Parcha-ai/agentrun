@@ -112,6 +112,7 @@ test("ServeOptions.apiOnlyMcpOrigins is read as the setting is: an origin writte
   const saved = await s.token("PUT", PATH, perRun(gw.fake.url));
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.deepEqual(await names(s), { names: ["contextforge"] });
+  assert.deepEqual((await s.token("GET", `${PATH}/composio-id`)).body, { name: "contextforge", composio_server_id: null }, "a URL server has no Composio identity");
 });
 
 test("the list holds past the save: restart with the origin still listed and a run reaches it; restart without it and a run granted its tool sends it nothing and says why, the run's revision pinned before or saved now", async (t) => {

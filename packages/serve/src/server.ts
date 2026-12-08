@@ -222,7 +222,7 @@ import { signInsOverStore } from "./sign-ins-store.js";
 import { boundTool, MCP_AUTH_TYPES, marked, mcpAuthOf, type McpTool, nameOf as mcpNameOf } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, isComposioKeyEnv, composioEnvKey, composioMadeKey, composioPerRun } from "./composio-made.js";
 import { ownersComposioUsers, ownersUser } from "./composio-owners.js";
-import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
+import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioServerId, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
 import { ComposioTriggers, composioNoPublicUrl } from "./composio-triggers.js";
 import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
@@ -996,6 +996,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/settings\/local-model\/pull$/, name: "pullLocalModel" },
   { method: "GET", pattern: /^\/settings\/mcp-servers$/, name: "listMcpServers" },
   { method: "GET", pattern: /^\/settings\/mcp-server-names$/, name: "listMcpServerNames" },
+  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio-id$/, name: "getMcpServerComposioId" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/preview$/, name: "previewMcpServer" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/tools$/, name: "listComposioTools" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/toolkits$/, name: "listComposioToolkits" },
@@ -7718,6 +7719,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const names = new Set((await outsideWorkspace(() => listMcpServers(mcpStore))).map((row) => row.name));
         if (workspaceNow() !== undefined) for (const row of await listMcpServers(mcpStore)) names.add(row.name);
         return send(res, 200, { names: [...names].sort() });
+      }
+      case "getMcpServerComposioId": {
+        // A workspace's own server takes precedence over a shared server of the same name, as it does for runs.
+        const own = await getMcpServer(mcpStore, id);
+        const found = own
+          ? { saved: own, source: (await mcpServers.sourceOf(own)).source }
+          : await outsideWorkspace(async () => {
+              const saved = await getMcpServer(mcpStore, id);
+              return saved ? { saved, source: (await mcpServers.sourceOf(saved)).source } : null;
+            });
+        if (!found) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
+        const { saved, source } = found;
+        return send(res, 200, {
+          name: saved.name,
+          composio_server_id: source === "composio" ? composioServerId(saved.url) ?? null : null,
+        }, { "cache-control": "no-store" });
       }
       case "getMcpServer":
         return send(res, 200, await mcpServers.get(id));

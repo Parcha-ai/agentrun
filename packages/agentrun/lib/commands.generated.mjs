@@ -2728,6 +2728,28 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-mcp-server-composio-id"
+    ],
+    "operationId": "getMcpServerComposioId",
+    "method": "GET",
+    "path": "/settings/mcp-servers/{name}/composio-id",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The Composio identity of one saved MCP server"
+  },
+  {
+    "command": [
+      "local",
       "get-model-gateway"
     ],
     "operationId": "getModelGateway",

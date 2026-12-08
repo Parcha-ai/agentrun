@@ -909,6 +909,12 @@ Whether a GitHub App is connected, and if so its id, slug and installations, nev
 
 Route: `GET /integrations/github`.
 
+### `agentrun local get-mcp-server-composio-id NAME`
+
+The Composio identity of one saved MCP server.
+
+Route: `GET /settings/mcp-servers/{name}/composio-id`.
+
 ### `agentrun local get-model-gateway`
 
 The model gateway in force: the environment's, the one saved here, or none.
