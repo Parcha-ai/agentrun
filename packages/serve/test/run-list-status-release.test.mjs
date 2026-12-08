@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openStore } from "../dist/store/index.js";
-import { STEADY_LEASE, within } from "./runner-support.mjs";
+import { STEADY_LEASE, until, within } from "./runner-support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 
@@ -83,10 +83,8 @@ test("the input_required filter includes an asking run whose runner releases it 
 });
 
 test("a status-filtered list pages the live matches when writes keep defeating its listing repairs", { timeout: 120_000 }, async (t) => {
-  const logs = [];
   const { api, store } = await serveList(t, {
     runner: false,
-    log: (line) => logs.push(line),
     openStore: async (options) => {
       const opened = await openStore(options);
       // A competing write moved the mark before each repair could be kept.
@@ -115,5 +113,48 @@ test("a status-filtered list pages the live matches when writes keep defeating i
   assert.equal(second.status, 200, JSON.stringify(second.body));
   assert.deepEqual(second.body.runs.map((run) => [run.run_id, run.status]), [["older", "queued"]]);
   assert.equal(second.body.next_cursor, null);
-  assert.equal(logs.filter((line) => line.includes("event=run_listing_status_fallback")).length, 2);
+});
+
+test("a status-filtered list whose listings stay behind builds no view of a settled run", { timeout: 120_000 }, async (t) => {
+  const reads = [];
+  const readAt = new Map();
+  let counting = false;
+  const { api, store } = await serveList(t, {
+    runner: false,
+    openStore: async (options) => {
+      const opened = await openStore(options);
+      // A competing write moved the mark before each repair could be kept.
+      t.mock.method(opened.runs, "putListing", async () => false);
+      // Each view a list builds reads its run's row first (store-view.ts storeRunOf).
+      const get = opened.runs.get;
+      t.mock.method(opened.runs, "get", async (runId) => {
+        if (counting) reads.push(runId);
+        readAt.set(runId, Date.now());
+        return get.call(opened.runs, runId);
+      });
+      return opened;
+    },
+  });
+  await store.agents.create({ id: "mine", name: "mine" }, { id: "rev-mine", kind: "agentic", body: { instructions: "Answer." } });
+  // The oldest run waits queued; every later one has settled (its row says its status), so a list walking newest first
+  // passes all of them before it reaches the match.
+  await store.runs.create({ id: "waiting", agentId: "mine", revisionId: "rev-mine", startedAt: 1 });
+  const settled = Array.from({ length: 20 }, (_, i) => `settled-${String(i).padStart(2, "0")}`);
+  for (const [i, id] of settled.entries()) {
+    await store.runs.create({ id, agentId: "mine", revisionId: "rev-mine", startedAt: 10 + i });
+    const claim = await store.claim(id, "test-runner");
+    assert.ok(claim);
+    await store.runs.update(claim, { state: "failed" });
+  }
+
+  // Each settled run's end is told (its notice reads the run) apart from any list: those reads are over before counting.
+  await until(() => settled.every((id) => readAt.has(id)) && Math.max(...readAt.values()) < Date.now() - 500, "the end notices' reads", 60_000);
+  counting = true;
+  const listed = await api("GET", "/runs?agent=mine&status=queued&limit=5");
+  counting = false;
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.deepEqual(listed.body.runs.map((run) => [run.run_id, run.status]), [["waiting", "queued"]]);
+  assert.equal(listed.body.next_cursor, null);
+  // Only a run still going can say another status than its row: a settled run's view is never built for the filter.
+  assert.deepEqual(reads.filter((id) => id.startsWith("settled-")), [], "the list built views of settled runs");
 });
