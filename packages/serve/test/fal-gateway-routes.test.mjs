@@ -134,3 +134,20 @@ test("a 202 fal_answer_lost with no stated cost is charged at the hold", async (
 test("a submit waits at least as long as the gateway's 180 s on a queue submission", () => {
   assert.ok(FAL_SUBMIT_MS >= 180_000, String(FAL_SUBMIT_MS));
 });
+
+test("a taken submit whose answer is cut while its body is read keeps the charge the gateway stated: booked at it, never resent", async () => {
+  const cut = () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"request_')); controller.error(new Error("socket hang up")); } }), { status: 200, headers: { "content-type": "application/json", [FAL_COST_HEADER]: "0.0042" } });
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: cut });
+  const { answer, settles } = await run(gw.fetch);
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /answer was lost/);
+  assert.match(answer.error, /not sent again/);
+  assert.deepEqual(gw.calls, [`POST ${BASE}/fal-submit/${MODEL}`]);
+  assert.deepEqual(settles, [0.0042], "the gateway's stated charge, not the hold");
+});
+
+test("a submit cut before any answer is booked at its hold", async () => {
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: () => { throw new Error("connection reset"); } });
+  const { settles } = await run(gw.fetch);
+  assert.deepEqual(settles, [null]);
+});
