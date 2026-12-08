@@ -170,13 +170,19 @@ test("a terminal the session does not have (the pane restarted on another runner
   }
   const term = terminal();
   const running = runPtyPane({ url: urlOf(h), token: h.token, terminal: term, hello: { pty: "t1-gone" }, WebSocketImpl: Lossy, waitUp: async () => undefined });
+  // Both panes are left whatever happens below (a timeout or a failed assert), or their attach loops would outlive the test.
+  t.after(async () => {
+    for (const x of [term, other]) {
+      try {
+        x.type(String.fromCharCode(ESCAPE));
+      } catch {}
+    }
+    await Promise.race([Promise.allSettled([running, latest]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+  });
   await until(() => term.written.includes("who=first"), "the pane's latest terminal's screen", 10_000);
   assert.deepEqual(hellos.slice(0, 2), ["t1-gone", "last"], `asked for the missing terminal once, then the pane's latest: ${hellos.join(", ")}`);
   assert.match(term.written, /no terminal t1-gone in this session/);
   assert.equal(h.terminals().length, 1, "no terminal started for it: the latest is the one");
-  term.type(String.fromCharCode(ESCAPE));
-  other.type(String.fromCharCode(ESCAPE));
-  await Promise.all([running, latest]);
 });
 
 test("the CLI's end ends this with its code; a run's end ends it too; a refused token fails through waitUp", async (t) => {
