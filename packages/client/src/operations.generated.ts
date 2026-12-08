@@ -413,7 +413,7 @@ export type RunSummary = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -689,7 +689,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
   };
   limit?: "usd" | "requests";
 };
@@ -759,6 +759,7 @@ export type Run = {
   cost: Cost;
   poll_after_ms: number;
   existing?: true;
+  pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -920,7 +921,7 @@ export type Run = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -2995,7 +2996,8 @@ export type GetHeldComputerResponse = {
   id: Id;
   provider: string | null;
   kind: string | null;
-  state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+  state: "starting" | "waiting" | "ended" | null;
+  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
   until: string | null;
   image: string | null;
   gpu: {
@@ -3010,6 +3012,12 @@ export type GetHeldComputerResponse = {
     disk_gb?: number;
   } | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -3019,11 +3027,23 @@ export type GetHeldComputerResponse = {
     reason?: string;
     left?: string;
   }>;
+  processes?: Array<{
+    process_id: string;
+    exit_code: number | null;
+    signal: string | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
+  }>;
 } | {
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3044,26 +3064,34 @@ export type GetHeldComputerExecResponse = {
   ended_at: number | null;
   exit_code: number | null;
   signal: string | null;
-  ended_by: "itself" | "release" | null;
+  ended_by: "itself" | "release" | "cap" | "idle" | null;
+  kept_until: number | null;
   stdout: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
   stderr: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
+  unread?: true;
 };
 
-/** The computers held for you now (GET /computers/held). */
+/** The computers held for you now, and those let go in the last day (GET /computers/held). */
+export interface ListHeldComputersParams {
+  name?: string;
+}
 export type ListHeldComputersResponse = {
   computers: Array<{
     id: Id;
     provider: string | null;
     kind: string | null;
-    state: string;
+    state: "starting" | "waiting" | "ended";
+    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
     until: string | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3072,6 +3100,12 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    name: string | null;
+    limits: {
+      max_seconds: number;
+    } | null;
+    age_s: number | null;
+    gpu_seconds: number;
   }>;
 };
 
@@ -3250,7 +3284,7 @@ export type ReleaseHeldComputerResponse = {
     process_id: string;
     exit_code: number | null;
     signal: string | null;
-    ended_by: "itself" | "release" | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
   }>;
 };
 
@@ -3273,6 +3307,10 @@ export type StartHeldComputerBody = {
   region?: string;
   hold_minutes?: number;
   wait?: boolean;
+  name?: string;
+  limits?: {
+    max_seconds?: number;
+  };
 };
 export interface StartHeldComputerParams {
   "Idempotency-Key"?: string;
@@ -3295,6 +3333,12 @@ export type StartHeldComputerResponse = {
     disk_gb?: number;
   } | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   why: {
     provider: string;
     unmeasured: boolean;
@@ -3369,6 +3413,12 @@ export type StartHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3679,6 +3729,8 @@ export type ListWorkspaceDiskFilesResponse = {
   complete: boolean;
   truncated: boolean;
 };
+
+/** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
 
 /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
 export type EnsureWorkspaceDiskResponse = {
@@ -9033,7 +9085,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9058,6 +9110,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9337,8 +9390,8 @@ export function resources(call: Call) {
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
-      /** The computers held for you now (GET /computers/held). */
-      list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
+      /** The computers held for you now, and those let go in the last day (GET /computers/held). */
+      list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
       /** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
       port: (id: string, body: OpenHeldComputerPortBody, options?: RequestOptions): Promise<OpenHeldComputerPortResponse> => call("openHeldComputerPort", [id], body, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
@@ -9393,6 +9446,8 @@ export function resources(call: Call) {
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
       ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+      rm: (path: string, options?: RequestOptions): Promise<void> => call("deleteWorkspaceDiskFile", [path], undefined, undefined, options),
       /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
       setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */

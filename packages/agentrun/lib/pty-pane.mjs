@@ -220,6 +220,9 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
   const status = (text) => over || terminal.write(`\r\n\x1b[0m\x1b[2m[agentrun: ${text}]\x1b[0m\r\n`);
   // A drop not yet said, and when it is said unless an attach again or the end comes first.
   let lost;
+  // The host said the terminal asked for is not in the session (its error code no_terminal): the close that follows
+  // attaches the pane's latest.
+  let gone = false;
   let lostBy;
   const sayLost = () => {
     clearTimeout(lostBy);
@@ -301,7 +304,12 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
       }
       else if (message.t === "pong" && pings.has(message.n)) stats.rttMs.push(now() - pings.get(message.n)), pings.delete(message.n);
       else if (message.t === "exit") finished({ exited: { code: message.code, ...(message.signal ? { signal: message.signal } : {}) } });
-      else if (message.t === "error" && typeof message.message === "string") status(message.message);
+      else if (message.t === "error" && typeof message.message === "string") {
+        // The terminal asked for is not in the session (the pane restarted on another runner): said in words, and the
+        // close that follows attaches the pane's latest even where a hop between lost the close's code.
+        if (message.code === "no_terminal") gone = true;
+        status(message.message);
+      }
     };
     ws.onclose = (event) => {
       if (socket !== ws) return;
@@ -311,11 +319,13 @@ export async function runPtyPane({ url, token, terminal = processTerminal(), hel
       if (leaving) return;
       // The terminal asked for is gone (it ended while away, or the pane parked and woke): the pane's last, as `agentrun`
       // with no terminal named attaches.
-      if (event?.code === NO_TERMINAL) ask = { pty: "last" };
+      const ended = event?.code === NO_TERMINAL || gone;
+      gone = false;
+      if (ended) ask = { pty: "last" };
       early = undefined;
       // Said when the wait says its phase, or after a moment: a run's end (a stop) found meanwhile is said by the
       // command instead, and an attach again at once repaints the screen.
-      lost = event?.code === NO_TERMINAL ? "that terminal ended; attaching the pane's latest" : "connection lost; attaching again";
+      lost = ended ? "that terminal ended; attaching the pane's latest" : "connection lost; attaching again";
       clearTimeout(lostBy);
       lostBy = setTimeout(sayLost, lostSayMs);
       lostBy.unref?.();

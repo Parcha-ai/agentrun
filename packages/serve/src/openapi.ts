@@ -36,7 +36,7 @@ import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
 import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
-import { CAPACITY_REASON } from "./computer-capacity.js";
+import { CAPACITY_REASON, UNREACHED_REASON } from "./computer-capacity.js";
 import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
@@ -106,7 +106,7 @@ import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { LEARNING_CHILD_MS, LEARNING_OVER_CAP_TIMES, LEARNING_OVER_CAP_USD } from "./learning-work.js";
 import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, ISOLATION_NEEDS, MAX_LINE_BYTES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
-import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK_MS } from "./computers-held.js";
+import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_NAME as MAX_HELD_NAME, MAX_SECONDS as MAX_HELD_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK_MS } from "./computers-held.js";
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
 
@@ -1552,7 +1552,7 @@ const RUN_COMPUTER = {
         minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: "How long the hold waits with no call from its owner (the run's `hold_minutes`)." },
       }, {
         until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. Absent once released." },
-        why: { enum: ["timeout", "lost"], description: "Why it was let go when no release did: `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, and its computer with it." },
+        why: { enum: ["release", "cancel", "timeout", "lost", "cap"], description: "Why it was let go: `release`, its owner's release; `cancel`, a cancel of its run (POST /runs/{run_id}/cancel) while it held it; `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, or the run failed while it held it, and its computer went with it; `cap`, a computer held with no agent (POST /computers/held) reached its `limits.max_seconds`." },
         agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run." },
       }),
       description: "A run started with `hold: true`: where its held computer is.",
@@ -1605,17 +1605,32 @@ const HELD_KIND: Json = { enum: [...HELD_KINDS], description: "The kind of compu
 const HELD_ID = { name: "id", in: "path", required: true, description: "The held computer's id, as POST /computers/held answered it: its run's id.", schema: { type: "string", minLength: 1 } };
 const HELD_PROCESS_ID = { name: "process_id", in: "path", required: true, description: "The process's id on the computer, as POST /computers/held/{id}/exec answered it.", schema: { type: "string", minLength: 1 } };
 /** What became of a command POST /computers/held/{id}/exec started, once its end was kept. */
-const HELD_ENDED_BY = { type: ["string", "null"], enum: ["itself", "release", null], description: "`itself`: it ended on its own (or by a signal you sent); `release`: the computer's release killed it, still running. Null while it runs." };
+const HELD_ENDED_BY = { type: ["string", "null"], enum: ["itself", "release", "cap", "idle", null], description: "`itself`: it ended on its own (or by a signal you sent); else the computer was let go while it still ran, which killed it: `release`, by DELETE /computers/held/{id}; `cap`, at the computer's `limits.max_seconds`; `idle`, by its hold's minutes. Null while it runs." };
+/** What every answer of a held computer says beside what it got (computers-held.ts jobOf). */
+const HELD_JOB = {
+  name: { type: ["string", "null"], description: "The name its start gave it (`name`); null for none." },
+  limits: { oneOf: [closed({ max_seconds: { type: "integer", minimum: 1 } }), { type: "null" }], description: "The limits its start gave it; null for none." },
+  age_s: { type: ["integer", "null"], minimum: 0, description: "Whole seconds from its start to now while it is held, to its end once it ended." },
+  gpu_seconds: { type: "integer", minimum: 0, description: "Its GPU-seconds: for each computer its run made, the seconds from its provider's create to its proven delete (to now while none is), times the GPUs it was made with. Live while it is held, final once it was deleted; 0 for no GPU (and on a provider whose computers this server keeps no interval of: --faux's, a paired one)." },
+};
+/** Why a held computer was let go. */
+const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "cap", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `cap`, its `limits.max_seconds` passed; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
-const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." } });
-const HELD_EXEC_READ = closed({
-  id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
-  argv: { type: "array", items: { type: "string" } },
-  started_at: { type: "number", description: "When it started, in ms since the epoch." },
-  ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
-  exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
-  stdout: HELD_STREAM, stderr: HELD_STREAM,
-}, "A command on the computer: running, or ended (its end as it was kept).");
+const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." }, encoding: { const: "base64", description: "How `data` is written: base64 of the bytes as they are (as a call's answer says its own `encoding`)." } });
+const HELD_EXEC_READ = {
+  ...closedWith({
+    id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
+    argv: { type: "array", items: { type: "string" } },
+    started_at: { type: "number", description: "When it started, in ms since the epoch." },
+    ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
+    exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
+    kept_until: { type: ["integer", "null"], description: "When its kept end goes, in ms since the epoch: it is read here at least until then (a day after it was kept). Null while it runs, for a process exec did not start (its end is not kept), and for an end its computer's hold kept as it let the computer go at its cap or idle minutes (kept as long as its run is)." },
+    stdout: HELD_STREAM, stderr: HELD_STREAM,
+  }, {
+    unread: { const: true, description: "Its end could not be read before its computer was let go at its cap or idle minutes (the read outlived its bound): the computer's delete killed it, and what it wrote is not known (its streams empty). Absent on an end that was read." },
+  }),
+  description: "A command on the computer: running, or ended (its end as it was kept).",
+};
 const HELD_RELEASED_PROCESSES = {
   type: "array",
   description: "What became of each command POST /computers/held/{id}/exec started on it: before the computer was let go, the release read each one's end (killing any still running) and kept it, readable a day with GET /computers/held/{id}/exec/{process_id}. Empty for none.",
@@ -1676,26 +1691,28 @@ const HELD_TRIED = {
   description: "Each provider the start tried, in turn: `outcome` `up` for the one that came up; for one that did not, why (its run's error, or not up in time), its error's `code` and `reason` where its run failed with one, and what was left of it (`left`: `nothing`, else what was seen).",
   items: closedWith({ provider: { type: "string" }, run_id: ref("schemas/Id"), outcome: { type: "string" } }, { code: { type: "string" }, reason: { type: "string" }, left: { type: "string" } }),
 };
-const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
+const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
 const HELD_GOT = {
-  until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first." },
+  until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first, or its `limits.max_seconds` pass, if that is sooner. Null once it was let go." },
   image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default, and where no image was asked and its size is an exact type's (`size.via` `configuration`), whose pinned image it started from to have that size, said under `size` alone." },
   gpu: { ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
   size: HELD_SIZE,
   size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec, and an exec.run or process.start sent to POST /computers/held/{id}/call, get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it, under the caller's own env). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
 };
 const HELD_UP = closed({
-  id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT,
+  id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT, ...HELD_JOB,
   why: { oneOf: [HELD_PICK, { enum: ["named", "replayed"] }], description: "Why this provider: the router's pick, `named` for the provider the start named, `replayed` for a retry under its key." },
   tried: HELD_TRIED,
 }, "The computer, up and held.");
 const HELD_READ = closedWith({
   id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] },
-  state: { type: ["string", "null"], enum: ["starting", "waiting", "started", "ended", "released", null], description: "Its hold's state: `waiting` while it is up for calls; `released` once let go." },
+  state: { type: ["string", "null"], enum: ["starting", "waiting", "ended", null], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why, `processes` what became of its commands). Read for a day after it ended." },
+  ended_by: HELD_COMPUTER_ENDED_BY,
   ...HELD_GOT,
+  ...HELD_JOB,
   run_status: ref("schemas/RunStatus"),
-}, { tried: HELD_TRIED });
-const HELD_LISTED = closed({ id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", description: "Its hold's state: `waiting` while it is up for calls." }, until: HELD_GOT.until, size: HELD_SIZE });
+}, { tried: HELD_TRIED, processes: { ...HELD_RELEASED_PROCESSES, description: "Once it ended: what became of each command started on it whose end was kept, by its release, at its cap or by its idle hold (`ended_by`), each readable a day with GET /computers/held/{id}/exec/{process_id}." } });
+const HELD_LISTED = closed({ id: ref("schemas/Id"), provider: { type: ["string", "null"] }, kind: { type: ["string", "null"] }, state: { type: "string", enum: ["starting", "waiting", "ended"], description: "`starting` until it is up; `waiting` while it is up for calls; `ended` once let go (`ended_by` says why)." }, ended_by: HELD_COMPUTER_ENDED_BY, until: HELD_GOT.until, size: HELD_SIZE, ...HELD_JOB });
 /** attach/1: a person's own computer paired with this server (computer-attach.ts). */
 const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
 const WORKSPACE_DISK_VIEW = closed({
@@ -3316,7 +3333,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/computers/held": {
     post: {
       operationId: "startHeldComputer", tags: ["computers"], summary: "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
-      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within ${START_MS / 1000} s), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), by DELETE /computers/held/{id}, and by the janitor once its run is over. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
+      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within ${START_MS / 1000} s), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s in all: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. \`limits.max_seconds\` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), at its \`limits.max_seconds\`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its \`name\`, \`limits\`, \`age_s\` and \`gpu_seconds\`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
       parameters: [HELD_KEY],
       requestBody: {
         required: true,
@@ -3329,6 +3346,8 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
               region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
               hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
               wait: { type: "boolean", default: true, description: "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}." },
+              name: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME, description: "A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character." },
+              limits: closedWith({}, { max_seconds: { type: "integer", minimum: 1, maximum: MAX_HELD_SECONDS, description: "The most seconds the computer lives, from its start: then it is let go whatever runs on it, each command still running killed and its end kept (`ended_by` `cap`), and a call or a command on it is refused (409 computer_not_live). A bound on its time, and so on what a GPU computer costs: no money cap applies to a held computer (`max_cost_usd` is refused)." } }),
             }),
           },
         },
@@ -3341,9 +3360,10 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ...HELD_MARK,
     },
     get: {
-      operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now",
-      description: "Each computer POST /computers/held started that is still held: its run not over and its hold not released. Found by its run's label (GET /runs?label=agentrun.mcp:computer), each read for its hold.",
-      responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers still held."), ...errors(401, 429, 500) },
+      operationId: "listHeldComputers", tags: ["computers"], summary: "The computers held for you now, and those let go in the last day",
+      description: "Each computer POST /computers/held started that is still held, and each let go in the last day (`state` `ended`, with `ended_by` and its final `gpu_seconds`), so a client that lost its ids finds what ran and what it took. Found by its run's label (GET /runs?label=agentrun.mcp:computer, or by its name's with `name`), each read for its hold. A provider's attempt that never came up is not listed.",
+      parameters: [{ name: "name", in: "query", required: false, description: "Only the computers whose start gave this name.", schema: { type: "string", minLength: 1, maxLength: MAX_HELD_NAME } }],
+      responses: { "200": json(closed({ computers: { type: "array", items: HELD_LISTED } }), "The computers held, and those let go in the last day."), ...errors(401, 422, 429, 500) },
       ...HELD_MARK,
     },
   },
@@ -3581,6 +3601,13 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [WORKSPACE_DISK_PATH],
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["content"], properties: { content: { type: "string", description: "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON." } } } }, ...RAW } },
       responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
+      ...ARCHIL_MARK,
+    },
+    delete: {
+      operationId: "deleteWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: delete one file under desk/ or an agent's folder",
+      description: `Removes the file, under the write's rules: only under \`desk/\` and an agent's folder \`agents/<agent>/\`; \`wt/\`, \`repos/\` and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. A folder is \`400 invalid_file_path\`: name a file in it. ${HOME_PATHS} 404 when the workspace has no disk yet, or no such file; 424 when the disk does not remove it.`,
+      parameters: [WORKSPACE_DISK_PATH],
+      responses: { "204": { description: "The file is gone." }, ...errors(400, 401, 403, 404, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not remove the file.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },
   },
@@ -5142,6 +5169,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   UsageLine: { unpriced_runs: { type: "integer", minimum: 0, description: "How many of the runs counted on this line have a cost no one knows on it: they add no dollars to `usd`, so no sum passes them off as $0.", "x-agentrun-serve": "costsofar/1" }, not_metered_calls: { type: "integer", minimum: 1, description: "On the `tools` meter's line, set when the runs counted made tool calls with no price (an MCP tool its owner set none for): how many. They are outside `usd`.", "x-agentrun-serve": "mcpservers/1" } },
   Run: {
     existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
+    pane: { type: "string", enum: ["codex", "pi", "claude", "agy"], description: "EXPERIMENTAL: the CLI a pane run is a live session of (its start's `pane`). A pane takes its messages in that CLI, attached with `agentrun <cli> --run <run id>`: POST /runs/{run_id}/messages refuses them (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/3" },
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
@@ -5269,8 +5297,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunError: {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
-      properties: { reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, OUTPUT_LIMIT, CAP_CUT, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] } },
-      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, on a run that failed before a cut answer ended a run completed (\`result.cut\`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. No run ends so now; \`${CAP_CUT}\`, with \`run_failed\`, in the cap's words: the answer the run would end on was cut at the output its spend cap left it (its request was sent with less output than it asked, for the cap, and the model stopped there), so it is unfinished, and a cap at least the one its message names lets it finish. Read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. The code stays \`run_failed\`: the cap stopped the answer, not the run's spend (\`spend_cap_reached\`); \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's. Any other \`run_failed\` says which part of the run failed, beside its words in \`message\`: \`model_error\`, the model's provider answered its request with an error; \`harness_error\`, a CLI harness's turn ended on its own error; \`harness_install\`, the harness is not installed on the runner, or not the build it is pinned to; \`harness_signin\`, the sign-in its harness needs was missing or would not read back; \`child_exit\`, the run's own process exited before its loop ended (its code or signal in the message); \`refused\`, the run was refused, in words that say why; \`setup\`, what the run needs before its harness starts failed (its launch, its computer); \`protocol\`, the runner and the run's process could not go on talking; \`platform\`, the machine or the store failed, not the run; \`limit\`, the run passed a limit of its own and ended there; \`internal\`, any other failure. A run that failed before this was kept has none.`,
+      properties: { reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, OUTPUT_LIMIT, CAP_CUT, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] } },
+      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (retryable); \`${UNREACHED_REASON}\`, with \`computer_unavailable\`, the run's computer could not be started because its provider was not reached past the start's tries (retryable): never the run's own failure, and never its cap; \`${OUTPUT_LIMIT}\`, with \`run_failed\`, on a run that failed before a cut answer ended a run completed (\`result.cut\`): the answer the run would end on was cut at the model's output limit, so it is unfinished, read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. No run ends so now; \`${CAP_CUT}\`, with \`run_failed\`, in the cap's words: the answer the run would end on was cut at the output its spend cap left it (its request was sent with less output than it asked, for the cap, and the model stopped there), so it is unfinished, and a cap at least the one its message names lets it finish. Read from that answer's stop, never from the error's words. \`result.final_answer\` holds the text it wrote before the cut. The code stays \`run_failed\`: the cap stopped the answer, not the run's spend (\`spend_cap_reached\`); \`${WORKFLOW_FAILED_REASON}\`, with \`run_failed\`, a workflow run failed in its own words: the nodes that completed, the node it failed at and why (an output that missed its schema, a step that threw), not a model's or a provider's. Any other \`run_failed\` says which part of the run failed, beside its words in \`message\`: \`model_error\`, the model's provider answered its request with an error; \`harness_error\`, a CLI harness's turn ended on its own error; \`harness_install\`, the harness is not installed on the runner, or not the build it is pinned to; \`harness_signin\`, the sign-in its harness needs was missing or would not read back; \`child_exit\`, the run's own process exited before its loop ended (its code or signal in the message); \`refused\`, the run was refused, in words that say why; \`setup\`, what the run needs before its harness starts failed (its launch, its computer); \`protocol\`, the runner and the run's process could not go on talking; \`platform\`, the machine or the store failed, not the run; \`limit\`, the run passed a limit of its own and ended there; \`internal\`, any other failure. A run that failed before this was kept has none.`,
       "x-agentrun-serve": "failurecause/1",
     },
     limit: {

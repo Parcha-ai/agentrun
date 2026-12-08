@@ -1,0 +1,289 @@
+// An ended run's answers kept in memory: GET /runs/{id}, its timeline's final pages and its usage, so a client that polls a
+// run long over never has its journal read, its rows rendered or its view built again.
+//
+// No one number of the store says that such an answer still stands. It is built from the run's journal and row, and also
+// from what moves after the run's end with no write to the run: the server's secrets, its agent's archive, learning and
+// sign-ins, a trigger's name, its learning's own runs, a computer still billed. So an answer is kept with everything it was
+// built from. Its build reads through a recorder (Recorder), which notes each read of the store and each value taken from
+// outside it, by its arguments and its answer's digest. A later request asks the same again (KeptAnswers.standing), and the
+// kept bytes are served only when every answer is the one the build had. Any other answer builds again, as with none kept.
+//
+// Two reads are not asked again, each too large to make at every request. The run's own journal only grows, and each commit
+// moves its next_seq in the commit's transaction, so Runs.timelineActivity, which reads next_seq, is asked in its place. And
+// its agent's revisions are read for the run's version number alone: its revision's place among them, oldest first, which a
+// later one never moves.
+//
+// It fails closed. A store method that is not in ASKED_AGAIN (a write, a read nobody listed) makes the answer one that is
+// never kept, and so does a read that answered two things during one build. Only digests are kept of what was read.
+import { createHash } from "node:crypto";
+import { serialize } from "node:v8";
+import { purgingKey } from "./agent-delete.js";
+import { cutBudget, servedSince } from "./store-reads/journal.js";
+import type { Store } from "./store/store.js";
+
+/** The bound of all kept answers: half the cut memo's (AGENTRUN_CUT_CACHE_MB), 64 MiB by default. One run's answers take
+ *  at most a quarter of it, so a run read at every cursor drops its own answers and never every other run's. */
+export const keptBudget = { bytes: Math.floor(cutBudget.bytes / 2) };
+const RUN_SHARE = 4;
+/** An answer built from more reads than this, or from more bytes of them, is not kept: to ask them all again would cost
+ *  about what the build does (a served run's share of its agent's whole ledger, for an agent of many runs). */
+const MOST_READS = 64;
+const MOST_READ_BYTES = 1024 * 1024;
+/** How many of an answer's reads are asked again at once, so a check never takes the store's whole pool. */
+const AT_ONCE = 4;
+/** What a kept answer costs beyond its bytes, and each read beside it, as counted. */
+const ANSWER_COST = 512;
+const READ_COST = 256;
+
+/** The store's reads a kept answer may be built from, each asked again as it was asked. Reads alone: a method here is
+ *  called again at each request. */
+const ASKED_AGAIN: ReadonlySet<string> = new Set([
+  "runs.get", "runs.launch", "runs.timelineActivity", "runs.list", "commands", "live.read",
+  "agents.get", "agents.revision",
+  "settings.get", "mcp.pin", "triggers.get", "computerIntervals.forRun", "runAttempts.forRun",
+  "learning.ledger", "learning.proposal", "learning.records", "learning.kept", "runs.learningStarts", "runs.seededBefore",
+]);
+
+type Ask = { readonly again: () => unknown; readonly was: string };
+
+const digestOf = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("base64");
+/** A failure as it is compared: its class and code, never its words. */
+const failureOf = (error: unknown): string => `failed ${(error as Error | undefined)?.name ?? typeof error} ${String((error as { code?: unknown } | undefined)?.code ?? "")}`;
+const isPromise = (value: unknown): value is Promise<unknown> => value !== null && typeof value === "object" && typeof (value as { then?: unknown }).then === "function";
+async function asked(ask: Ask): Promise<boolean> {
+  try {
+    return digestOf(serialize(await ask.again())) === ask.was;
+  } catch (error) {
+    return failureOf(error) === ask.was;
+  }
+}
+
+/** What one build of an answer of run `runId` was made from. */
+class Recorder {
+  readonly #asks = new Map<string, Ask>();
+  readonly #pending = new Set<Promise<void>>();
+  #bytes = 0;
+  #spoiled = false;
+
+  /** `agentId`: the run's agent. */
+  constructor(private readonly runId: string, private readonly agentId: string | undefined, private readonly origin: Store) {}
+
+  /** This build's answer is not kept. */
+  spoil(): void {
+    this.#spoiled = true;
+    this.#asks.clear();
+  }
+
+  /** What the build was made from, once every read it made has answered; undefined when its answer is not to be kept. */
+  async asks(): Promise<readonly Ask[] | undefined> {
+    while (this.#pending.size) await Promise.all(this.#pending);
+    return this.#spoiled ? undefined : [...this.#asks.values()];
+  }
+
+  /** `other`'s reads are this build's too: it took what they made. */
+  async join(other: Recorder): Promise<void> {
+    if (other === this) return;
+    while (other.#pending.size) await Promise.all(other.#pending);
+    if (other.#spoiled) return this.spoil();
+    for (const [key, ask] of other.#asks) this.#note(key, ask);
+  }
+
+  #note(key: string, ask: Ask): void {
+    if (this.#spoiled) return;
+    const known = this.#asks.get(key);
+    if (known ? known.was !== ask.was : this.#asks.size >= MOST_READS) return this.spoil();
+    if (!known) this.#asks.set(key, ask);
+  }
+
+  /** `answer`, noted as what `again` answered. The very value comes back, read here before its reader can change it. */
+  #heard<T>(key: string, again: () => unknown, answer: T): T {
+    const note = (value: unknown) => {
+      try {
+        const bytes = serialize(value);
+        if (!this.#asks.has(key) && (this.#bytes += bytes.length) > MOST_READ_BYTES) return this.spoil();
+        this.#note(key, { again, was: digestOf(bytes) });
+      } catch {
+        this.spoil();
+      }
+    };
+    if (!isPromise(answer)) return note(answer), answer;
+    const heard: Promise<void> = answer.then(note, (error: unknown) => this.#note(key, { again, was: failureOf(error) })).finally(() => this.#pending.delete(heard));
+    this.#pending.add(heard);
+    return answer;
+  }
+
+  /** `read`, a value the answer takes from outside the store, noted at each call by `name` and its arguments. */
+  outside<A extends unknown[], T>(name: string, read: (...args: A) => T): (...args: A) => T {
+    return (...args) => this.#heard(`${name} ${JSON.stringify(args)}`, () => read(...args), read(...args));
+  }
+
+  /** `read`, an environment, noted with the properties a plain copy leaves out (secrets.ts withSecrets: each key). */
+  environment(name: string, read: () => NodeJS.ProcessEnv): () => NodeJS.ProcessEnv {
+    const all = () => {
+      const env = read() as Record<string | symbol, unknown>;
+      return { env, held: Reflect.ownKeys(env).map((key) => [String(key), env[key]]) };
+    };
+    return () => {
+      const { env, held } = all();
+      this.#heard(name, () => all().held, held);
+      return env as NodeJS.ProcessEnv;
+    };
+  }
+
+  /** `store` (the server's, or a snapshot of it) with every call noted. A call is asked again of the server's store. */
+  store(store: Store): Store {
+    const wrap = <T extends object>(target: T, path: readonly string[]): T => {
+      const members = new Map<string, object>();
+      return new Proxy(target, {
+        get: (of, prop) => {
+          const value = Reflect.get(of, prop, of) as unknown;
+          if (typeof prop === "symbol" || (path.length === 0 && prop === "origin")) return value;
+          if (typeof value === "function") return (...args: unknown[]) => this.#call([...path, prop], args, () => (value as (...a: unknown[]) => unknown).apply(of, args), of);
+          if (value === null || typeof value !== "object") return value;
+          let member = members.get(prop);
+          if (!member) members.set(prop, (member = wrap(value, [...path, prop])));
+          return member;
+        },
+      });
+    };
+    return wrap(store, []);
+  }
+
+  #call(path: readonly string[], args: unknown[], call: () => unknown, of: object): unknown {
+    const name = path.join(".");
+    if (name === "snapshot") return (of as Store).snapshot((snapshot) => (args[0] as (store: Store) => Promise<unknown>)(this.store(snapshot)));
+    // The two never asked again (the header): the run's journal, and its agent's revisions.
+    if ((name === "readJournal" && args[0] === this.runId) || (name === "agents.revisions" && args[0] === this.agentId)) return call();
+    if (!ASKED_AGAIN.has(name)) {
+      this.spoil();
+      return call();
+    }
+    const again = () => {
+      const member = path.slice(0, -1).reduce<unknown>((at, part) => (at as Record<string, unknown>)[part], this.origin) as Record<string, (...a: unknown[]) => unknown>;
+      return member[path.at(-1)!]!(...args);
+    };
+    return this.#heard(`${name} ${JSON.stringify(args)}`, again, call());
+  }
+}
+
+const recorders = new WeakMap<Store, Recorder>();
+
+/** What was built over `builder` was taken by the build over `taker` (a timeline's rows, which its readers share): the
+ *  taker's answer stands on the builder's reads too, and is not kept when they were not recorded. */
+export async function tookBuild(taker: Store, builder: Store): Promise<void> {
+  const recorder = recorders.get(taker);
+  if (!recorder || taker === builder) return;
+  const other = recorders.get(builder);
+  if (other) await recorder.join(other);
+  else recorder.spoil();
+}
+
+/** What an ended run's answer is built with: the store, and each value taken from outside it. */
+export type Sources = { readonly store: Store; readonly serverSecrets: () => string[] };
+
+type Kept = { readonly body: Buffer; readonly asks: readonly Ask[]; readonly secrets: string; readonly cost: number };
+
+/** The kept answers of one server, over its store and its secrets. */
+export class KeptAnswers<S extends Sources> {
+  /** By run, the runs read least lately first; each run's answers by their key, the same way. */
+  readonly #runs = new Map<string, { readonly answers: Map<string, Kept>; bytes: number }>();
+  #bytes = 0;
+
+  /** `record` gives `sources` with each of its values but the store and the secrets noted through the recorder. */
+  constructor(private readonly sources: S, private readonly record: (sources: S, recorder: Recorder) => S) {
+    keptByStore.set(sources.store.origin, this as unknown as KeptAnswers<Sources>);
+  }
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  /** Run `runId`'s answer `key` as its JSON's bytes: the kept one while it stands, else the one `build` makes, kept when
+   *  `build` says it is `final` (nothing of it moves with the clock). The caller has checked that the request may read the
+   *  run, and that its row is in a final state. */
+  async read(runId: string, key: string, build: (sources: S) => Promise<{ readonly body: unknown; readonly final: boolean }>): Promise<Buffer> {
+    const { store } = this.sources;
+    const kept = this.#runs.get(runId)?.answers.get(key);
+    if (kept && (await this.#stands(runId, key, kept))) return kept.body;
+    const since = servedSince(store);
+    const secrets = this.#secrets();
+    const agentId = (await store.runs.get(runId))?.agentId;
+    const recorder = new Recorder(runId, agentId, store);
+    const recorded = recorder.store(store);
+    recorders.set(recorded, recorder);
+    // The journal's next_seq before any of the journal is read, so a commit that lands during the build is a change after
+    // it. And the agent's purge, from its start on.
+    await recorded.runs.timelineActivity(runId);
+    if (agentId !== undefined) await recorded.settings.get(purgingKey(agentId));
+    const { body, final } = await build(this.record({ ...this.sources, store: recorded, serverSecrets: recorder.outside("serverSecrets", this.sources.serverSecrets) }, recorder));
+    const bytes = Buffer.from(JSON.stringify(body));
+    const asks = final ? await recorder.asks() : undefined;
+    // A run forgotten since the build began (a purge) is never put back.
+    if (asks && servedSince(store) === since) this.#keep(runId, key, { body: bytes, asks, secrets, cost: ANSWER_COST + 2 * key.length + bytes.length + READ_COST * asks.length });
+    return bytes;
+  }
+
+  #secrets(): string {
+    return digestOf(serialize(this.sources.serverSecrets()));
+  }
+
+  /** Whether `kept` is what a build would make now. The secrets last, with nothing awaited between them and the answer. */
+  async #stands(runId: string, key: string, kept: Kept): Promise<boolean> {
+    for (let at = 0; at < kept.asks.length; at += AT_ONCE) {
+      if (!(await Promise.all(kept.asks.slice(at, at + AT_ONCE).map(asked))).every(Boolean)) return false;
+    }
+    const run = this.#runs.get(runId);
+    // Dropped while it was checked (a purge), or replaced by a later build.
+    if (run?.answers.get(key) !== kept || this.#secrets() !== kept.secrets) return false;
+    run.answers.delete(key);
+    run.answers.set(key, kept);
+    this.#runs.delete(runId);
+    this.#runs.set(runId, run);
+    return true;
+  }
+
+  #keep(runId: string, key: string, kept: Kept): void {
+    this.#drop(runId, key);
+    const most = keptBudget.bytes / RUN_SHARE;
+    if (kept.cost > most) return;
+    const run = this.#runs.get(runId) ?? { answers: new Map<string, Kept>(), bytes: 0 };
+    this.#runs.delete(runId);
+    this.#runs.set(runId, run);
+    run.answers.set(key, kept);
+    run.bytes += kept.cost;
+    this.#bytes += kept.cost;
+    for (const old of run.answers.keys()) {
+      if (run.bytes <= most) break;
+      this.#drop(runId, old);
+    }
+    for (const oldest of this.#runs.keys()) {
+      if (this.#bytes <= keptBudget.bytes) break;
+      this.forget(oldest);
+    }
+  }
+
+  #drop(runId: string, key: string): void {
+    const run = this.#runs.get(runId);
+    const kept = run?.answers.get(key);
+    if (!run || !kept) return;
+    run.answers.delete(key);
+    run.bytes -= kept.cost;
+    this.#bytes -= kept.cost;
+    if (!run.answers.size) this.#runs.delete(runId);
+  }
+
+  /** Run `runId`'s answers dropped; whether any was kept. */
+  forget(runId: string): boolean {
+    const run = this.#runs.get(runId);
+    if (!run) return false;
+    this.#runs.delete(runId);
+    this.#bytes -= run.bytes;
+    return true;
+  }
+}
+
+const keptByStore = new WeakMap<Store, KeptAnswers<Sources>>();
+/** Run `runId`'s kept answers dropped from what the server over `store` keeps (store-view.ts forgetServed). */
+export const forgetKeptAnswers = (store: Store, runId: string): boolean => keptByStore.get(store.origin)?.forget(runId) ?? false;
+/** For tests: the bytes the server over `store` counts for its kept answers. */
+export const keptAnswersOf = (store: Store): number => keptByStore.get(store.origin)?.bytes ?? 0;

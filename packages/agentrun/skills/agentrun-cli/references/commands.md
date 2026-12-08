@@ -399,9 +399,11 @@ Route: `GET /computers/held/{id}/exec/{process_id}`.
 
 ### `agentrun computers list`
 
-The computers held for you now.
+The computers held for you now, and those let go in the last day.
 
 Route: `GET /computers/held`.
+
+- `--name STRING` (string): Only the computers whose start gave this name.
 
 ### `agentrun computers port ID`
 
@@ -449,6 +451,7 @@ Route: `POST /computers/held`.
 - `--region STRING` (string): Where the caller is: rows measured there rank first.
 - `--hold-minutes INTEGER` (integer): How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30.
 - `--wait` (boolean): True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}.
+- `--name STRING` (string): A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
@@ -697,6 +700,12 @@ EXPERIMENTAL: files on the workspace's own disk.
 Route: `GET /workspace/disk/files`.
 
 - `--under STRING` (string): A folder of the disk to list instead of `desk/` and `agents/`, from its root.
+
+### `agentrun fs rm PATH`
+
+EXPERIMENTAL: delete one file under desk/ or an agent's folder.
+
+Route: `DELETE /workspace/disk/files/{path}`. PATH keeps its slashes.
 
 ### `agentrun fs setup`
 

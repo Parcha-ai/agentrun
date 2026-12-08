@@ -62,7 +62,7 @@ import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, R
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal } from "../computer-capacity.js";
+import { capacityEndMessage, createRefusal, unreachedEndMessage } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
@@ -773,17 +773,22 @@ function attachMarks(runId: string, log: (line: string) => void): AttachMarks {
 }
 
 /** How a launch whose provider could not be reached is tried again (providerLaunch): the pause before each new try (one
- *  try more for each), how long after the first try began a new one may still begin (`withinMs`), and the budget of the
- *  whole launch from the first try's start (`totalMs`), which cuts a later try's create where it runs past it. */
-export type LaunchRetry = { readonly pausesMs: readonly number[]; readonly withinMs: number; readonly totalMs: number };
+ *  try more for each), the budget of the whole launch from the first try's start (`totalMs`), which cuts a later try's
+ *  create where it runs past it, how much of that budget must be left, after the pause, for a new try to begin
+ *  (`leastMs`), and the pause between two deletes of what a failed try left (`clearPauseMs`, default 5 s). */
+export type LaunchRetry = { readonly pausesMs: readonly number[]; readonly leastMs: number; readonly totalMs: number; readonly clearPauseMs?: number };
 
-/** Two tries more, 3 s and then 10 s after a failed one; none begun past 150 s from the first, and the whole launch held to
- *  240 s. A provider down for a few seconds (a 5xx, a connection reset) gets all three tries in about 15 s. One whose
- *  create hung to its 120 s bound (createMs, which holds the status poll and the daemon's read-back) gets one more, cut
- *  where the launch reaches 4 min: twice a slow but working create, and no more, since the run's first tool call waits
- *  on it and a person past that is better told to try again. */
-export const LAUNCH_RETRY: LaunchRetry = { pausesMs: [3_000, 10_000], withinMs: 150_000, totalMs: 240_000 };
-const NO_LAUNCH_RETRY: LaunchRetry = { pausesMs: [], withinMs: 0, totalMs: 0 };
+/** The pause between two deletes of what a failed try left, while the launch's budget has room (providerLaunch). */
+const CLEAR_PAUSE_MS = 5_000;
+
+/** Two tries more, 3 s and then 10 s after a failed one; the whole launch held to 240 s, and no try begun with less than
+ *  30 s of it left. A provider down for a few seconds (a 5xx, a connection reset) gets all three tries in about 15 s. One
+ *  whose create hung to its 120 s bound (createMs, which holds the status poll and the daemon's read-back) and then took
+ *  its delete's wait on top gets one more, cut where the launch reaches 4 min: a vendor's slow start is often one
+ *  sandbox's, and the next one starts in seconds. Never more than 4 min, since the run's first tool call waits on it and
+ *  a person past that is better told to try again. */
+export const LAUNCH_RETRY: LaunchRetry = { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000 };
+const NO_LAUNCH_RETRY: LaunchRetry = { pausesMs: [], leastMs: 0, totalMs: 0 };
 
 /** The create request of a claim's launch, tried again for the `times`th time after its provider was not reached: the
  *  launch's own (`request`: the claim's, or pushRequestId's), then the count. A fresh request, so a provider that ended
@@ -822,10 +827,11 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  claim released the older ones already (a sandbox made at the run's first call of it, lazyLaunch), so none are here.
  *  A create or connect whose provider was not reached (launchUnreached) is tried again as `retry` says, each try a new
  *  request (retryRequestId), and only once the failed try left nothing up: after a failed create, every computer the
- *  provider lists under the claim's labels is deleted first if its server marker matches or is absent. A listing or
- *  delete that fails ends the tries. A create it never answered that lands later is deleted by the provider as it lands. A
+ *  provider lists under the claim's labels is deleted first if its server marker matches or is absent. A listing that
+ *  fails ends the tries; a delete that fails is tried again while the budget has room for a new try, then ends them, and
+ *  a listing or delete still unanswered when no new try could begin ends them too, never waited on past the budget. A create it never answered that lands later is deleted by the provider as it lands. A
  *  computer that was made but did not connect is tried again only once its delete answered ok. A later try's create is
- *  cut where the launch's budget (`retry.totalMs`) ends. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
+ *  cut where the launch's budget (`retry.totalMs`) ends, and none begins with less than `retry.leastMs` of it left. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
  *  `request`: the first create's request, the claim's own unless given (pushRequestId). */
 async function providerLaunch(
   provider: ComputerProvider,
@@ -850,32 +856,50 @@ async function providerLaunch(
   const aborted = (): boolean => signal?.aborted === true;
   const budgetLeft = (): number => began + retry.totalMs - Date.now();
   // What a failed create left under the claim's labels, deleted: "nothing" only once the provider's listing answers and
-  // every eligible computer it lists is deleted. A listing or delete failure gives "kept", since a
-  // computer it could not list or delete may still be up. A create the provider never answered and makes later is
-  // deleted by the provider as it lands (the computer package's hosted adapter).
-  const cleared = async (): Promise<"nothing" | "kept"> => {
+  // every eligible computer it lists is deleted. A listing failure gives "kept", since a computer it could not list may
+  // still be up. A delete that fails (a vendor busy with the sandbox's own state change answers 409 until it ends) is
+  // tried again every clearPauseMs while a new try could still begin after the wait, then gives "kept". Each listing and
+  // delete is waited on only while a new try could still begin (`roomMs`, the ms left before it no longer could): one
+  // that answers later gives "kept", and the delete goes on unwaited, so the cleanup never holds the start past its
+  // budget. A create the provider never answered and makes later is deleted by the provider as it lands (the computer
+  // package's hosted adapter).
+  const cleared = async (roomMs: (wait: number) => number): Promise<"nothing" | "kept"> => {
+    const pauseMs = retry.clearPauseMs ?? CLEAR_PAUSE_MS;
+    const TOO_LATE = Symbol("too late");
+    const inTime = <T>(work: Promise<T>): Promise<T | typeof TOO_LATE> => {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<typeof TOO_LATE>((resolve) => (timer = setTimeout(resolve, Math.max(0, roomMs(0)), TOO_LATE)));
+      return Promise.race([work, late]).finally(() => clearTimeout(timer));
+    };
     try {
-      const listed = await provider.list(runLabels(claim.runId, claim.epoch), signal ? { signal } : {});
-      if (!listed.ok) return "kept";
-      for (const one of listed.value) {
-        if (!runServerMatches(one.labels, serverId)) continue;
-        const gone = await provider.release(one.ref, "delete");
-        if (!gone.ok && gone.error.code !== "not_found" && gone.error.code !== "gone") return "kept";
+      for (;;) {
+        const listed = await inTime(provider.list(runLabels(claim.runId, claim.epoch), signal ? { signal } : {}));
+        if (listed === TOO_LATE || !listed.ok) return "kept";
+        let left = false;
+        for (const one of listed.value) {
+          if (!runServerMatches(one.labels, serverId)) continue;
+          const gone = await inTime(provider.release(one.ref, "delete"));
+          if (gone === TOO_LATE) return "kept";
+          if (!gone.ok && gone.error.code !== "not_found" && gone.error.code !== "gone") left = true;
+        }
+        if (!left) return "nothing";
+        if (aborted() || roomMs(pauseMs) <= 0) return "kept";
+        await launchPause(pauseMs, signal);
       }
-      return "nothing";
     } catch {
       return "kept";
     }
   };
   for (let times = 0; ; times++) {
     // A failed try's error, tried again where its provider was not reached, there are tries left, the claim still holds
-    // and neither bound has passed; else what the launch throws.
-    const again = async (error: ComputerError, left: () => Promise<"nothing" | "kept">): Promise<boolean> => {
+    // and enough of the budget is left; else what the launch throws.
+    const again = async (error: ComputerError, left: (roomMs: (wait: number) => number) => Promise<"nothing" | "kept">): Promise<boolean> => {
       const pauseMs = retry.pausesMs[times];
-      // Both bounds read before the cleanup and again after it and the pause, so no try begins past them.
-      const inBounds = (wait: number): boolean => Date.now() - began + wait < retry.withinMs && budgetLeft() - wait > 0;
+      // The budget read before the cleanup and again after it and the pause, so no try begins with less than leastMs left.
+      const roomMs = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
+      const inBounds = (wait: number): boolean => roomMs(wait) >= 0;
       if (pauseMs === undefined || !launchUnreached(error) || aborted() || !inBounds(pauseMs)) return false;
-      if ((await left()) !== "nothing" || !inBounds(pauseMs)) return false;
+      if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
       log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
@@ -1623,12 +1647,13 @@ export async function computerForClaim(
   });
   /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
    *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
-   *  capacity is said on the run's timeline in the run's error's words. */
+   *  capacity, or whose provider was not reached, is said on the run's timeline in the run's error's words. */
   const startFailed = async (error: unknown): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
-    const capacity = capacityEndMessage((error as Error | null)?.message);
-    if (capacity !== undefined) deps.onComputerNote?.(capacity);
+    const message = (error as Error | null)?.message;
+    const said = capacityEndMessage(message) ?? unreachedEndMessage(message);
+    if (said !== undefined) deps.onComputerNote?.(said);
   };
   /**
    * The claim's sandbox made at the run's first call of it (`lazy`, resolve-computer.ts LazyStart), not now: what the claim
