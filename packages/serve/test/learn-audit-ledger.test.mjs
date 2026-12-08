@@ -1006,8 +1006,11 @@ test("(known answer) the owner's grades correct the agent and the check promotes
   await w.start("served-2", "Question 52");
   await grade("served-2", true, { answer: 43 });
   const third = await w.start("served-3", "Question 53");
+  // Each shadow's row is written once it ended (runner/audit.ts), served-3's with no later claim: the one ungraded
+  // disagreement, under hold_disagree 2.
+  await until(async () => (await w.audits()).some((one) => one.run === "served-3" && one.source === "shadow"), "served-3's audit row");
   const rows = (await w.audits()).filter((one) => one.digest === DIGEST_2);
-  assert.deepEqual(rows.filter((one) => one.source === "shadow" && one.agreed === false).map((one) => one.run).sort(), ["served-1", "served-2"], "the shadows still say the agent's old answer");
+  assert.deepEqual(rows.filter((one) => one.source === "shadow" && one.agreed === false).map((one) => one.run).sort(), ["served-1", "served-2", "served-3"], "the shadows still say the agent's old answer");
   assert.deepEqual(rows.filter((one) => one.source === "grade").map((one) => [one.run, one.agreed]), [["served-1", true], ["served-2", true]]);
   assert.equal((await promotionsOf(w.server.learning, "agent-1")).at(-1).decided, "promote", "not held: a graded run is judged against its grade");
   assert.deepEqual([third.metrics?.path, third.metrics?.workflow_digest], ["workflow", DIGEST_2], JSON.stringify(third.metrics));
