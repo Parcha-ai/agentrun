@@ -3022,6 +3022,29 @@ export type GetHeldComputerResponse = {
   }>;
 };
 
+/** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
+export type GetHeldComputerExecResponse = {
+  id: Id;
+  process_id: string;
+  running: boolean;
+  argv: Array<string>;
+  started_at: number;
+  ended_at: number | null;
+  exit_code: number | null;
+  signal: string | null;
+  ended_by: "itself" | "release" | null;
+  stdout: {
+    size: number;
+    from: number;
+    data: string;
+  };
+  stderr: {
+    size: number;
+    from: number;
+    data: string;
+  };
+};
+
 /** The computers held for you now (GET /computers/held). */
 export type ListHeldComputersResponse = {
   computers: Array<{
@@ -3194,6 +3217,12 @@ export type ReleaseHeldComputerResponse = {
   id: Id;
   released: true;
   run_status: RunStatus;
+  processes: Array<{
+    process_id: string;
+    exit_code: number | null;
+    signal: string | null;
+    ended_by: "itself" | "release" | null;
+  }>;
 };
 
 /** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
@@ -8972,6 +9001,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9273,6 +9303,8 @@ export function resources(call: Call) {
       exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
+      /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
+      getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
       /** The computers held for you now (GET /computers/held). */
       list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */

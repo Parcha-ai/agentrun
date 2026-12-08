@@ -96,7 +96,7 @@ test("computers_exec is one call of POST /computers/held/{id}/exec, its argv, cw
   assert.deepEqual([refused.isError, refused.structuredContent], [true, refusal], "the route's 422, its field the tool's argument of the same name");
 });
 
-test("served: computers_exec answers a client without tasks the process's id and a poll line under 60 s a wait; a Tasks client a task that tasks/get follows to its exit and tasks/cancel kills; once the computer is let go, the task is over", { timeout: 240_000 }, async (t) => {
+test("served: computers_exec answers a client without tasks the process's id and a poll line under 60 s a wait; a Tasks client a task that tasks/get follows to its exit and tasks/cancel kills; its release keeps each command's end (killing one still running), says what became of each, and the task and GET /computers/held/{id}/exec/{process_id} read that end after", { timeout: 240_000 }, async (t) => {
   const seam = claimSeam(await scratch(t));
   const { server } = await heldServer(t, { seam });
   const mcp = caller(server);
@@ -136,22 +136,103 @@ test("served: computers_exec answers a client without tasks the process's id and
 
   for (const taskId of [`exec:${got.id}:p99`, `exec:${got.id}`, "exec:no-such-computer:p7"]) assert.equal((await mcp.post("tasks/get", { taskId })).error?.code, -32602, taskId);
 
-  // Let go: the command's task is over.
-  assert.equal((await mcp.tool("computers_release", { id: got.id })).structuredContent.released, true);
-  const over = await mcp.post("tasks/get", { taskId: exec.taskId });
+  // Let go: the release kept the end of each command computers_exec started, and says what became of each.
+  const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
+  assert.equal(released.released, true);
+  assert.deepEqual(released.processes, [{ task_id: exec.taskId, process_id: "p7", exit_code: null, signal: "KILL", ended_by: "itself" }], JSON.stringify(released));
+  // The task reads its end after the release, as it read before; one the computer never ran here is over.
+  const after = await mcp.result("tasks/get", { taskId: exec.taskId }, "GetTaskResult");
+  assert.equal(after.status, "completed", JSON.stringify(after));
+  assert.deepEqual(after.result.structuredContent, { ok: true, value: { process: "p7", exitCode: null, signal: "KILL", stdout: "line 1\nline 2\n", stderr: "warn\n", stdout_bytes: 14, stderr_bytes: 5, encoding: "utf8" } }, JSON.stringify(after.result));
+  const over = await mcp.post("tasks/get", { taskId: `exec:${got.id}:p99` });
   assert.equal(over.error?.code, -32602, JSON.stringify(over));
-  assert.match(over.error.message, new RegExp(`exec:${got.id}:p7 is over: its computer was let go`));
+  assert.match(over.error.message, new RegExp(`exec:${got.id}:p99 is over: its computer was let go`));
+  // GET /computers/held/{id}/exec/{process_id} answers the kept end; a process with none kept is 404.
+  const read = (processId) => fetch(`${server.baseUrl}/computers/held/${got.id}/exec/${processId}`, { headers: { authorization: `Bearer ${server.token}` } });
+  const kept = await read("p7");
+  const keptBody = await kept.json();
+  assert.equal(kept.status, 200, JSON.stringify(keptBody));
+  assert.deepEqual([keptBody.id, keptBody.process_id, keptBody.running, keptBody.exit_code, keptBody.signal, keptBody.ended_by, keptBody.argv], [got.id, "p7", false, null, "KILL", "itself", ["make", "test"]]);
+  assert.deepEqual([Buffer.from(keptBody.stdout.data, "base64").toString(), keptBody.stdout.size, keptBody.stdout.from], ["line 1\nline 2\n", 14, 0]);
+  assert.equal((await read("p99")).status, 404);
   const refused = await plainClient.post("tools/call", { name: "computers_exec", arguments: { id: got.id, argv: ["true"] } });
   assert.deepEqual([refused.result?.isError, refused.result?.structuredContent?.error?.code], [true, "computer_not_live"], JSON.stringify(refused));
+
+  // A command still running when its computer is let go: the release kills it and keeps that end, said as the release's.
+  const second = (await plainClient.tool("computers_start", { kind: "desktop" })).structuredContent;
+  const secondBox = seam.boxes.at(-1);
+  const busy = { id: "p8", running: true, startedAt: Date.now() - 1_000, stdout: "training\n", stderr: "", exitCode: null };
+  const busySignals = fakeProcess(secondBox, busy);
+  const job = await mcp.tool("computers_exec", { id: second.id, argv: ["sleep", "300"] });
+  const letGo = (await mcp.tool("computers_release", { id: second.id })).structuredContent;
+  assert.deepEqual(busySignals, [{ id: "p8", signal: "KILL" }], "the release killed the command before it let the computer go");
+  assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
+  const killedAtRelease = await mcp.result("tasks/get", { taskId: job.taskId }, "GetTaskResult");
+  assert.deepEqual([killedAtRelease.status, killedAtRelease.result.structuredContent.value.signal, killedAtRelease.result.structuredContent.value.stdout], ["completed", "KILL", "training\n"], JSON.stringify(killedAtRelease));
+  // A computer whose commands none were started by exec answers an empty list.
+  const third = (await plainClient.tool("computers_start", { kind: "desktop" })).structuredContent;
+  assert.deepEqual((await plainClient.tool("computers_release", { id: third.id })).structuredContent.processes, []);
+});
+
+test("served: a command started while its computer's release reads the ones before it is refused and killed, never answered and then lost: each exec and the release are ordered through one store row per computer", { timeout: 120_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const mcp = caller(server);
+  const got = (await mcp.tool("computers_start", { kind: "desktop" })).structuredContent;
+  const box = seam.boxes[0];
+  const procs = new Map();
+  const signals = [];
+  let next = 8;
+  box.overrides["process.start"] = ({ argv }) => {
+    const id = `p${next++}`;
+    procs.set(id, { id, argv, running: true, signal: null, startedAt: Date.now() });
+    return { id, pid: 70 + next };
+  };
+  box.overrides["process.read"] = ({ offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: true, size: 0 });
+  box.overrides["process.signal"] = (params) => {
+    signals.push(params);
+    const one = procs.get(params.id);
+    if (one && params.signal === "KILL") Object.assign(one, { running: false, signal: "KILL" });
+    return {};
+  };
+  // The release's first read of a command exec started: another exec starts on the computer then, and is answered,
+  // before that read is.
+  let armed = false;
+  let late;
+  box.overrides["process.list"] = async () => {
+    if (armed && late === undefined) {
+      late = fetch(`${server.baseUrl}/computers/held/${got.id}/exec`, { method: "POST", headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" }, body: JSON.stringify({ argv: ["sleep", "301"] }) })
+        .then(async (res) => ({ status: res.status, body: await res.json() }));
+      await late;
+    }
+    return { processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: false, running: one.running, exitCode: null, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 };
+  };
+  const first = await mcp.tool("computers_exec", { id: got.id, argv: ["sleep", "300"] });
+  assert.equal(first.taskId, `exec:${got.id}:p8`, JSON.stringify(first));
+  armed = true;
+  const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
+  assert.ok(late, "the release read the command before it");
+  const lateAnswer = await late;
+  assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], `the exec that started once the release had begun is refused, never answered a process its release then loses: ${JSON.stringify(lateAnswer)}`);
+  assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
+  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
+  const read = await fetch(`${server.baseUrl}/computers/held/${got.id}/exec/p9`, { headers: { authorization: `Bearer ${server.token}` } });
+  assert.equal(read.status, 404, "nothing kept of a command refused");
 });
 
 /** An exec task's computer route, scripted: process.list and process.read answer `state`'s process, and `status`
- *  overrides the call route's answer (a computer let go). */
+ *  overrides the call route's answer (a computer let go). GET /computers/held/run-1/exec/{process} answers `state.kept`
+ *  (the end its release kept), 404 when there is none. */
 function execServer(state) {
   const calls = [];
   let status = 200;
   const answer = (code, body) => ({ status: code, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
   const call = async ({ method, path, body }) => {
+    if (method === "GET") {
+      assert.equal(path, "/computers/held/run-1/exec/p1");
+      calls.push(["GET", path]);
+      return state.kept ? answer(200, state.kept) : answer(404, { error: { code: "not_found", message: "no end kept for process p1" } });
+    }
     assert.deepEqual([method, path], ["POST", "/computers/held/run-1/call"]);
     calls.push([body.method, body.params]);
     if (status !== 200) return answer(status, { error: { code: "computer_not_live", message: "run run-1's computer was let go" } });
@@ -167,7 +248,7 @@ function execServer(state) {
   return { calls, setStatus: (code) => (status = code), context: { call, origin: "http://serve.test", version: "0", requestId: "req_test", client: DECLARES } };
 }
 
-test("an exec task: its output's ends while it runs; at its exit the last EXEC_TAIL bytes of each stream, cut on a whole character and saying how to read the rest; over once its computer is let go", async () => {
+test("an exec task: its output's ends while it runs; at its exit the last EXEC_TAIL bytes of each stream, cut on a whole character and saying how to read the rest; once its computer is let go, the end its release kept, or over when none was", async () => {
   // stdout over the tail, a two-byte character across the cut; stderr short.
   const big = Buffer.concat([Buffer.alloc(10, "a"), Buffer.from("é"), Buffer.alloc(EXEC_TAIL - 15, "b"), Buffer.from("\nend of build\n")]);
   const cutAt = big.length - EXEC_TAIL;
@@ -203,6 +284,14 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   const over = await get();
   assert.equal(over.error?.code, -32602);
   assert.match(over.error.message, /exec:run-1:p1 is over: its computer was let go/);
+  assert.deepEqual(server.calls.at(-1), ["GET", "/computers/held/run-1/exec/p1"], "a computer let go: its kept end asked for first");
+
+  // Its end kept by the release: the task reads it as it read before, completed.
+  state.kept = { id: "run-1", process_id: "p1", running: false, argv: ["sh", "-c", "build"], started_at: state.startedAt, ended_at: state.startedAt + 5_000, exit_code: 2, signal: null, ended_by: "itself", stdout: { size: 6, from: 0, data: Buffer.from("built\n").toString("base64") }, stderr: { size: 0, from: 0, data: "" } };
+  const kept = (await get()).result;
+  assert.equal(kept.status, "completed", JSON.stringify(kept));
+  assert.deepEqual(kept.result.structuredContent, { ok: true, value: { process: "p1", exitCode: 2, signal: null, stdout: "built\n", stderr: "", stdout_bytes: 6, stderr_bytes: 0, encoding: "utf8" } });
+  assert.equal(kept.lastUpdatedAt, new Date(state.startedAt + 5_000).toISOString());
 });
 
 /** The completed exec task's result for a process that ended with `stdout` and `stderr`, checked whole: structured
