@@ -214,7 +214,10 @@ test("a package's model: its preferred one where this server runs it on the harn
   assert.deepEqual(await pick({ OPENROUTER_API_KEY: "fake-test-key" }, model), { model: model.prefer }, "a key for its provider runs it");
   assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key", AGENT_MODEL_FAST: "openai/gpt-6-luna" }, model), keyless, "no OpenRouter key: refused, though the fast tier has a model");
   assert.deepEqual(await pick({}, model), keyless, "no key at all");
-  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }, model, "claude-agent"), { refused: { why: "claude-agent does not run it", fix: "Apply with overrides.model." } }, "a harness that cannot run it: refused, never the tier's");
+  // claude-agent runs another vendor's OpenRouter model through the runner's model route (wires.ts TRANSLATED); a direct
+  // vendor's model not its own, it does not.
+  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }, model, "claude-agent"), { model: model.prefer }, "on the route");
+  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENAI_API_KEY: "fake-test-key" }, { tier: "fast", prefer: "openai/gpt-6-luna" }, "claude-agent"), { refused: { why: "claude-agent does not run it", fix: "Apply with overrides.model." } }, "a harness that cannot run it");
   const choices = [{ id: "luna", label: "Luna", model: "openai/gpt-6-luna", harness: "pi", secrets: [] }];
   assert.equal((await pick({}, { ...model, choices })).refused?.fix, "Save an OpenRouter key in Settings → Model keys, or apply with overrides.model or one of the package's model choices (overrides.choice).", "a package with choices names them in the fix");
   assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-terra" }, { tier: "balanced" }), { model: "openai/gpt-6.1-terra" }, "balanced is the server's default");

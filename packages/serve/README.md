@@ -5698,7 +5698,15 @@ claude-agent on its Messages endpoint, with Anthropic's own id on the wire (Open
 says its "Anthropic Skin … handles model mapping") and the run priced by OpenRouter's catalog entry; codex and opencode on its Responses API, with the model's whole id (`openai/gpt-6.1-terra`). On that key alone the defaults are
 `openrouter/openai/gpt-6.1-terra` for pi (pi-ai's OpenRouter provider, on the bearer route), `anthropic/claude-sonnet-5.5` for
 claude-agent and `openai/gpt-6.1-terra` for codex and opencode; a direct provider's key gives the default for its harnesses where it is
-set. A model named `openrouter/<vendor>/<model>` (pi's name for it) goes through OpenRouter on every harness. An endpoint
+set. A model named `openrouter/<vendor>/<model>` (pi's name for it) goes through OpenRouter on every harness. On a harness
+of Anthropic's Messages or OpenAI's Responses whose proxy forwards AgentRun's model route (claude-agent, codex, opencode,
+goose), with no gateway, a model of another vendor than the wire's (`openrouter/moonshotai/kimi-k2.5` or
+`openrouter/openai/gpt-6.1-sol` on claude-agent, `openrouter/anthropic/claude-sonnet-5.5` on codex) runs through that
+route, as an Ollama model does: its requests are translated from the harness's wire onto OpenRouter's chat completions,
+on the server's OpenRouter key (the harness's proxy holds none), and the run is priced by OpenRouter's catalog entry for
+the model. The harness's own web search does not run on it. The wire's own vendor's model stays on OpenRouter's endpoint
+for that wire, untranslated, as above. The picker still offers each harness its own vendor's models: such a model runs
+where a definition names it. An endpoint
 the host names never gets OpenRouter's key: `ANTHROPIC_BASE_URL` without `ANTHROPIC_API_KEY` is refused. A model with more
 than one segment after its provider (`anthropic/anthropic/claude-sonnet-5.5`) is refused, naming the form to use. A provider
 that refuses the run's key (401) fails the run naming the key and where to set it ("OpenRouter refused
