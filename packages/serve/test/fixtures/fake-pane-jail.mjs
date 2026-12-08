@@ -5,7 +5,8 @@
 // does (exit 126, "nothing ran"), a --parent that isn't its parent, a --read or --write path that is missing, a
 // program outside its read set, a --connect below 1024, and an environment value on its command line; it starts the
 // program with the --keep-env names alone; and it writes what it was given to `jail-args.json` in its working folder.
-// (refusing-pane-jail.sh refuses every pane, as the real one does on a host with neither tier.)
+// With --network-only, the network-only jail: no read or write set, and its gate line says so. (refusing-pane-jail.sh
+// refuses every pane, the network-only one too, as the real one does on a host with neither tier and no listener.)
 import { spawn } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
@@ -16,9 +17,14 @@ const refuse = (why) => {
 };
 const [mode, ...rest] = process.argv.slice(2);
 if (mode !== "pane") refuse(`no mode ${mode}`);
-const given = { parent: 0, read: [], write: [], connect: [], keepEnv: [] };
+const given = { parent: 0, read: [], write: [], connect: [], keepEnv: [], networkOnly: false };
 let at = 0;
 for (; at < rest.length && rest[at] !== "--"; at += 2) {
+  if (rest[at] === "--network-only") {
+    given.networkOnly = true;
+    at -= 1;
+    continue;
+  }
   const [flag, value] = [rest[at], rest[at + 1]];
   if (value === undefined) refuse(`${flag} needs a value`);
   if (flag === "--parent") given.parent = Number(value);
@@ -34,11 +40,14 @@ if (!program) refuse("no program");
 // Every --read and --write path is opened for its rule, as the real one opens it: one missing refuses the pane.
 for (const path of [...given.read, ...given.write]) if (!existsSync(path)) refuse(`${path}: no such file or directory`);
 const inside = (path, roots) => roots.some((root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep));
-if (!inside(realpathSync(program), given.read.map((p) => realpathSync(p)))) refuse(`${program} is outside its read set`);
+// The network-only jail confines no file: it refuses a read or write set, and has none to hold the program to.
+if (given.networkOnly && given.read.length + given.write.length > 0) refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give");
+if (!given.networkOnly && !inside(realpathSync(program), given.read.map((p) => realpathSync(p)))) refuse(`${program} is outside its read set`);
 for (const port of given.connect) if (!(port >= 1024 && port <= 65535)) refuse(`--connect ${port}: below 1024`);
 for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environment value on its command line: ${arg.split("=")[0]}`);
-// Its tier, as the real one says it once its gate holds (runner/pane-jail.ts paneIsolation reads it).
-process.stderr.write("agentrun-jail: gate: tier B: a stand-in's\n");
+// Its tier, as the real one says it once its gate holds (runner/pane-jail.ts paneIsolation reads it), or that it holds
+// the network alone (pane-jail.ts paneNetwork reads that).
+process.stderr.write(given.networkOnly ? "agentrun-jail: pane: network only: a stand-in's\n" : "agentrun-jail: gate: tier B: a stand-in's\n");
 const env = Object.fromEntries(given.keepEnv.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 writeFileSync(join(process.cwd(), "jail-args.json"), JSON.stringify({ ...given, program, args, envNames: Object.keys(process.env) }));
 const child = spawn(program, args, { env, stdio: "inherit" });
