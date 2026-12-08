@@ -415,9 +415,12 @@ class E2BHost implements MachineHost {
 	 * E2B_BUILD_SAY_MS at most, as its progress.
 	 */
 	async #buildImage(Templates: SdkTemplate, spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string> {
+		const { from, build, env } = canonicalSpec(spec);
+		// setEnvs sets each value as it is, where a Dockerfile's ENV (Modal's, Daytona's) expands $NAME from the base image.
+		const expands = env.filter(([, value]) => value.includes("$")).map(([key]) => key);
+		if (expands.length > 0) throw new HostError("unsupported", `E2B sets an image's env as given, so ${expands.join(", ")} would hold a literal $ where the spec means a variable: write each value whole (PATH=/x:/usr/local/bin:/usr/bin:/bin), or start it on Modal or Daytona`);
 		const api = this.#api(ctx.timeoutMs, ctx.signal);
 		if (await Templates.exists(name, api)) return name;
-		const { from, build, env } = canonicalSpec(spec);
 		let template = Templates().fromImage(from);
 		if (env.length > 0) template = template.setEnvs(Object.fromEntries(env));
 		if (build.length > 0) template = template.runCmd(build, { user: "root" });

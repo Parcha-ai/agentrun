@@ -49,9 +49,10 @@ test("a spec's digest is its from, its steps in order and its env by name: the s
 	assert.deepEqual(kept, { from: SPEC.from, build: ["pip install requests"], env: SPEC.env });
 });
 
-test("a spec's Dockerfile: FROM its ref, each env as one double-quoted ENV before the steps (backslash, quote and $ escaped, so nothing expands), then each step as RUN", () => {
-	const spec = { from: "public.ecr.aws/org/halo:vllm-0.32.0", build: ["pip install requests", "echo \"$HALO_MODE\" > /etc/mode"], env: { Z: 'a "quoted" $HOME \\ line', B: "plain" } };
-	assert.deepEqual(imageSpecLayers(spec), ["ENV B=\"plain\"", 'ENV Z="a \\"quoted\\" \\$HOME \\\\ line"', "RUN pip install requests", 'RUN echo "$HALO_MODE" > /etc/mode']);
+test("a spec's Dockerfile: FROM its ref, its env as one ENV of double-quoted values before the steps (backslash and quote escaped, $NAME left to expand from the base image as Docker's ENV does), then each step as RUN", () => {
+	const spec = { from: "public.ecr.aws/org/halo:vllm-0.32.0", build: ["pip install requests", "echo \"$HALO_MODE\" > /etc/mode"], env: { Z: 'a "quoted" \\ line', PATH: "/x:$PATH", B: "${HOME}/b" } };
+	// One ENV: every value reads the base image's env (Modal live 12-08: PATH="/x:$PATH" gave /x:/usr/local/bin:...:/usr/bin:...).
+	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', "RUN pip install requests", 'RUN echo "$HALO_MODE" > /etc/mode']);
 	assert.equal(imageSpecDockerfile(spec), `FROM public.ecr.aws/org/halo:vllm-0.32.0\n${imageSpecLayers(spec).join("\n")}\n`);
 	assert.deepEqual(imageSpecLayers({ from: "python:3.12-slim" }), []);
 });
@@ -68,7 +69,7 @@ test("a spec's issues, each at its field: from one ref (no spaces, no leading -)
 	assert.deepEqual(fields({ from: "a", build: "pip install x" }), ["needs.image.build"]);
 	assert.deepEqual(fields({ from: "a", build: Array(65).fill("true") }), ["needs.image.build"]);
 	assert.deepEqual(fields({ from: "a", build: ["ok", "two\nlines", "", 3] }), ["needs.image.build[1]", "needs.image.build[2]", "needs.image.build[3]"]);
-	assert.deepEqual(fields({ from: "a", env: { "1BAD": "x", "OK": "y", "LINE": "a\nb", "NUM": 3 } }), ["needs.image.env.1BAD", "needs.image.env.LINE", "needs.image.env.NUM"]);
+	assert.deepEqual(fields({ from: "a", env: { "1BAD": "x", "OK": "y", "LINE": "a\nb", "NUM": 3, "PATH": "/opt/venv/bin:$PATH" } }), ["needs.image.env.1BAD", "needs.image.env.LINE", "needs.image.env.NUM"], "a $ is a variable, never refused");
 	assert.deepEqual(fields({ from: "a", env: ["X=1"] }), ["needs.image.env"]);
 	assert.deepEqual(fields({ from: "a", tag: "v1" }), ["needs.image.tag"]);
 	assert.match(imageSpecIssues({ from: "a", build: ["a\nb"] }, "image")[0].message, /join a script's lines with && or ;/);
@@ -143,7 +144,7 @@ test("Modal builds a spec with its image builder: FROM the ref by fromRegistry, 
 	assert.deepEqual(calls.find(([name]) => name === "images.fromRegistry"), ["images.fromRegistry", "python:3.12-slim"]);
 	assert.deepEqual(calls.find(([name]) => name === "dockerfileCommands"), ["dockerfileCommands", imageSpecLayers(SPEC)]);
 	assert.deepEqual(calls.find(([name]) => name === "build").slice(0, 2), ["build", "python:3.12-slim"]);
-	assert.deepEqual(said, [`Modal builds ${builtImageName(SPEC)} FROM python:3.12-slim with 3 steps`]);
+	assert.deepEqual(said, [`Modal builds ${builtImageName(SPEC)} FROM python:3.12-slim with 2 steps`]);
 	// A bare ref: no layers, the registry image built as it is.
 	const bare = modalSdk();
 	value(await new ModalProvider({ sdk: bare.sdk, app: "computers", daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }).buildImage({ from: "python:3.12-slim" }));
@@ -192,7 +193,8 @@ test("Daytona builds a spec as a snapshot named by its digest: POST /snapshots w
 	const fresh = daytonaApi({ [`GET ${path}`]: () => (fresh.posted ? snapshot(states.shift()) : { status: 404, body: { message: "not found" } }), "POST /api/snapshots": ({ body }) => ((fresh.posted = body), snapshot("pending")) });
 	const said = [];
 	assert.equal(value(await fresh.provider.buildImage(SPEC, { onProgress: (words) => said.push(words) })), name, "a create takes it by name");
-	assert.deepEqual(fresh.posted, { name, buildInfo: { dockerfileContent: imageSpecDockerfile(SPEC) }, entrypoint: ["sleep", "infinity"] }, "an entrypoint that never ends: python's own command would end the sandbox");
+	// An entrypoint that never ends, in the Dockerfile (Daytona refuses one beside a build): python's own command would end the sandbox.
+	assert.deepEqual(fresh.posted, { name, buildInfo: { dockerfileContent: `${imageSpecDockerfile(SPEC)}ENTRYPOINT ["sleep","infinity"]\n` } });
 	assert.deepEqual(said, ["pending", "building", "active"].map((state) => `Daytona's build of ${name} reads ${state}`));
 
 	const hit = daytonaApi({ [`GET ${path}`]: snapshot("active") });
@@ -250,6 +252,12 @@ test("E2B builds a spec as a template named by its digest: FROM the ref, its env
 	const held = e2bSdk(true);
 	assert.equal(value(await new E2BProvider({ apiKey: "fake-test-key", Sandbox: held.Sandbox, Template: held.Template, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" }).buildImage(SPEC)), name);
 	assert.deepEqual(held.calls.map(([call]) => call), ["exists"], "built once: no build");
+	// setEnvs sets a value as given: a $ that a Dockerfile's ENV would expand is refused in words, before any E2B call.
+	const dollar = e2bSdk();
+	const unexpanded = await new E2BProvider({ apiKey: "fake-test-key", Sandbox: dollar.Sandbox, Template: dollar.Template, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" }).buildImage({ ...SPEC, env: { PATH: "/x:$PATH" } });
+	assert.deepEqual([unexpanded.ok, unexpanded.error?.code], [false, "unsupported"]);
+	assert.match(unexpanded.error.message, /E2B sets an image's env as given, so PATH would hold a literal \$/);
+	assert.deepEqual(dollar.calls, []);
 	const none = e2bSdk();
 	const refused = await new E2BProvider({ apiKey: "fake-test-key", Sandbox: none.Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" }).buildImage(SPEC);
 	assert.deepEqual([refused.ok, refused.error?.code], [false, "unsupported"]);

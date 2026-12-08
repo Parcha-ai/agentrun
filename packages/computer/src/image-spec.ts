@@ -76,13 +76,18 @@ export const builtImageName = (spec: ImageSpec): string => `${BUILT_IMAGE_PREFIX
 /** A caller image as one string: a name as it is, a spec by its built name. What routes, labels and sizes compare. */
 export const callerImageKey = (image: CallerImage): string => (typeof image === "string" ? image : builtImageName(image));
 
-/** An env value in a Dockerfile's ENV, double-quoted: its backslashes, quotes and dollars escaped, so nothing expands. */
-const quoted = (value: string): string => `"${value.replace(/[\\"$]/g, "\\$&")}"`;
+/** An env value in a Dockerfile's ENV, double-quoted, its backslashes and quotes escaped: a $ stays, as a variable. */
+const quoted = (value: string): string => `"${value.replace(/[\\"]/g, "\\$&")}"`;
 
-/** The spec's Dockerfile lines after FROM: each env as ENV (so the steps see it too), then each step as RUN. */
+/**
+ * The spec's Dockerfile lines after FROM: its env as one ENV (so the steps see it too), then each step as RUN. One ENV
+ * is Docker's rule for every value at once: `$NAME` and `${NAME}` expand from the base image's env (PATH=/x:$PATH puts
+ * /x first), never from another entry of the spec; a backslash and a quote are taken as they are. There is no escaped $
+ * (Modal's builder refuses one, live 12-08).
+ */
 export const imageSpecLayers = (spec: ImageSpec): string[] => {
 	const { env, build } = canonicalSpec(spec);
-	return [...env.map(([name, value]) => `ENV ${name}=${quoted(value)}`), ...build.map((step) => `RUN ${step}`)];
+	return [...(env.length === 0 ? [] : [`ENV ${env.map(([name, value]) => `${name}=${quoted(value)}`).join(" ")}`]), ...build.map((step) => `RUN ${step}`)];
 };
 
 /** The spec as a whole Dockerfile: FROM, then its layers. */

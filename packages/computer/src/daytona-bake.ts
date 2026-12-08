@@ -147,8 +147,10 @@ export function daytonaImageBuild({ rest, target, pause }: { rest: Rest; target?
 		if (failed) await drop(had.id as string, ctx.signal);
 		if (had === undefined || failed) {
 			// sleep infinity as its entrypoint, as a bake's base has: a registry image's own command (python's REPL) ends, and
-			// the sandbox with it, before computerd is in.
-			const posted = await rest.json("POST", rest.url("/snapshots"), { json: { name, buildInfo: { dockerfileContent: imageSpecDockerfile(spec) }, entrypoint: BUILT_ENTRYPOINT, ...(target === undefined ? {} : { regionId: target }) }, named: true }, ctx.signal);
+			// the sandbox with it, before computerd is in. In the Dockerfile, as Daytona refuses an entrypoint beside a build
+			// ("Cannot specify an entrypoint when using a build info entry", live 12-08); an ENTRYPOINT drops the base's CMD.
+			const dockerfileContent = `${imageSpecDockerfile(spec)}ENTRYPOINT ${JSON.stringify(BUILT_ENTRYPOINT)}\n`;
+			const posted = await rest.json("POST", rest.url("/snapshots"), { json: { name, buildInfo: { dockerfileContent }, ...(target === undefined ? {} : { regionId: target }) }, named: true }, ctx.signal);
 			// 409: another server's build of the same spec, under the same name: waited for as this one's.
 			if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
 		}

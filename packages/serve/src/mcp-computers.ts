@@ -58,7 +58,7 @@ const START_IMAGE = {
       properties: {
         from: { type: "string", minLength: 1, description: "The registry image the build starts FROM: \"python:3.12-slim\"." },
         build: { type: "array", items: { type: "string", minLength: 1 }, description: "Shell steps, one line each, run in order as root: [\"pip install requests\"]." },
-        env: { type: "object", additionalProperties: { type: "string" }, description: "Variables set in the image and its steps: never a secret, as the image holds it." },
+        env: { type: "object", additionalProperties: { type: "string" }, description: "Variables set in the image and its steps, as a Dockerfile ENV sets them ($NAME expands from the base image: PATH=/opt/venv/bin:$PATH): never a secret, as the image holds it." },
       },
       description: "A sandbox's image built from a spec, on a provider whose pick says own_images.builds. Built once per provider account and spec, then pinned: the same spec starts from the same image with no build. A first build takes minutes, so the start answers \"starting\" first: call computers_start again with its idempotency_key. The answer's image.id names the built image for later starts.",
     },

@@ -1606,7 +1606,7 @@ const HELD_IMAGE: Json = {
       properties: {
         from: { type: "string", minLength: 1, maxLength: 512, description: "The registry image the build starts FROM (`python:3.12-slim`)." },
         build: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 8192 }, description: "Shell steps, each one line, run in order as the build's root (`pip install requests`)." },
-        env: { type: "object", maxProperties: 64, additionalProperties: { type: "string", maxLength: 4096 }, description: "Variables set in the image, and in its build steps. In the image for anyone who reads it: never a secret." },
+        env: { type: "object", maxProperties: 64, additionalProperties: { type: "string", maxLength: 4096 }, description: "Variables set in the image, and in its build steps, as one Dockerfile ENV sets them: `$NAME` and `${NAME}` expand from the base image's env (`PATH: \"/opt/venv/bin:$PATH\"` puts that folder first), and there is no escaped `$`. E2B sets each value as given, so it builds no spec whose env holds a `$`. In the image for anyone who reads it: never a secret." },
       },
       description: "A sandbox's image built from a spec, on a provider whose pick says `own_images.builds`: built once for each provider account and spec (its digest names it) and pinned, so the same spec starts from the same image with no build. The first start of a spec builds it, which takes minutes: send `wait: false` and read GET /computers/held/{id}, whose answer says the build. The answer's `image.id` names the built image for later starts.",
     },
