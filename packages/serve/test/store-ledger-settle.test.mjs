@@ -7,6 +7,7 @@
 // line the first time a row takes it. The money rule's own logic is not touched: it reads a value that was stuck at null.
 //   - the end's figure settles the job a round kept unknown; a later end of the run (a follow-up) writes it again with no
 //     second log line;
+//   - a served run's settled job reaches the money rule's served side (RunFigures.serving_usd) with its look-back;
 //   - a heal of an unknown cost settles it; the money rule read before the heal stopped the workflow (no by-hand cost),
 //     the read after it serves; a second heal writes nothing and logs nothing;
 //   - a row an earlier build left with the settled job unknown (its cost known, so no heal reads it) is recorded again at
@@ -76,6 +77,17 @@ test("a job its round kept unknown reads the run's cost once its end settles it:
   await store.runs.update(claim, { state: "ended", costUsd: 1.5, metrics: { path: "agent" } }, { also: [kept(2, 1.5, 0)] });
   assert.ok(near((await rowOf("r-late")).jobUsd, 1.5), "the row as its second end writes it");
   assert.equal(settled().length, 1, "still one log line");
+});
+
+test("a served run whose job its round kept unknown reads on the money rule's served side at its settled job and its look-back, never unknown", async (t) => {
+  const { store, end, rowOf } = await settleStore(t);
+  // Its last request not metered when the end-of-run step started; a $0.05 look-back; the run's cost known at its end.
+  await end("r-served", 0.35, SERVED, [kept(1, null, 0.05)]);
+  const row = await rowOf("r-served");
+  assert.ok(near(row.jobUsd, 0.3) && near(row.lookBackUsd, 0.05), `the settled job is the run's cost less its look-back: ${JSON.stringify(row)}`);
+  const past = await pastRunsOverStore(store, "agent-1");
+  assert.equal(past.runs.length, 1, JSON.stringify(past));
+  assert.ok(near(past.runs[0].servingUsd, 0.35), `the served side reads the settled job and its look-back: ${JSON.stringify(past.runs)}`);
 });
 
 test("a heal of an unknown cost settles the job its round kept unknown: the money rule read null before (no by-hand cost: stopped) and reads the settled figure after (serves); a second heal changes nothing", async (t) => {
