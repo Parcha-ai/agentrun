@@ -185,6 +185,33 @@ test("`to` is cleaned once: /opt/app, /opt/app/ and /opt/app/. are one folder fo
   for (const to of ["//", "/.", "/./"]) await assert.rejects(pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to })), (error) => error.code === "input_invalid", to);
 });
 
+test("overlapping roots on one computer: a push clears the hash of each root above or below its own, so a push of the same files there is sent again; and one in flight holds those roots too (409 push_busy), never a root beside it", async () => {
+  const walks = memoryWalks();
+  const a = tarOf([dir("sub"), file("sub/main.py", "a's")]);
+  const b = tarOf([file("main.py", "b's")]);
+  assert.equal((await pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to: "/opt/app" }))).unchanged, false);
+  assert.equal((await pushAnswer(fakeComputer().client, walks, "run-1", b, query({ to: "/opt/app/sub" }))).unchanged, false);
+  const again = await pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to: "/opt/app" }));
+  assert.equal(again.unchanged, false, "b wrote /opt/app/sub/main.py: a's files there changed, so a is sent again");
+  const bAgain = await pushAnswer(fakeComputer().client, walks, "run-1", b, query({ to: "/opt/app/sub" }));
+  assert.equal(bAgain.unchanged, false, "and a's push wrote b's root back: b is sent again too");
+
+  const slow = fakeComputer();
+  let finish;
+  slow.state.endWaits = new Promise((resolve) => (finish = resolve));
+  const inFlight = pushAnswer(slow.client, walks, "run-1", a, query({ to: "/opt/app" }));
+  while (!slow.calls.includes("tar.push.end")) await new Promise((resolve) => setImmediate(resolve));
+  for (const to of ["/opt/app/sub", "/opt", "/opt/app/sub/deeper"]) {
+    const other = fakeComputer();
+    await assert.rejects(pushAnswer(other.client, walks, "run-1", b, query({ to })), (error) => error.code === "push_busy", to);
+    assert.deepEqual(other.calls, [], `nothing of it sent: ${to}`);
+  }
+  for (const to of ["/opt/apple", "/var/app"]) assert.equal((await pushAnswer(fakeComputer().client, walks, "run-1", b, query({ to }))).unchanged, false, `${to} is beside it`);
+  assert.equal((await pushAnswer(fakeComputer().client, walks, "run-2", b, query({ to: "/opt/app/sub" }))).unchanged, false, "another computer's roots are its own");
+  finish();
+  await inFlight;
+});
+
 test("entry names are cleaned (`.` parts and repeated slashes): two names that clean to one path are refused (400, naming it), and the hash is over the cleaned names", async () => {
   const duplicate = [file("app/main.py", "one"), file("app/./main.py", "two")];
   for (const entries of [duplicate, [...duplicate].reverse()]) {

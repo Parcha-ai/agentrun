@@ -175,6 +175,9 @@ export function pushAsk(query: URLSearchParams): { to: string; patterns: Glob[];
  */
 export const PUSH_HOLD_MS = 30 * 60_000;
 
+/** Whether folders `a` and `b` (cleaned, absolute) overlap: the same, or one inside the other. */
+const overlaps = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
 /** A folder's row: the last push that finished (`files_hash`), or the push in flight (`pushing`, its token, `since`). */
 type PushRow = { to: string; files_hash?: string; pushing?: string; since?: number };
 
@@ -187,20 +190,28 @@ type PushRow = { to: string; files_hash?: string; pushing?: string; since?: numb
  * it) and the folder is there (one gone is pushed again).
  *
  * Otherwise the push holds the folder first (its row replaced by `{to, pushing, since}`, a compare-and-set), so no hash
- * stays while files change: a push that fails part way leaves none, and the next one is sent. Another push into the
- * same folder of the same computer while one is in flight is 409 push_busy (retryable), nothing sent, since two
- * archives unpacked at once leave a folder neither hash describes. Once the computer unpacked it whole, its files_hash
- * replaces its hold. The computer's refusal is 409 push_refused with its words.
+ * stays while files change: a push that fails part way leaves none, and the next one is sent. Folders overlap where one
+ * is the other or inside it (/app and /app/sub): another push into a folder overlapping this one's on the same computer
+ * while one is in flight is 409 push_busy (retryable), nothing sent, since two archives unpacked at once leave a folder
+ * neither hash describes; and a push drops the saved hash of every overlapping folder before it sends, since it may
+ * change their files. Once the computer unpacked it whole, its files_hash replaces its hold. The computer's refusal is
+ * 409 push_refused with its words.
  */
-export async function pushAnswer(client: { call: (method: string, params: Json) => Promise<unknown> }, walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf">, runId: string, body: Buffer, query: URLSearchParams): Promise<Json> {
+export async function pushAnswer(client: { call: (method: string, params: Json) => Promise<unknown> }, walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "all">, runId: string, body: Buffer, query: URLSearchParams): Promise<Json> {
   const ask = pushAsk(query);
   const push = pushOf(body, ask.patterns);
   const key = pushKey(runId, ask.to);
   const answer = { id: runId, to: ask.to, files_hash: push.filesHash, files: push.files, bytes: push.bytes };
   const had = (await walks.get(key)) as PushRow | undefined;
   const busy = (row: PushRow | undefined): boolean => row?.pushing !== undefined && Date.now() - (row.since ?? 0) < PUSH_HOLD_MS;
-  const refusedBusy = () => new ApiError("push_busy", `another push into ${ask.to} on computer ${runId} is in flight: try again once it finished`, { details: { id: runId, to: ask.to } });
+  const refusedBusy = (to = ask.to) => new ApiError("push_busy", `another push into ${to} on computer ${runId} is in flight${to === ask.to ? "" : `, which holds ${ask.to} too`}: try again once it finished`, { details: { id: runId, to: ask.to, held_by: to } });
+  // The other roots of this computer's pushes that hold or hold files of this one's: the same folder, one above it or one
+  // below it (the push's row of each, as stored).
+  const overlapping = async () => (await walks.all({ prefix: `${PUSH_PREFIX}${runId}.` })).filter((row) => row.key !== key && isObject(row.value as Json) && typeof (row.value as PushRow).to === "string" && overlaps((row.value as PushRow).to, ask.to));
+  const inFlight = (rows: Awaited<ReturnType<typeof overlapping>>) => rows.find((row) => busy(row.value as PushRow));
   if (busy(had)) throw refusedBusy();
+  const before = inFlight(await overlapping());
+  if (before) throw refusedBusy((before.value as PushRow).to);
   if (!ask.force && isObject(had as Json) && had!.pushing === undefined && had!.files_hash === push.filesHash && had!.to === ask.to) {
     // The call route refuses a call to a computer let go (409 computer_not_live), as the push it would send.
     const stat = (await client.call("files.stat", { path: ask.to, follow: true })) as { ok: boolean; error?: { code?: string; message?: string } };
@@ -210,6 +221,15 @@ export async function pushAnswer(client: { call: (method: string, params: Json) 
   const mine: PushRow = { to: ask.to, pushing: randomUUID(), since: Date.now() };
   const held = had === undefined ? ((await walks.putIfAbsent(key, mine)) as PushRow | undefined)?.pushing === mine.pushing : await walks.replaceIf(key, had, mine);
   if (!held) throw refusedBusy();
+  // Read again once held: of two overlapping pushes that held at once, each finds the other and neither sends. Then the
+  // saved hash of each overlapping root goes, since this push may change its files.
+  const around = await overlapping();
+  const other = inFlight(around);
+  if (other) {
+    await walks.removeIf(key, mine);
+    throw refusedBusy((other.value as PushRow).to);
+  }
+  await Promise.all(around.map((row) => walks.removeIf(row.key, row.value)));
   let pushed: Awaited<ReturnType<typeof pushTar>>;
   try {
     // The call route answers a protocol answer ({ok, value} or {ok: false, error}), the shape a ComputerClient's call has.
