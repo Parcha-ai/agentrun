@@ -537,7 +537,7 @@ func paneLayersHelper(args []string) int {
 		return 3
 	}
 	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		[]uintptr{0, 1, 2, uintptr(null)}, net, nil, os.Stderr)
+		[]uintptr{0, 1, 2, uintptr(null)}, net, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3

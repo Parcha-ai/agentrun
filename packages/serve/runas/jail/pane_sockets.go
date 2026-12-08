@@ -151,12 +151,11 @@ func ioctlValue(fd int, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 }
 
 // startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles).
-// Held (netHeld, or netOnly, whose connects to `ports` the jail makes too), it takes the listener for its filter's
-// calls from it, and serves that listener for the life of the jail: if the listener doesn't come, the child is killed
+// Held (netHeld, netOnly), it takes the listener for its filter's sockets from it, and serves that listener for the life of the jail: if the listener doesn't come, the child is killed
 // and nothing runs, and `died` closes if the listener fails while the pane runs (the pane must end then: reapPane). By
 // the port rule (netPortRule), the child's filter allows TCP sockets, and `died` never closes. The child dies with this
 // thread (SIGKILL).
-func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, ports []uint16, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, stderr io.Writer) (child int, died <-chan struct{}, err error) {
 	if net == netPortRule {
 		child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--port-rule", "--"}, program...), &syscall.ProcAttr{
 			Env:   env,
@@ -194,10 +193,7 @@ func startPaneChild(jail string, program, env []string, files []uintptr, net pan
 		return -1, nil, fmt.Errorf("the pane's sockets: %w", err)
 	}
 	ended := make(chan struct{})
-	if net != netOnly {
-		ports = nil // Landlock's port rule holds each connect, and the filter hands none to the jail
-	}
-	go servePaneSockets(listener, ports, stderr, ended)
+	go servePaneSockets(listener, stderr, ended)
 	return child, ended, nil
 }
 
@@ -244,11 +240,7 @@ func sendListener(handover, listener int) error {
 // listener fails, it closes it, so every socket() the filter hands over from then on is ENOSYS (the kernel's answer
 // for a filter with no listener), and closes `died`. Each pane has its own jail and its own listener: a pane's sockets
 // wait on its own calls alone.
-//
-// A network-only pane's filter hands its connects over too (`connects`, its ports): each is answered on a goroutine of
-// its own (answerConnect), since a connect may wait on its far end, and at most connectsAtOnce at a time.
-func servePaneSockets(listener int, connects []uint16, stderr io.Writer, died chan<- struct{}) {
-	busy := make(chan struct{}, connectsAtOnce)
+func servePaneSockets(listener int, stderr io.Writer, died chan<- struct{}) {
 	for {
 		var n seccompNotif
 		if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
@@ -259,14 +251,6 @@ func servePaneSockets(listener int, connects []uint16, stderr io.Writer, died ch
 			say(stderr, "pane: the sockets' listener failed (%v): the pane ends", err)
 			close(died)
 			return
-		}
-		if connects != nil && n.data.arch == native.audit && uint32(n.data.nr) == native.nums["connect"] {
-			busy <- struct{}{}
-			go func() {
-				defer func() { <-busy }()
-				answerConnect(listener, n, connects, stderr)
-			}()
-			continue
 		}
 		answerSocket(listener, n, stderr)
 	}
@@ -367,7 +351,7 @@ func errnoOf(err error) syscall.Errno {
 }
 
 // childHandover parses pane-child's `--sockets FD --` prefix (held: the descriptor it hands its listener over on), its
-// `--network-only FD --` (the same, for a pane with no Landlock, whose connects the jail makes too), or its
+// `--network-only FD --` (the same, for a network-only pane, whose Landlock handles no file), or its
 // `--port-rule --` (no listener: -1).
 func childHandover(args []string) (int, paneNet, []string, bool) {
 	if len(args) >= 2 && args[0] == "--port-rule" && args[1] == "--" {

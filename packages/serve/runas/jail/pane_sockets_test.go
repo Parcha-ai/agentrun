@@ -385,7 +385,7 @@ func TestAFailedListenerEndsThePane(t *testing.T) {
 	var said bytes.Buffer
 	var mu sync.Mutex
 	died := make(chan struct{})
-	go servePaneSockets(p[0], nil, lockedWriter{&mu, &said}, died) // a pipe: RECV answers ENOTTY
+	go servePaneSockets(p[0], lockedWriter{&mu, &said}, died) // a pipe: RECV answers ENOTTY
 	select {
 	case <-died:
 	case <-time.After(5 * time.Second):
@@ -463,7 +463,7 @@ func BenchmarkPaneSocket(b *testing.B) {
 		go func() {
 			runtime.LockOSThread()
 			tid <- syscall.Gettid()
-			servePaneSockets(<-listeners, nil, os.Stderr, make(chan struct{}))
+			servePaneSockets(<-listeners, os.Stderr, make(chan struct{}))
 		}()
 		jail := <-tid
 		var before, after uint64

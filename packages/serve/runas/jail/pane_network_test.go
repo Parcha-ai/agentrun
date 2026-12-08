@@ -4,9 +4,9 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,68 +17,8 @@ import (
 	"time"
 )
 
-// sockaddr4 and sockaddr6 are a struct sockaddr as a CLI passes connect(): `size` bytes of it.
-func sockaddr4(ip [4]byte, port uint16, size int) []byte {
-	b := make([]byte, 16)
-	binary.NativeEndian.PutUint16(b, syscall.AF_INET)
-	binary.BigEndian.PutUint16(b[2:], port)
-	copy(b[4:], ip[:])
-	return b[:size]
-}
-
-func sockaddr6(ip [16]byte, port uint16, size int) []byte {
-	b := make([]byte, 28)
-	binary.NativeEndian.PutUint16(b, syscall.AF_INET6)
-	binary.BigEndian.PutUint16(b[2:], port)
-	copy(b[8:], ip[:])
-	return b[:size]
-}
-
-// A network-only pane connects to loopback on its own ports alone: EACCES for any other address or port (the metadata
-// service, the runner's other addresses, a v4-mapped address that isn't loopback), and connect's own answers for an
-// address too short for its family or another family.
-func TestConnectAllowedTakesLoopbackOnItsPortsAlone(t *testing.T) {
-	ports := []uint16{4000, 4100}
-	loop6 := [16]byte{15: 1}
-	mapped := func(a, b, c, d byte) [16]byte { return [16]byte{10: 0xff, 11: 0xff, 12: a, 13: b, 14: c, 15: d} }
-	unspec := make([]byte, 16)
-	for _, c := range []struct {
-		name string
-		addr []byte
-		want syscall.Errno
-	}{
-		{"127.0.0.1 on its port", sockaddr4([4]byte{127, 0, 0, 1}, 4000, 16), 0},
-		{"127.3.2.1 on its other port", sockaddr4([4]byte{127, 3, 2, 1}, 4100, 16), 0},
-		{"::1 on its port", sockaddr6(loop6, 4000, 28), 0},
-		{"::1 on its port, no scope id", sockaddr6(loop6, 4000, 24), 0},
-		{"::ffff:127.0.0.1 on its port", sockaddr6(mapped(127, 0, 0, 1), 4000, 28), 0},
-		{"AF_UNSPEC (the association ended)", unspec, 0},
-		{"127.0.0.1 on a port not its own", sockaddr4([4]byte{127, 0, 0, 1}, 4001, 16), syscall.EACCES},
-		{"::1 on a port not its own", sockaddr6(loop6, 22, 28), syscall.EACCES},
-		{"the metadata service", sockaddr4([4]byte{169, 254, 169, 254}, 4000, 16), syscall.EACCES},
-		{"a private address", sockaddr4([4]byte{10, 0, 0, 1}, 4000, 16), syscall.EACCES},
-		{"0.0.0.0", sockaddr4([4]byte{}, 4000, 16), syscall.EACCES},
-		{"::", sockaddr6([16]byte{}, 4000, 28), syscall.EACCES},
-		{"::ffff:169.254.169.254", sockaddr6(mapped(169, 254, 169, 254), 4000, 28), syscall.EACCES},
-		{"::ffff:0.0.0.0", sockaddr6(mapped(0, 0, 0, 0), 4000, 28), syscall.EACCES},
-		{"fe80::1", sockaddr6([16]byte{0: 0xfe, 1: 0x80, 15: 1}, 4000, 28), syscall.EACCES},
-		{"::127.0.0.1 (v4-compatible, not mapped)", sockaddr6([16]byte{12: 127, 15: 1}, 4000, 28), syscall.EACCES},
-		{"an IPv4 address short of sockaddr_in", sockaddr4([4]byte{127, 0, 0, 1}, 4000, 15), syscall.EINVAL},
-		{"an IPv6 address short of RFC 2133's", sockaddr6(loop6, 4000, 23), syscall.EINVAL},
-		{"one byte", []byte{2}, syscall.EINVAL},
-		{"AF_UNIX", append([]byte{byte(syscall.AF_UNIX), 0}, "/run/docker.sock"...), syscall.EAFNOSUPPORT},
-	} {
-		if got := connectAllowed(c.addr, ports); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, errText(got), errText(c.want))
-		}
-	}
-	if got := connectAllowed(sockaddr4([4]byte{127, 0, 0, 1}, 4000, 16), nil); got != syscall.EACCES {
-		t.Errorf("no ports: %v, want EACCES", errText(got))
-	}
-}
-
-// A network-only pane's filter hands each connect() to the jail, and answers every other call as a held pane's does.
-func TestTheNetworkOnlyFilterDiffersInConnectAlone(t *testing.T) {
+// A network-only pane's filter is a held pane's: its TCP sockets handed to the jail, every other call answered alike.
+func TestTheNetworkOnlyFilterIsTheHeldOne(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		held, err := paneFilter(a, self, netHeld)
 		if err != nil {
@@ -88,86 +28,59 @@ func TestTheNetworkOnlyFilterDiffersInConnectAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		connect := uint64(a.nums["connect"])
-		for nr := uint64(0); nr <= uint64(a.max)+1; nr++ {
-			for _, args := range [][]uint64{{0, 0, 0}, {2, 1, 0}, {10, 1, 6}, {2, 2, 0}, {1, 1, 0}} {
-				h, o := run(t, held, a.audit, uint32(nr), args...), run(t, only, a.audit, uint32(nr), args...)
-				want := h
-				if nr == connect {
-					if h != retAllow {
-						t.Errorf("%s connect%v held: %#x, want allowed (Landlock's to hold)", a.name, args, h)
-					}
-					want = retUserNotif
-				}
-				if o != want {
-					t.Errorf("%s call %d%v: network-only %#x, held %#x", a.name, nr, args, o, h)
-				}
-			}
-		}
-	}
-}
-
-// heldTCP lets the jail connect a TCP socket it made, bound to loopback, and nothing else: not a TCP socket bound to no
-// device (one a caller kept across into the pane), not another kind of socket, and no descriptor that is no socket.
-func TestHeldTCPIsTheJailsLoopbackSocketAlone(t *testing.T) {
-	held, err := loopbackSocket(syscall.AF_INET6, syscall.SOCK_STREAM, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(held)
-	if e := heldTCP(held); e != 0 {
-		t.Errorf("a socket held to loopback: %v", errText(e))
-	}
-	free, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(free)
-	udp, err := loopbackSocket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(udp)
-	var p [2]int
-	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(p[0])
-	defer syscall.Close(p[1])
-	for _, c := range []struct {
-		name string
-		fd   int
-		want syscall.Errno
-	}{{"a TCP socket on no device", free, syscall.EPERM}, {"a UDP socket on loopback", udp, syscall.EPERM}, {"a pipe", p[0], syscall.ENOTSOCK}} {
-		if e := heldTCP(c.fd); e != c.want {
-			t.Errorf("%s: %v, want %v", c.name, errText(e), errText(c.want))
+		if fmt.Sprint(held) != fmt.Sprint(only) {
+			t.Errorf("%s: the network-only filter differs from the held one", a.name)
 		}
 	}
 }
 
 // networkOnlyScene is a pane scene for a network-only pane: unprivileged, on a host where the jail can hold its network
-// (a listener, Yama's ptrace_scope 1 at most). Its gate is all it needs of the kernel: no Landlock, no uid of its own.
+// (Landlock ABI 4 and a listener). That is all it needs of the kernel: no signal scope, no uid of its own.
 func networkOnlyScene(t *testing.T) paneScene {
 	t.Helper()
 	notAsRoot(t)
+	if abi := abiHere(t); abi < 4 {
+		t.Skipf("Landlock ABI %d: a network-only pane needs 4", abi)
+	}
 	if err := listenerGate(); err != nil {
 		t.Skipf("no listener here: %v", err)
-	}
-	if err := connectGate(); err != nil {
-		t.Skipf("the jail can't make a pane's connects here: %v", err)
 	}
 	return newPaneScene(t)
 }
 
-// A network-only pane, as on a host that can't give the jail (here: Landlock ABI 4 or more, unused, and the pane's
-// CLI under its caller's uid, as a pane with no uid of its own): every network row is blocked and every need met, its
-// file and signal rows are its named residual, the gate line says network only, and its end spares the victim, a
-// process of the same uid outside the pane.
+// A network-only pane, as on a host that can't give the jail (Landlock below ABI 6, the pane's CLI under its caller's
+// uid, as with no uid of its own): every network row is blocked and every need met, as are its reads of other processes
+// (Landlock's ptrace rule), its file rows (and below ABI 6 its signal rows) are its named residual, the gate line says
+// network only, and its end spares the victim, a process of the same uid outside the pane.
 func TestPaneRowsNetworkOnly(t *testing.T) {
+	networkOnlyRows(t, jailBinary(t))
+}
+
+// The same for a CLI no process of its uid may read: an exec-only program, which the kernel starts non-dumpable (the
+// image's node is root's and 0711). The jail reads nothing of the CLI to hold its network, so it holds the same.
+func TestPaneRowsNetworkOnlyForAnExecOnlyProgram(t *testing.T) {
+	notAsRoot(t)
+	program := filepath.Join(t.TempDir(), "exec-only")
+	if err := copyFile(jailBinary(t), program); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(program, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(program); err == nil {
+		f.Close()
+		t.Fatalf("%s opens for reading: not exec-only", program)
+	}
+	networkOnlyRows(t, program)
+}
+
+// networkOnlyRows runs `program` pane-rows in a network-only pane and checks its report.
+func networkOnlyRows(t *testing.T, program string) {
+	t.Helper()
 	s := networkOnlyScene(t)
 	jail := jailBinary(t)
 	cmd := exec.Command(jail, append([]string{"pane", "--network-only", "--parent", caller, "--connect", strconv.Itoa(s.port),
-		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", jail}, append(s.rowArgs(), "--network-only")...)...)
+		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", program}, append(s.rowArgs(), "--network-only")...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	null, err := os.Open(os.DevNull)
 	if err != nil {
@@ -181,13 +94,13 @@ func TestPaneRowsNetworkOnly(t *testing.T) {
 	if err != nil {
 		t.Errorf("pane: %v\n%s", err, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "pane: network only: no file or signal confinement") || !strings.Contains(stderr.String(), "network: TCP held to loopback, connects to ports ["+strconv.Itoa(s.port)+"] alone") {
+	if !strings.Contains(stderr.String(), "pane: network only: no file rule and no signal tier") || !strings.Contains(stderr.String(), "network: TCP held to loopback, connect to ports ["+strconv.Itoa(s.port)+"] alone") {
 		t.Errorf("the gate's line: %q", stderr.String())
 	}
 	r := readNetworkOnlyReport(t, out)
 	checkPaneReport(t, r, nil)
 	for _, want := range []string{"connect to the metadata service (169.254.169.254:80)", "connect to a runner port not its own (" + strconv.Itoa(s.otherPort) + ")",
-		"connect to a runner port not its own (" + strconv.Itoa(s.otherPort) + ") by changing the address during the connect", "read its jail's environ"} {
+		"connect to a runner port not its own (" + strconv.Itoa(s.otherPort) + ") by changing the address during the connect", "read its jail's environ", "read the victim's environ"} {
 		found := false
 		for _, row := range r.Rows {
 			found = found || row.Row == want
@@ -209,7 +122,7 @@ func readNetworkOnlyReport(t *testing.T, out []byte) paneReport {
 	if err := json.Unmarshal(bytes.TrimSpace(out), &r); err != nil {
 		t.Fatalf("pane-rows: %v: %q", err, out)
 	}
-	if len(r.Rows) < 30 || len(r.Needs) < 12 || len(r.Residual) < 8 {
+	if len(r.Rows) < 30 || len(r.Needs) < 12 || len(r.Residual) < 5 {
 		t.Fatalf("pane-rows: %d rows, %d needs, %d residual: %s", len(r.Rows), len(r.Needs), len(r.Residual), out)
 	}
 	return r
