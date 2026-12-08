@@ -1301,7 +1301,9 @@ async function mountersOf(call: Dispatch): Promise<Map<string, string[]>> {
     for (const listed of page.runs ?? []) {
       if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
       seen.add(listed.run_id);
-      const run = await readRun(call, listed.run_id).catch(() => undefined);
+      // A run gone since it was listed (404) mounts nothing; any other failed read stops the caller (a delete): a check
+      // that did not finish is no word that nothing mounts the volume.
+      const run = await readRun(call, listed.run_id);
       if (!run || isTerminalStatus(run.status)) continue;
       for (const name of Object.values(run.computer?.volumes ?? {})) by.set(name, [...(by.get(name) ?? []), run.run_id]);
     }

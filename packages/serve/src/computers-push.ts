@@ -6,7 +6,7 @@
 // archived (the order of its entries, their times, their owners, gzip or not), and a push whose files_hash is the
 // last one's into the same folder of the same computer answers `unchanged: true` and sends nothing, unless `force`.
 // The files the archive does not name are left as they are in `to`: a push adds and replaces, never deletes.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { type ComputerClient, pushTar, type TarEntry, tarOf, untar, type WholeTarEntry } from "@parcha/agentrun-computer";
 import { ApiError, invalid } from "./errors.js";
@@ -41,19 +41,43 @@ export function filesHash(entries: readonly Pushed[]): string {
   return hash.digest("hex");
 }
 
+/** One `ignore` pattern as globMatch reads it: a character, `?` (one but `/`), `*` (any run but `/`), `**` (any run). */
+type GlobToken = string | { any: "one" | "part" | "all" };
+export type Glob = readonly GlobToken[];
+
+/**
+ * Whether `glob` matches the whole of `text`, with work bounded by their lengths' product: one pass over the text per
+ * token, each keeping which ends of the text the tokens so far can reach. A pattern of many stars against a long name
+ * (a regular expression's backtracking) costs no more than any other.
+ */
+export function globMatch(glob: Glob, text: string): boolean {
+  let reach = new Array<boolean>(text.length + 1).fill(false);
+  reach[0] = true;
+  for (const token of glob) {
+    const next = new Array<boolean>(text.length + 1).fill(false);
+    for (let at = 0; at <= text.length; at++) {
+      if (typeof token === "string") next[at] = at > 0 && reach[at - 1]! && text[at - 1] === token;
+      else if (token.any === "one") next[at] = at > 0 && reach[at - 1]! && text[at - 1] !== "/";
+      else next[at] = reach[at]! || (at > 0 && next[at - 1]! && (token.any === "all" || text[at - 1] !== "/"));
+    }
+    reach = next;
+  }
+  return reach[text.length]!;
+}
+
 /**
  * Whether `name` (a relative path, `/`-separated) is one `pattern` leaves out: the pattern matches the name or a folder
  * above it. `*` matches within one part, `**` across parts, `?` one character; a pattern with no `/` matches any one part
  * (`node_modules`, `*.pyc`), one with a `/` the path from the top (`build/out`, `docs/**`). A trailing `/` is dropped.
  */
-export function ignored(name: string, patterns: readonly RegExp[]): boolean {
+export function ignored(name: string, patterns: readonly Glob[]): boolean {
   const parts = name.split("/");
-  return patterns.some((pattern) => parts.some((_, i) => pattern.test(parts.slice(0, i + 1).join("/")) || pattern.test(parts[i]!)));
+  return patterns.some((pattern) => parts.some((_, i) => globMatch(pattern, parts.slice(0, i + 1).join("/")) || globMatch(pattern, parts[i]!)));
 }
 
 /** `ignore`'s patterns as ignored() matches them, each a whole-text match; each one checked (422 on `ignore`). ignored()
  *  tries each on every path from the top and on every one part, so one with a `/` can only match a path from the top. */
-export function ignorePatterns(given: unknown): RegExp[] {
+export function ignorePatterns(given: unknown): Glob[] {
   if (given === undefined) return [];
   const list = typeof given === "string" ? [given] : given;
   if (!Array.isArray(list) || list.length > MAX_IGNORE || list.some((one) => typeof one !== "string" || one === "" || one.length > MAX_PATTERN || one.includes("\0"))) {
@@ -61,8 +85,14 @@ export function ignorePatterns(given: unknown): RegExp[] {
   }
   return (list as string[]).map((one) => {
     const pattern = one.replace(/^\.\//, "").replace(/\/+$/, "");
-    const body = pattern.split("**").map((piece) => piece.split("*").map((bit) => bit.split("?").map((text) => text.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("[^/]")).join("[^/]*")).join(".*");
-    return new RegExp(`^${body}$`);
+    const glob: GlobToken[] = [];
+    for (let at = 0; at < pattern.length; at++) {
+      if (pattern.startsWith("**", at)) glob.push({ any: "all" }), at++;
+      else if (pattern[at] === "*") glob.push({ any: "part" });
+      else if (pattern[at] === "?") glob.push({ any: "one" });
+      else glob.push(pattern[at]!);
+    }
+    return glob;
   });
 }
 
@@ -89,7 +119,7 @@ function nameOf(entry: TarEntry): string | undefined {
 /** What a push sends: the body's entries (files, folders and links), those `ignore` matches left out, as one archive,
  *  and their files_hash, count and bytes. An archive it cannot read, or one with another kind of entry (a hard link, a
  *  device), is refused (400). */
-export function pushOf(body: Buffer, patterns: readonly RegExp[]): { tar: Buffer; filesHash: string; files: number; bytes: number } {
+export function pushOf(body: Buffer, patterns: readonly Glob[]): { tar: Buffer; filesHash: string; files: number; bytes: number } {
   let entries: TarEntry[];
   try {
     entries = untar(archiveOf(body));
@@ -114,7 +144,7 @@ export const PUSH_PREFIX = "computers.push.";
 const pushKey = (runId: string, to: string): string => `${PUSH_PREFIX}${runId}.${createHash("sha256").update(to).digest("hex").slice(0, 16)}`;
 
 /** What POST /computers/held/{id}/push asks, from its query: `to` (an absolute folder), `ignore` (each one), `force`. */
-export function pushAsk(query: URLSearchParams): { to: string; patterns: RegExp[]; force: boolean } {
+export function pushAsk(query: URLSearchParams): { to: string; patterns: Glob[]; force: boolean } {
   const to = query.get("to");
   const force = query.get("force");
   const issues = [
@@ -128,24 +158,59 @@ export function pushAsk(query: URLSearchParams): { to: string; patterns: RegExp[
 }
 
 /**
- * The push of `body` onto computer `runId` (`client`: its protocol calls), as POST /computers/held/{id}/push answers
- * it: {id, to, files_hash, files, bytes, unchanged, entries}. Unchanged, nothing is sent and entries is 0. The push's
- * files_hash is kept (deps.walks) once the computer has unpacked it whole; a push that failed keeps none, so the next
- * one is sent. The computer's refusal is 409 with its words.
+ * How long a push in flight holds its folder (a row `{to, pushing, since}`): past it, one whose server went away before
+ * it finished is taken over by the next push. Longer than any push takes: 256 MiB at the call route's pace.
  */
-export async function pushAnswer(client: { call: (method: string, params: Json) => Promise<unknown> }, walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, runId: string, body: Buffer, query: URLSearchParams): Promise<Json> {
+export const PUSH_HOLD_MS = 30 * 60_000;
+
+/** A folder's row: the last push that finished (`files_hash`), or the push in flight (`pushing`, its token, `since`). */
+type PushRow = { to: string; files_hash?: string; pushing?: string; since?: number };
+
+/**
+ * The push of `body` onto computer `runId` (`client`: its protocol calls), as POST /computers/held/{id}/push answers
+ * it: {id, to, files_hash, files, bytes, unchanged, entries}.
+ *
+ * Unchanged (the files_hash of the last push into `to` that finished, and no push since): nothing is sent and entries
+ * is 0, once a files.stat of `to` on the computer says it is up (a computer let go is refused as the call route refuses
+ * it) and the folder is there (one gone is pushed again).
+ *
+ * Otherwise the push holds the folder first (its row replaced by `{to, pushing, since}`, a compare-and-set), so no hash
+ * stays while files change: a push that fails part way leaves none, and the next one is sent. Another push into the
+ * same folder of the same computer while one is in flight is 409 push_busy (retryable), nothing sent, since two
+ * archives unpacked at once leave a folder neither hash describes. Once the computer unpacked it whole, its files_hash
+ * replaces its hold. The computer's refusal is 409 push_refused with its words.
+ */
+export async function pushAnswer(client: { call: (method: string, params: Json) => Promise<unknown> }, walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf">, runId: string, body: Buffer, query: URLSearchParams): Promise<Json> {
   const ask = pushAsk(query);
   const push = pushOf(body, ask.patterns);
   const key = pushKey(runId, ask.to);
-  const had = await walks.get(key);
-  const same = isObject(had as Json) && (had as Json).files_hash === push.filesHash && (had as Json).to === ask.to;
   const answer = { id: runId, to: ask.to, files_hash: push.filesHash, files: push.files, bytes: push.bytes };
-  if (same && !ask.force) return { ...answer, unchanged: true, entries: 0 };
-  // The call route answers a protocol answer ({ok, value} or {ok: false, error}), the shape a ComputerClient's call has.
-  const pushed = await pushTar(client as unknown as ComputerClient, ask.to, push.tar);
-  if (!pushed.ok) throw new ApiError("push_refused", `the computer did not take the push into ${ask.to}: ${pushed.error.message}`, { details: { id: runId, code: pushed.error.code } });
-  const now = { to: ask.to, files_hash: push.filesHash };
-  if (had === undefined) await walks.putIfAbsent(key, now);
-  else await walks.replaceIf(key, had, now);
+  const had = (await walks.get(key)) as PushRow | undefined;
+  const busy = (row: PushRow | undefined): boolean => row?.pushing !== undefined && Date.now() - (row.since ?? 0) < PUSH_HOLD_MS;
+  const refusedBusy = () => new ApiError("push_busy", `another push into ${ask.to} on computer ${runId} is in flight: try again once it finished`, { details: { id: runId, to: ask.to } });
+  if (busy(had)) throw refusedBusy();
+  if (!ask.force && isObject(had as Json) && had!.pushing === undefined && had!.files_hash === push.filesHash && had!.to === ask.to) {
+    // The call route refuses a call to a computer let go (409 computer_not_live), as the push it would send.
+    const stat = (await client.call("files.stat", { path: ask.to, follow: true })) as { ok: boolean; error?: { code?: string; message?: string } };
+    if (stat.ok) return { ...answer, unchanged: true, entries: 0 };
+    if (stat.error?.code !== "not_found") throw new ApiError("push_refused", `the computer did not read ${ask.to}: ${stat.error?.message ?? "no answer"}`, { details: { id: runId, code: stat.error?.code ?? null } });
+  }
+  const mine: PushRow = { to: ask.to, pushing: randomUUID(), since: Date.now() };
+  const held = had === undefined ? ((await walks.putIfAbsent(key, mine)) as PushRow | undefined)?.pushing === mine.pushing : await walks.replaceIf(key, had, mine);
+  if (!held) throw refusedBusy();
+  let pushed: Awaited<ReturnType<typeof pushTar>>;
+  try {
+    // The call route answers a protocol answer ({ok, value} or {ok: false, error}), the shape a ComputerClient's call has.
+    pushed = await pushTar(client as unknown as ComputerClient, ask.to, push.tar);
+  } catch (error) {
+    await walks.removeIf(key, mine);
+    throw error;
+  }
+  if (!pushed.ok) {
+    await walks.removeIf(key, mine);
+    throw new ApiError("push_refused", `the computer did not take the push into ${ask.to}: ${pushed.error.message}`, { details: { id: runId, code: pushed.error.code } });
+  }
+  // False when its hold ran past PUSH_HOLD_MS and another push took the folder: that one's row stays.
+  await walks.replaceIf(key, mine, { to: ask.to, files_hash: push.filesHash });
   return { ...answer, unchanged: false, entries: pushed.value.entries };
 }

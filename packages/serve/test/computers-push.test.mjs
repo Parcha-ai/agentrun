@@ -8,22 +8,31 @@ import { test } from "node:test";
 import { tarOf, untar } from "@parcha/agentrun-computer";
 import { memoryWalks } from "./computers-held-fixture.mjs";
 
-const { filesHash, ignored, ignorePatterns, pushAnswer, pushOf } = await import("../dist/computers-push.js");
+const { filesHash, ignored, ignorePatterns, PUSH_HOLD_MS, pushAnswer, pushOf } = await import("../dist/computers-push.js");
 
 const file = (name, text, mode = 0o644, mtime = 1_700_000_000) => ({ name, type: "file", mode, mtime, body: Buffer.from(text) });
 const dir = (name, mtime = 1_700_000_000) => ({ name, type: "dir", mode: 0o755, mtime });
 const TREE = [dir("app"), file("app/main.py", "print('hi')\n"), file("app/run.sh", "#!/bin/sh\n", 0o755), { name: "app/link", type: "symlink", mode: 0o777, mtime: 0, link: "main.py" }, dir("app/node_modules"), file("app/node_modules/x.js", "x"), file("app/a.pyc", "\0")];
 
-/** A computer that takes tar.push.begin/write/end, keeping what it was sent; `refuse`: an end refused in those words. */
+/**
+ * A computer that takes tar.push.begin/write/end, keeping what it was sent, and files.stat of a folder; `refuse`: an end
+ * refused in those words. `state.gone`: files.stat answers not_found; `state.released`: every call is refused as the call
+ * route refuses one to a computer let go (409 computer_not_live); `state.endWaits`: an end waits on it.
+ */
 function fakeComputer({ refuse } = {}) {
   const calls = [];
   const sent = [];
+  const state = { gone: false, released: false, endWaits: undefined };
   return {
     calls,
+    state,
     received: () => untar(Buffer.concat(sent)),
     client: {
       call: async (method, params) => {
         calls.push(method);
+        if (state.released) throw Object.assign(new Error("run-1's computer was let go"), { code: "computer_not_live" });
+        if (method === "files.stat") return state.gone ? { ok: false, error: { code: "not_found", message: `no ${params.path}` } } : { ok: true, value: { type: "dir", size: 0, mode: 0o755, mtimeMs: 0, uid: 0, gid: 0 } };
+        if (method === "tar.push.end" && state.endWaits) await state.endWaits;
         if (method === "tar.push.begin") return { ok: true, value: { id: "push-1" } };
         if (method === "tar.push.write") return sent.push(Buffer.from(params.data, "base64")), { ok: true, value: {} };
         if (method === "tar.push.end") return refuse ? { ok: false, error: { code: "denied", message: refuse } } : { ok: true, value: { entries: untar(Buffer.concat(sent)).length } };
@@ -100,7 +109,7 @@ test("a push sends the archive through tar.push, its entries' modes and bytes ke
 
   const again = await pushAnswer(computer.client, walks, "run-1", tarOf([...TREE].reverse()), query({ to: "/home/user/app", ignore: ["node_modules", "*.pyc"] }));
   assert.deepEqual([again.unchanged, again.entries, again.files_hash], [true, 0, first.files_hash]);
-  assert.equal(computer.calls.length, 3, "nothing sent");
+  assert.deepEqual(computer.calls.slice(3), ["files.stat"], "nothing sent: the folder read, to know the computer is up and the folder there");
 
   const forced = await pushAnswer(computer.client, walks, "run-1", body, query({ to: "/home/user/app", ignore: "node_modules,*.pyc", force: "true" }));
   assert.deepEqual([forced.unchanged, forced.entries], [false, 4]);
@@ -120,6 +129,69 @@ test("a computer's refusal is 409 push_refused in its words and keeps no hash, s
   await assert.rejects(pushAnswer(refused.client, walks, "run-1", tarOf(TREE), query({ to: "/root/app" })), (error) => (assert.equal(error.code, "push_refused"), assert.match(error.message, /permission denied/), assert.equal(error.extra.details.code, "denied"), true));
   const next = fakeComputer();
   assert.equal((await pushAnswer(next.client, walks, "run-1", tarOf(TREE), query({ to: "/root/app" }))).unchanged, false);
+});
+
+test("a push that failed part way leaves no hash: the last good push's files again are sent, not answered unchanged", async () => {
+  const walks = memoryWalks();
+  const to = query({ to: "/opt/app" });
+  const good = await pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to);
+  assert.equal(good.unchanged, false);
+  // Another push whose end the computer refused, after it wrote what it wrote.
+  await assert.rejects(pushAnswer(fakeComputer({ refuse: "a folder is in the way" }).client, walks, "run-1", tarOf([file("app/main.py", "changed")]), to), (error) => error.code === "push_refused");
+  const again = await pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to);
+  assert.equal(again.unchanged, false, "the folder may hold the failed push's files");
+});
+
+test("pushes into one folder of one computer go one at a time: another while one is in flight is 409 push_busy, retryable; the hash saved is the push that finished", async () => {
+  const walks = memoryWalks();
+  const to = query({ to: "/opt/app" });
+  const slow = fakeComputer();
+  let finish;
+  slow.state.endWaits = new Promise((resolve) => (finish = resolve));
+  const first = pushAnswer(slow.client, walks, "run-1", tarOf(TREE), to);
+  while (!slow.calls.includes("tar.push.end")) await new Promise((resolve) => setImmediate(resolve));
+  const other = fakeComputer();
+  await assert.rejects(pushAnswer(other.client, walks, "run-1", tarOf([file("b", "b")]), to), (error) => (assert.equal(error.code, "push_busy"), assert.equal(error.body("r").error.retryable, true), true));
+  assert.deepEqual(other.calls, [], "nothing of it sent");
+  const elsewhere = await pushAnswer(fakeComputer().client, walks, "run-1", tarOf([file("b", "b")]), query({ to: "/opt/other" }));
+  assert.equal(elsewhere.unchanged, false, "another folder is not held by it");
+  finish();
+  const done = await first;
+  const again = await pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to);
+  assert.deepEqual([again.unchanged, again.files_hash], [true, done.files_hash]);
+});
+
+test("a push in flight that never finished (its server gone) holds the folder for PUSH_HOLD_MS, then the next push takes it", async () => {
+  const walks = memoryWalks();
+  const to = query({ to: "/opt/app" });
+  await pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to);
+  const [saved] = [...walks.rows.keys()];
+  walks.rows.set(saved, { to: "/opt/app", pushing: "gone-server", since: Date.now() - PUSH_HOLD_MS - 1 });
+  const next = await pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to);
+  assert.equal(next.unchanged, false);
+  walks.rows.set(saved, { to: "/opt/app", pushing: "live-server", since: Date.now() });
+  await assert.rejects(pushAnswer(fakeComputer().client, walks, "run-1", tarOf(TREE), to), (error) => error.code === "push_busy");
+});
+
+test("unchanged only from a computer that is up and still has the folder: one let go is refused as the call route refuses it; a folder gone is pushed again", async () => {
+  const walks = memoryWalks();
+  const to = query({ to: "/opt/app" });
+  const computer = fakeComputer();
+  await pushAnswer(computer.client, walks, "run-1", tarOf(TREE), to);
+  computer.state.gone = true;
+  const gone = await pushAnswer(computer.client, walks, "run-1", tarOf(TREE), to);
+  assert.deepEqual([gone.unchanged, gone.entries > 0], [false, true], "the folder went: pushed again");
+  computer.state.gone = false;
+  computer.state.released = true;
+  await assert.rejects(pushAnswer(computer.client, walks, "run-1", tarOf(TREE), to), (error) => error.code === "computer_not_live");
+});
+
+test("ignore patterns match with bounded work: a pattern of many stars against a long name answers at once", () => {
+  const patterns = ignorePatterns(["*a".repeat(30) + "b", "**a".repeat(30) + "b"]);
+  const at = performance.now();
+  assert.equal(ignored(`${"a".repeat(100)}/${"a".repeat(100)}`, patterns), false);
+  assert.ok(performance.now() - at < 1000, `took ${performance.now() - at} ms`);
+  assert.equal(ignored(`${"a".repeat(60)}b`, patterns), true);
 });
 
 test("what a push refuses before anything is sent: no to, a relative or .. to, force not a boolean (422); a body that is no archive, a .. or absolute name, a hard link (400)", async () => {

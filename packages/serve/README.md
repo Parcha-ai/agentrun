@@ -1759,7 +1759,9 @@ agentrun computers release "$ID"
   into `to` through the computer's `tar.push` (`curl --data-binary @code.tar.gz`). `ignore` leaves names out
   (`node_modules,*.pyc`). It answers `files_hash`, a sha256 over the paths, permission bits and bytes pushed (never
   times or the archive's order), and a push whose hash is the last one's into the same folder answers
-  `unchanged: true` with nothing sent (`force=true` sends it anyway). A push adds and replaces; it deletes nothing.
+  `unchanged: true` with nothing sent (`force=true` sends it anyway). A push that failed part way leaves no hash, and a
+  second push into a folder while one is in flight is 409 `push_busy` (retryable). A push adds and replaces; it deletes
+  nothing.
 - **Named volumes.** A sandbox start's `needs.volumes` (`{"/data": "my-cache"}`) mounts named volumes that outlive the
   computer, made where missing: Modal Volumes (v2). Only providers that keep them are picks, the
   first alone is tried, and a name a start here used before pins the start to its provider. `GET /v2/computers/volumes`

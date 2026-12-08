@@ -1025,3 +1025,22 @@ test("GET /computers/volumes lists each kept volume with the computers not ended
   assert.deepEqual((await routes.route("listComputerVolumes")).body.volumes, []);
   await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), refusedWith("not_found"));
 });
+
+test("DELETE /computers/volumes/{name}: a computer not ended whose read fails (not a 404) stops the delete; nothing is deleted on a check that did not finish", async () => {
+  const deleted = [];
+  let failing;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    fail: ({ method, path }) => (method === "GET" && path === `/runs/${failing}` ? answer(503, { error: { code: "unavailable", message: "the store is not answering" } }) : undefined),
+  });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  failing = got.body.id;
+  const stopped = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.equal(stopped.status, 503, "the failed read is passed on as it is");
+  assert.deepEqual(deleted, [], "a mounter that could not be read is no permission to delete");
+  failing = undefined;
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use"), true));
+});
