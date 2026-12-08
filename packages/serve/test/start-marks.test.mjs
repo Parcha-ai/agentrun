@@ -320,7 +320,7 @@ async function syncedClaim(lines) {
     mode: 2, kinds: KINDS, sealKey, providers: { daytona: () => provider },
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
     workspace, check: { readBackOf, epoch: 3 }, log: (line) => void lines.push(line),
-    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+    launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 },
   });
   const inTool = (body) => bookedIn({ call: "toolu_1", pause: async () => {} }, body);
   return { answer, workspace, record, inTool, held };

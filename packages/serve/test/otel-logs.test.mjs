@@ -90,6 +90,11 @@ test("the logs exporter's settings: the logs endpoint as given, else the general
   assert.throws(() => logsExporterConfig({ OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:4318/v1/logs?api_key=x" }), /OTEL_EXPORTER_OTLP_LOGS_ENDPOINT takes no query or fragment/);
 });
 
+test("a field that measures something is a number in its record, so it can be charted; a status, an id of digits and words stay text", () => {
+  const { attributes } = logRecordOf(logLine("server_gauge", { loop_p99_ms: 2078, heap_used_mib: 561, mem_pct: 81, in_flight: 2, ms: 3.5, status: 503, run: "12345", held_ms: "unknown" }), "info");
+  assert.deepEqual(attributes, { "agentrun.loop_p99_ms": 2078, "agentrun.heap_used_mib": 561, "agentrun.mem_pct": 81, "agentrun.in_flight": 2, "agentrun.ms": 3.5, "agentrun.status": "503", "agentrun.run": "12345", "agentrun.held_ms": "unknown" });
+});
+
 test("a line as a record: its fields (logLine) as attributes under agentrun., its event as the event name, its at as the time, the level its caller says, the whole line as the body", () => {
   const started = logLine("run_started", { run: "run_logs_1", agent: "agt_1", kind: "agent" });
   const record = logRecordOf(started, "info");

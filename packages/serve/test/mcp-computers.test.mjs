@@ -18,7 +18,7 @@ import { scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { computerTools, EXEC_MS, MAX_SHOT_BYTES } = await import("../dist/mcp-computers.js");
-const { WALK } = await import("../dist/computers-held.js");
+const { HELD_CAP_WORDS, WALK } = await import("../dist/computers-held.js");
 
 const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_list", "computers_release"];
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
@@ -190,20 +190,23 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   assert.equal(typeof listed.computers[0].until, "string");
 
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
-  assert.deepEqual(released, { id: got.id, released: true, run_status: "cancelled" }, `the release answers its run ended, never the "queued" an unstarted hold reads: ${JSON.stringify(released)}`);
+  assert.deepEqual(released, { id: got.id, released: true, run_status: "cancelled", processes: [] }, `the release answers its run ended, never the "queued" an unstarted hold reads: ${JSON.stringify(released)}`);
   const ended = (await server.api("GET", `/runs/${got.id}`)).body;
   assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
   assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers, [], "a released computer is not listed");
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
-  assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled" }, "a second release answers released too");
+  assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");
 });
 
-test("a refusal of the run's create is answered at once, with no other provider tried and no run made", async (t) => {
+test("a refusal is answered at once, with no provider tried and no run made: a cap asked (no cap ends a held computer, so computers_start offers none and refuses one sent anyway in its words), a minutes not right", async (t) => {
   const { server, mcp } = await onServer(t);
-  const refused = await mcp.tool("computers_start", { kind: "desktop", max_cost_usd: -1 }, { ok: false });
+  const start = tool("computers_start");
+  assert.equal(start.inputSchema.properties.max_cost_usd, undefined, "no cap is offered");
+  assert.doesNotMatch(start.description, /its cap/, "nor named as what a refusal may be");
+  const refused = await mcp.tool("computers_start", { kind: "desktop", max_cost_usd: 2 }, { ok: false });
   assert.equal(refused.structuredContent.error.code, "input_invalid", JSON.stringify(refused.structuredContent));
-  assert.equal(refused.structuredContent.error.fields[0].field, "max_cost_usd");
+  assert.deepEqual([refused.structuredContent.error.fields[0].field, refused.structuredContent.error.fields[0].reason, refused.structuredContent.error.fields[0].message], ["max_cost_usd", "not_allowed", HELD_CAP_WORDS]);
   assert.equal(refused.structuredContent.tried, undefined, "nothing was tried");
   assert.equal((await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs.length, 0, "no run was made");
   const minutes = await mcp.tool("computers_start", { kind: "desktop", minutes: 0 }, { ok: false });
@@ -375,7 +378,7 @@ test("on a server with no model key: computers_start holds a Docker sandbox (the
   assert.deepEqual([got.provider, got.kind, got.why], ["docker", "sandbox", "named"], JSON.stringify(got));
   const listed = (await mcp.tool("computers_call", { id: got.id, method: "files.list", params: { path: "/workspace" } })).structuredContent;
   assert.equal(listed.ok, true, JSON.stringify(listed));
-  assert.deepEqual((await mcp.tool("computers_release", { id: got.id })).structuredContent, { id: got.id, released: true, run_status: "cancelled" });
+  assert.deepEqual((await mcp.tool("computers_release", { id: got.id })).structuredContent, { id: got.id, released: true, run_status: "cancelled", processes: [] });
   for (let at = Date.now(); !released.includes(got.id) && Date.now() - at < 30_000;) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(released.includes(got.id), "the claim let the sandbox go");
 });

@@ -16,6 +16,7 @@ import type { RunPatch, Store } from "../store/store.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { capSpendOf, learningEndOfRun } from "./learning-end.js";
+import { learningCeilingOf } from "../learning-work.js";
 import { AskOverCap, type AskRoute, bookedAsk } from "./sdk-ask.js";
 import { reflectRequestId, reflectRoundId } from "./end-of-run.js";
 import { journalEntries } from "./journal-reader.js";
@@ -408,11 +409,13 @@ export function createSdkLoop(
                       ]);
                       await deps.flush();
                       try {
-                        // The run's cap now (a raise's, else its launch's), and its spend outside the ask's sessions as
-                        // every gate of the run reads it (capSpendOf): the job its backend reported, on the root, and its
-                        // audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
+                        // Learning's ceiling over the run's cap now (a raise's, else its launch's; learning-work.ts
+                        // learningCeilingOf: the cap bounds the job, never its learning), and its spend outside the ask's
+                        // sessions as every gate of the run reads it (capSpendOf): the job its backend reported, on the
+                        // root, and its audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
+                        const capNow = capNowOf(launch.maxCostUsd, recorded);
                         const cap = {
-                          capUsd: capNowOf(launch.maxCostUsd, recorded),
+                          capUsd: capNow === undefined ? undefined : learningCeilingOf(capNow),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),
                           // Its launch's rates, which a raise never changes: each charge at its provider's rate.
@@ -438,8 +441,9 @@ export function createSdkLoop(
                         ]);
                         return withKept({ ended: true, answer: answer.text });
                       } catch (error) {
-                        // Refused by the run's cap before it left: the compile is skipped in the cap's words
-                        // (reflect-hook.ts CAP_REFUSAL: no_budget), nothing sent, the job's figures kept.
+                        // Refused before it left, at learning's ceiling or the run's free-request limit: the compile is
+                        // dropped visibly in the refusal's words (reflect-hook.ts CAP_REFUSAL: learning_bound), nothing
+                        // sent, the job's figures kept.
                         if (error instanceof AskOverCap) return withKept({ failed: { code: "refused", message: error.message } });
                         return withKept({
                           failed: {
