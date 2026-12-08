@@ -591,17 +591,22 @@ func TestCloseSystemSocketsStopsAtAMountThatIsNoInMemoryFilesystemAndFailsPastIt
 	ram := listen(filepath.Join(root, "credentials", "x.sock"))
 	disk := listen(filepath.Join(root, "view", "disk", "deep", "x.sock"))
 	proc := listen(filepath.Join(root, "cloudchamber", "x.sock"))
-	// The test's mount table: user/1000 a tmpfs, credentials a ramfs, view/disk a FUSE disk, cloudchamber a proc.
+	// A tmpfs a container runtime mounted below a mount the walk does not go into: walked from its own point.
+	nested := listen(filepath.Join(root, "cloudchamber", "run", "svc.sock"))
+	nestedDeeper := listen(filepath.Join(root, "cloudchamber", "run", "user", "svc.sock"))
+	// The test's mount table: user/1000 a tmpfs, credentials a ramfs, view/disk a FUSE disk, cloudchamber a proc with a
+	// tmpfs at cloudchamber/run, and another tmpfs inside that one.
 	mounts := map[string]string{
 		"/": "ext4", root: "tmpfs",
 		filepath.Join(root, "user", "1000"): "tmpfs", filepath.Join(root, "credentials"): "ramfs",
 		filepath.Join(root, "view", "disk"): "fuse.archil", filepath.Join(root, "cloudchamber"): "proc",
+		filepath.Join(root, "cloudchamber", "run"): "tmpfs", filepath.Join(root, "cloudchamber", "run", "user"): "tmpfs",
 	}
 	clock := time.Unix(0, 0)
 	if err := closeSockets(root, mounts, func() time.Time { return clock }, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]os.FileMode{own: 0o660, user: 0o660, ram: 0o660, disk: 0o666, proc: 0o666} {
+	for path, want := range map[string]os.FileMode{own: 0o660, user: 0o660, ram: 0o660, disk: 0o666, proc: 0o666, nested: 0o660, nestedDeeper: 0o660} {
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -616,5 +621,24 @@ func TestCloseSystemSocketsStopsAtAMountThatIsNoInMemoryFilesystemAndFailsPastIt
 	err = closeSockets(root, mounts, late, 10*time.Second)
 	if err == nil || !strings.Contains(err.Error(), root) || !strings.Contains(err.Error(), "10s") {
 		t.Fatalf("a walk past its budget: %v; want an error naming %s and 10s", err, root)
+	}
+}
+
+// The bound holds even when a call into a filesystem never returns (a FUSE disk whose daemon does not answer, entered
+// because the mount table could not be read): the walk runs beside the wait, and the wait ends at the bound with an
+// error, so init refuses to start in words rather than hang past hello.
+func TestBoundedFailsAtItsBudgetWhenTheWalkNeverReturns(t *testing.T) {
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	started := time.Now()
+	err := bounded("/run", 50*time.Millisecond, func() error { <-stuck; return nil })
+	if err == nil || !strings.Contains(err.Error(), "/run") {
+		t.Fatalf("a walk that never returns: %v; want an error naming /run", err)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("the wait took %s; want about the 50ms bound", took)
+	}
+	if err := bounded("/run", time.Second, func() error { return nil }); err != nil {
+		t.Fatalf("a walk that returns: %v", err)
 	}
 }
