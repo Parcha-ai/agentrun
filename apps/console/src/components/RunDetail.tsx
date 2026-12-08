@@ -121,12 +121,12 @@ const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string
 };
 
 /** What an empty timeline says on a pane run that has not ended: between its person's turns (working, idle) nothing is
- *  starting, so no spinner; mid-turn, its steps arrive as the runner mirrors the CLI's transcript, every few seconds. agy
- *  writes no transcript the server reads: its page shows the run's own calls alone. */
+ *  starting, so no spinner; mid-turn, its steps arrive as the runner mirrors the CLI's transcript (agy's, its
+ *  conversation stores), every few seconds. */
 export function paneTimelineEmpty(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
   const cli = run.pane ? PANE_CLI[run.pane] : undefined;
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
-  const note = run.pane === "agy" ? `The conversation stays in ${cli.name}; this page shows the run's web and MCP calls.` : `Steps appear here a few seconds after ${cli.name} takes them.`;
+  const note = `Steps appear here a few seconds after ${cli.name} takes them.`;
   if (run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for you in ${cli.name}. ${note}`, spin: false };
   return { title: `Working in ${cli.name}`, note, spin: true };
 }
