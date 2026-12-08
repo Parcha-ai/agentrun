@@ -13,6 +13,8 @@
 //   - the compaction never answers, on a capped run: past the end's bound it is booked cut at its hold, before the end
 //     reads the cost: the cost is a bound that says so (`upper_bound`, `cut_at_end`), never $0, never unpriced with no
 //     word of why;
+//   - the compaction answers while the cut reads the bookings: it is booked once, at what it reported, never cut too;
+//   - a cut that cannot finish (its read stalls) holds the end no longer than its bound;
 //   - the same with no cap (no hold): the cost is unknown, and says why (`cut_at_end`).
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -232,6 +234,49 @@ test("a compaction that has not answered when the end's bound passes is booked c
   assert.ok(Math.abs(got.usage?.usd - bound) < 1e-6, `the usage row says the bound: ${JSON.stringify(got.usage)}`);
   assert.equal(got.usage?.upper_bound, true, `said at most: ${JSON.stringify(got.usage)}`);
   assert.ok(got.warned.some((line) => /1 model request\(s\) still out at the run's end, booked cut at their hold/.test(line)), `the runner says so: ${JSON.stringify(got.warned)}`);
+});
+
+test("a compaction that answers while the end's cut reads the bookings is booked once, at what it reported, never cut beside it", { timeout: 120_000 }, async (t) => {
+  let release;
+  const got = await endedRun(t, {
+    answer: () => new Promise((resolve) => (release = resolve)),
+    cap: 5,
+    over: (spec) => ({
+      ...shortBound(spec),
+      bookingWriteMs: 10_000,
+      // The cut has read the bookings, the compaction not among them: it answers now, and its own booking begins (its
+      // proxy sees the stream's end at once) before the cut goes on.
+      endCutRead: async () => {
+        release();
+        await sleep(1_000);
+      },
+    }),
+  });
+  ranWithCompaction(got);
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  assert.equal(booked.filter((one) => one.turns[0]?.endCut === true).length, 0, `the end cut nothing: ${JSON.stringify(booked)}`);
+  const summary = booked.find((one) => one.turns[0]?.usage?.input === 12_000);
+  assert.ok(summary, `the compaction is booked at what it reported: ${JSON.stringify(booked)}`);
+  assert.equal(got.view.cost.usd, 4 * REQUEST_USD, `the run's cost is known: ${JSON.stringify(got.view.cost)}`);
+  assert.equal(got.view.cost.cut_at_end, undefined, "the end cut nothing");
+  const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
+  assert.equal(order.at(-1), "agentrun.end", `its booking lands before the end: ${JSON.stringify(order)}`);
+});
+
+test("an end whose cut cannot finish goes on past its bound: the run ends, and says so", { timeout: 120_000 }, async (t) => {
+  let stalled;
+  const got = await endedRun(t, {
+    answer: never,
+    cap: 5,
+    over: (spec) => ({ ...shortBound(spec), bookingWriteMs: 300, endCutRead: () => new Promise((resolve) => (stalled = resolve)) }),
+  });
+  ranWithCompaction(got);
+  assert.ok(got.warned.some((line) => /not booked cut after 0\.3 s/.test(line)), `the runner says it went on: ${JSON.stringify(got.warned)}`);
+  const booked = bookingOf(got.entries);
+  assert.equal(booked.filter((one) => one.turns.some((turn) => turn.endCut === true)).length, 0, `no cut was written: ${JSON.stringify(booked)}`);
+  stalled?.();
+  assert.equal(got.view.cost.usd, null, "the compaction left open: the cost is unknown, never $0");
 });
 
 test("with no cap the cut compaction has no hold: the run's cost is unknown and says why, never $0", { timeout: 120_000 }, async (t) => {
