@@ -747,7 +747,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   );
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
-  const loopComputer = loopComputerOf(computer.computer, computer.held);
+  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.port?.bind(computer));
   const heldComputer = heldSpecOf(launch, loopComputer);
 
   // The CLI works in the run's scratch folder on this machine (its working directory), its own files (home, state, the

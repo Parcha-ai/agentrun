@@ -57,7 +57,7 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
-import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, runServerMatches } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
@@ -332,6 +332,12 @@ export interface ClaimComputer {
   settle?(): Promise<void>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
+  /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
+   *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
+   *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
+   *  computer is none a provider made here (none, a browser, a paired computer, --faux's), and opens none. The port
+   *  closes with the computer. */
+  port?(port: number, signal?: AbortSignal): Promise<Result<PortOpen>>;
   release(why?: ViewEnd): Promise<void>;
   /** The claim's release at the run's park, for `cause`: a computer it `keeps` is kept for KEEP_MS (computer-kept.ts),
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
@@ -732,6 +738,15 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
       await ended?.();
     },
   };
+}
+
+/** Port `port` of the computer `keeps` holds, through its provider's tunnel (ClaimComputer.port): refused unsupported in
+ *  words while there is none yet (a sandbox made at the run's first call of it, not made) and for a provider that opens
+ *  no port. */
+async function portOf(keeps: { readonly provider: ComputerProvider; readonly entry: string; readonly computer: { readonly ref: ComputerRef } } | undefined, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+  if (!keeps) return { ok: false, error: { code: "unsupported", message: "The run's sandbox is not made yet: it starts at the run's first call of it, and its ports open once it is." } };
+  if (typeof keeps.provider.port !== "function") return { ok: false, error: { code: "unsupported", message: `A computer of ${keeps.entry} opens no port: the provider has no tunnel this server uses (computers_providers shows ports: null for it).` } };
+  return keeps.provider.port(keeps.computer.ref, port, signal ? { signal } : {});
 }
 
 /** A claim's marks of each read of its machine by its provider (provider.attach under a read-back, step-marks.ts
@@ -2153,6 +2168,9 @@ export async function computerForClaim(
     ...(reach && runComputer && runComputer.kind !== "browser" ? { reach } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(meter ? { settle: () => meter.stopAll() } : {}),
+    // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
+    // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
+    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, port, signal) } : {}),
     release,
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;

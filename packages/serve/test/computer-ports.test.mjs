@@ -1,0 +1,106 @@
+// POST /v2/computers/held/{id}/ports (computer-ports.ts) and the MCP tool computers_port: a port of a held computer
+// opened through its provider's own tunnel, sent to the run's runner over the computer call channel (PORT_OPEN), which
+// asks the claim's provider (ClaimComputer.port) and answers its URL and guard. On --faux's computers, claimed through
+// the runner's seam (computers-held-fixture.mjs), whose claim stands in for a provider's port: nothing is rented.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { claimSeam, heldServer } from "./computers-held-fixture.mjs";
+import { scratch } from "./support.mjs";
+
+const { runChannelCall } = await import("../dist/runner/computer-channel.js");
+const { PORT_OPEN } = await import("../dist/computer-channel.js");
+
+const TOKEN = "port-token-not-a-secret";
+
+/** A provider's port as a claim has it: 8000 answers the tunnel and its guard, 22 is held by the vendor's own service. */
+function tunnel() {
+  const asked = [];
+  const port = async (port, signal) => {
+    asked.push({ port, signal: signal instanceof AbortSignal });
+    if (port === 22) return { ok: false, error: { code: "refused", message: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" } };
+    return { ok: true, value: { url: `https://${port}-box.edge.test`, auth: { type: "provider_token", header: "x-fake-token", value: TOKEN } } };
+  };
+  return { asked, port };
+}
+
+test("POST /computers/held/{id}/ports opens the port through the claim's provider and answers its URL and guard, no-store; it is the owner's call, moving the hold's until", { timeout: 240_000 }, async (t) => {
+  const provider = tunnel();
+  const { server } = await heldServer(t, { seam: claimSeam(await scratch(t), { port: provider.port }) });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const before = (await server.api("GET", `/computers/held/${got.id}`)).body.until;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const opened = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.deepEqual([opened.status, opened.body], [200, { id: got.id, port: 8000, url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: TOKEN } }], JSON.stringify(opened.body));
+  assert.equal(opened.headers.get("cache-control"), "no-store");
+  assert.deepEqual(provider.asked, [{ port: 8000, signal: true }], "the claim's provider, asked once, under the call's signal");
+  const after = (await server.api("GET", `/computers/held/${got.id}`)).body.until;
+  assert.ok(Date.parse(after) > Date.parse(before), `the owner's call moved the hold's until: ${before} then ${after}`);
+  const again = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.equal(again.status, 200, "opened again, answered again");
+});
+
+test("the runner answers port.open from its computer's port, and the call's journal record keeps neither the URL nor the token; a computer with no port answers unsupported", async () => {
+  const provider = tunnel();
+  const ran = await runChannelCall({ kind: "sandbox", client: {}, port: provider.port }, { method: PORT_OPEN, params: { port: 8000 } }, AbortSignal.timeout(5_000));
+  assert.deepEqual(ran.answer, { ok: true, value: { url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: TOKEN } } });
+  assert.deepEqual([ran.record.method, ran.record.ok], [PORT_OPEN, true]);
+  assert.ok(!JSON.stringify(ran.record).includes(TOKEN) && !JSON.stringify(ran.record).includes("edge.test"), JSON.stringify(ran.record));
+  const none = await runChannelCall({ kind: "sandbox", client: {} }, { method: PORT_OPEN, params: { port: 8000 } }, AbortSignal.timeout(5_000));
+  assert.deepEqual([none.answer.ok, none.answer.error?.code, none.record.code], [false, "unsupported", "unsupported"], JSON.stringify(none));
+});
+
+test("a ports body not right is 422 naming its field, the provider never asked; the call route takes no port.open; the provider's refusal is 424 in its words; once let go, 409", { timeout: 240_000 }, async (t) => {
+  const provider = tunnel();
+  const { server } = await heldServer(t, { seam: claimSeam(await scratch(t), { port: provider.port }) });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  for (const [body, field, reason] of [[{}, "port", "missing"], [{ port: 0 }, "port", "wrong_type"], [{ port: 65_536 }, "port", "wrong_type"], [{ port: "8000" }, "port", "wrong_type"], [{ port: 80.5 }, "port", "wrong_type"], [{ port: 8000, public: true }, "public", "not_allowed"]]) {
+    const refused = await server.api("POST", `/computers/held/${got.id}/ports`, body);
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.fields?.[0]?.field, refused.body.error?.fields?.[0]?.reason], [422, "input_invalid", field, reason], `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
+  }
+  const viaCall = await server.api("POST", `/computers/held/${got.id}/call`, { method: "port.open", params: { port: 8000 } });
+  assert.deepEqual([viaCall.status, viaCall.body.error?.fields?.[0]?.field], [422, "method"], "port.open is no protocol method on the call route");
+  assert.deepEqual(provider.asked, [], "the provider was never asked");
+
+  const held = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 22 });
+  assert.deepEqual([held.status, held.body.error?.code, held.body.error?.details?.computer_error?.code], [424, "upstream_failed", "refused"], JSON.stringify(held.body));
+  assert.match(held.body.error.message, /port 22 .*the vendor's own service/);
+
+  await server.api("DELETE", `/computers/held/${got.id}`);
+  const late = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.deepEqual([late.status, late.body.error?.code], [409, "computer_not_live"], JSON.stringify(late.body));
+});
+
+test("a computer whose claim opens no port (its provider declares none) is 424 saying so; a run that is no held computer's is 404", { timeout: 240_000 }, async (t) => {
+  const { server } = await heldServer(t);
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const none = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.deepEqual([none.status, none.body.error?.code, none.body.error?.details?.computer_error?.code], [424, "upstream_failed", "unsupported"], JSON.stringify(none.body));
+  assert.match(none.body.error.message, /opens no port/);
+  const missing = await server.api("POST", "/computers/held/run_nothere/ports", { port: 8000 });
+  assert.equal(missing.status, 404, JSON.stringify(missing.body));
+});
+
+test("computers_port is the route: the port's URL and guard as structured content; a refusal is a result with isError", { timeout: 240_000 }, async (t) => {
+  const provider = tunnel();
+  const { server } = await heldServer(t, { seam: claimSeam(await scratch(t), { port: provider.port }) });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const mcp = async (method, params) => {
+    const res = await fetch(`${server.baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${server.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    assert.equal(res.status, 200, method);
+    return res.json();
+  };
+  const tool = async (args) => (await mcp("tools/call", { name: "computers_port", arguments: args })).result;
+  const opened = await tool({ id: got.id, port: 8000 });
+  assert.equal(opened.isError, undefined, JSON.stringify(opened));
+  assert.deepEqual(opened.structuredContent, { id: got.id, port: 8000, url: "https://8000-box.edge.test", auth: { type: "provider_token", header: "x-fake-token", value: TOKEN } });
+  const refused = await tool({ id: got.id, port: 22 });
+  assert.equal(refused.isError, true);
+  assert.equal(refused.structuredContent?.error?.code, "upstream_failed");
+  const listed = (await mcp("tools/list", {})).result.tools.find((one) => one.name === "computers_port");
+  assert.deepEqual(listed.inputSchema.required, ["id", "port"]);
+  assert.ok(listed.description.length < 300, `a short description: ${listed.description.length} chars`);
+});

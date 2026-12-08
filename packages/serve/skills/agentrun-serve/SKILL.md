@@ -365,6 +365,7 @@ levels, default model and console address. The other tools:
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
+| `computers_port` | Opens a `port` a program on the computer listens on (a model server) through the provider's own tunnel: its `url` and `auth`, a header every request sends. The header's value is a credential. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 

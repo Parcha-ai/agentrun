@@ -78,6 +78,7 @@
     "getHeldComputer": ["computers", "get"],
     "callHeldComputer": ["computers", "call"],
     "execHeldComputer": ["computers", "exec"],
+    "openHeldComputerPort": ["computers", "port"],
     "releaseHeldComputer": ["computers", "release"],
     "archiveRun": ["runs", "archive"],
     "unarchiveRun": ["runs", "unarchive"],

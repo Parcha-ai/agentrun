@@ -69,6 +69,7 @@ import { isObject, type Json } from "./validate.js";
 registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run on the provider keys saved here and writes none.");
 registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
 registerNotSecretWrite("execHeldComputer", "A command started on the held computer writes no key.");
+registerNotSecretWrite("openHeldComputerPort", "A port opened through the held computer's provider writes no key: the provider's token is answered, never kept.");
 registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
@@ -264,8 +265,9 @@ function startAsk(body: Json): StartAsk {
 
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
- *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may
- *  name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  the images a GPU computer starts from where the provider takes no other; null for none), the images `image` may
+ *  name (imageChoicesOf: the operator's here first; none, the kind's default alone), its sizes, and how its ports are
+ *  guarded (its descriptor's ports, "provider_token"; null for a provider that opens none: computer-ports.ts).
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
@@ -276,6 +278,7 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
+    ports: entry?.ports ?? null,
   };
 }
 

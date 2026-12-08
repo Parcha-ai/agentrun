@@ -5528,6 +5528,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       }[];
       skipped: {
         provider: string;
@@ -5595,6 +5596,7 @@ export interface operations {
             memory_gb?: number;
             disk_gb?: number;
           } | null;
+          ports: "provider_token" | null;
         }[];
         skipped: {
           provider: string;
@@ -6864,6 +6866,21 @@ export interface operations {
             auth: string;
           }[];
         }[];
+      };
+    };
+  };
+  openHeldComputerPort: {
+    body: {
+      port: number;
+    };
+    answer: {
+      id: components["Id"];
+      port: number;
+      url: string;
+      auth: {
+        type: "provider_token";
+        header: string;
+        value: string;
       };
     };
   };
@@ -8472,6 +8489,7 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        ports: "provider_token" | null;
       } | "named" | "replayed";
       tried: {
         provider: string;
