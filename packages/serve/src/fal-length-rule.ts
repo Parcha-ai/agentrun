@@ -225,24 +225,51 @@ export const readFalOpenApi = (fetchFn: typeof fetch = fetch): FalSchemaReader =
 export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived> };
 
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
- *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. */
+ *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
+ *  for an endpoint at once share one read; one whose read failed because the job that sent it was cancelled, while its
+ *  own job is live, reads again with its own signal. */
 export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs = FAL_SCHEMA_TTL_MS, max = FAL_SCHEMA_CACHE_MAX }: { read?: FalSchemaReader; now?: () => number; ttlMs?: number; max?: number } = {}): FalLengthRules {
+  type Read = { derived: FalDerived; failed: boolean };
   const kept = new Map<string, { derived: FalDerived; at: number }>();
+  /** The reads under way, by endpoint, with the signal of the job that sent each. */
+  const reading = new Map<string, { read: Promise<Read>; signal: AbortSignal }>();
+  const known = (endpoint: string): FalDerived | undefined => {
+    const hit = kept.get(endpoint);
+    return hit && now() - hit.at < ttlMs ? hit.derived : undefined;
+  };
+  /** One read and its reading, kept unless the read failed. Never throws. */
+  const readOnce = async (endpoint: string, signal: AbortSignal): Promise<Read> => {
+    let document: unknown;
+    try {
+      document = await read(endpoint, signal);
+    } catch (error) {
+      return { derived: { why: `could not be read (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})` }, failed: true };
+    }
+    const derived = falLengthRuleOf(document, endpoint);
+    kept.delete(endpoint);
+    kept.set(endpoint, { derived, at: now() });
+    while (kept.size > max) kept.delete(kept.keys().next().value as string);
+    return { derived, failed: false };
+  };
   return {
     async ruleFor(endpoint, signal) {
-      const hit = kept.get(endpoint);
-      if (hit && now() - hit.at < ttlMs) return hit.derived;
-      let document: unknown;
-      try {
-        document = await read(endpoint, signal);
-      } catch (error) {
-        return { why: `could not be read (${(error instanceof Error ? error.message : String(error)).slice(0, 200)})` };
+      for (;;) {
+        const hit = known(endpoint);
+        if (hit) return hit;
+        const shared = reading.get(endpoint);
+        if (!shared) break;
+        const result = await shared.read;
+        // A read that failed after its own job was cancelled says nothing of the endpoint: a live job reads again.
+        if (!result.failed || !shared.signal.aborted || signal.aborted) return result.derived;
+        if (reading.get(endpoint) === shared) reading.delete(endpoint);
       }
-      const derived = falLengthRuleOf(document, endpoint);
-      kept.delete(endpoint);
-      kept.set(endpoint, { derived, at: now() });
-      while (kept.size > max) kept.delete(kept.keys().next().value as string);
-      return derived;
+      const mine = { read: readOnce(endpoint, signal), signal };
+      reading.set(endpoint, mine);
+      try {
+        return (await mine.read).derived;
+      } finally {
+        if (reading.get(endpoint) === mine) reading.delete(endpoint);
+      }
     },
   };
 }
