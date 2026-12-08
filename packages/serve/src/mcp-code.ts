@@ -1,0 +1,163 @@
+// The MCP endpoint's code mode over its computer tools (mcp-computers.ts), as Cloudflare's Code Mode does it for an API:
+// computers_search answers the typed `computers` API a script calls, and computers_code runs a script over it in one
+// tool call, its output alone coming back.
+//
+// The API is the computer tools themselves: `computers.<name>` is the tool computers_<name>, its argument that tool's
+// arguments, its value that tool's structured answer (a refusal throws its words). Its declarations are rendered from the
+// tools' input schemas, their descriptions and their docs (Tool.docs), so they never drift from what the tools take, and
+// a computer tool added to mcp-computers.ts is a call of the API with nothing more here.
+//
+// A script runs on the run's codemode engine (runner/meta-tools.ts runScript, runner/codemode-python.ts runPython): a
+// QuickJS VM in a worker, or Monty, each in the jailed child when AGENTRUN_SCRIPT_JAIL=required (script-jail.ts). It
+// has no network, environment, keys, files or clock of its own: only its calls. Each call is the tool's own run, with the
+// caller's context, so it is the same route call in process (with the caller's token) that the tool makes when the
+// client calls it. Nothing is recorded or replayed: a JavaScript script's calls run as it makes them (concurrent), so
+// `await Promise.all(...)` fans out; a Python script's run one after another.
+//
+// A script is held to the endpoint's answer time (CODE_SHARE of MCP_TIMING.answerMs), so it answers before a client
+// cuts the tool call. A computer it started and did not let go, and a start still on its way when it ended, are named in
+// its answer: each is held, and billed, until released.
+import { renderDeclarations } from "@earendil-works/pi-codemode";
+import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
+import { type ScriptAnswer, type ScriptBinding, runScript, searchTools } from "./runner/meta-tools.js";
+import { ArgumentError, type Context, MCP_TIMING, ownResult, READ, text, type Tool, withKey } from "./mcp-tool.js";
+import { isObject, type Json } from "./validate.js";
+
+/** The tools' names' prefix, which a call of the API drops. */
+const PREFIX = "computers_";
+export const COMPUTERS_SEARCH = "computers_search";
+export const COMPUTERS_CODE = "computers_code";
+/** The name a script calls the API under, as a JavaScript global and a Python module. */
+export const COMPUTERS: ScriptBinding = { name: "computers", owner: "the computers API", members: "calls" };
+/** The languages a script may be written in, the first the default. */
+export const CODE_LANGUAGES = ["js", "python"] as const;
+/** The share of the endpoint's answer time a script has, the rest left for its answer. */
+const CODE_SHARE = 0.9;
+/** The most scripts this server runs at once: each is a VM of up to 256 MB. */
+export const MAX_SCRIPTS = 8;
+let running = 0;
+
+/** A tool's call in the API: computers_start is `start`. */
+const callName = (tool: Tool): string => tool.name.slice(PREFIX.length);
+
+/** The API's declarations for `tools`: one `declare const computers` with a member for each, its doc comment the tool's
+ *  description and docs, its argument typed by the tool's input schema. */
+export function declarations(tools: readonly Tool[]): string {
+  return renderDeclarations({ globals: tools.map((tool) => ({ name: `${COMPUTERS.name}.${callName(tool)}`, description: [tool.description, tool.docs].filter(Boolean).join("\n\n"), inputSchema: tool.inputSchema, execute: () => undefined })) });
+}
+
+/** A tool's MCP result as a script's call reads it: its text, its images, its structured answer, and whether it failed. */
+function nestedOf(result: Json): NestedResult {
+  const content = Array.isArray(result.content) ? result.content.filter(isObject) : [];
+  const images = content.filter((one) => one.type === "image" && typeof one.data === "string").map((one) => ({ data: String(one.data), mimeType: String(one.mimeType ?? "image/png") }) as ToolImage);
+  return {
+    text: content.filter((one) => one.type === "text").map((one) => String(one.text)).join("\n"),
+    ...(result.isError === true ? { isError: true } : {}),
+    ...(images.length ? { images } : {}),
+    ...(result.structuredContent !== undefined ? { structured: result.structuredContent as JsonValue } : {}),
+    fresh: true,
+  };
+}
+
+/** What a script left held: the computers it started and did not let go (id: provider), and the starts still on their
+ *  way when it ended (by idempotency_key). */
+type Left = { held: Map<string, string>; starting: Set<string> };
+
+/** The calls a script makes, each the tool's own run with the caller's context: as a client without MCP tasks (a command
+ *  in the background answers its process id), and keeping what it left held. A start goes under an idempotency_key (one
+ *  made when it names none), so a start the script's end cuts is named by it. */
+function nestedCalls(tools: readonly Tool[], context: Context, left: Left): NestedCalls {
+  const byName = new Map(tools.map((tool) => [callName(tool), tool]));
+  return {
+    memo: async (_key, value) => (typeof value === "function" ? await value() : value),
+    async call(name, args) {
+      const tool = byName.get(name)!;
+      const given = tool.keyed === undefined ? (args as Json) : withKey(args as Json);
+      const key = name === "start" ? String(given.idempotency_key) : undefined;
+      if (key !== undefined) left.starting.add(key);
+      let result: NestedResult;
+      try {
+        result = nestedOf(await tool.run(given, { ...context, client: {} }));
+      } catch (error) {
+        if (!(error instanceof ArgumentError)) throw error;
+        result = { text: `${error.field}: ${error.message}`, isError: true, fresh: true };
+      } finally {
+        if (key !== undefined) left.starting.delete(key);
+      }
+      const value = isObject(result.structured) ? result.structured : {};
+      if (name === "start" && !result.isError && typeof value.id === "string") {
+        if (value.state === "starting") left.starting.add(key!);
+        else left.held.set(value.id, String(value.provider ?? ""));
+      }
+      if (name === "release" && !result.isError) left.held.delete(String((args as Json).id));
+      return result;
+    },
+  };
+}
+
+/** The line a script's answer ends with when it left a computer held, or a start on its way. */
+function leftLine(left: Left): string | undefined {
+  const parts = [
+    ...[...left.held].map(([id, provider]) => `${id}${provider ? ` (${provider})` : ""}`),
+    ...[...left.starting].map((key) => `a start under idempotency_key "${key}" (computers_start with that key answers its id)`),
+  ];
+  return parts.length ? `Still held, and billed until released: ${parts.join(", ")}. Release each with computers_release, or computers.release({id}) in a script.` : undefined;
+}
+
+/** A script's answer as the tool's result: its text (and what it left held), its images. */
+function codeResult(answer: ScriptAnswer, left: Left): Json {
+  const line = leftLine(left);
+  const words = [answer.text, line].filter(Boolean).join("\n");
+  return {
+    content: [{ type: "text", text: words }, ...(answer.images ?? []).map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType }))],
+    ...(answer.isError ? { isError: true } : {}),
+  };
+}
+
+/** computers_search and computers_code over `tools`, the computer tools a script calls. */
+export function codeTools(tools: readonly Tool[]): Tool[] {
+  const hosts: HostTool[] = tools.map((tool) => ({ name: callName(tool), description: [tool.description, tool.docs].filter(Boolean).join(" "), inputSchema: tool.inputSchema, replay: "never", call: async () => ({ text: "" }) }));
+  const names = hosts.map((tool) => tool.name).join(", ");
+  return [
+    {
+      name: COMPUTERS_SEARCH, title: "Search the computers API", annotations: READ,
+      description: `The typed \`${COMPUTERS.name}\` API a computers_code script calls (${names}): TypeScript declarations of the calls matching query, best first, each with its docs; without query, all of them. Each call is the computers_ tool of its name, with its arguments.`,
+      inputSchema: { type: "object", properties: { query: { type: "string", description: "Optional: what the call should do, in a few words (\"run a command\", \"GPU sizes\")." } } },
+      run: async (args) => {
+        const query = args.query === undefined ? "" : text(args, "query");
+        const found = query ? new Set((await searchTools(query, hosts, async () => true, hosts.length)).map((one) => one.name)) : undefined;
+        const matched = found ? tools.filter((tool) => found.has(callName(tool))).sort((a, b) => [...found].indexOf(callName(a)) - [...found].indexOf(callName(b))) : tools;
+        if (matched.length === 0) return ownResult({ error: { code: "not_found", message: `no call of the ${COMPUTERS.name} API matches ${JSON.stringify(query)}; its calls are ${names}: computers_search with no query answers them all` } }, true);
+        return { content: [{ type: "text", text: declarations(matched) }] };
+      },
+    },
+    {
+      name: COMPUTERS_CODE, title: "Run a script over computers", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      description: `Runs a script that calls the \`${COMPUTERS.name}\` API, in one tool call: \`await ${COMPUTERS.name}.start({kind: "sandbox"})\`, \`${COMPUTERS.name}.call({id, method: "exec.run", params: {argv: ["sh", "-c", "..."]}})\`, \`${COMPUTERS.name}.release({id})\` (computers_search has the typed API: ${names}). Each call is the computers_ tool of its name, with your token; one that fails throws its words. JavaScript (default; the body of an async function) runs its calls as it makes them, so \`await Promise.all(...)\` fans them out; Python (\`await ${COMPUTERS.name}.start(kind="sandbox")\`, Monty's subset) runs them one after another. The script has no network, environment, keys or files: its console output (print) and its returned value are the answer. It has ${Math.round((MCP_TIMING.answerMs * CODE_SHARE) / 1000)} s in all; a computer it started and did not release is named in the answer, held and billed until released.`,
+      inputSchema: {
+        type: "object", required: ["code"],
+        properties: {
+          code: { type: "string", description: "The script: in JavaScript the body of an async function (top-level await and return work)." },
+          language: { type: "string", enum: [...CODE_LANGUAGES], description: "js (default) or python." },
+        },
+      },
+      run: async (args, context) => {
+        const code = text(args, "code");
+        const language = args.language ?? CODE_LANGUAGES[0];
+        if (!CODE_LANGUAGES.includes(language as (typeof CODE_LANGUAGES)[number])) throw new ArgumentError("language", "not_an_option", `language is ${CODE_LANGUAGES.join(" or ")}`);
+        if (running >= MAX_SCRIPTS) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once, and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
+        running += 1;
+        const left: Left = { held: new Map(), starting: new Set() };
+        try {
+          const nested = nestedCalls(tools, context, left);
+          const options = { ms: Math.floor((context.timing ?? MCP_TIMING).answerMs * CODE_SHARE), binding: COMPUTERS };
+          const signal = context.signal ?? new AbortController().signal;
+          const answer = language === "python" ? await (await import("./runner/codemode-python.js")).runPython(code, hosts, nested, signal, options) : await runScript(code, hosts, nested, signal, { ...options, concurrent: true });
+          return codeResult(answer, left);
+        } finally {
+          running -= 1;
+        }
+      },
+    },
+  ];
+}

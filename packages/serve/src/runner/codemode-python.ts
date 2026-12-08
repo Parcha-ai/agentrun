@@ -1,6 +1,7 @@
 // codemode's Python (`language: "python"`): the script runs in Monty (@pydantic/monty), a Python subset interpreter written
 // in Rust, in a worker subprocess of its own, by the JavaScript script's rules (meta-tools.ts runScript). The run's tools
-// are the module `tools` (imported by a feed ahead of the script's, so `tools.<name>` works without an import), each a host
+// are the module `tools` (the MCP endpoint's computers_code: `computers`), imported by a feed ahead of the script's, so
+// `tools.<name>` works without an import, each a host
 // function: a call pauses the script, becomes a nested call (asked about at the gate as that tool, its intent and outcome
 // recorded under `<callId>/s<n>`), and its outcome resumes the script as the awaited value, or raises. A refusal, a call cut
 // by a crash, or (in a rerun after a park or a crash) the first call that runs now ends the script with the JavaScript
@@ -22,7 +23,7 @@ import type { FutureResolution, MontySession, Snapshot } from "@pydantic/monty";
 
 import { CODEMODE } from "../meta-tool-names.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, endedWith, ownDiskLine, type ScriptAnswer, scriptStart, scriptValue, shownOf, withOwnDisk } from "./meta-tools.js";
+import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, endedWith, ownDiskLine, RUN_BINDING, type ScriptAnswer, type ScriptBinding, scriptStart, scriptValue, shownOf, withOwnDisk } from "./meta-tools.js";
 import { EngineMissing, type Line, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { argumentsOf, imagesIn, plain, pythonName } from "./script-values.js";
 
@@ -115,12 +116,14 @@ function pythonOutput(ms: number, kill: () => void) {
 
 /** Run `script` in Monty over `tools`, each call a nested call answered in the order the script made them, for at most
  *  `ms` (CODEMODE_MS; a test's shorter one). `computer`: the run's desktop or phone as a script gets it bound, whose
- *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. */
-export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, computer }: { readonly ms?: number; readonly computer?: ScriptComputer } = {}): Promise<ScriptAnswer> {
+ *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. `binding`:
+ *  the module the tools are imported as (RUN_BINDING's `tools`). */
+export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, computer, binding = RUN_BINDING }: { readonly ms?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding } = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: Monty's WebAssembly build runs in a jailed child (script-jail.ts), or nothing runs.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
-  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, computer);
+  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, computer, binding.name);
+  const module = binding.name;
   let lib: Monty;
   try {
     lib = await monty();
@@ -143,7 +146,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     const byName = new Map(offered.map((tool) => [pythonName(tool.jsName), tool]));
     session = await pool.checkout({
       scriptName: "script.py",
-      externalModules: { tools: new lib.ExternalModule(Object.fromEntries([...byName.keys()].map((name) => [name, () => undefined]))) },
+      externalModules: { [module]: new lib.ExternalModule(Object.fromEntries([...byName.keys()].map((name) => [name, () => undefined]))) },
       limits: { maxMemory: CODEMODE_MEMORY_BYTES, maxFeedDurationSecs: ms / 1000, maxSuspensions: MONTY_SUSPENSIONS },
       osPolicy: { datetime: new Date(start.startedAt), randomStart: { seed: start.seed }, sleep: "zero" },
     });
@@ -167,7 +170,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     const answers = new Map<number, FutureResolution>();
     let calls = 0;
     // `tools` imported by a feed of its own, ahead of the script's: the script's lines keep their numbers.
-    await session.feedRun("import tools");
+    await session.feedRun(`import ${module}`);
     stop.throwIfAborted();
     let snap: Snapshot = await session.feedStart(script, {
       inputs: { ALL_TOOLS: offered.map((tool) => ({ name: pythonName(tool.jsName), description: tool.description })) },
@@ -199,7 +202,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
         snap = await snap.resume(null);
         continue;
       }
-      const tool = snap.functionName.startsWith("tools.") ? byName.get(snap.functionName.slice("tools.".length)) : undefined;
+      const tool = snap.functionName.startsWith(`${module}.`) ? byName.get(snap.functionName.slice(module.length + 1)) : undefined;
       if (!tool) {
         snap = await snap.resumeNotFound();
         continue;
@@ -259,7 +262,7 @@ function imagesOf(value: unknown): { data: string; mimeType: string }[] | undefi
 /** runPython's script, run in a jailed child (script-host.js python, Monty's WebAssembly build) by the same rules: the
  *  child runs the interpreter and says each print, image and call; every decision stays here (which tool a call
  *  names, the gate, the journal, the call bound, the print bound, the deadline and the kill). */
-async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, computer: ScriptComputer | undefined): Promise<ScriptAnswer> {
+async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, computer: ScriptComputer | undefined, module: string): Promise<ScriptAnswer> {
   let child: ScriptChild;
   try {
     child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal);
@@ -299,6 +302,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
     child.send({
       t: "py",
       script,
+      module,
       startedAt: start.startedAt,
       seed: start.seed,
       offered: [...byName].map(([name, tool]) => ({ name, description: tool.description })),

@@ -1,0 +1,163 @@
+// The MCP endpoint's code mode (mcp-code.ts): computers_search answers the typed `computers` API rendered from the
+// computer tools, and computers_code runs a script over it, each call the computer tool of its name run with the
+// caller's context (its route, in process, with the caller's token). And the surface around it (mcp.ts): whoami's commit
+// and tools/list hash, and a number argument that arrives as a string refused in words naming that hash.
+//
+// The served cases run on --faux's desktops, claimed through the runner's seam (computers-held-fixture.mjs): nothing is
+// rented.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { claimSeam, heldServer, letGoSeen, mcpClient } from "./computers-held-fixture.mjs";
+import { scratch, withEnv } from "./support.mjs";
+
+const { computerTools } = await import("../dist/mcp-computers.js");
+const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+
+const tool = (name) => computerTools().find((one) => one.name === name);
+const CALLS = ["providers", "start", "call", "exec", "list", "release"];
+const answered = (body, status = 200) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+/** A tool's context whose every route call is recorded and answered by `answer` (a 200 {} by default). */
+const recording = (answer = () => answered({}), timing) => {
+  const sent = [];
+  return { sent, context: { call: async (request) => (sent.push(request), answer(request)), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test", ...(timing ? { timing } : {}) } };
+};
+const textOf = (result) => result.content.filter((one) => one.type === "text").map((one) => one.text).join("\n");
+
+test("computers_search answers the computers API as TypeScript, rendered from the tools: without a query every call, with one the calls that match it, each with its tool's docs", async () => {
+  const search = tool("computers_search");
+  assert.equal(search.annotations.readOnlyHint, true);
+  const all = textOf(await search.run({}, recording().context));
+  assert.match(all, /^declare const computers: \{/m);
+  for (const name of CALLS) assert.match(all, new RegExp(`^\\s*${name}\\(args`, "m"), `computers.${name} is declared:\n${all}`);
+  // The argument types are the tools' input schemas: computers.start's kind is the held kinds.
+  assert.match(all, /kind: "sandbox" \| "desktop" \| "phone"/);
+  // The detail cut from computers_start's listing is its docs, answered here.
+  const start = tool("computers_start");
+  assert.ok(start.description.length < 400, `computers_start's listing is short: ${start.description.length} characters`);
+  assert.match(start.docs, /idempotency_key: a retry with the same key/);
+  assert.ok(all.includes("idempotency_key: a retry with the same key"), "its docs are in the API's declarations");
+  for (const name of ["computers_providers", "computers_call", "computers_exec"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
+
+  const background = textOf(await search.run({ query: "run a long command in the background" }, recording().context));
+  assert.match(background, /^\s*exec\(args/m, background);
+  const none = await search.run({ query: "zzqx" }, recording().context);
+  assert.equal(none.isError, true);
+  assert.match(none.structuredContent.error.message, /its calls are providers, start, call, exec, list, release/);
+});
+
+test("computers_code: each call of the script is its computer tool's route call with the caller's context, and the script sees no network, process, environment or keys", async () => {
+  const { sent, context } = recording((request) => answered(request.path === "/computers/held" ? { computers: [{ id: "run-1" }] } : {}));
+  const result = await tool("computers_code").run({ code: "const held = await computers.list({});\nreturn [held.computers.map((one) => one.id), typeof fetch, typeof process, typeof require, typeof globalThis.env, Object.keys(computers).sort()];" }, context);
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.deepEqual(JSON.parse(textOf(result)), [["run-1"], "undefined", "undefined", "undefined", "undefined", [...CALLS].sort()]);
+  assert.deepEqual(sent.map((one) => [one.method, one.path]), [["GET", "/computers/held"], ["GET", "/runs"]], "computers.list is computers_list: its two reads");
+
+  // A call that fails throws its words; one the API doesn't have says what it has.
+  const refused = recording(() => answered({ error: { code: "not_found", message: "no computer run-9" } }, 404));
+  const thrown = await tool("computers_code").run({ code: "try { await computers.release({ id: 'run-9' }); } catch (error) { return 'threw: ' + error.message; }" }, refused.context);
+  assert.match(textOf(thrown), /^threw: .*no computer run-9/);
+  const missing = await tool("computers_code").run({ code: "return await computers.push({});" }, recording().context);
+  assert.equal(missing.isError, true);
+  assert.match(textOf(missing), /The script read computers\.push, which the computers API doesn't have\. Its calls are: providers, start, call, exec, list, release\./);
+  const language = await tool("computers_code").run({ code: "1", language: "ruby" }, recording().context).catch((error) => error);
+  assert.equal(language.field, "language");
+});
+
+test("computers_code: a JavaScript script's calls run as it makes them, so Promise.all fans them out (all four in flight at once)", async () => {
+  let inFlight = 0;
+  let most = 0;
+  const release = [];
+  const { context } = recording(async (request) => {
+    if (request.path !== "/computers/held/run-1/call") return answered({});
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    // Each waits until all four are in flight: answered one at a time, the first would wait for good.
+    await new Promise((resolve) => (release.push(resolve), release.length === 4 && release.forEach((go) => go())));
+    inFlight -= 1;
+    return answered({ ok: true, value: { exitCode: 0, stdout: Buffer.from(`${request.body.params.argv[2]}\n`).toString("base64"), stderr: "" } });
+  }, { answerMs: 10_000, startMs: 9_000, stepMs: 1_000 });
+  const code = "const outs = await Promise.all(['a', 'b', 'c', 'd'].map((word) => computers.call({ id: 'run-1', method: 'exec.run', params: { argv: ['sh', '-c', word] } })));\nreturn outs.map((one) => one.value.stdout.trim()).join('');";
+  const result = await tool("computers_code").run({ code }, context);
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.equal(textOf(result), "abcd");
+  assert.equal(most, 4);
+});
+
+test("computers_code: a script has the endpoint's answer time less a margin; a start its end cut, and a computer it left held, are named in the answer", async () => {
+  // The start's route never answers: the script's deadline ends it (before the start's own 1.5 s).
+  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? new Promise(() => {}) : answered({})), { answerMs: 1_000, startMs: 2_000, stepMs: 500 });
+  const cut = await tool("computers_code").run({ code: "await computers.start({ kind: 'sandbox', idempotency_key: 'job-1' });" }, hung.context);
+  assert.equal(cut.isError, true, textOf(cut));
+  assert.match(textOf(cut), /ran past 900 ms/);
+  assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-1"/);
+
+  const up = recording((request) => answered(request.method === "POST" ? { id: "run-7", provider: "modal", kind: "sandbox" } : { id: "run-7", released: true }, request.method === "POST" ? 201 : 200));
+  const kept = await tool("computers_code").run({ code: "const box = await computers.start({ kind: 'sandbox' });\nreturn box.id;" }, up.context);
+  assert.match(textOf(kept), /^run-7\nStill held, and billed until released: run-7 \(modal\)\. Release each with computers_release/);
+  const released = await tool("computers_code").run({ code: "const box = await computers.start({ kind: 'sandbox' });\nawait computers.release({ id: box.id });\nreturn 'done';" }, up.context);
+  assert.equal(textOf(released), "done", "nothing left held: no line");
+});
+
+test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once; one more is refused, retryable`, async () => {
+  const hung = recording(() => new Promise(() => {}), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
+  const running = Array.from({ length: MAX_SCRIPTS }, () => tool("computers_code").run({ code: "await computers.list({});" }, hung.context));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const refused = await tool("computers_code").run({ code: "return 1;" }, hung.context);
+  assert.equal(refused.isError, true);
+  assert.deepEqual([refused.structuredContent.error.code, refused.structuredContent.error.retryable], ["too_many_scripts", true]);
+  await Promise.all(running);
+  assert.equal(textOf(await tool("computers_code").run({ code: "return 1;" }, hung.context)), "1", "once they ended, one runs");
+});
+
+test("computers_code in Python: the API is the module computers, its calls one after another", async () => {
+  const { sent, context } = recording((request) => answered(request.path === "/computers/held" ? { computers: [{ id: "run-1" }, { id: "run-2" }] } : {}));
+  const result = await tool("computers_code").run({ language: "python", code: "held = await computers.list()\nprint(len(held['computers']))\n[one['id'] for one in held['computers']]" }, context);
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.equal(textOf(result), '2\n["run-1","run-2"]');
+  assert.equal(sent[0].path, "/computers/held");
+});
+
+test("served: one computers_code call starts a desktop, runs four commands on it at once, releases it and returns a summary; nothing is left held", { timeout: 240_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const mcp = mcpClient(server);
+  const code = [
+    "const box = await computers.start({ kind: 'desktop', minutes: 5 });",
+    "try {",
+    "  const runs = await Promise.all([1, 2, 3, 4].map((n) => computers.call({ id: box.id, method: 'exec.run', params: { argv: ['sh', '-c', `echo ${n}`] } })));",
+    "  return { provider: box.provider, out: runs.map((one) => one.value.stdout.trim()) };",
+    "} finally {",
+    "  await computers.release({ id: box.id });",
+    "}",
+  ].join("\n");
+  const result = await mcp.tool("computers_code", { code });
+  const summary = JSON.parse(textOf(result));
+  assert.deepEqual(summary, { provider: "faux-dial", out: ["ran sh -c echo 1", "ran sh -c echo 2", "ran sh -c echo 3", "ran sh -c echo 4"] }, textOf(result));
+  assert.equal(seam.boxes[0].calls.filter(([method]) => method === "exec.run").length, 4, "four commands ran on the computer");
+  assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers, [], "nothing left held");
+  const runs = (await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs;
+  assert.deepEqual(runs.map((one) => one.status), ["cancelled"], "its one run ended");
+  assert.ok(await letGoSeen(seam, runs[0].run_id), "the claim let the computer go");
+});
+
+test("served: whoami says the deployed commit and the hash of tools/list; a number argument that arrives as a string is refused in words naming that hash, and nothing starts", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_COMMIT: "0123456789abcdef0123456789abcdef01234567" }, ["RENDER_GIT_COMMIT"]);
+  const { server } = await heldServer(t);
+  const mcp = mcpClient(server);
+  const { tools } = (await mcp.request("tools/list")).result;
+  const schema = createHash("sha256").update(JSON.stringify(tools)).digest("hex").slice(0, 12);
+  assert.ok(tools.every((one) => one.docs === undefined), "docs stay out of tools/list");
+  const me = (await mcp.tool("whoami", {})).structuredContent;
+  assert.deepEqual([me.commit, me.schema], ["0123456789abcdef0123456789abcdef01234567", schema]);
+
+  for (const [args, field] of [[{ kind: "desktop", minutes: "5" }, "minutes"], [{ kind: "sandbox", gpu: { type: "H100", count: "2" } }, "gpu.count"], [{ kind: "desktop", cpus: " 4 " }, "cpus"]]) {
+    const refused = (await mcp.tool("computers_start", args, { ok: false })).structuredContent;
+    assert.equal(refused.error.code, "input_invalid", JSON.stringify(refused));
+    assert.equal(refused.error.fields[0].field, field);
+    assert.match(refused.error.fields[0].message, new RegExp(`arrived as a string .*this client's tool list is older than the server's \\(schema ${schema}\\); reconnect`));
+  }
+  // A string that is no number is the route's own refusal, as before.
+  assert.equal((await mcp.tool("computers_start", { kind: "desktop", minutes: "soon" }, { ok: false })).structuredContent.error.fields[0].field, "minutes");
+  assert.equal((await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs.length, 0, "nothing started");
+});
