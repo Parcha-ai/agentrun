@@ -5792,8 +5792,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A full page with a row past it has a next page. That row may be a run whose fresh build says another status, so
         // the next page can come back short, never one that leaves out a match.
         const full = () => ({ runs, next_cursor: nextCursor(offset + limit, Infinity) });
-        for (const { row, agentArchivedAt, listing, listMark, behind } of read.rows) {
+        for (const { row, agentArchivedAt, listing, listMark, listStatus, behind } of read.rows) {
           if (runs.length === limit) return full();
+          // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
+          if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
           const kept = listing === null || behind || !builtOfNow(listing, secrets) ? (await lister.build(row.id, listMark, vd)).listing : listing;
           if (!kept || kept.item.status !== status) continue;
           if (skipped < offset) { skipped++; continue; }

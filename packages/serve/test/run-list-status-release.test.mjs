@@ -157,4 +157,17 @@ test("a status-filtered list whose listings stay behind builds no view of a sett
   assert.equal(listed.body.next_cursor, null);
   // Only a run still going can say another status than its row: a settled run's view is never built for the filter.
   assert.deepEqual(reads.filter((id) => id.startsWith("settled-")), [], "the list built views of settled runs");
+
+  // A later page counts the settled runs it skips by their rows: it builds the views of its own page only.
+  const first = await api("GET", "/runs?agent=mine&status=failed&limit=10");
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.ok(first.body.next_cursor);
+  reads.length = 0;
+  counting = true;
+  const paged = await api("GET", `/runs?agent=mine&status=failed&limit=5&cursor=${first.body.next_cursor}`);
+  counting = false;
+  assert.equal(paged.status, 200, JSON.stringify(paged.body));
+  const page = ["settled-09", "settled-08", "settled-07", "settled-06", "settled-05"];
+  assert.deepEqual(paged.body.runs.map((run) => [run.run_id, run.status]), page.map((id) => [id, "failed"]));
+  assert.deepEqual([...new Set(reads)].filter((id) => !page.includes(id)), [], "the list built views of runs its offset skips");
 });
