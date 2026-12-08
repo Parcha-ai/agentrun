@@ -1759,7 +1759,7 @@ agentrun computers release "$ID"
   times or the archive's order), and a push whose hash is the last one's into the same folder answers
   `unchanged: true` with nothing sent (`force=true` sends it anyway). A push adds and replaces; it deletes nothing.
 - **Named volumes.** A sandbox start's `needs.volumes` (`{"/data": "my-cache"}`) mounts named volumes that outlive the
-  computer, made where missing: Modal Volumes (v2) and Daytona volumes. Only providers that keep them are picks, the
+  computer, made where missing: Modal Volumes (v2). Only providers that keep them are picks, the
   first alone is tried, and a name a start here used before pins the start to its provider. `GET /v2/computers/volumes`
   lists them with the computers that mount each; `DELETE /v2/computers/volumes/{name}` deletes one and its files on its
   provider, 409 `volume_in_use` while a computer not ended mounts it.

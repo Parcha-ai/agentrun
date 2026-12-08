@@ -27,14 +27,14 @@ const everyone = (providers) => ({ providers, ready: () => undefined });
 const ids = (picks) => picks.map((pick) => pick.provider);
 const reasons = (skipped) => Object.fromEntries(skipped.map((skip) => [skip.provider, skip.reason]));
 
-test("volumes asked: only a configuration that declares volumes is picked, every other skipped saying so; the shipped Modal and Daytona sandboxes declare them", () => {
+test("volumes asked: only a configuration that declares volumes is picked, every other skipped saying so; of the shipped ones, Modal's sandboxes alone declare them (Daytona's mount lets no file be deleted)", () => {
 	const providers = [entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]), entry("plain", [SANDBOX])];
 	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone(providers), [], OPTIONS);
 	assert.deepEqual(ids(asked.picks), ["vols"]);
 	assert.deepEqual(reasons(asked.skipped), { plain: "PLAIN's sandbox mounts no named volumes: it declares none" });
 	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), [], OPTIONS).picks), ["plain", "vols"]);
 	const shipped = PROVIDERS.filter((one) => one.capabilities.some((configuration) => configuration.volumes !== undefined)).map((one) => one.id);
-	assert.deepEqual(shipped.sort(), ["daytona", "modal"]);
+	assert.deepEqual(shipped.sort(), ["modal"]);
 });
 
 test("a provider that serves no such kind is skipped with why; its unserved words where it has them", () => {

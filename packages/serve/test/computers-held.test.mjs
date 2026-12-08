@@ -940,14 +940,23 @@ test("GET /computers/providers on a server whose clock is past the shipped table
 
 // ---- Named volumes ----
 
+// The shipped providers, Modal's sandboxes alone keeping named volumes; VOLUMES_TWO gives Daytona's sandboxes some too,
+// for the tests that need a second provider that keeps them.
 const VOLUME_PROVIDERS = { kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] };
+const VOLUMES_TWO = {
+  ...VOLUME_PROVIDERS,
+  providers: async () => PROVIDERS.map((one) => (one.id === "daytona" ? { ...one, capabilities: one.capabilities.map((c) => (c.kind === "linux" ? { ...c, volumes: { via: "test volumes" } } : c)) } : one)),
+};
 
 test("needs.volumes: only providers that keep named volumes are picks, the first alone is tried (no fallback), the volumes go into the run's computer, and the name is kept as that provider's", async () => {
-  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [FAILED], daytona: [FAILED] } });
+  const shipped = (await fakeRoutes(VOLUME_PROVIDERS).route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.deepEqual(shipped.picks.map((one) => one.provider), ["modal"]);
+  assert.match(shipped.skipped.find((one) => one.provider === "daytona").reason, /mounts no named volumes/);
+  assert.match(shipped.picks[0].volumes, /Modal Volumes/);
+  const routes = fakeRoutes({ ...VOLUMES_TWO, script: { modal: [FAILED], daytona: [FAILED] } });
   const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
   assert.deepEqual(listed.picks.map((one) => one.provider).sort(), ["daytona", "modal"]);
   assert.match(listed.skipped.find((one) => one.provider === "e2b").reason, /mounts no named volumes/);
-  assert.match(listed.picks.find((one) => one.provider === "modal").volumes, /Modal Volumes/);
 
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } } }), refusedWith("computer_unavailable"));
   assert.equal(routes.bodies.length, 1, "no other provider is tried: a volume made on one is not on the next");
@@ -957,7 +966,7 @@ test("needs.volumes: only providers that keep named volumes are picks, the first
 });
 
 test("needs.volumes: a name kept before pins the start to its provider (why volumes); a provider named that is not its, two providers' volumes at once, a path not allowed or a desktop are 422 with no run made", async () => {
-  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP], daytona: [UP] } });
+  const routes = fakeRoutes({ ...VOLUMES_TWO, script: { modal: [UP], daytona: [UP] } });
   await routes.walks.putIfAbsent("computers.volume.on-daytona", { name: "on-daytona", provider: "daytona", created_at: "2026-12-01T00:00:00.000Z" });
   await routes.walks.putIfAbsent("computers.volume.on-modal", { name: "on-modal", provider: "modal", created_at: "2026-12-01T00:00:00.000Z" });
   const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "on-daytona", "/cache": "fresh" } } } });

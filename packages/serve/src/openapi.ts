@@ -1533,7 +1533,7 @@ const VOLUMES = {
   maxProperties: MAX_VOLUMES,
   propertyNames: { pattern: "^/[^\\0]+$" },
   additionalProperties: { type: "string", pattern: VOLUME_NAME.source },
-  description: `Named volumes of the provider's account, each by the absolute path it is mounted at (\`{"/mnt/models": "my-models"}\`), up to ${MAX_VOLUMES}: a volume the account has none of is made, and it is kept when the computer ends, so the next computer that names it reads what this one wrote. A path is absolute and normal (no \`.\` or \`..\` part, no \`//\`), not \`/\`, not under /proc, /sys, /dev, /boot, /etc, /bin, /sbin, /lib, /lib64, /usr, /run, /var/run or /workspace, and not the computer's home \`/work\` or a folder above it (one inside it is fine); no volume twice, and no path inside another. A name is a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most. Modal and Daytona sandboxes mount them (GET /computers/providers: a pick's \`volumes\`); any other provider is refused. GET /computers/volumes lists the ones computers here mounted, DELETE /computers/volumes/{name} deletes one.`,
+  description: `Named volumes of the provider's account, each by the absolute path it is mounted at (\`{"/mnt/models": "my-models"}\`), up to ${MAX_VOLUMES}: a volume the account has none of is made, and it is kept when the computer ends, so the next computer that names it reads what this one wrote. A path is absolute and normal (no \`.\` or \`..\` part, no \`//\`), not \`/\`, not under /proc, /sys, /dev, /boot, /etc, /bin, /sbin, /lib, /lib64, /usr, /run, /var/run or /workspace, and not the computer's home \`/work\` or a folder above it (one inside it is fine); no volume twice, and no path inside another. A name is a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most. Modal sandboxes mount them (GET /computers/providers: a pick's \`volumes\`); any other provider is refused. GET /computers/volumes lists the ones computers here mounted, DELETE /computers/volumes/{name} deletes one.`,
 };
 /** A run's computer, on the run read (run-computer.ts runComputerField). */
 const RUN_COMPUTER = {
@@ -1650,7 +1650,7 @@ const HELD_PICK = closed({
   images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
-  volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes, Daytona's volumes. Null: none, and a start that names volumes skips it." },
+  volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none, and a start that names volumes skips it." },
 });
 const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
@@ -3407,7 +3407,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/computers/volumes": {
     get: {
       operationId: "listComputerVolumes", tags: ["computers"], summary: "The named volumes computers here mounted",
-      description: "Each named volume a held computer's `needs.volumes` named here, by name: its provider (the one it was made or found on), its size where the provider reads one back (null: Modal and Daytona read none), when a start here first named it, and the computers not ended that mount it now (any run's computer with `volumes`). A volume of the account no computer here named is not listed.",
+      description: "Each named volume a held computer's `needs.volumes` named here, by name: its provider (the one it was made or found on), its size where the provider reads one back (null: Modal reads none), when a start here first named it, and the computers not ended that mount it now (any run's computer with `volumes`). A volume of the account no computer here named is not listed.",
       responses: {
         "200": json(closed({ volumes: { type: "array", items: closed({ name: { type: "string" }, provider: { type: "string" }, size_bytes: { type: ["integer", "null"], minimum: 0 }, created_at: { type: "string", format: "date-time" }, mounted_by: { type: "array", items: ref("schemas/Id"), description: "The computers (runs) not ended that mount it." } }) } }), "The volumes."),
         ...errors(401, 429, 500),

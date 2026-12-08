@@ -265,21 +265,6 @@ const sandboxUrl = (api: Rest, idOrName = "", tail = ""): string => api.url(`/sa
 /** Daytona's words for a create that made its sandbox and could not start it (its 400): one in error is left behind. */
 const STARTED_FAILED = /Sandbox failed to start/i;
 
-/** A named volume as Daytona reads it (GET /volumes/by-name/{name}). */
-type DaytonaVolume = { id: string; name?: string; state?: string; errorReason?: string };
-/** A volume's states on its way out (Daytona's volumes guide): no longer one to mount or delete. */
-const DELETING = new Set(["pending_delete", "deleting", "deleted"]);
-/** How often a volume being made is read until it is ready. */
-const VOLUME_POLL_MS = 1_000;
-
-/** The organization's volume of a name; undefined when Daytona has none. */
-async function volumeOf(api: Rest, name: string, signal?: AbortSignal): Promise<Result<DaytonaVolume | undefined>> {
-	const found = await api.json("GET", api.url(`/volumes/by-name/${encodeURIComponent(name)}`), { retry: true }, signal);
-	if (!found.ok) return found.error.code === "not_found" ? ok(undefined) : found;
-	const volume = found.value as DaytonaVolume | null;
-	return typeof volume?.id === "string" ? ok(volume) : vendorFail("daytona", `GET /volumes/by-name/${name}: no volume in the answer`);
-}
-
 /** A sandbox by id or name; undefined when Daytona has none. */
 async function sandboxOf(api: Rest, idOrName: string, signal?: AbortSignal): Promise<Result<Sandbox | undefined>> {
 	const found = await api.json("GET", sandboxUrl(api, idOrName), { retry: true }, signal);
@@ -439,11 +424,8 @@ class DaytonaHost implements MachineHost {
 		const until = Date.now() + ctx.timeoutMs;
 		const gpu = req.gpu !== undefined;
 		const { AGENTRUN_ATTACH_URL: attach, ...boot } = req.boot?.env ?? {};
-		// Each named volume, made where the organization has none and ready, by its path (Daytona mounts only a ready one).
-		const volumes = req.volumes === undefined ? undefined : await Promise.all(Object.entries(req.volumes).map(async ([mountPath, name]) => ({ volumeId: await this.#readyVolume(name, until, ctx.signal), mountPath })));
 		const body = {
 			name: req.name,
-			...(volumes === undefined ? {} : { volumes }),
 			// "default" sends no snapshot, and Daytona makes the sandbox from its default snapshot.
 			...(gpu ? { snapshot: this.#gpu.snapshot } : req.image === DAYTONA_DEFAULT_SNAPSHOT ? {} : { snapshot: req.image }),
 			labels: { ...req.labels },
@@ -465,8 +447,8 @@ class DaytonaHost implements MachineHost {
 		};
 		const posted = await this.#rest.json("POST", sandboxUrl(this.#rest), { json: body, timeoutMs: ctx.timeoutMs, named: true });
 		if (!posted.ok && STARTED_FAILED.test(posted.error.message)) {
-			// Daytona made the sandbox and it failed to start (a volume it could not mount): it stays, in error, holding what
-			// it names (its volume can't be deleted), and reads as gone (stateOf), so no sweep finds it. Deleted here, by name.
+			// Daytona made the sandbox and it failed to start: it stays, in error, holding what it names (a volume it mounts
+			// can't be deleted), and reads as gone (stateOf), so no sweep finds it. Deleted here, by name.
 			const removed = await this.#rest.call("DELETE", sandboxUrl(this.#rest, req.name), { retry: true, timeoutMs: ctx.timeoutMs });
 			throw new HostError("vendor", `${posted.error.message}${removed.ok ? "" : `; deleting the sandbox it left in error failed: ${removed.error.message}`}`);
 		}
@@ -479,36 +461,6 @@ class DaytonaHost implements MachineHost {
 		if (typeof proxy === "string" && proxy.startsWith("https://")) this.#toolboxes.set(id, `${httpsBase(proxy, `the toolbox URL Daytona gave for ${id}`)}/${encodeURIComponent(id)}`);
 		if (req.boot !== undefined) await this.#startDial(sb as Sandbox, attach ?? "", until, ctx.timeoutMs);
 		return { id, machine: this.#machineOf(sb as Sandbox) };
-	}
-
-	/**
-	 * The id of the organization's volume `name`, ready to mount: GET /volumes/by-name, POST /volumes where there is none
-	 * (a 409 there is another create's of the same name: read again), then read until it is ready, by `until`. One in
-	 * error, or being deleted, throws vendor in Daytona's words; one not ready by `until`, timeout.
-	 */
-	async #readyVolume(name: string, until: number, signal?: AbortSignal): Promise<string> {
-		for (let made = false; ; ) {
-			if (signal?.aborted) throw new HostError("aborted", `the wait for Daytona's volume ${name} was aborted`);
-			const found = orThrow(await volumeOf(this.#rest, name, signal));
-			if (found === undefined && !made) {
-				const posted = await this.#rest.json("POST", this.#rest.url("/volumes"), { json: { name }, timeoutMs: Math.max(1, until - Date.now()), named: true }, signal);
-				if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
-				made = true;
-				continue;
-			}
-			if (found?.state === "ready") return found.id;
-			if (found !== undefined && (found.state === "error" || DELETING.has(found.state ?? ""))) throw new HostError("vendor", `Daytona reads volume ${name} ${found.state}${found.errorReason ? `: ${found.errorReason}` : ""}`);
-			if (Date.now() >= until) throw new HostError("timeout", `Daytona's volume ${name} was not ready in time (it reads ${found?.state ?? "none"})`);
-			await sleep(VOLUME_POLL_MS, signal);
-		}
-	}
-
-	/** DELETE /volumes/{id} of the organization's volume `name`: false where it has none (or one already being deleted). */
-	async deleteVolume(name: string, ctx: HostCall): Promise<boolean> {
-		const found = orThrow(await volumeOf(this.#rest, name, ctx.signal));
-		if (found === undefined || DELETING.has(found.state ?? "")) return false;
-		orThrow(await this.#rest.call("DELETE", this.#rest.url(`/volumes/${encodeURIComponent(found.id)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal));
-		return true;
 	}
 
 	/**
