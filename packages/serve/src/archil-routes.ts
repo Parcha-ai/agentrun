@@ -22,7 +22,7 @@
 //   POST   /v2/workspace/disk         EXPERIMENTAL: that disk made when there is none, and laid out (wt/, repos/,
 //                                     desk/AGENTS.md, agents/<agent>/AGENTS.md), keeping every file already there
 //   GET    /v2/workspace/disk/files   EXPERIMENTAL: its files (workspace-disk-files.ts), read anywhere on it, and
-//   GET|PUT .../files/{path}          written under desk/ and agents/<agent>/ alone; the dispatch serves them over
+//   GET|PUT|DELETE .../files/{path}   written or deleted under desk/ and agents/<agent>/ alone; the dispatch serves them over
 //                                     workspaceDiskFiles
 // And a launch's archil_disk is read here once before its run is made (checkLaunchDisk), and bound to the workspace of
 // the first scoped run that names it: refused from then on to every other caller, a request with no workspace too.
@@ -66,6 +66,7 @@ registerSecretPage("putWorkspaceArchil", "/#/settings/workspace");
 registerNotSecretWrite("deleteWorkspaceArchil", "Turning Archil off keeps its key: no secret is dropped or replaced.");
 registerNotSecretWrite("testWorkspaceArchil", "A connection test reads the saved key and writes none.");
 registerNotSecretWrite("writeWorkspaceDiskFile", "A file people write on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
+registerNotSecretWrite("deleteWorkspaceDiskFile", "A file people delete on the workspace's disk (desk/, agents/<agent>/) is no secret, and the disk keeps no token.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 
 /** The account key as its one SecretMeta: named "workspace:archil", set by ARCHIL_API_KEY or its sealed row. */

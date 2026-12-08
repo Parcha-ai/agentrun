@@ -257,7 +257,10 @@ function LearnedNodes({ nodes }: { nodes: LearnedNode[] }) {
 /** The run's live timeline as a step list (lib/timeline's `steps`: each tool once, from either of the server's shapes;
  *  a question once; repeated failures once): newest last, older steps folded behind "1 earlier step" or "N earlier steps". `asking`: the
  *  waiting row of the question the page shows above while the run waits on it; its step points there. */
-export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, ended = false, shared = false }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: string;
+export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpen, ended = false, shared = false, empty }: { rows: TimelineRow[]; live: boolean; fold?: number; asking?: string;
+  /** What an empty timeline says in place of its default ("The run is starting" while live): a pane run's, between its
+   *  person's turns or while its CLI's steps are on their way (RunDetail paneTimelineEmpty). */
+  empty?: { title: string; note: string; spin: boolean };
   /** A share's run (share/ShareView): an opened Answer draws no image (LinkedFiles `images`). */
   shared?: boolean;
   /** Whether the run has ended (runEnded of its status): a charge's words then say what is known, never "so far". The run
@@ -275,6 +278,7 @@ export function Timeline({ rows, live, fold = 6, asking, waitingOn, files, onOpe
   const told = steps(rows).map((s) => (asking && s.row.id === asking ? { ...s, above: true } : s));
   const hidden = all ? 0 : Math.max(0, told.length - fold);
   const shown = told.slice(hidden);
+  if (!rows.length && empty) return <Working title={empty.title} note={empty.note} spin={empty.spin} />;
   if (!rows.length) return <Working title={live ? "The run is starting" : "Nothing on the timeline"} note={live ? "Steps appear here as the agent works." : "This run recorded no steps."} spin={live} />;
   return (
     <div>

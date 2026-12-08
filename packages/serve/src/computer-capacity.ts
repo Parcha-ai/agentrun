@@ -49,3 +49,18 @@ export const capacityEnd = (label: string, kind: string): string => `${CAPACITY_
 /** The message of a run's end in capacityEnd's words: what follows its code; undefined for any other summary. */
 export const capacityEndMessage = (summary: string | null | undefined): string | undefined =>
   typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(CAPACITY_TAIL) ? summary.slice(CAPACITY_END.length) : undefined;
+
+/** The run's error's `details.reason` for a computer whose provider was not reached at its start, past its launch's
+ *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
+export const UNREACHED_REASON = "unreached";
+
+const UNREACHED_TAIL = " couldn't be reached. Try again, or pick another place in Settings.";
+
+/** The run's end once `label`'s `kind` computer could not be started because its provider was not reached (`words`:
+ *  serve's sentence for a provider down, provider-error-words.ts). It begins with its code, as capacityEnd's does, so a
+ *  reader of the run's summary serves it as computer_unavailable, retryable, never as the run's own failure or its cap. */
+export const unreachedEnd = (label: string, kind: string, words: string): string => `${CAPACITY_END}${label} could not start a ${kind} computer: ${words}`;
+
+/** The message of a run's end in unreachedEnd's words: what follows its code; undefined for any other summary. */
+export const unreachedEndMessage = (summary: string | null | undefined): string | undefined =>
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(UNREACHED_TAIL) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;

@@ -26,11 +26,31 @@ export const firstSentence = (text: string): string => {
   return /^.*?[.!?](?=\s|$)/.exec(flat)?.[0] ?? flat;
 };
 
+/** Node's native UTF-8 count, where there is one (serve); the console's browser has none. */
+const nativeBytes = (globalThis as { Buffer?: { byteLength(text: string, encoding: "utf8"): number } }).Buffer;
+/** `text`'s length in UTF-8 bytes, a lone surrogate 3 (the replacement character UTF-8 writes for it). A row's size is
+ *  taken on every read of its run and a tool result can be megabytes, so it is counted natively where it can be, else
+ *  by UTF-16 unit (utf8BytesByUnit), never by code point. */
 export function utf8Bytes(text: string): number {
-  let bytes = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0)!;
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  return nativeBytes ? nativeBytes.byteLength(text, "utf8") : utf8BytesByUnit(text);
+}
+/** utf8Bytes counted by UTF-16 unit: 1 to 3 bytes a unit, 4 for a surrogate pair, 3 for a lone surrogate. */
+export function utf8BytesByUnit(text: string): number {
+  let bytes = text.length;
+  for (let at = 0; at < text.length; at++) {
+    const unit = text.charCodeAt(at);
+    if (unit < 0x80) continue;
+    if (unit < 0x800) {
+      bytes += 1;
+      continue;
+    }
+    const next = unit >= 0xd800 && unit < 0xdc00 ? text.charCodeAt(at + 1) : 0;
+    if (next >= 0xdc00 && next < 0xe000) {
+      bytes += 2;
+      at++;
+      continue;
+    }
+    bytes += 2;
   }
   return bytes;
 }

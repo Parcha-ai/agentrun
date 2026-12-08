@@ -202,7 +202,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     onConnected: (said) => void record.said.push(["ready", said.kind]),
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
-    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+    launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
     ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
