@@ -67,6 +67,22 @@ test("computers_code: each call of the script is its computer tool's route call 
   assert.equal(language.field, "language");
 });
 
+test("computers_code: a screen shot is an image the script holds, its pixels in it; returned, it is the answer's image, the text naming it without its data", async () => {
+  const png = Buffer.from("\x89PNG\r\n\x1a\nfake pixels of a screen");
+  const { context } = recording((request) => answered(request.path === "/computers/held/run-1/call" ? { ok: true, value: { data: png.toString("base64"), size: png.length, eof: true, width: 4, height: 3 } } : {}));
+  const result = await tool("computers_code").run({ code: "const shot = await computers.call({ id: 'run-1', method: 'screen.shot' });\nconsole.log(shot.value.type, shot.value.width, shot.value.data.length);\nreturn shot.value;" }, context);
+  assert.equal(result.isError, undefined, textOf(result));
+  const images = result.content.filter((one) => one.type === "image");
+  assert.deepEqual(images, [{ type: "image", data: png.toString("base64"), mimeType: "image/png" }], JSON.stringify(result.content.map((one) => ({ ...one, data: one.data?.slice(0, 20) }))));
+  const [said, value] = textOf(result).split("\n");
+  assert.equal(said, `image 4 ${png.toString("base64").length}`, "the script read the pixels");
+  assert.deepEqual(JSON.parse(value), { type: "image", mimeType: "image/png", size: png.length, eof: true, width: 4, height: 3 }, "its text names the image, its data in the image");
+
+  // In Python too.
+  const python = await tool("computers_code").run({ language: "python", code: "shot = await computers.call(id='run-1', method='screen.shot')\nshot['value']" }, context);
+  assert.deepEqual(python.content.filter((one) => one.type === "image").map((one) => one.data), [png.toString("base64")], textOf(python));
+});
+
 test("computers_code: a JavaScript script's calls run as it makes them, so Promise.all fans them out (all four in flight at once)", async () => {
   let inFlight = 0;
   let most = 0;

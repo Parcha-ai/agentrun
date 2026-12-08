@@ -60,6 +60,16 @@ function nestedOf(result: Json): NestedResult {
   };
 }
 
+/** A screen shot's result as a script reads it: computers_call answers its PNG as an image, `value.data` the words naming
+ *  it; here `value` is that image (`{type: "image", mimeType, size, width, ...}`, no data), which the script's value is
+ *  given the PNG of (scriptValue), so the script holds the pixels and, returning it, answers the image. */
+function shotOf(result: NestedResult): NestedResult {
+  const structured = isObject(result.structured as Json) ? (result.structured as Json) : undefined;
+  if (!structured || !isObject(structured.value) || !result.images?.length) return result;
+  const { data: _named, ...value } = structured.value;
+  return { ...result, structured: { ...structured, value: { type: "image", mimeType: result.images[0]!.mimeType, ...value } } as JsonValue };
+}
+
 /** What a script left held: the computers it started and did not let go (id: provider); the starts that answered
  *  `starting` and have no outcome since (idempotency_key: the id they answered); and the starts whose call has not ended
  *  (idempotency_key: how many), which may still bring a computer up. `calls`: each of its calls that has not ended, waited
@@ -95,6 +105,7 @@ function nestedCalls(tools: readonly Tool[], context: Context, left: Left): Nest
     let result: NestedResult;
     try {
       result = nestedOf(await tool.run(given, { ...context, client: {} }));
+      if (name === "call" && given.method === "screen.shot") result = shotOf(result);
     } catch (error) {
       if (!(error instanceof ArgumentError)) throw error;
       result = { text: `${error.field}: ${error.message}`, isError: true, fresh: true };
