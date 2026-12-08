@@ -55,7 +55,7 @@ test("the words: what a run started from counted as a person counts it, what it 
     said.seeded(0), said.seeded(2, 1), said.reflecting, said.asked, said.askedCompile, said.askedCompileAgain, said.merged([{ name: "a" }]), said.merged([{ name: "a" }, { name: "b", pending: true }], 1), said.merged([{ name: "b", pending: true }]),
     said.empty, said.onlyWorkflow, said.use, said.retiredSince,
     ...["secret_value", "secret_shape", "invisible_unicode", "outside", "file_name", "file_mode", "encoding", "deleted", "too_large", "workflow", "no_tool_list", "executable_node", "front_matter", "kept"].map((rule) => said.checker([{ rule }])),
-    said.noBudget, said.unknownCost, ...Object.values(STOPPED).map(said.stopped), ...Object.values(said.correctionApplies),
+    said.learningBound("Not sent: this run has $0.00 left of its $3.00 cap."), said.childDropped("replay"), said.childDropped("shadow", "no_budget"), ...Object.values(STOPPED).map(said.stopped), ...Object.values(said.correctionApplies),
   ];
   // A read says a name again from its parts, each cut first: a value inside them is found whole.
   const cut = (text) => text.replaceAll("secret-value", "[redacted]");

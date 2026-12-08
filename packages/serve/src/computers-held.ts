@@ -61,6 +61,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, checkVolumes, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
+import { ExecError, type ExecRead, killExec, type ProcessCall, readExec, type StreamTail } from "./computer-exec.js";
 import { PUSH_PREFIX } from "./computers-push.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -99,7 +100,7 @@ export interface ComputersDeps {
   readonly deleteVolume: (provider: string, name: string) => Promise<{ readonly deleted: boolean }>;
   /** How often a start and a release read the run while they wait, how long an attempt has to come up, a release to
    *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, walkMsOf): a test's. */
-  readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number };
+  readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number; readonly execKeepMs?: number };
 }
 
 /** A route's answer: its status and JSON body, and any headers of its own. */
@@ -368,6 +369,166 @@ async function sizeFileOnce(call: Dispatch, deps: ComputersDeps, run: RunRead, w
   if (had !== undefined || !write) return had ?? null;
   const file = await sizeFileOf(call, run);
   return kept(await deps.walks.putIfAbsent(key, { file })) ?? file;
+}
+
+// The commands POST /computers/held/{id}/exec started, each kept (deps.walks) under its computer's run and its process's
+// id: `{started_at}` once started, then with `end` once its end was kept. Its computer's release keeps the end of each
+// before it lets the computer go (one still running is killed first, its end said as the release's), and a GET of one
+// that finds it ended keeps it too. After the computer is gone, a task or a GET of the command reads that end, which the
+// computer no longer can, for EXEC_KEEP_MS; then it is swept (sweepWalks). A computer let go by its hold's minutes
+// (its runner's) keeps the ends only of the commands a GET read ended.
+const EXEC_PREFIX = "computers.exec.";
+/** How long a command's kept end is read after it was kept: a day, as an idempotency key is kept. */
+export const EXEC_KEEP_MS = 24 * 60 * 60_000;
+/** How long a release waits for a command it killed to read ended. */
+const KILL_SETTLE_MS = 3_000;
+const execPrefix = (runId: string): string => `${EXEC_PREFIX}${runId}.`;
+const execKey = (runId: string, processId: string): string => `${execPrefix(runId)}${processId}`;
+
+/** How a command's end came: it ended on its own (or by a signal of the caller's), or its computer's release killed it. */
+type EndedBy = "itself" | "release";
+
+/** Protocol calls on computer `runId` through its run's call route (POST /runs/{id}/computer/call, the caller's own):
+ *  the computer's value; a computer or process it does not have is not_found, a computer let go gone. */
+const runProcessCall = (call: Dispatch, runId: string): ProcessCall => async (method, params) => {
+  const answer = await call({ method: "POST", path: `/runs/${id(runId)}/computer/call`, body: { method, params } });
+  const body = bodyOf(answer);
+  const error = isObject(body.error) ? body.error : {};
+  if (answer.status === 404) throw new ExecError("not_found", String(error.message ?? `no computer ${runId}`));
+  if (answer.status === 409) throw new ExecError("gone", String(error.message ?? `computer ${runId} was let go`));
+  if (answer.status >= 400) throw new ExecError("failed", `${method} on ${runId}: ${String(error.message ?? answer.status)}`);
+  if (body.ok === false) throw new ExecError(error.code === "not_found" ? "not_found" : "failed", `${method} on ${runId}: ${String(error.code ?? "refused")}: ${String(error.message ?? "")}`);
+  return isObject(body.value) ? body.value : {};
+};
+
+// Each computer's exec gate (deps.walks, one row): the commands exec started on it, and whether its release has begun.
+// Every exec start and the release change this one row by compare-and-set (putIfAbsent, replaceIf), so the store orders
+// them across servers: an exec recorded before the release closed the gate is one the release reads, and one after is
+// refused. A row of its own per computer, so no exec of one computer waits on another's.
+const GATE_PREFIX = "computers.execgate.";
+const gateKey = (runId: string): string => `${GATE_PREFIX}${runId}`;
+type Gate = { readonly releasing: boolean; readonly started: readonly string[] };
+const gateOf = (row: unknown): Gate => {
+  const value = isObject(row as Json) ? (row as Json) : {};
+  return { releasing: value.releasing === true, started: Array.isArray(value.started) ? value.started.filter((one): one is string => typeof one === "string") : [] };
+};
+
+/** Computer `runId`'s gate after `change`, written by compare-and-set and read again on a lost race; undefined when
+ *  `change` refused (answered undefined). `change` answering the gate it was given writes nothing. */
+async function gateChange(deps: ComputersDeps, runId: string, change: (gate: Gate) => Gate | undefined): Promise<Gate | undefined> {
+  const key = gateKey(runId);
+  for (;;) {
+    const had = await deps.walks.get(key);
+    const gate = gateOf(had);
+    const next = change(gate);
+    if (next === undefined || next === gate) return next;
+    const value = { releasing: next.releasing, started: [...next.started] };
+    if (had === undefined) {
+      if (JSON.stringify(await deps.walks.putIfAbsent(key, value)) === JSON.stringify(value)) return next;
+    } else if (await deps.walks.replaceIf(key, had, value)) return next;
+  }
+}
+
+/** Process `processId`, just started by POST /computers/held/{runId}/exec: kept as started (its row first, then its id
+ *  in the gate), so its computer's release keeps its end. When the release had closed the gate first, the process is
+ *  killed (`on`, the computer's calls), its row goes, and the exec is refused (computer_not_live): no exec is answered
+ *  with a process its release did not read. */
+export async function execStarted(deps: ComputersDeps, runId: string, processId: string, on: ProcessCall): Promise<void> {
+  const key = execKey(runId, processId);
+  await deps.walks.putIfAbsent(key, { started_at: Date.now() });
+  if (await gateChange(deps, runId, (gate) => (gate.releasing ? undefined : { releasing: false, started: [...gate.started, processId] }))) return;
+  await killExec(on, processId).catch(() => undefined);
+  const row = await deps.walks.get(key);
+  if (row !== undefined && keptEnd(row) === undefined) await deps.walks.removeIf(key, row);
+  throw new ApiError("computer_not_live", `computer ${runId} is being let go: process ${processId} started as its release began, and was killed`);
+}
+
+/** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
+ *  and its last bytes (as readExec read them), base64, from offset `from`. */
+function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
+  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
+  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
+}
+
+/** A kept row's end, if one was kept. */
+const keptEnd = (row: unknown): Json | undefined => (isObject(row as Json) && isObject((row as Json).end) ? ((row as Json).end as Json) : undefined);
+
+/** `end` kept as the end of process `processId` on computer `runId`, once: only for a command exec started (its row is
+ *  there), and only its first end; the end kept, this one or the one kept first. */
+async function keepEnd(deps: ComputersDeps, runId: string, processId: string, end: Json): Promise<Json | undefined> {
+  const key = execKey(runId, processId);
+  const had = await deps.walks.get(key);
+  if (!isObject(had as Json)) return undefined;
+  const kept = keptEnd(had);
+  if (kept) return kept;
+  if (await deps.walks.replaceIf(key, had, { ...(had as Json), end })) return end;
+  return keptEnd(await deps.walks.get(key));
+}
+
+/** Computer `runId`'s release begun: its exec gate closed (execStarted refuses each exec after), and the commands exec
+ *  started on it before, each recorded with its row. */
+async function closeGate(deps: ComputersDeps, runId: string): Promise<readonly string[]> {
+  return (await gateChange(deps, runId, (gate) => (gate.releasing ? gate : { releasing: true, started: gate.started })))!.started;
+}
+
+/** Before computer `runId` is let go, the end of each command exec started on it (`started`, as the closed gate holds
+ *  them) and not kept yet, read on the computer: one still running is killed (process.signal KILL) and read until it
+ *  ended (KILL_SETTLE_MS), its end said as the release's. A command the computer can't read (it is gone, or has no such
+ *  process) keeps none. */
+async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string, started: readonly string[]): Promise<void> {
+  const on = runProcessCall(call, runId);
+  await Promise.all(
+    started.map(async (processId) => {
+      if (keptEnd(await deps.walks.get(execKey(runId, processId))) !== undefined) return;
+      try {
+        let read = await readExec(on, processId);
+        let endedBy: EndedBy = "itself";
+        if (read.running) {
+          endedBy = "release";
+          await killExec(on, processId);
+          for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
+            await sleep(100);
+            read = await readExec(on, processId);
+          }
+        }
+        await keepEnd(deps, runId, processId, endOf(read, endedBy));
+      } catch (error) {
+        if (!(error instanceof ExecError)) throw error;
+      }
+    }),
+  );
+}
+
+/** What became of each command exec started on computer `runId` whose end is kept: a release answer's `processes`. */
+async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
+  const rows = await deps.walks.all({ prefix: execPrefix(runId) });
+  return rows
+    .flatMap((row) => {
+      const end = keptEnd(row.value);
+      return end ? [{ process_id: row.key.slice(execPrefix(runId).length), exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }] : [];
+    })
+    .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
+}
+
+/** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (by its computer's release, or a
+ *  GET before) is answered as kept, the computer gone or not; else it is read on the computer: running, or ended (and
+ *  then kept, when exec started it). 404 for a process the computer does not have and with no end kept, the computer
+ *  let go included. */
+async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string, processId: string): Promise<HeldAnswer> {
+  const run = await heldRunOf(call, runId);
+  const answer = (end: Json, running: boolean): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...end } });
+  const kept = keptEnd(await deps.walks.get(execKey(run.run_id, processId)));
+  if (kept) return answer(kept, false);
+  let read: ExecRead;
+  try {
+    read = await readExec(runProcessCall(call, run.run_id), processId);
+  } catch (error) {
+    if (!(error instanceof ExecError)) throw error;
+    if (error.kind === "failed") throw new ApiError("upstream_failed", error.message);
+    throw new ApiError("not_found", `no process ${processId} on computer ${run.run_id}, and no end of it kept: ${error.message}`);
+  }
+  if (read.running) return answer(endOf(read, null), true);
+  return answer((await keepEnd(deps, run.run_id, processId, endOf(read, "itself"))) ?? endOf(read, "itself"), false);
 }
 
 /** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
@@ -745,6 +906,29 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
       }),
     );
   }
+  // A command's kept end goes EXEC_KEEP_MS after it was kept; one never kept, past the same age as a size file's, once
+  // its computer's run has ended (nothing is left to read it from).
+  const execs = await deps.walks.all({ prefix: EXEC_PREFIX });
+  await Promise.all(
+    execs.map(async (row) => {
+      if (keptEnd(row.value) !== undefined) {
+        if (now - row.updatedAt > (deps.timing?.execKeepMs ?? EXEC_KEEP_MS)) await deps.walks.removeIf(row.key, row.value);
+        return;
+      }
+      if (now - row.updatedAt <= keep) return;
+      const runId = row.key.slice(EXEC_PREFIX.length).split(".")[0]!;
+      const run = await readRun(call, runId).catch(() => null);
+      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+    }),
+  );
+  // A computer's exec gate, past the same age, once its run has ended: no exec can start on it, nor release read it.
+  const gates = await deps.walks.all({ prefix: GATE_PREFIX });
+  await Promise.all(
+    gates.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+      const run = await readRun(call, row.key.slice(GATE_PREFIX.length)).catch(() => null);
+      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+    }),
+  );
 }
 
 /** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
@@ -1025,6 +1209,10 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
   const held = await heldRunOf(call, runId);
+  // Each command exec started on it: its end kept before the computer goes, so its task and GET read it after. The gate
+  // closes first, so an exec that starts from here on is refused, never answered and then lost (execStarted).
+  const started = await closeGate(deps, runId);
+  if (isUp(held)) await keepEnds(call, deps, runId, started);
   const first = held.labels?.[WALK.first];
   if (first !== undefined && (first === runId || (!isUp(held) && !isTerminalStatus(held.status)))) {
     const stopped = await stopAnswer(call, deps, first, runId);
@@ -1041,7 +1229,7 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
     const late = Date.now() + pollMs > deadline;
     // Released, the run ends next (a hold whose agent never started ends cancelled, the runner's adapter loop): read
     // until it has, so the answer says how it ended rather than the "queued" an unstarted run reads until then.
-    if (state === "released" && (isTerminalStatus(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status } };
+    if (state === "released" && (isTerminalStatus(run.status) || late)) return { status: 200, body: { id: runId, released: true, run_status: run.status, processes: await endsOf(deps, runId) } };
     if (state !== "released" && answer.status === 404) throw passed(answer);
     if (state !== "released" && late) throw new ApiError("computer_not_released", `run ${runId}'s hold reads ${state ?? "nothing"} ${releaseMs / 1000} s after its release`);
     await sleep(pollMs);
@@ -1065,7 +1253,7 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
     if (left !== "nothing") throw new ApiError("computer_not_released", `run ${run.run_id}, an attempt of the start ${first}, was let go and not seen to end within ${releaseMs / 1000} s: ${left}`, { details: { id: run.run_id } });
   }
   const last = await readRun(call, walk.attempts.at(-1)!.run_id);
-  return { status: 200, body: { id: runId, released: true, run_status: last?.status ?? null } };
+  return { status: 200, body: { id: runId, released: true, run_status: last?.status ?? null, processes: await endsOf(deps, runId) } };
 }
 
 // ---- Volumes ----
@@ -1146,11 +1334,11 @@ async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: str
 }
 
 /** The operations served here, by operationId; callHeldComputer is server.ts's (after heldRunOf). */
-export const HELD_OPERATIONS = ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "listComputerVolumes", "deleteComputerVolume"] as const;
+export const HELD_OPERATIONS = ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "getHeldComputerExec", "listComputerVolumes", "deleteComputerVolume"] as const;
 
 /** One of HELD_OPERATIONS, over `call` (the caller's own routes, in process): its answer, or a refusal thrown (ApiError).
  *  A route's refusal on the way is passed on as it is. */
-export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number], call: Dispatch, deps: ComputersDeps, request: { id?: string; query: URLSearchParams; body?: Json; key?: string }): Promise<HeldAnswer> {
+export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number], call: Dispatch, deps: ComputersDeps, request: { id?: string; processId?: string; query: URLSearchParams; body?: Json; key?: string }): Promise<HeldAnswer> {
   try {
     switch (name) {
       case "listComputerProviders":
@@ -1163,6 +1351,8 @@ export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number],
         return await getAnswer(call, deps, request.id!);
       case "releaseHeldComputer":
         return await releaseAnswer(call, deps, request.id!);
+      case "getHeldComputerExec":
+        return await execEndAnswer(call, deps, request.id!, request.processId!);
       case "listComputerVolumes":
         return await volumesAnswer(call, deps);
       case "deleteComputerVolume":
