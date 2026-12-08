@@ -1751,7 +1751,8 @@ agentrun computers release "$ID"
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
   Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
   `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
-  day after the computer is gone.
+  day after the computer is gone. An `/exec` that starts as the release begins is refused (409 `computer_not_live`) and
+  its process killed, so every command an `/exec` answered is one the release read, across servers sharing a store.
   The id of a start still coming up (the one a 202 answered) lets the whole start go: the provider's run it is on now
   is let go, and no other provider is tried, by this server or another reading the same start.
   One nobody lets go goes once no call came for `hold_minutes` (30 by default, 120 at most) and no process its owner

@@ -368,10 +368,46 @@ const runProcessCall = (call: Dispatch, runId: string): ProcessCall => async (me
   return isObject(body.value) ? body.value : {};
 };
 
-/** Process `processId`, started by POST /computers/held/{runId}/exec: kept as started, so its computer's release keeps
- *  its end. */
-export async function execStarted(deps: ComputersDeps, runId: string, processId: string): Promise<void> {
-  await deps.walks.putIfAbsent(execKey(runId, processId), { started_at: Date.now() });
+// Each computer's exec gate (deps.walks, one row): the commands exec started on it, and whether its release has begun.
+// Every exec start and the release change this one row by compare-and-set (putIfAbsent, replaceIf), so the store orders
+// them across servers: an exec recorded before the release closed the gate is one the release reads, and one after is
+// refused. A row of its own per computer, so no exec of one computer waits on another's.
+const GATE_PREFIX = "computers.execgate.";
+const gateKey = (runId: string): string => `${GATE_PREFIX}${runId}`;
+type Gate = { readonly releasing: boolean; readonly started: readonly string[] };
+const gateOf = (row: unknown): Gate => {
+  const value = isObject(row as Json) ? (row as Json) : {};
+  return { releasing: value.releasing === true, started: Array.isArray(value.started) ? value.started.filter((one): one is string => typeof one === "string") : [] };
+};
+
+/** Computer `runId`'s gate after `change`, written by compare-and-set and read again on a lost race; undefined when
+ *  `change` refused (answered undefined). `change` answering the gate it was given writes nothing. */
+async function gateChange(deps: ComputersDeps, runId: string, change: (gate: Gate) => Gate | undefined): Promise<Gate | undefined> {
+  const key = gateKey(runId);
+  for (;;) {
+    const had = await deps.walks.get(key);
+    const gate = gateOf(had);
+    const next = change(gate);
+    if (next === undefined || next === gate) return next;
+    const value = { releasing: next.releasing, started: [...next.started] };
+    if (had === undefined) {
+      if (JSON.stringify(await deps.walks.putIfAbsent(key, value)) === JSON.stringify(value)) return next;
+    } else if (await deps.walks.replaceIf(key, had, value)) return next;
+  }
+}
+
+/** Process `processId`, just started by POST /computers/held/{runId}/exec: kept as started (its row first, then its id
+ *  in the gate), so its computer's release keeps its end. When the release had closed the gate first, the process is
+ *  killed (`on`, the computer's calls), its row goes, and the exec is refused (computer_not_live): no exec is answered
+ *  with a process its release did not read. */
+export async function execStarted(deps: ComputersDeps, runId: string, processId: string, on: ProcessCall): Promise<void> {
+  const key = execKey(runId, processId);
+  await deps.walks.putIfAbsent(key, { started_at: Date.now() });
+  if (await gateChange(deps, runId, (gate) => (gate.releasing ? undefined : { releasing: false, started: [...gate.started, processId] }))) return;
+  await killExec(on, processId).catch(() => undefined);
+  const row = await deps.walks.get(key);
+  if (row !== undefined && keptEnd(row) === undefined) await deps.walks.removeIf(key, row);
+  throw new ApiError("computer_not_live", `computer ${runId} is being let go: process ${processId} started as its release began, and was killed`);
 }
 
 /** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
@@ -396,15 +432,21 @@ async function keepEnd(deps: ComputersDeps, runId: string, processId: string, en
   return keptEnd(await deps.walks.get(key));
 }
 
-/** Before computer `runId` is let go, the end of each command exec started on it and not kept yet, read on the computer:
- *  one still running is killed (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as the
- *  release's. A command the computer can't read (it is gone, or has no such process) keeps none. */
-async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string): Promise<void> {
-  const rows = await deps.walks.all({ prefix: execPrefix(runId) });
+/** Computer `runId`'s release begun: its exec gate closed (execStarted refuses each exec after), and the commands exec
+ *  started on it before, each recorded with its row. */
+async function closeGate(deps: ComputersDeps, runId: string): Promise<readonly string[]> {
+  return (await gateChange(deps, runId, (gate) => (gate.releasing ? gate : { releasing: true, started: gate.started })))!.started;
+}
+
+/** Before computer `runId` is let go, the end of each command exec started on it (`started`, as the closed gate holds
+ *  them) and not kept yet, read on the computer: one still running is killed (process.signal KILL) and read until it
+ *  ended (KILL_SETTLE_MS), its end said as the release's. A command the computer can't read (it is gone, or has no such
+ *  process) keeps none. */
+async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string, started: readonly string[]): Promise<void> {
   const on = runProcessCall(call, runId);
   await Promise.all(
-    rows.filter((row) => keptEnd(row.value) === undefined).map(async (row) => {
-      const processId = row.key.slice(execPrefix(runId).length);
+    started.map(async (processId) => {
+      if (keptEnd(await deps.walks.get(execKey(runId, processId))) !== undefined) return;
       try {
         let read = await readExec(on, processId);
         let endedBy: EndedBy = "itself";
@@ -838,6 +880,14 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
       if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
     }),
   );
+  // A computer's exec gate, past the same age, once its run has ended: no exec can start on it, nor release read it.
+  const gates = await deps.walks.all({ prefix: GATE_PREFIX });
+  await Promise.all(
+    gates.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+      const run = await readRun(call, row.key.slice(GATE_PREFIX.length)).catch(() => null);
+      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+    }),
+  );
 }
 
 /** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
@@ -1113,8 +1163,10 @@ async function releaseAnswer(call: Dispatch, deps: ComputersDeps, runId: string)
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const releaseMs = deps.timing?.releaseMs ?? RELEASE_MS;
   const held = await heldRunOf(call, runId);
-  // Each command exec started on it: its end kept before the computer goes, so its task and GET read it after.
-  if (isUp(held)) await keepEnds(call, deps, runId);
+  // Each command exec started on it: its end kept before the computer goes, so its task and GET read it after. The gate
+  // closes first, so an exec that starts from here on is refused, never answered and then lost (execStarted).
+  const started = await closeGate(deps, runId);
+  if (isUp(held)) await keepEnds(call, deps, runId, started);
   const first = held.labels?.[WALK.first];
   if (first !== undefined && (first === runId || (!isUp(held) && !isTerminalStatus(held.status)))) {
     const stopped = await stopAnswer(call, deps, first, runId);
