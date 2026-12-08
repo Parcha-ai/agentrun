@@ -285,6 +285,35 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
   return { via: fit.via, ...(fit.name === undefined ? {} : { name: fit.name }), ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memory_gb: fit.memoryGb }), ...(fit.diskGb === undefined ? {} : { disk_gb: fit.diskGb }) };
 }
 
+/** Where a held computer's programs read the size it got: its size as the start answered it (sizeJson's, as JSON),
+ *  written there once a start answers it up (sizeFileOf). Inside a computer its own reads can say less (a Modal
+ *  sandbox's nproc counts physical cores, its free a smaller request than its limit), so this is the size to plan by. */
+export const SIZE_FILE = "/etc/agentrun/size";
+
+/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec):
+ *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
+ *  and AGENTRUN_SIZE (its name), each where the size says it; none for none known. */
+export function sizeEnv(size: Json | null): Record<string, string> {
+  if (!isObject(size)) return {};
+  const env: Record<string, string> = {};
+  if (typeof size.cpus === "number") env.AGENTRUN_CPUS = String(size.cpus);
+  if (typeof size.memory_gb === "number") env.AGENTRUN_MEMORY_MB = String(Math.ceil(size.memory_gb * 1024));
+  if (typeof size.disk_gb === "number") env.AGENTRUN_DISK_GB = String(size.disk_gb);
+  if (typeof size.name === "string") env.AGENTRUN_SIZE = size.name;
+  return env;
+}
+
+/** Writes computer `run`'s size (its label's, sizedOf) to SIZE_FILE on it, through its call route as the owner's call
+ *  (files.write, the directories made, 0644): SIZE_FILE once written, null where no size is known or the computer
+ *  refused the write (a read-only /etc). A refusal leaves the computer up and held: the start answers it all the same. */
+async function sizeFileOf(call: Dispatch, run: RunRead): Promise<string | null> {
+  const size = sizedOf(run);
+  if (size === null) return null;
+  const params = { path: SIZE_FILE, data: Buffer.from(`${JSON.stringify(size)}\n`).toString("base64"), parents: true, mode: 0o644 };
+  const answer = await call({ method: "POST", path: `/runs/${id(run.run_id)}/computer/call`, body: { method: "files.write", params } });
+  return answer.status < 400 && bodyOf(answer).ok === true ? SIZE_FILE : null;
+}
+
 /** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
  *  computer in, its named sizes (`via` as sizeJson's), its GPUs with what comes with one, and, with neither range nor
  *  names, why it takes none (`unsized`). Null for a kind that takes no size (a phone, a browser). */
@@ -560,7 +589,7 @@ function needsOf(run: RunRead): Needs {
 }
 
 /** The size attempt `run` got, as its label (WALK.sized) says it: null where none is known. */
-const sizedOf = (run: RunRead): Json | null => labelObject(run.labels?.[WALK.sized]) ?? null;
+export const sizedOf = (run: RunRead): Json | null => labelObject(run.labels?.[WALK.sized]) ?? null;
 
 /** How a walk's first run differs from what a retry under its key asks (`kind`, `named` unless auto, `needs`), in words;
  *  undefined when it does not. Its GPUs are read off the run, the rest off its walk's labels (needsOf). */
@@ -764,10 +793,11 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
 }
 
 /** A computer up as a start answers it: its id, provider and kind, when it is let go if no call comes, what it got as its
- *  run reads it (image, gpu: null for the kind's default image, for no GPU), why it was picked, and what was tried. */
-const upAnswer = (at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Json => {
+ *  run reads it (image, gpu: null for the kind's default image, for no GPU), its size and where on it its programs read
+ *  that (size_file: SIZE_FILE, written here, sizeFileOf; null for none), why it was picked, and what was tried. */
+const upAnswer = async (call: Dispatch, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: had?.image ?? null, gpu: had?.gpu ?? null, size: sizedOf(at.run), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: had?.image ?? null, gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOf(call, at.run), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}). */
 const startingAnswer = (first: string, kind: string, at: Extract<Step, { state: "starting" }>): Json => ({ id: first, kind, state: "starting", provider: at.provider, tried: at.tried });
@@ -777,7 +807,7 @@ async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kin
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   for (;;) {
     const at = await stepOf(call, deps, first, replay);
-    if (at.state === "up") return { status: 201, body: upAnswer(at, kind, whyOf(at.provider)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
+    if (at.state === "up") return { status: 201, body: await upAnswer(call, at, kind, whyOf(at.provider)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
     if (at.state === "over") throw at.refusal;
     await sleep(pollMs);
   }
@@ -795,7 +825,7 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
   if (!ask.wait) {
     const at = await stepOf(call, deps, made, true);
     if (at.state === "over") throw at.refusal;
-    return at.state === "up" ? { status: 201, body: upAnswer(at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
+    return at.state === "up" ? { status: 201, body: await upAnswer(call, at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
   }
   return untilDone(call, deps, made, ask.kind, () => "replayed", true);
 }

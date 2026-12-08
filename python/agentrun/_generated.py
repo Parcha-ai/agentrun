@@ -4955,6 +4955,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     image: str | None
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
+    size_file: str | None
     why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
