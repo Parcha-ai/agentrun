@@ -3,6 +3,7 @@
 // is gone, and at its deadline whatever happens.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,14 @@ import { test } from "node:test";
 import { stop, swapping } from "./fixtures/swap-box.mjs";
 
 const FIXTURE = new URL("./fixtures/swap-box.mjs", import.meta.url).href;
+// Running, and not dead awaiting its reaping (a zombie, state Z): a container with no init to reap the orphan still shows
+// it, as box-loop.test.mjs reads it.
 const alive = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[0] !== "Z";
+  } catch (error) {
+    if (error.code !== "ENOENT" || existsSync("/proc/self")) return false;
+  }
   try {
     process.kill(pid, 0);
     return true;
