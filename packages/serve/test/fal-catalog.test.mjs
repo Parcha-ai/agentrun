@@ -208,7 +208,7 @@ test("every featured model is priced end to end on a server's own fal key: a kno
 
 test("a video model is offered only where serve names the input that sets the length fal bills it by; others by their count", () => {
   const offered = (id, category) => offerOf({ id, name: id, category });
-  assert.equal(offered("fal-ai/kling-video/v3/standard/text-to-video", "text-to-video"), undefined, "a decided rate, and no input known to set its length");
+  assert.equal(offered("fal-ai/kling-video/v3/standard/text-to-video", "text-to-video").priced_by, "length", "a decided rate, and duration sets its length");
   assert.equal(offered("fal-ai/some-new/video", "image-to-video"), undefined);
   assert.equal(offered("fal-ai/veo3.1/fast", "text-to-video").priced_by, "length");
   assert.equal(offered("fal-ai/stable-audio-25/text-to-audio", "text-to-audio").priced_by, "length");
