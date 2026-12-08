@@ -332,11 +332,12 @@ test("what a view's light read keeps of each end follows the run's own longest h
   await runWithInputs(server, "run-short", Array.from({ length: CALLS }, (_, i) => ["write", { path: `${i}.txt`, content: "w".repeat(1024 * KIB) }]));
   const seen = { bytes: 0 };
   await viewOverStore(counted(server, seen), "run-short", { origin: "https://run.test", serverSecrets: () => [secret] });
-  // Each end sized for a value of the secret's length (lightKeepOf): 7 bytes for each of its characters, each a row shows
-  // and 16 more, about 14 KiB. Twice the four calls' ends leaves room for the rest of the run's records; ends sized for
-  // the longest key taken are five times longer.
+  // Each end sized for a value of the secret's length (lightKeepOf): the redactor's factor (held-form.ts, 9) in bytes for
+  // each of its characters, each a row shows and 16 more, about 18 KiB. Twice the four calls' ends leaves room for the
+  // rest of the run's records; ends sized for the longest key taken are five times longer.
+  const { WIDEST_FORM_PER_CHARACTER } = await import("../dist/held-form.js");
   const end = lightKeepOf([secret]);
-  assert.equal(end, 7 * (secret.length + 2000 + 16));
+  assert.equal(end, WIDEST_FORM_PER_CHARACTER * (secret.length + 2000 + 16));
   const most = 2 * (CALLS * 2 * end);
   assert.ok(most < CALLS * 2 * LIGHT_STRING_KEEP, "the bound tells the two apart");
   assert.ok(seen.bytes < most, `the view read ${seen.bytes} bytes; ends of ${end} bytes read about ${CALLS * 2 * end}`);
