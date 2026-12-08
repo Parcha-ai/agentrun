@@ -246,6 +246,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // Where the jail must hold, it held: tier A jails the CLI; tier B alone runs it unjailed (Claude Code needs /proc,
   // given with a uid of the pane's own alone), and says so. A failed probe would have thrown above.
   if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required") assert.ok(session.isolation.tier !== "none" || /this host gives tier B alone/.test(session.isolation.why ?? ""), `the jail holds here: ${JSON.stringify(session.isolation)}`);
+  // Run without the jail there, its network is held by the network-only jail (Landlock ABI 4 and a listener, which the
+  // tier B host has): its own ports on loopback alone.
+  if (JAIL && process.env.AGENTRUN_JAIL_TIER_B === "required" && session.isolation.tier === "none") assert.deepEqual(session.isolation.network, { held: true }, JSON.stringify(session.isolation));
   assert.equal(handed.length, 1);
   assert.deepEqual(Object.keys(handed[0]).sort(), ["cli", "port", "token"]);
   assert.equal(handed[0].cli, "claude");
@@ -389,6 +392,8 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
   // The probe held: the stand-in said tier B, which a Claude pane runs without (it needs /proc, tier A alone), not a
   // failed probe, which would have thrown.
   assert.match(session.isolation.why ?? "", /this host gives tier B alone/, JSON.stringify(session.isolation));
+  // Without the jail, its network held: the stand-in's network-only jail answered its probe.
+  assert.deepEqual(session.isolation.network, { held: true }, JSON.stringify(session.isolation));
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the prefix is in place before any terminal starts");
 });
 

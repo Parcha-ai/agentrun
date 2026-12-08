@@ -11,7 +11,7 @@ const TICK_MS = 10;
 const HOLD_MS = 50;
 
 if (isMainThread && process.send) {
-  let timer, last, holds, cpu, elu, from, session, profileTo;
+  let timer, heapTimer, heap, last, holds, cpu, elu, from, session, profileTo;
   const tick = () => {
     const now = performance.now();
     const held = now - last - TICK_MS;
@@ -30,12 +30,15 @@ if (isMainThread && process.send) {
       }
       (holds = []), (cpu = process.cpuUsage()), (elu = performance.eventLoopUtilization()), (from = last = performance.now());
       timer = setInterval(tick, TICK_MS);
+      heap = 0;
+      heapTimer = setInterval(() => (heap = Math.max(heap, process.memoryUsage().heapUsed)), 1_000);
       process.send({ probe: "started" });
     } else if (message?.probe === "stop") {
       tick();
       clearInterval(timer);
+      clearInterval(heapTimer);
       const used = process.cpuUsage(cpu);
-      const figures = { seconds: (performance.now() - from) / 1000, holds, cpu_s: (used.user + used.system) / 1e6, busy: performance.eventLoopUtilization(elu).utilization, peak_rss_mib: Math.round(process.resourceUsage().maxRSS / 1024) };
+      const figures = { seconds: (performance.now() - from) / 1000, holds, cpu_s: (used.user + used.system) / 1e6, busy: performance.eventLoopUtilization(elu).utilization, peak_heap_mib: Math.round(heap / 1024 / 1024), peak_rss_mib: Math.round(process.resourceUsage().maxRSS / 1024) };
       if (session) {
         const { profile } = await session.post("Profiler.stop");
         session.disconnect();

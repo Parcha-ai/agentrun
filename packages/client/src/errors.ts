@@ -53,6 +53,17 @@ export class AgentRunRefused extends AgentRunError {
   }
 }
 
+/** A computer a start was waiting on that had already ended when the start read it: its limits.max_seconds passed
+ *  between reads, or a retry under the start's key found it let go. Never answered as up. `endedBy` is why it went
+ *  (its read's `ended_by`: cap, release, cancel, idle, lost; null where the server does not say). Start another. */
+export class ComputerEnded extends AgentRunError {
+  readonly kind = "refused";
+  constructor(readonly id: string, readonly endedBy: string | null) {
+    super(`Computer ${id} ended before its start was answered (ended_by ${endedBy ?? "unknown"}): start another.`);
+    this.name = "ComputerEnded";
+  }
+}
+
 /** No API key, one that is not a valid header value (refused before any request), or one the server refused (401, 403). */
 export class AgentRunAuthError extends AgentRunError {
   readonly kind = "auth";
