@@ -1,22 +1,28 @@
-// Says when serve's model list falls behind, in one GitHub issue, every week (.github/workflows/model-freshness.yml):
+// Says when serve's model list falls behind, in one GitHub issue, every day (.github/workflows/model-freshness.yml):
 // - pi-ai: the catalog serve pins against npm's latest, per provider, the chat models a newer release adds and drops (the
 //   picker reads that catalog, packages/serve/src/model-form.ts, so a release it lacks is models it does not offer);
 // - each vendor serve takes a key for (MODEL_KEYS), with that key in the job's environment: the chat ids its own models
 //   list serves that the pinned catalog does not list, and those the catalog lists that the vendor no longer serves;
 // - a model gateway (MODEL_GATEWAY_URL and MODEL_GATEWAY_KEY, LiteLLM's /model/info, else /v1/models): its chat models
 //   that serve's own price lookup (packages/serve's catalogPrice) finds no metered price for, which a run behind it is
-//   held and booked unpriced on.
+//   held and booked unpriced on;
+// - OpenRouter's public model list (no key): for the vendors serve's catalog covers (OPENROUTER_VENDORS), the chat models
+//   it listed in the last NEW_DAYS days under an id the pinned catalog lacks, and the catalog's OpenRouter models it
+//   prices otherwise than the catalog does.
 // A source with no key or URL is not checked, and the issue says so. A check that fails (a 401, a 5xx, a timeout) keeps
 // the issue open with the failure in it: only a run whose every configured check succeeds and finds nothing behind
 // closes it.
 //
-// npm's latest pi-ai is code nobody here has reviewed, so it is never imported where a key is. `--catalog-out` reads its
-// ids alone and writes them as JSON, in a job with no secrets (the workflow's first job); the report reads that JSON
-// (`--catalog`). Run with neither, the report starts that reading in a child process with an empty environment.
+// npm's latest pi-ai is code nobody here has reviewed, and OpenRouter's answer is input nobody here wrote, so neither is
+// read where a key is. `--catalog-out` reads the catalog's ids alone and `--openrouter-out` OpenRouter's checked list,
+// each written as JSON, in a job with no secrets (the workflow's first job); the report reads that JSON again, checked
+// again (`--catalog`, `--openrouter`). Run without them, the report starts each reading in a child process with an empty
+// environment.
 //   node scripts/model-freshness.mjs                          the report, on stdout
 //   node scripts/model-freshness.mjs --against 1.5.2          the same, with that release in place of npm's latest
 //   node scripts/model-freshness.mjs --catalog-out <file>     npm's latest catalog ids, as JSON, and nothing else
-//   GH_TOKEN=... node scripts/model-freshness.mjs --catalog <file> --issue --run-url <the run's URL>
+//   node scripts/model-freshness.mjs --openrouter-out <file>  OpenRouter's model list, checked and trimmed, as JSON
+//   GH_TOKEN=... node scripts/model-freshness.mjs --catalog <file> --openrouter <file> --issue --run-url <the run's URL>
 // The report prices the gateway's models with serve's own lookup, so it needs serve built (packages/serve/dist).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -87,12 +93,117 @@ export function unpricedOnGateway(gateway, priceOf) {
   return [...new Set(gateway)].filter(id => !priceOf(id)).sort();
 }
 
+/** How recently OpenRouter listed a model for it to count as new: a week and a day, so a daily run that fails a day or
+ *  two still sees it. */
+export const NEW_DAYS = 8;
+/** OpenRouter's vendor prefix for each vendor serve's catalog covers, with the catalog's providers that list that
+ *  vendor's own ids. A model is in the catalog when its OpenRouter id is (the catalog's `openrouter` provider, which
+ *  the picker offers on an OpenRouter key) or its id matches one of these providers' (modelKey). */
+export const OPENROUTER_VENDORS = Object.freeze({
+  anthropic: ['anthropic'], openai: ['openai'], google: ['google'], 'x-ai': ['xai'], deepseek: ['deepseek'], meta: ['meta'],
+  mistralai: ['mistral'], moonshotai: ['moonshotai'], 'z-ai': ['zai'], minimax: ['minimax'], qwen: ['qwen-token-plan'],
+});
+/** At most this many models, and bytes, are read from OpenRouter (it lists some 500 models in about 1 MB). */
+const OPENROUTER_MAX_MODELS = 5000;
+const OPENROUTER_MAX_BYTES = 16 * 1024 * 1024;
+/** An OpenRouter id: `vendor/model`, an alias's `~`, a variant's `:free`. Nothing else is ever put in the issue. */
+const OPENROUTER_ID = /^~?[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,127}(?::[a-z0-9-]{1,32})?$/;
+/** A per-token USD price as OpenRouter writes it; `-1` is a router's, which has no fixed price. */
+const PRICE = /^(?:-1|\d{1,6}(?:\.\d{1,20})?(?:e-?\d{1,2})?)$/;
+
+/** OpenRouter's /api/v1/models answer as `[{ id, created, chat, openWeight, input, output }]` (input and output in USD per
+ *  1M tokens, null for a router's), else an error that says what is wrong without repeating it. Its whole answer is
+ *  refused for one bad model: a list read in part could say a model is new that is not. */
+export function readOpenRouter(body) {
+  const data = body?.data;
+  if (!Array.isArray(data) || !data.length) throw new Error('OpenRouter\'s answer lists no models');
+  if (data.length > OPENROUTER_MAX_MODELS) throw new Error(`OpenRouter's answer lists more than ${OPENROUTER_MAX_MODELS} models`);
+  return data.map((model, i) => {
+    const id = model?.id;
+    if (typeof id !== 'string' || !OPENROUTER_ID.test(id)) throw new Error(`OpenRouter's model ${i + 1} has no valid id`);
+    if (!Number.isSafeInteger(model.created) || model.created <= 0) throw new Error(`OpenRouter's ${id} has no valid date`);
+    const out = model.architecture?.output_modalities;
+    if (!Array.isArray(out) || out.length > 8 || !out.every(kind => typeof kind === 'string' && /^[a-z_]{1,24}$/.test(kind))) throw new Error(`OpenRouter's ${id} has no valid output`);
+    if (model.is_open_weight != null && typeof model.is_open_weight !== 'boolean') throw new Error(`OpenRouter's ${id} has no valid open-weight flag`);
+    const [input, output] = [model.pricing?.prompt, model.pricing?.completion].map(price => {
+      const n = typeof price === 'string' && PRICE.test(price) ? Number(price) : NaN;
+      if (!Number.isFinite(n) || (n < 0 && n !== -1)) throw new Error(`OpenRouter's ${id} has no valid price`);
+      return n === -1 ? null : Number((n * 1e6).toPrecision(12));
+    });
+    return { id, created: model.created, chat: out.length === 1 && out[0] === 'text', openWeight: model.is_open_weight === true, input, output };
+  });
+}
+
+/** OpenRouter's answer trimmed to what readOpenRouter reads, for the report's job to check again. */
+const trimOpenRouter = body => ({ data: body.data.map(model => ({ id: model.id, created: model.created, is_open_weight: model.is_open_weight, pricing: { prompt: model.pricing.prompt, completion: model.pricing.completion }, architecture: { output_modalities: model.architecture.output_modalities } })) });
+
+/** OpenRouter's public model list, read with no credential, within a deadline and a size: its answer, checked
+ *  (readOpenRouter), and the trimmed JSON (`raw`) that `--openrouter-out` writes. */
+export async function fetchOpenRouter({ timeoutMs = 30_000, maxBytes = OPENROUTER_MAX_BYTES, raw = false } = {}) {
+  const response = await fetch('https://openrouter.ai/api/v1/models', { signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new Error(`openrouter.ai answered ${response.status}`);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new Error(`openrouter.ai answered more than ${maxBytes} bytes`);
+    chunks.push(chunk);
+  }
+  let body;
+  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new Error('openrouter.ai answered what is not JSON'); }
+  const models = readOpenRouter(body);
+  return raw ? trimOpenRouter(body) : models;
+}
+
+/** `id` as the catalog and OpenRouter both spell it: no vendor prefix, alias mark or variant (`:free`), no preview or
+ *  dated suffix (DATED), lower case, dashes for dots. */
+export function modelKey(id) {
+  let key = id.toLowerCase().replace(/^~/, '').replace(/:[a-z0-9-]+$/, '').replace(/^[^/]+\//, '');
+  for (let was; was !== key;) { was = key; key = key.replace(/-preview$/, '').replace(DATED, ''); }
+  return key.replace(/\./g, '-');
+}
+
+/** Same within a cent in a dollar (and a twentieth of a cent per 1M tokens): OpenRouter's prices are per token, so a
+ *  catalog's $0.051 reads back as 0.050999…. */
+const samePrice = (a, b) => Math.abs(a - b) <= Math.max(0.0005, 0.01 * Math.max(a, b));
+
+/** OpenRouter's models (readOpenRouter) against the pinned catalog (`ids` per provider, `costs` its `openrouter` models'
+ *  per-1M prices): `added`, the chat models from a vendor it covers listed in the last NEW_DAYS days that it lacks under
+ *  any spelling (one per model, not one per variant); `repriced`, its OpenRouter models whose list price OpenRouter gives
+ *  otherwise. An open-weight model is not compared: OpenRouter prices it by whichever host serves it. */
+export function diffOpenRouter(models, ids, costs, now = Date.now()) {
+  const listed = new Set(ids.openrouter ?? []);
+  const known = {};
+  for (const [prefix, providers] of Object.entries(OPENROUTER_VENDORS)) {
+    known[prefix] = new Set([...providers.flatMap(provider => ids[provider] ?? []), ...[...listed].filter(id => id.replace(/^~/, '').startsWith(`${prefix}/`))].map(modelKey));
+  }
+  const since = now / 1000 - NEW_DAYS * 86_400;
+  const added = new Map(), repriced = [];
+  for (const model of [...models].sort((a, b) => a.id.localeCompare(b.id))) {
+    const prefix = model.id.replace(/^~/, '').split('/')[0];
+    if (!model.chat || !known[prefix]) continue;
+    const key = `${prefix}/${modelKey(model.id)}`;
+    if (model.created >= since && !listed.has(model.id) && !known[prefix].has(modelKey(model.id)) && !added.has(key)) {
+      added.set(key, { id: model.id, created: model.created, input: model.input, output: model.output });
+    }
+    const cost = costs[model.id];
+    if (cost && !model.openWeight && model.input !== null && model.output !== null && !(samePrice(model.input, cost.input) && samePrice(model.output, cost.output))) {
+      repriced.push({ id: model.id, listed: { input: model.input, output: model.output }, catalog: { input: cost.input, output: cost.output } });
+    }
+  }
+  return { added: [...added.values()], repriced };
+}
+
+/** USD per 1M tokens as the report writes it. */
+const usd = n => (n === null ? 'no fixed price' : `$${Number(n.toPrecision(6))}`);
+const day = seconds => new Date(seconds * 1000).toISOString().slice(0, 10);
+
 /** `ids` as one line of code spans, cut at SHOWN. */
 const listed = ids => `${ids.slice(0, SHOWN).map(id => `\`${id}\``).join(', ')}${ids.length > SHOWN ? `, and ${ids.length - SHOWN} more` : ''}`;
 
 /** The report: `{ behind, failed, text }`. `behind`: a source says the list is behind. `failed`: a source that is
  *  configured could not be checked, so whether it is behind is not known. A source that is not configured is neither. */
-export function report({ pinned, latest, release = {}, catalogFailed, vendors = {}, gateway }) {
+export function report({ pinned, latest, release = {}, catalogFailed, vendors = {}, gateway, openrouter }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## pi-ai');
@@ -118,13 +229,30 @@ export function report({ pinned, latest, release = {}, catalogFailed, vendors = 
   else if (gateway.failed) { failed = true; lines.push(`The check failed (${gateway.failed}).`); }
   else if (!gateway.unpriced.length) lines.push(`serve's catalog prices each of its ${gateway.count} chat models.`);
   else { behind = true; lines.push(`Of its ${gateway.count} chat models, serve's catalog has no metered price for ${gateway.unpriced.length}, so a run on one is unpriced unless the server sets one (AGENT_MODEL_PRICE): ${listed(gateway.unpriced)}.`); }
+  lines.push('', '## OpenRouter');
+  if (!openrouter) lines.push('Not checked.');
+  else if (openrouter.failed) { failed = true; lines.push(`The check failed (${openrouter.failed}).`); }
+  else if (!openrouter.added.length && !openrouter.repriced.length) lines.push(`No new model in the last ${NEW_DAYS} days that serve's catalog lacks, and every catalog model it prices is at the catalog's price.`);
+  else {
+    behind = true;
+    if (openrouter.added.length) {
+      lines.push(`New in the last ${NEW_DAYS} days, and not in serve's catalog:`);
+      for (const m of openrouter.added.slice(0, SHOWN)) lines.push(`- \`${m.id}\`: ${usd(m.input)} in, ${usd(m.output)} out per 1M tokens, listed ${day(m.created)}. https://openrouter.ai/${m.id}`);
+      if (openrouter.added.length > SHOWN) lines.push(`- and ${openrouter.added.length - SHOWN} more.`);
+    }
+    if (openrouter.repriced.length) {
+      lines.push('Priced otherwise than serve\'s catalog says (open-weight models, priced by their host, are not compared):');
+      for (const m of openrouter.repriced.slice(0, SHOWN)) lines.push(`- \`${m.id}\`: OpenRouter ${usd(m.listed.input)} in, ${usd(m.listed.output)} out per 1M tokens; the catalog ${usd(m.catalog.input)} in, ${usd(m.catalog.output)} out. https://openrouter.ai/${m.id}`);
+      if (openrouter.repriced.length > SHOWN) lines.push(`- and ${openrouter.repriced.length - SHOWN} more.`);
+    }
+  }
   return { behind, failed, text: lines.join('\n') };
 }
 
 /** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. Closed only when every
  *  configured check succeeded and none is behind; a failed check keeps it open, or opens it, with the failure in it. */
 export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
-  const head = `The weekly model freshness check ([run](${runUrl}))`;
+  const head = `The daily model freshness check ([run](${runUrl}))`;
   if (!behind && !failed) return open === undefined ? { action: 'none' } : { action: 'close', number: open, body: `${head} finds serve's model list current.` };
   const failure = 'Some of its configured checks failed; each failure is below.';
   const says = behind
@@ -161,7 +289,10 @@ export async function gatewayIds(base, key) {
   }
 }
 
-const catalogAt = async dir => catalogIds((await import(pathToFileURL(join(dir, 'node_modules', PI_AI, 'dist/providers/all.js')).href)).builtinModels().getModels());
+const modelsAt = async dir => (await import(pathToFileURL(join(dir, 'node_modules', PI_AI, 'dist/providers/all.js')).href)).builtinModels().getModels();
+const catalogAt = async dir => catalogIds(await modelsAt(dir));
+/** The catalog's `openrouter` chat models' list prices, per 1M tokens, by id. */
+const openRouterCosts = models => Object.fromEntries(models.filter(m => m.provider === 'openrouter' && (m.type ?? 'chat') === 'chat' && m.cost).map(m => [m.id, { input: m.cost.input, output: m.cost.output }]));
 
 /** npm's latest pi-ai (or `against`): `{ latest, ids }`, its ids read in a directory of its own. */
 async function latestCatalog(against) {
@@ -191,26 +322,45 @@ if (isMain(import.meta)) {
     writeFileSync(out, `${JSON.stringify(await latestCatalog(against))}\n`);
     process.exit(0);
   }
+  const orOut = argOf(args, '--openrouter-out');
+  if (orOut) {
+    writeFileSync(orOut, `${JSON.stringify(await fetchOpenRouter({ raw: true }))}\n`);
+    process.exit(0);
+  }
   const root = fileURLToPath(new URL('..', import.meta.url));
   const pinned = JSON.parse(readFileSync(join(root, 'node_modules', PI_AI, 'package.json'), 'utf8')).version;
-  const current = await catalogAt(root);
-  const given = argOf(args, '--catalog');
-  const scratch = given ? undefined : mkdtempSync(join(tmpdir(), 'model-freshness-catalog-'));
+  const models = await modelsAt(root);
+  const current = catalogIds(models);
+  /** What `given` holds (else what a child, run with `flag` where no key is, writes), checked by `check`. */
+  const readUntrusted = (given, flag, check) => {
+    const scratch = given ? undefined : mkdtempSync(join(tmpdir(), 'model-freshness-read-'));
+    try {
+      const file = given ?? join(scratch, 'read.json');
+      if (scratch) {
+        // Read where no key is: a child whose environment is only the PATH and HOME npm needs.
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), flag, file, ...(against ? ['--against', against] : [])], { stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } });
+        if (child.status !== 0) throw new Error(`reading it failed (${child.error?.message ?? `status ${child.status}`})`);
+      }
+      return check(JSON.parse(readFileSync(file, 'utf8')));
+    } catch (error) {
+      throw new Error(error.code === 'ENOENT' ? 'the job that reads it wrote nothing' : error instanceof SyntaxError ? 'what it wrote is not JSON' : error.message);
+    } finally {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+    }
+  };
   let latest, release = {}, catalogFailed;
   try {
-    const file = given ?? join(scratch, 'latest.json');
-    if (scratch) {
-      // Read where no key is: a child whose environment is only the PATH and HOME npm needs.
-      const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--catalog-out', file, ...(against ? ['--against', against] : [])], { stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } });
-      if (child.status !== 0) throw new Error(`reading it failed (${child.error?.message ?? `status ${child.status}`})`);
-    }
-    const read = readCatalog(JSON.parse(readFileSync(file, 'utf8')));
+    const read = readUntrusted(argOf(args, '--catalog'), '--catalog-out', readCatalog);
     latest = read.latest;
     if (latest !== pinned) release = diffCatalogs(current, read.ids);
   } catch (error) {
-    catalogFailed = error.code === 'ENOENT' ? 'the job that reads it wrote nothing' : error.message;
-  } finally {
-    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    catalogFailed = error.message;
+  }
+  let openrouter;
+  try {
+    openrouter = diffOpenRouter(readUntrusted(argOf(args, '--openrouter'), '--openrouter-out', readOpenRouter), current, openRouterCosts(models));
+  } catch (error) {
+    openrouter = { failed: error.message };
   }
   const vendors = {};
   for (const [vendor, { key, list }] of Object.entries(VENDORS)) {
@@ -226,7 +376,7 @@ if (isMain(import.meta)) {
       gateway = { count: ids.length, unpriced: unpricedOnGateway(ids, id => catalogPrice(prices, id, undefined)) };
     } catch (error) { gateway = { failed: error.message }; }
   }
-  const { behind, failed, text } = report({ pinned, latest, release, catalogFailed, vendors, gateway });
+  const { behind, failed, text } = report({ pinned, latest, release, catalogFailed, vendors, gateway, openrouter });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';
