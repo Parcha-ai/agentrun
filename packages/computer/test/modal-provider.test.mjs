@@ -338,7 +338,10 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	const tags = labelsIn(rec.params().tags);
 	assert.deepEqual(Object.keys(rec.params().tags), ["agentrun", "agentrun-0"], "the labels go to Modal packed");
 	assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["debian:bookworm-slim"]);
-	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work"]);
+	// ENTRYPOINT cleared: an image whose own entrypoint is a program (python, a vLLM server) would run the command as its
+	// arguments and end the sandbox (live 12-08: cgr.dev/chainguard/python, ENTRYPOINT /usr/bin/python, shut down at the
+	// daemon's upload).
+	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
 	const params = rec.params();
 	assert.equal(params.runtime, "vm");
 	assert.equal(params.gpu, undefined);

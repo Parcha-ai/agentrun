@@ -241,10 +241,12 @@ __all__ = [
     "DefinitionCliLearning",
     "DefinitionComputer",
     "DefinitionComputerGpu",
+    "DefinitionComputerImage",
     "DefinitionInput",
     "DefinitionInputCliLearning",
     "DefinitionInputComputer",
     "DefinitionInputComputerGpu",
+    "DefinitionInputComputerImage",
     "DefinitionInputLearning",
     "DefinitionInputModelTiers",
     "DefinitionInputNative",
@@ -467,11 +469,13 @@ __all__ = [
     "GetHeldComputerResponse",
     "GetHeldComputerResponseObject1",
     "GetHeldComputerResponseObject1Gpu",
+    "GetHeldComputerResponseObject1Image",
     "GetHeldComputerResponseObject1Limits",
     "GetHeldComputerResponseObject1ProcessesItem",
     "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
+    "GetHeldComputerResponseObject2Image",
     "GetHeldComputerResponseObject2Limits",
     "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
@@ -805,6 +809,7 @@ __all__ = [
     "ListComputerProvidersResponseObject1",
     "ListComputerProvidersResponseObject1PicksItem",
     "ListComputerProvidersResponseObject1PicksItemGpu",
+    "ListComputerProvidersResponseObject1PicksItemOwnImages",
     "ListComputerProvidersResponseObject1PicksItemSize",
     "ListComputerProvidersResponseObject1PicksItemSizes",
     "ListComputerProvidersResponseObject1PicksItemSizesGpusItem",
@@ -818,6 +823,7 @@ __all__ = [
     "ListComputerProvidersResponseObject2KindsItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItemGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSize",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizes",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem",
@@ -1195,6 +1201,7 @@ __all__ = [
     "RunComputer",
     "RunComputerGpu",
     "RunComputerHeld",
+    "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateInline",
@@ -1278,6 +1285,7 @@ __all__ = [
     "RunSummaryComputer",
     "RunSummaryComputerGpu",
     "RunSummaryComputerHeld",
+    "RunSummaryComputerImage",
     "RunSummaryFactory",
     "RunSummaryFactoryChildrenItem",
     "RunSummaryFactoryControls",
@@ -1420,14 +1428,17 @@ __all__ = [
     "StartHeldComputerBodyLimits",
     "StartHeldComputerBodyNeeds",
     "StartHeldComputerBodyNeedsGpu",
+    "StartHeldComputerBodyNeedsImage",
     "StartHeldComputerResponse",
     "StartHeldComputerResponseObject1",
     "StartHeldComputerResponseObject1Gpu",
+    "StartHeldComputerResponseObject1Image",
     "StartHeldComputerResponseObject1Limits",
     "StartHeldComputerResponseObject1Size",
     "StartHeldComputerResponseObject1TriedItem",
     "StartHeldComputerResponseObject1Why",
     "StartHeldComputerResponseObject1WhyGpu",
+    "StartHeldComputerResponseObject1WhyOwnImages",
     "StartHeldComputerResponseObject1WhySize",
     "StartHeldComputerResponseObject1WhySizes",
     "StartHeldComputerResponseObject1WhySizesGpusItem",
@@ -1437,6 +1448,7 @@ __all__ = [
     "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
     "StartHeldComputerResponseObject1WhySizesTypesItem",
     "StartHeldComputerResponseObject2",
+    "StartHeldComputerResponseObject2Image",
     "StartHeldComputerResponseObject2Limits",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
@@ -1866,7 +1878,7 @@ class _DefinitionComputerRequired(TypedDict):
 
 class DefinitionComputer(_DefinitionComputerRequired, total=False):
     provider: str
-    image: str
+    image: str | DefinitionComputerImage
     gpu: DefinitionComputerGpu
     cpus: float
     memory_mb: int
@@ -1875,6 +1887,14 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     exec: bool
     record: bool
     needs: list[str]
+
+
+_DefinitionComputerImageRequired = TypedDict("_DefinitionComputerImageRequired", {"from": "str"})
+_DefinitionComputerImageOptional = TypedDict("_DefinitionComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class DefinitionComputerImage(_DefinitionComputerImageRequired, _DefinitionComputerImageOptional):
+    pass
 
 
 class DefinitionComputerGpu(TypedDict):
@@ -2393,7 +2413,7 @@ class _DefinitionInputComputerRequired(TypedDict):
 
 class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     provider: str
-    image: str
+    image: str | DefinitionInputComputerImage
     gpu: DefinitionInputComputerGpu
     cpus: float
     memory_mb: int
@@ -2402,6 +2422,14 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     exec: bool
     record: bool
     needs: list[str]
+
+
+_DefinitionInputComputerImageRequired = TypedDict("_DefinitionInputComputerImageRequired", {"from": "str"})
+_DefinitionInputComputerImageOptional = TypedDict("_DefinitionInputComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class DefinitionInputComputerImage(_DefinitionInputComputerImageRequired, _DefinitionInputComputerImageOptional):
+    pass
 
 
 class DefinitionInputComputerGpu(TypedDict):
@@ -3880,12 +3908,20 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
-    image: str
+    image: str | RunSummaryComputerImage
     gpu: RunSummaryComputerGpu
     cpus: float
     memory_mb: int
     why: str
     held: RunSummaryComputerHeld
+
+
+_RunSummaryComputerImageRequired = TypedDict("_RunSummaryComputerImageRequired", {"from": "str"})
+_RunSummaryComputerImageOptional = TypedDict("_RunSummaryComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class RunSummaryComputerImage(_RunSummaryComputerImageRequired, _RunSummaryComputerImageOptional):
+    pass
 
 
 class RunSummaryComputerGpu(TypedDict):
@@ -4681,7 +4717,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     state: Literal["starting", "waiting", "ended"] | None
     ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
     until: str | None
-    image: str | None
+    image: GetHeldComputerResponseObject1Image | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
     size_file: str | None
@@ -4695,6 +4731,11 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
 class GetHeldComputerResponseObject1(_GetHeldComputerResponseObject1Required, total=False):
     tried: list[GetHeldComputerResponseObject1TriedItem]
     processes: list[GetHeldComputerResponseObject1ProcessesItem]
+
+
+class GetHeldComputerResponseObject1Image(TypedDict):
+    ref: str
+    id: str | None
 
 
 class GetHeldComputerResponseObject1Gpu(TypedDict):
@@ -4741,11 +4782,17 @@ class GetHeldComputerResponseObject2(TypedDict):
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
     provider: str
+    image: GetHeldComputerResponseObject2Image | None
     name: str | None
     limits: GetHeldComputerResponseObject2Limits | None
     age_s: int | None
     gpu_seconds: int
     tried: list[GetHeldComputerResponseObject2TriedItem]
+
+
+class GetHeldComputerResponseObject2Image(TypedDict):
+    ref: str
+    id: str | None
 
 
 class GetHeldComputerResponseObject2Limits(TypedDict):
@@ -4846,6 +4893,7 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     isolation: str | None
     gpu: ListComputerProvidersResponseObject1PicksItemGpu | None
     images: list[str]
+    own_images: ListComputerProvidersResponseObject1PicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
     size: ListComputerProvidersResponseObject1PicksItemSize | None
 
@@ -4858,6 +4906,11 @@ class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
 class ListComputerProvidersResponseObject1PicksItemGpu(_ListComputerProvidersResponseObject1PicksItemGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class ListComputerProvidersResponseObject1PicksItemOwnImages(TypedDict):
+    names: str
+    builds: bool
 
 
 class ListComputerProvidersResponseObject1PicksItemSizes(TypedDict):
@@ -4952,6 +5005,7 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     isolation: str | None
     gpu: ListComputerProvidersResponseObject2KindsItemPicksItemGpu | None
     images: list[str]
+    own_images: ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages | None
     sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
 
@@ -4964,6 +5018,11 @@ class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDi
 class ListComputerProvidersResponseObject2KindsItemPicksItemGpu(_ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemOwnImages(TypedDict):
+    names: str
+    builds: bool
 
 
 class ListComputerProvidersResponseObject2KindsItemPicksItemSizes(TypedDict):
@@ -5064,7 +5123,7 @@ class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
 
 class StartHeldComputerBodyNeeds(TypedDict, total=False):
     gpu: StartHeldComputerBodyNeedsGpu
-    image: str
+    image: str | StartHeldComputerBodyNeedsImage
     isolation: Literal["container", "gvisor", "microvm", "vm", "machine"]
     size: str
     cpus: float
@@ -5074,6 +5133,14 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
 class StartHeldComputerBodyNeedsGpu(TypedDict):
     type: str
     count: int
+
+
+_StartHeldComputerBodyNeedsImageRequired = TypedDict("_StartHeldComputerBodyNeedsImageRequired", {"from": "str"})
+_StartHeldComputerBodyNeedsImageOptional = TypedDict("_StartHeldComputerBodyNeedsImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class StartHeldComputerBodyNeedsImage(_StartHeldComputerBodyNeedsImageRequired, _StartHeldComputerBodyNeedsImageOptional):
+    pass
 
 
 class StartHeldComputerBodyLimits(TypedDict, total=False):
@@ -5088,7 +5155,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     provider: str
     kind: Literal["sandbox", "desktop", "phone"]
     until: str | None
-    image: str | None
+    image: StartHeldComputerResponseObject1Image | None
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
     size_file: str | None
@@ -5098,6 +5165,11 @@ class StartHeldComputerResponseObject1(TypedDict):
     gpu_seconds: int
     why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
+
+
+class StartHeldComputerResponseObject1Image(TypedDict):
+    ref: str
+    id: str | None
 
 
 class StartHeldComputerResponseObject1Gpu(TypedDict):
@@ -5135,6 +5207,7 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     isolation: str | None
     gpu: StartHeldComputerResponseObject1WhyGpu | None
     images: list[str]
+    own_images: StartHeldComputerResponseObject1WhyOwnImages | None
     sizes: StartHeldComputerResponseObject1WhySizes | None
     size: StartHeldComputerResponseObject1WhySize | None
 
@@ -5147,6 +5220,11 @@ class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
 class StartHeldComputerResponseObject1WhyGpu(_StartHeldComputerResponseObject1WhyGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class StartHeldComputerResponseObject1WhyOwnImages(TypedDict):
+    names: str
+    builds: bool
 
 
 class StartHeldComputerResponseObject1WhySizes(TypedDict):
@@ -5228,11 +5306,17 @@ class StartHeldComputerResponseObject2(TypedDict):
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
     provider: str
+    image: StartHeldComputerResponseObject2Image | None
     name: str | None
     limits: StartHeldComputerResponseObject2Limits | None
     age_s: int | None
     gpu_seconds: int
     tried: list[StartHeldComputerResponseObject2TriedItem]
+
+
+class StartHeldComputerResponseObject2Image(TypedDict):
+    ref: str
+    id: str | None
 
 
 class StartHeldComputerResponseObject2Limits(TypedDict):
@@ -7336,12 +7420,20 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
-    image: str
+    image: str | RunComputerImage
     gpu: RunComputerGpu
     cpus: float
     memory_mb: int
     why: str
     held: RunComputerHeld
+
+
+_RunComputerImageRequired = TypedDict("_RunComputerImageRequired", {"from": "str"})
+_RunComputerImageOptional = TypedDict("_RunComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class RunComputerImage(_RunComputerImageRequired, _RunComputerImageOptional):
+    pass
 
 
 class RunComputerGpu(TypedDict):
