@@ -106,7 +106,7 @@ function loggedOnce(lines, lead, runId, site, cls, where) {
  * the create; `record.lose(id)` makes that computer's calls answer `record.lostAnswer` and its provider no longer list
  * it. The runner's log lines and the run's stop words are kept.
  */
-async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }) } = {}) {
+async function claim({ recreates, launchRetry = { pausesMs: [], withinMs: 0, totalMs: 0 }, spec = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }) } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-provider-words-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -117,7 +117,7 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     sealedKeys: { get: async (name) => keys.get(name), put: async (name, sealed) => void keys.set(name, sealed), remove: async () => {}, all: async () => [], clock: async () => Date.now() },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
   };
-  const record = { created: [], lines: [], stopped: [], createFails: undefined, lost: new Set(), lostAnswer: undefined };
+  const record = { creates: 0, created: [], lines: [], stopped: [], createFails: undefined, lost: new Set(), lostAnswer: undefined };
   const held = new Map();
   const provider = {
     id: "fake",
@@ -127,6 +127,7 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     list: async () => ({ ok: true, value: [] }),
     async create(spec) {
+      record.creates += 1;
       if (record.createFails) return { ok: false, error: record.createFails };
       record.created.push(spec);
       const id = `c${record.created.length}`;
@@ -163,8 +164,9 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
-    // Each start is tried once: a provider not reached tried again is workspace-computer-launch-retry.test.mjs's.
-    launchRetry: { pausesMs: [], withinMs: 0, totalMs: 0 },
+    // Each start is tried once unless a test turns retries on: a provider not reached tried again is
+    // workspace-computer-launch-retry.test.mjs's.
+    launchRetry,
   });
   return { record, run };
 }
@@ -317,8 +319,15 @@ test("a create its provider fails for this server's missing computerd build ends
   assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
 });
 
-test("a create whose daemon is not this release's ends the run saying the server's parts are on different releases, never that the provider refused it or that trying again starts a new one; both sha256s on the claim's release line", async () => {
-  const { record, run } = await claim();
+test("a create whose daemon is not this release's ends the run saying the server's parts are on different releases, never that the provider refused it or that trying again starts a new one; it is tried once with retries on, and both sha256s are on the claim's release line", async () => {
+  const launchRetry = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
+  // The control: with the same retries, a provider not reached is tried again, so the count below would see a retry.
+  const control = await claim({ launchRetry });
+  control.record.createFails = { code: "unreachable", message: "connect ECONNREFUSED 127.0.0.1:2375" };
+  assert.ok(await firstStart(await control.run()));
+  assert.ok(control.record.creates > 1, `a provider not reached is tried again: ${control.record.creates} creates`);
+
+  const { record, run } = await claim({ launchRetry });
   const said = "agentrun-dial said: agentrun-dial: the daemon from https://attach.example/v2/computers/daemon?arch=amd64 reads sha256 278de50694b0, not b15aaf591b4f, so nothing runs; computer-6da4eb300dbf did not dial this server: agentrun-dial exited 4";
   record.createFails = { code: "daemon_mismatch", message: said };
   const error = await firstStart(await run());
@@ -326,7 +335,7 @@ test("a create whose daemon is not this release's ends the run saying the server
   assert.equal(error.code, "computer_unavailable");
   assert.equal(error.message, `Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
   assert.doesNotMatch(error.message, /refused|no longer has it|try again|attach\.example|278de506|AGENTRUN_/i);
-  assert.equal(record.created.length, 0, "no second computer is started for it");
+  assert.equal(record.creates, 1, "one create, never tried again");
   assert.deepEqual(record.lines.filter((line) => line.includes("278de50694b0")), [`run run-1 claim: release: ${said}`]);
 });
 
