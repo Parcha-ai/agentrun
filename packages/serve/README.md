@@ -5526,7 +5526,9 @@ With Archil on (Mode 2), uploads live on Archil, not in `DIR`, so a runner needs
 keeps them on an Archil disk of its own, `agentrun-<server id>-files`, made by its first upload, at
 `files/<file_id>/` (the same bytes and record). Listing, reading and deleting read that disk; the routes, limits and
 answers are the ones above, but the bytes are held in the server's memory (up to 50 MiB a file) instead of streamed to
-disk. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
+disk. A file a request in a workspace makes is also named in that workspace's index, `files/workspaces/<digest>/<file_id>`,
+so a workspace's `GET /v2/files` reads only its own files' records. The first such list after an upgrade reads every
+record and names the older files in the background; `files/workspaces/indexed` marks the index whole. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
 is queued, for at most 45 s. The server copies 2 files at a time across all the runs it is starting, because Archil
 resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
