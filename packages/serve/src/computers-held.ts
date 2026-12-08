@@ -294,7 +294,8 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
  *  calls run as that user, and /etc is root's. */
 export const SIZE_FILE = `${WORK}/.agentrun/size`;
 
-/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec):
+/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec, and a
+ *  call's exec.run and process.start, computer-exec.ts sizedCall):
  *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
  *  and AGENTRUN_SIZE (its name), each where the size says it; none for none known. */
 export function sizeEnv(size: Json | null): Record<string, string> {
