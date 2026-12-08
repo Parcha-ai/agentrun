@@ -2,9 +2,9 @@
 // runner lost the claim: the request out at the loss is booked cut at its hold. The claim that takes the run over must
 // not run that open compile turn as the job's turn: told to finish in the cap's words, refused, then parked for a raise
 // (input_required) on spend that was only ever learning's. One rule: the run's status comes from how the job's own turn
-// ended. Learning spend that leaves the cap no room is the learning's: dropped in the reason the learning code keeps for
-// the cap (no_budget), the spend still booked; never a budget pause, a wrap-up note in the compile turn, or a run failed
-// over its cap.
+// ended. Learning spend that leaves the cap no room is the learning's: the next claim asks its compile turn again within
+// learning's own bound past the cap (learning-work.ts learningCeilingOf), the spend still booked; never a budget pause,
+// a wrap-up note in the compile turn, or a run failed over its cap.
 // pi through the adapter loop (conformance-pi-adapter.mjs) on the end-of-run step, runners on one store whose clock the
 // case moves past each lost claim (adapter-pi-cap-raise-crash.test.mjs's way).
 import assert from "node:assert/strict";
@@ -156,20 +156,33 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
   return { server, store: stores.at(-1), row, sent };
 }
 
-test("a capped pi run lost mid compile turn: the next claim takes the open compile turn as learning's; the run ends completed with its answer, its learning dropped no_budget, never parked", { timeout: 120_000 }, async (t) => {
+test("a capped pi run lost mid compile turn: the next claim takes the open compile turn as learning's and asks it again within learning's bound past the cap; the run ends completed with its answer, never parked, its learning never dropped for the cap", { timeout: 120_000 }, async (t) => {
   // The compile turn's request is out at the loss, booked cut at its hold (about $0.50, its worst case), which leaves the
-  // cap no room for another: the next claim's compile ask is refused by the cap, still learning's request, never a park.
+  // cap no room for another: the next claim's compile ask is learning's, admitted by learning's own bound past the cap
+  // (learning-work.ts learningCeilingOf), never a park and never a budget pause.
+  await askedAgainPastCap(t, { modelOf: () => SONNET });
+});
+
+test("a run whose own model key holds just its cap asks its compile turn past it all the same: while it learns, its key holds learning's runaway bound past the cap too", { timeout: 120_000 }, async (t) => {
+  // The key's budget is the cap ($0.52, as a host mints a run's key): the next claim's compile ask passes it, admitted by
+  // the key's room for learning (the cap's max($2, 2x) past it), never refused at the key.
+  await askedAgainPastCap(t, { modelOf: () => SONNET, modelKeyUsd: () => 0.52 });
+});
+
+/** Run-1 lost mid compile turn under a $0.52 cap with the cap's options `runCap`, then claimed again: its compile turn is
+ *  asked again on the next claim, past the cap, and the run ends completed with its answer. */
+async function askedAgainPastCap(t, runCap) {
   const COMPILE = { mode: "new", reference: "REF", traces: [], tools: [], judges: false };
   const endOfRun = createReflectHook({
     facts: async () => ({ learns: true, costUsd: 0 }),
     feedback: async () => [],
     correctionRefused: async () => [],
     compileFacts: async () => COMPILE,
-    checkDraft: async () => ({ errors: ["no draft is expected under a cap with no room"] }),
-    commit: async () => assert.fail("nothing is committed under a cap with no room"),
+    checkDraft: async () => ({ errors: ["the scripted answer is no draft"] }),
+    commit: async () => assert.fail("nothing is committed: the draft was refused"),
   });
-  const { server, store, row, sent } = await lostRun(t, { capUsd: 0.52, runCap: { modelOf: () => SONNET }, held: isCompile, losses: 1, endOfRun });
-  assert.equal(sent.filter(isCompile).length, 1, `the compile turn went out once, at the loss: ${sent.length} requests`);
+  const { server, store, row, sent } = await lostRun(t, { capUsd: 0.52, runCap, held: isCompile, losses: 1, endOfRun });
+  assert.equal(sent.filter(isCompile).length, 2, `the compile turn went out at the loss and again on the next claim: ${sent.length} requests`);
   const budgets = await rootEntries(store, "agentrun.budget");
   const wrapUps = await rootEntries(store, "agentrun.cap_wrapup");
   assert.deepEqual(budgets, [], `no budget pause for learning spend: ${JSON.stringify(budgets)}`);
@@ -181,5 +194,6 @@ test("a capped pi run lost mid compile turn: the next claim takes the open compi
   const answers = timeline.filter((one) => one.kind === "final_answer").map((one) => one.text);
   assert.ok(answers.includes(ANSWER), `the job's answer is the run's: ${JSON.stringify(answers)}`);
   const kept = await server.learning.proposal("run-1");
-  assert.deepEqual([kept?.proposal?.state, kept?.proposal?.reason], ["dropped", "no_budget"], `the learning dropped for the cap's short room: ${JSON.stringify(kept?.proposal)}`);
-});
+  assert.equal(kept?.proposal?.state, "dropped", JSON.stringify(kept?.proposal));
+  assert.ok(!["no_budget", "learning_bound"].includes(kept?.proposal?.reason), `the compile turn was answered, never dropped for the cap: ${JSON.stringify(kept?.proposal)}`);
+}

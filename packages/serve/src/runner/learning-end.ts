@@ -53,9 +53,8 @@ import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../
 import type { SignInReader } from "../run-view.js";
 import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
-import { rateOfLimits } from "../run-limits.js";
 import { shadowRunId } from "../learn/audit.js";
-import { keyedBesideOf, noteLearningDeadline } from "../learning-work.js";
+import { keyedBesideOf, learningCeilingOf, learningOverCapOf, noteLearningDeadline } from "../learning-work.js";
 import { getMcpServer } from "../mcp-store.js";
 import { resolvedMcpKey } from "../mcp-workspace.js";
 import { readApprovers } from "../server-approvers.js";
@@ -133,12 +132,10 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
   const hookFor = (seed: string, round: number, mustHold: string | undefined) => createReflectHook({
     round,
     ...(deps.log ? { log: deps.log } : {}),
-    // A run its cap stopped has no room left, and one whose spend is unknown under a cap cannot be kept within it. The cap
-    // is the run's now (capNowOf: its newest raise's, else its launch's), the one its requests were admitted under. Its
-    // spend under that cap is what the run's own gates read (capSpendOf: a request with no price of its own at the figure
-    // it was held at, and what an earlier end's audit shadow took beside it), never the cost a person is shown, which is
-    // unknown once one request's is. Either unknown: the spend is unknown, never read as the whole cap. A person's stop
-    // comes to the hook as its `cut`.
+    // The run's cost so far, the job's as the step starts. Its cap is never read here: the cap bounds the agent's work,
+    // never its learning, so a run that spent its whole cap (or whose spend under it is unknown) is still asked its
+    // compile turn, held only by its learning's runaway bound (learning-work.ts learningCeilingOf, which its requests'
+    // admissions read: adapter-loop.ts, sdk-loop.ts). A person's stop comes to the hook as its `cut`.
     facts: async (runId) => {
       const entries = await runEntries(deps.store, runId, BACKGROUND_CONTEXT);
       // The run's spend so far by the one rule its end stores its cost by (metrics.ts runCostOf, as the store view reads
@@ -149,12 +146,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       // earlier one) keeps it unknown; one a crash cut booked at its hold is an upper bound, not a spend: the job's and the
       // compile's figures say no "at most", so they stay unknown, as the run's stored cost reads once it ends.
       const booked = runCostOf(entries, { unbooked: isCliRecord(entries) && cliModelWorked(entries) });
-      const costUsd = booked.atMost > 0 ? null : booked.usd;
-      if (launch.maxCostUsd === undefined) return { learns: true, costUsd };
-      const capUsd = capNowOf(launch.maxCostUsd, entries)!;
-      // On a run with rates, the cap and its spend are both the host's dollars.
-      const spentUsd = await capSpendOf(deps.store, runId, entries, rateOfLimits(launch.limits));
-      return { learns: true, costUsd, capUsd, spentUsd, capReached: spentUsd !== null && spentUsd >= capUsd };
+      return { learns: true, costUsd: booked.atMost > 0 ? null : booked.usd };
     },
     // A grade's feedback round always has something new, the grade's words (feedback-round.ts), whatever the job did.
     nothingNew: async (runId) => !pendingFeedbackOf(await runEntries(deps.store, runId, BACKGROUND_CONTEXT)) && onlyLearnedWorkflows(await runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false })),
@@ -263,23 +255,25 @@ export async function shadowBesideOf(store: Pick<Store, "runs">, runId: string):
   return figure(cap) ? cap : null;
 }
 
-/** What run `runId`'s cap leaves its audit's shadow run at its end (runner/audit.ts startAudit): the cap it is held to now
- *  (capNowOf: its newest raise's, else `launchCapUsd`), less what it spent under it (capSpendOf over `entries`, its
- *  journal: its job, its follow-ups, its compile turns). Null when that spend is unknown. On a run with rates
- *  (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the child's own cap, which
- *  carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its learning work spends
- *  beside it (capSpendOf), so the child never spends past what the run's cap left. */
-export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number | null> {
+/** What run `runId`'s learning bound leaves its audit's shadow run at its end (runner/audit.ts startAudit): never what its
+ *  cap leaves, which bounds the agent's work, not its learning, but its learning ceiling (learning-work.ts
+ *  learningCeilingOf over the cap it is held to now, capNowOf: its newest raise's, else `launchCapUsd`), less what it
+ *  spent under it (capSpendOf over `entries`, its journal: its job, its follow-ups, its compile turns, its learning
+ *  work). A run that spent its whole cap still leaves its shadow the runaway bound; one whose spend is unknown leaves it
+ *  that bound alone (learningOverCapOf), never nothing: the shadow is never skipped for what the job spent. Never below 0.
+ *  On a run with rates (`rateOf`), the cap and its spend are the host's dollars, and what is left is given as the
+ *  child's own cap, which carries no rates: its providers' dollars at the highest rate, as the run's cap counts what its
+ *  learning work spends beside it (capSpendOf). */
+export async function auditRoomOf(store: Pick<Store, "runs" | "settings">, runId: string, launchCapUsd: number, entries: readonly EntryLike[], rateOf?: RateOf): Promise<number> {
   const capUsd = capNowOf(launchCapUsd, entries)!;
   const spent = await capSpendOf(store, runId, entries, rateOf);
-  if (spent === null) return null;
-  return rateOf ? (capUsd - spent) / rateOf(undefined) : capUsd - spent;
+  const left = spent === null ? learningOverCapOf(capUsd) : Math.max(0, learningCeilingOf(capUsd) - spent);
+  return rateOf ? left / rateOf(undefined) : left;
 }
 
-/** What run `runId`'s cap leaves at its end (auditRoomOf over its journal read now): what a check on its own key shares
- *  among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. Null when its spend is
- *  unknown. */
-export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number | null> {
+/** What run `runId`'s learning bound leaves at its end (auditRoomOf over its journal read now): what a check on its own
+ *  key shares among its replay runs (runner/promotion.ts keyedCapOf), in their dollars on a run with rates. */
+export async function roomAtEndOf(store: Store, runId: string, launchCapUsd: number, rateOf?: RateOf): Promise<number> {
   return auditRoomOf(store, runId, launchCapUsd, await runEntries(store, runId, BACKGROUND_CONTEXT), rateOf);
 }
 

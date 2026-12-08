@@ -95,9 +95,9 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   assert.deepEqual([walk.status, walk.body.id, walk.body.tried.map((one) => one.provider)], [200, got.id, ["faux-dial", "faux-desktop"]], `the walk's id reads the computer it came up as: ${JSON.stringify(walk.body)}`);
 
   const released = await server.api("DELETE", `/computers/held/${got.id}`);
-  assert.deepEqual([released.status, released.body], [200, { id: got.id, released: true, run_status: "cancelled" }], JSON.stringify(released.body));
+  assert.deepEqual([released.status, released.body], [200, { id: got.id, released: true, run_status: "cancelled", processes: [] }], JSON.stringify(released.body));
   assert.deepEqual((await server.api("GET", "/computers/held")).body.computers, [], "a released computer is not listed");
-  assert.deepEqual((await server.api("DELETE", `/computers/held/${got.id}`)).body, { id: got.id, released: true, run_status: "cancelled" }, "a second release answers released too");
+  assert.deepEqual((await server.api("DELETE", `/computers/held/${got.id}`)).body, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.equal((await server.api("POST", `/computers/held/${got.id}/call`, { method: "ping" })).status, 409, "a computer let go takes no call");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");
 });
@@ -621,6 +621,25 @@ test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGEN
   assert.deepEqual(sizeEnv(null), {});
 });
 
+test("a command's kept end goes once its keep is over (EXEC_KEEP_MS, a test's timing.execKeepMs); one with no end kept stays while its computer is held and goes once its run has ended", async () => {
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const got = (await routes.route("startHeldComputer", { body: { kind: "sandbox" } })).body;
+  const key = (processId) => `computers.exec.${got.id}.${processId}`;
+  await routes.walks.putIfAbsent(key("p1"), { started_at: 1, end: { exit_code: 0, signal: null, ended_by: "itself" } });
+  await routes.walks.putIfAbsent(key("p2"), { started_at: 2 });
+  // Its commands' rows and its exec gate (computers.execgate.<id>, closed by the release).
+  const execRows = () => [...routes.walks.rows.keys()].filter((one) => one.startsWith("computers.exec")).sort();
+  const sweep = () => routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5, execKeepMs: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await sweep();
+  assert.deepEqual(execRows(), [key("p2")], "the end kept past its keep goes; a command with none kept stays while its computer is held");
+  await routes.route("releaseHeldComputer", { id: got.id });
+  assert.ok(execRows().includes(`computers.execgate.${got.id}`), JSON.stringify(execRows()));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await sweep();
+  assert.deepEqual(execRows(), [], "and goes once its computer's run has ended");
+});
+
 test("a walk keeps the size asked: each next provider gets its own fit of it, an exact type's pinned image never carried to the next", async () => {
   const sandbox = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
   const typed = entryOf(defineProvider({ id: "atyped", label: "Typed", keys: [], metered: true, mounts: [], network: ["none"], sizes: { sandbox: { default: { name: "2c-4g", cpus: 2, memoryGb: 4 } } }, capabilities: [sandbox, { ...sandbox, type: "cpu-4x8", image: "snap-build", size: { cpus: 4, memoryGb: 8 } }], load: async () => ({}) }));
@@ -745,10 +764,10 @@ test("DELETE /computers/held/{id}: once the hold reads released, the run is read
     return { calls, release: (timing) => heldComputersRoute("releaseHeldComputer", call, { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing, walks: memoryWalks() }, { id: "run-1", query: new URLSearchParams() }) };
   };
   const ended = releaseOf([WAITING, RELEASED("queued"), RELEASED("queued"), RELEASED("cancelled")]);
-  assert.deepEqual((await ended.release({ pollMs: 5 })).body, { id: "run-1", released: true, run_status: "cancelled" });
+  assert.deepEqual((await ended.release({ pollMs: 5 })).body, { id: "run-1", released: true, run_status: "cancelled", processes: [] });
   assert.equal(ended.calls.filter((one) => one === "GET /runs/run-1").length, 4, "read once to find it, then until the run ended");
   const late = releaseOf([WAITING, RELEASED("queued")]);
-  assert.deepEqual((await late.release({ pollMs: 5, releaseMs: 30 })).body, { id: "run-1", released: true, run_status: "queued" });
+  assert.deepEqual((await late.release({ pollMs: 5, releaseMs: 30 })).body, { id: "run-1", released: true, run_status: "queued", processes: [] });
   await assert.rejects(releaseOf([WAITING]).release({ pollMs: 5, releaseMs: 30 }), refusedWith("computer_not_released"));
 });
 
