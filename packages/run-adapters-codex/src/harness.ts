@@ -221,6 +221,24 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
 
+/** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
+export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
+
+/**
+ * A Codex `webSearch` item's call input, as the timeline labels a web_search call: a search's query (and its queries,
+ * when Codex lists them), a page it opened (`url`), or what it looked for on one (`url`, `pattern`).
+ */
+export function webSearchInput(item: { query?: unknown; action?: unknown }): Record<string, unknown> {
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
+  const action = (typeof item.action === 'object' && item.action !== null ? item.action : {}) as Record<string, unknown>;
+  const queries = Array.isArray(action.queries) ? action.queries.map(text).filter((q): q is string => q !== undefined) : [];
+  const url = text(action.url);
+  if (action.type === 'openPage' && url) return { url };
+  if (action.type === 'findInPage' && url) return { url, ...(text(action.pattern) ? { pattern: action.pattern } : {}) };
+  const query = text(action.query) ?? queries[0] ?? text(item.query);
+  return { ...(query ? { query } : {}), ...(queries.length ? { queries } : {}) };
+}
+
 /** A Codex item's replay policy: a command whose every action reads is `safe`; any other command, and every patch, `never`. */
 export function codexItemReplay(item: { type?: string; commandActions?: { type?: string }[] }): ReplayPolicy {
   if (item.type !== 'commandExecution') return 'never';
@@ -1010,12 +1028,34 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         driveFiles.changed({ tool: item.type === 'commandExecution' ? 'shell' : 'apply_patch', callId: item.id, ...(paths.length ? { paths } : {}) });
       };
 
+      /**
+       * A search the provider ran inside a model request (Codex's `webSearch` item, its web_search on), once Codex
+       * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
+       * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
+       * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
+       * model searched, and a resume repeats nothing. The host's record takes a call id once, so a resume adds no row.
+       */
+      const searched = async (item: Record<string, any>) => {
+        if (typeof item.id !== 'string' || !item.id) return;
+        const input = webSearchInput(item);
+        const start = await calls.begin({ callId: item.id, name: 'web_search', input, replay: 'safe' });
+        if (start.run) await calls.end(item.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const own = options.ownCalls;
+        if (!own) return;
+        await own.opened(item.id, 'web_search', input);
+        await own.ended(item.id, WEB_SEARCH_OUTCOME, false);
+      };
+
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        else if (n.method === 'item/completed' && p.item) {
+        else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
+          const done = searched(p.item).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+          ending.add(done);
+          void done.finally(() => ending.delete(done));
+        } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
           void done.finally(() => ending.delete(done));
