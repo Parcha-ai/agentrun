@@ -366,7 +366,7 @@ async function plantSocket(folder, name = "sock", childPid = () => {}) {
       process.stderr.write(String(error.code) + ": " + error.message + "\\n");
       process.exitCode = 1;
     });
-    server.listen("./" + process.argv[1], () => process.exit(0));
+    server.listen("./" + process.argv.at(-1), () => process.exit(0));
   `, name], { cwd: folder, stdio: ["ignore", "ignore", "pipe"] });
   childPid(child.pid);
   child.stderr.setEncoding("utf8");
