@@ -5122,6 +5122,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   UsageLine: { unpriced_runs: { type: "integer", minimum: 0, description: "How many of the runs counted on this line have a cost no one knows on it: they add no dollars to `usd`, so no sum passes them off as $0.", "x-agentrun-serve": "costsofar/1" }, not_metered_calls: { type: "integer", minimum: 1, description: "On the `tools` meter's line, set when the runs counted made tool calls with no price (an MCP tool its owner set none for): how many. They are outside `usd`.", "x-agentrun-serve": "mcpservers/1" } },
   Run: {
     existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
+    pane: { type: "string", enum: ["codex", "pi", "claude", "agy"], description: "EXPERIMENTAL: the CLI a pane run is a live session of (its start's `pane`). A pane takes its messages in that CLI, attached with `agentrun <cli> --run <run id>`: POST /runs/{run_id}/messages refuses them (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/3" },
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
