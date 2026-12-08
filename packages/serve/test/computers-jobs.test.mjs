@@ -179,6 +179,30 @@ test("gpu_seconds is each computer's interval, its provider's create to its dele
   assert.equal((await get()).gpu_seconds, 0);
 });
 
+test("age_s counts from a computer's start to now while it is held, and to its run's end once it ended: a read or a listing an hour later says the age it ended at", async () => {
+  const start = Date.parse("2026-12-08T12:00:00Z");
+  let clock = start + 95_000;
+  let read = { status: "queued", ended_at: null, held: { state: "waiting", until: new Date(start + 600_000).toISOString(), minutes: 10, agent: false } };
+  const run = () => ({ run_id: "run-1", status: read.status, created_at: new Date(start).toISOString(), ended_at: read.ended_at, labels: { "agentrun.mcp": "computer", [JOB.name]: "aged" }, computer: { kind: "sandbox", provider: "modal", gpu: null, held: read.held } });
+  const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path }) => {
+    if (method === "GET" && path === "/runs") return reply({ runs: [run()], next_cursor: null });
+    assert.equal(`${method} ${path}`, "GET /runs/run-1");
+    return reply(run());
+  };
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(clock), walks: memoryWalks(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const get = async () => (await heldComputersRoute("getHeldComputer", call, deps, { id: "run-1", query: new URLSearchParams() })).body;
+  const list = async () => (await heldComputersRoute("listHeldComputers", call, deps, { query: new URLSearchParams() })).body.computers;
+  assert.equal((await get()).age_s, 95, "held: to now");
+  assert.deepEqual((await list()).map((one) => one.age_s), [95]);
+  // Let go at 120 s; read an hour later.
+  read = { status: "cancelled", ended_at: new Date(start + 120_000).toISOString(), held: { state: "released", minutes: 10, agent: false, why: "release" } };
+  clock = start + 3_600_000;
+  const ended = await get();
+  assert.deepEqual([ended.state, ended.age_s], ["ended", 120], JSON.stringify(ended));
+  assert.deepEqual((await list()).map((one) => [one.state, one.age_s]), [["ended", 120]]);
+});
+
 test("computers_start sends name and max_seconds as the route's name and limits.max_seconds, a refusal named back as the tool's argument; computers_list sends its name as the list's", async () => {
   const sent = [];
   const refusal = { error: { code: "input_invalid", message: "m", retryable: false, request_id: "req_test", fields: [{ field: "limits.max_seconds", reason: "not_an_option", message: "limits.max_seconds is a whole number" }] } };
