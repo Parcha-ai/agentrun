@@ -92,7 +92,9 @@ function find(hay: string, needle: string, from: number): number {
 }
 
 /** `text` with A-Z lowered and nothing else changed, so each offset is the same in both. */
-export const asciiLower = (text: string): string => text.replace(/[A-Z]+/g, (upper) => upper.toLowerCase());
+export const asciiLower = (text: string): string => (NOT_ASCII.test(text) ? text.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()) : text.toLowerCase());
+/** A character past ASCII, which toLowerCase can change (the Kelvin sign to "k") or make longer. */
+const NOT_ASCII = /[^\u0000-\u007f]/;
 
 // ---- Shapes.
 
@@ -731,6 +733,7 @@ function places(hay: string, needle: string, out: Span[]): void {
 }
 
 const isSeparator = (code: number) => code === 45 || code === 95 || code === 58 || code === 46;
+const SEPARATORS = /[-_:.]+/g;
 
 /** Each place a folded needle stands in `text`: its digits in order, in any case, at most one separator between any
  *  two. Found in the text lowered with its separators gone, each character's offset in the text kept, and a place kept
@@ -738,25 +741,18 @@ const isSeparator = (code: number) => code === 45 || code === 95 || code === 58 
 function foldSpans(text: string, folds: readonly string[], out: Span[]): void {
   // The text lowered, then read once for its separators.
   scanned.chars += 2 * text.length;
-  const lower = asciiLower(text);
-  const at = new Int32Array(text.length);
-  const parts: string[] = [];
+  const flat = asciiLower(text).replace(SEPARATORS, "");
+  // Most texts hold none of them: the offsets are kept only for one that does.
+  const found = folds.filter((needle) => needle && find(flat, needle, 0) >= 0);
+  if (!found.length) return;
+  scanned.chars += text.length;
+  const at = new Int32Array(flat.length);
   let count = 0;
-  let from = 0;
-  for (let i = 0; i <= text.length; i++) {
-    if (i < text.length && !isSeparator(text.charCodeAt(i))) {
-      at[count++] = i;
-      continue;
-    }
-    if (i > from) parts.push(lower.slice(from, i));
-    from = i + 1;
-  }
-  const flat = parts.join("");
+  for (let i = 0; i < text.length; i++) if (!isSeparator(text.charCodeAt(i))) at[count++] = i;
   // The start of the stretch each character is in: a stretch ends where two kept characters are more than one apart.
   const stretch = new Int32Array(count);
   for (let k = 1; k < count; k++) stretch[k] = at[k]! - at[k - 1]! > 2 ? k : stretch[k - 1]!;
-  for (const needle of folds) {
-    if (!needle) continue;
+  for (const needle of found) {
     for (let i = find(flat, needle, 0); i >= 0; i = find(flat, needle, i + 1)) {
       const last = i + needle.length - 1;
       if (stretch[last]! <= i) out.push([at[i]!, at[last]! + 1]);
@@ -1036,13 +1032,15 @@ function familiesOf(text: string, needles?: Needles): Families {
  *  `again` join, each as holds builds it once, the first's closing SEPARATOR between them. */
 type JoinKind = "nested" | "strings" | "quoted" | "again" | "both";
 /** A view the whole-text check reads: the text decoded by `decoders`, then squeezed (viewOf), read only where `when`
- *  says the text holds what a decoder decodes (familiesOf). `special`: where viewOf stops to do more than copy. `join`:
+ *  says the text holds what a decoder decodes (familiesOf). `special`: where viewOf stops to do more than copy.
+ *  `decoderAt`: the decoder each ASCII character triggers, by its code (no two of a view share a trigger). `join`:
  *  the view reads that join of the text's JSON strings (joinOf) in place of the text. */
-type ViewSpec = { readonly when: (has: Families) => boolean; readonly decoders: readonly Decoder[]; readonly special: RegExp; readonly join?: JoinKind };
+type ViewSpec = { readonly when: (has: Families) => boolean; readonly decoders: readonly Decoder[]; readonly special: RegExp; readonly decoderAt: readonly (Decoder | undefined)[]; readonly join?: JoinKind };
 const viewSpec = (when: (has: Families) => boolean, decoders: readonly Decoder[], join?: JoinKind): ViewSpec => ({
   when,
   decoders,
   special: new RegExp(`[\\s${decoders.map((decoder) => `\\${decoder.trigger}`).join("")}\\u0000-\\u0008\\u000e-\\u001f\\u007f-\\uffff]`, "g"),
+  decoderAt: Array.from({ length: 128 }, (_, code) => decoders.find((decoder) => decoder.trigger.charCodeAt(0) === code)),
   ...(join ? { join } : {}),
 });
 /** The views of a text read for each held value, in order:
@@ -1123,6 +1121,7 @@ const WORDY = /^[\p{L}\p{N}]$/u;
 
 /** A character of a word: a letter or a digit, of any script, or "_". */
 const WORD_CHAR = /^[\p{L}\p{N}_]$/u;
+const ASCII_WORD = only("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
 
 /** The prefixes code writes before a quote: a word that is exactly one before an apostrophe makes it open a string,
  *  whatever follows. Python's, in any case (r'...', Rb'...', Python 2's ur'...'), held lower case here; and in the case
@@ -1204,12 +1203,15 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       quote = prefix || !(WORDY.test(last) && end < to && WORDY.test(text[end]!));
       if (!quote) differs |= PAIRS;
     }
-    if (WORD_CHAR.test(char)) {
-      if (word === "") [beforeWord, digits] = [last, true];
-      if (word.length < 3) word += char;
-      digits &&= char >= "0" && char <= "9";
-    } else word = "";
-    last = char;
+    // Only an apostrophe of the quoted join asks for the word before it.
+    if (kind === "quoted" && !main) {
+      if (code < 128 ? ASCII_WORD(code) : WORD_CHAR.test(char)) {
+        if (word === "") [beforeWord, digits] = [last, true];
+        if (word.length < 3) word += char;
+        digits &&= char >= "0" && char <= "9";
+      } else word = "";
+      last = char;
+    }
     if (!quote) {
       if (isSpace(code)) endBare(at);
       else if (STRUCTURE(code)) {
@@ -1611,6 +1613,97 @@ function sequenceAt(units: SequenceUnits, intro: number, from: number): { end: n
   scanned.chars += read + 1;
   return ended ? { end: units.next(k), backspaces } : ranOut ? "open" : undefined;
 }
+
+/** The text of viewOf(text, spec, cuts, separates), whatever `cuts`, built with no account of where each character comes
+ *  from; or undefined where a terminal control is in it (viewOf's `marked`), which is read twice (readingsOf). Most texts
+ *  hold no held value in any view, so holds reads this first and builds the view itself only where this is undefined or
+ *  a needle stands in it. It reads each character as viewOf does: whitespace, a control character and a SEPARATOR that
+ *  is not the join's are nothing, and each stretch of non-ASCII characters is squeezed with the ASCII character before
+ *  it, whitespace too. */
+function textOf(text: string, spec: ViewSpec, separates: boolean): string | undefined {
+  // The text read once; what the decoders read and what is squeezed are counted as they are read.
+  scanned.chars += text.length;
+  const { decoderAt } = spec;
+  // The ASCII characters of the view since the last of `pieces`: never more than the text's, as each decoder makes at
+  // most one unit of each character it reads.
+  const bytes = Buffer.allocUnsafe(text.length);
+  const pieces: string[] = [];
+  let count = 0;
+  let marked = false;
+  // The last ASCII character read, whitespace too (-1 for none), which a stretch of non-ASCII ones takes as its lead,
+  // and that stretch ("" for none).
+  let held = -1;
+  let group = "";
+  const flushBytes = () => {
+    if (count > 0) pieces.push(bytes.toString("latin1", 0, count));
+    count = 0;
+  };
+  const flushGroup = () => {
+    scanned.chars += group.length;
+    flushBytes();
+    pieces.push(squeeze(group));
+    group = "";
+  };
+  const read = (code: number) => {
+    if (code >= 128) {
+      if (isControl(code) || code === 0xffff) {
+        if (isTerminal(code)) marked = true;
+        return;
+      }
+      if (group === "" && held >= 0) {
+        // The lead is the last of `bytes`, unless it is whitespace, which is never there.
+        if (!isSpace(held)) count--;
+        group = String.fromCharCode(held);
+      }
+      held = -1;
+      group += String.fromCharCode(code);
+      return;
+    }
+    if (isControl(code)) {
+      if (isTerminal(code)) marked = true;
+      return;
+    }
+    if (group !== "") flushGroup();
+    held = code;
+    if (!isSpace(code)) bytes[count++] = code;
+  };
+  const unit: Sink = (char) => read(char.charCodeAt(0));
+  for (let at = 0; at < text.length && !marked; ) {
+    const code = text.charCodeAt(at);
+    // A printable ASCII character no decoder starts at, the common one, is copied.
+    if (code > 0x20 && code < 0x7f && decoderAt[code] === undefined) {
+      if (group !== "") flushGroup();
+      held = code;
+      bytes[count++] = code;
+      at++;
+      continue;
+    }
+    const end = code < 128 ? (decoderAt[code]?.decode(text, at, unit) ?? -1) : -1;
+    if (end >= 0) {
+      at = end;
+      continue;
+    }
+    if (separates && code === 0xffff) {
+      if (group !== "") flushGroup();
+      flushBytes();
+      pieces.push(SEPARATOR);
+      held = -1;
+    } else read(code);
+    at++;
+  }
+  if (marked) return undefined;
+  if (group !== "") flushGroup();
+  flushBytes();
+  return pieces.length === 1 ? pieces[0]! : pieces.join("");
+}
+
+/** Each view's text of `text` as textOf reads it and as viewOf does (undefined where viewOf marks it), for the test that
+ *  holds the two to one reading. */
+export const viewTexts = (text: string, separates: boolean): { shown: string | undefined; view: string | undefined }[] =>
+  VIEWS.map((spec) => {
+    const view = viewOf(text, spec, undefined, separates);
+    return { shown: textOf(text, spec, separates), view: view.marked === undefined ? view.text : undefined };
+  });
 
 /** The readings of a text through `spec`: its view, or, where a terminal control is in it (`marked`), that view (the
  *  terminal controls dropped, as any control is: an ESC and the letter after it read as text) and the view of the text
@@ -2173,6 +2266,7 @@ function decoded(text: string, from: number, to: number, unit: Sink): void {
 /** A view with its separators ("-", "_", ":", ".") gone, its covered stretches moved to match. */
 function flatOf(view: View): View {
   scanned.chars += view.text.length + view.covered.length;
+  if (!view.covered.length) return { text: view.text.replace(SEPARATORS, ""), covered: [] };
   const parts: string[] = [];
   const kept = new Int32Array(view.text.length + 1);
   let from = 0;
@@ -2270,6 +2364,9 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
     return join;
   };
+  // Whether a view's text is read before the view (textOf): until one does not settle it (a terminal control, a value a
+  // cut covers), as the views after it mostly would not either. So a text costs at most one such read for nothing.
+  let textFirst = true;
   for (const spec of VIEWS) {
     if ((propertyNamesOnly && !spec.join) || !spec.when(has)) continue;
     // A join is read as this reading reads it and, where main's reading pairs its quotes otherwise (PAIRS), as main's
@@ -2277,11 +2374,24 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     // in an operator, the join's fourth pass is main's (joinOf).
     const join = spec.join ? joinFor(spec.join) : undefined;
     const reads = !join ? [undefined] : [join, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join!]).filter((kind) => joinFor(kind).differs & PAIRS).map((kind) => joinFor(kind, true))];
-    for (const read of reads) for (const view of read ? readingsOf(read.text, spec, read.cuts, true) : readingsOf(text, spec, cuts, separated)) if (holdsView(view, spec)) return true;
+    for (const read of reads) {
+      const [from, spans, separates] = read ? [read.text, read.cuts, true] : [text, cuts, separated];
+      // The view's text alone says most views hold nothing. One that holds a needle holds a value unless a cut covers
+      // it, which only the view itself says.
+      if (textFirst) {
+        const shown = textOf(from, spec, separates);
+        if (shown !== undefined) {
+          if (!holdsView({ text: shown, covered: [] }, spec, false)) continue;
+          if (!spans?.length) return true;
+        }
+        textFirst = false;
+      }
+      for (const view of readingsOf(from, spec, spans, separates)) if (holdsView(view, spec, cuts !== undefined)) return true;
+    }
   }
   return false;
-  function holdsView(view: View, spec: ViewSpec): boolean {
-    const covered = cuts ? view.covered : undefined;
+  function holdsView(view: View, spec: ViewSpec, covers: boolean): boolean {
+    const covered = covers ? view.covered : undefined;
     if (holdsIn(view.text, covered, needles.plain)) return true;
     if (spec.join && needles.joined?.length && holdsIn(view.text, covered, needles.joined)) return true;
     if (!needles.hexes.length && !folds.length) return false;
@@ -2290,7 +2400,7 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
     if (holdsIn(lower.text, covered, needles.hexes)) return true;
     if (!folds.length) return false;
     const flat = flatOf(lower);
-    return holdsIn(flat.text, cuts ? flat.covered : undefined, folds);
+    return holdsIn(flat.text, covers ? flat.covered : undefined, folds);
   }
 }
 
