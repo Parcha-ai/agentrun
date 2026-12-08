@@ -263,7 +263,9 @@ test("terminals by id: new starts another with the asked resume, an id attaches 
   await c.sees("resume=none");
   assert.ok(!c.screen.includes("conv-42"));
   const d = await viewer(h, { pty: "t999" });
-  assert.match((await d.control("error")).message, /no terminal t999/);
+  const missing = await d.control("error");
+  assert.match(missing.message, /no terminal t999/);
+  assert.equal(missing.code, "no_terminal", "said in a form a client reads where the close's code is lost");
   await d.until((s) => s.closed, "the close");
   assert.equal(d.closed.code, 4404);
   const e = await viewer(h, { pty: "new", resume: "$(rm -rf /)" });
