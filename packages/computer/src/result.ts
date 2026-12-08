@@ -31,6 +31,13 @@ export interface ComputerError {
 	vendor?: string;
 	/** With code gone, the provider confirmed the machine was deleted or is being deleted. */
 	readonly goneReason?: "provider_deleted";
+	/**
+	 * With code refused: the provider's machines dial in to this server, and it can't take their dial, so no machine was
+	 * made or billed. `relay`: the runner runs in a process of its own and relays no machine's socket; `public_url`: the
+	 * server has no public https address. The server's setup, not the vendor's failure nor the run's: its fix is the
+	 * operator's (the message names it).
+	 */
+	readonly serverLacks?: "relay" | "public_url";
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
