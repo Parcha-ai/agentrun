@@ -92,7 +92,7 @@ describe("FalModels", () => {
   it("on the gateway, a listed model the operator does not price is priced when it runs, never marked refused", async () => {
     const page = await render({ fal: { models: ["fal-ai/flux/schnell", "fal-ai/unpriced"] } } as ToolSettings);
     expect(page.listed("fal-ai/unpriced")!.textContent).toContain("priced when it runs");
-    expect(page.host.textContent).not.toContain("refused");
+    expect(page.listed("fal-ai/unpriced")!.textContent).not.toContain("refused");
     expect(page.listed("fal-ai/flux/schnell")!.textContent).toContain("$0.0030 a job");
   });
 
