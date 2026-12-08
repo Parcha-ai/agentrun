@@ -4,12 +4,12 @@
 // as NotSupportedYet). The Python client's python/tests/test_computers.py, case for case where both have the case.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentRun, AgentRunRefused } from "../dist/index.js";
-import { CHUNK, CommandFailed, Computers, NotSupportedYet, gpuOf } from "../dist/held.js";
-import { FakeComputers } from "../dist/held-testing.js";
+import { CHUNK, CommandFailed, ComputerCallError, Computers, NotSupportedYet, filesHash, filesOf, gpuOf, tarOf } from "../dist/held.js";
+import { FakeComputers, RING_BYTES } from "../dist/held-testing.js";
 import { listener } from "./helpers.mjs";
 
 const JSON_TYPE = { "content-type": "application/json" };
@@ -23,9 +23,10 @@ function fake(t, options) {
 test("a start sends the contract's body and the handle reads its answer", async (t) => {
   const f = fake(t);
   const c = await f.start({ gpu: "H100!", cpus: 8, memoryGb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/cache": "model-cache" }, name: "eval-variant", maxSeconds: 1800 });
-  assert.deepEqual(f.starts, [{ kind: "sandbox", needs: { gpu: { type: "H100", count: 1 }, cpus: 8, memory_gb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/cache": "model-cache" } }, name: "eval-variant", limits: { max_seconds: 1800 } }]);
+  assert.deepEqual(f.starts, [{ kind: "sandbox", wait: false, needs: { gpu: { type: "H100", count: 1 }, cpus: 8, memory_gb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/cache": "model-cache" } }, name: "eval-variant", limits: { max_seconds: 1800 } }]);
   assert.deepEqual([c.provider, c.name, c.gpu, c.image.ref], ["fake", "eval-variant", { type: "H100", count: 1 }, "python:3.12-slim"]);
   assert.match(c.image.id, /^fake-im-/);
+  assert.deepEqual(await c.port(8000), { url: `https://${c.id}-8000.fake.invalid/`, auth: { kind: "none" } }, "a URL that reaches nothing");
   await c.release();
   assert.deepEqual(f.left(), []);
 });
@@ -175,16 +176,165 @@ test("maxSeconds ends the computer, its commands with it", async (t) => {
   assert.equal(existsSync(f.root), false);
 });
 
+const alive = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").slice(readFileSync(`/proc/${pid}/stat`, "utf8").lastIndexOf(")") + 2)[0] !== "Z";
+  } catch {
+    return false;
+  }
+};
+
+async function until(done, what, ms = 10_000) {
+  const deadline = Date.now() + ms;
+  while (!(await done())) {
+    if (Date.now() > deadline) assert.fail(`no ${what} after ${ms} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** A tar of one header (and no body): what a push of something the computer refuses looks like. */
+function rawTar(name, type, link = "") {
+  const block = Buffer.alloc(512);
+  block.write(name, 0);
+  block.write("0000644\0", 100);
+  block.write("0000000\0", 108);
+  block.write("0000000\0", 116);
+  block.write("00000000000\0", 124);
+  block.write("00000000000\0", 136);
+  block.fill(" ", 148, 156);
+  block.write(type, 156);
+  block.write(link, 157);
+  block.write("ustar\x0000", 257);
+  let sum = 0;
+  for (const byte of block) sum += byte;
+  block.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  return Buffer.concat([block, Buffer.alloc(1024)]);
+}
+
+test("a release ends the command's whole group, and waits for it", async (t) => {
+  const f = fake(t);
+  const c = await f.start();
+  await c.exec(["sh", "-c", "sleep 300 & echo $! > bg.pid; wait"]);
+  const pidFile = f.path(c.id, "/work/bg.pid");
+  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim(), "background pid");
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.equal(alive(pid), true);
+  await c.release();
+  assert.equal(alive(pid), false, "the command's background child ended with it, before release resolved");
+});
+
+test("output past the computer's ring is counted as dropped", async (t) => {
+  const f = fake(t);
+  f.on(["chatty"], () => ({ stdout: Buffer.concat([Buffer.alloc(5, "a"), Buffer.alloc(RING_BYTES, "b")]) }));
+  await using c = await f.start();
+  const p = await c.run(["chatty"]);
+  assert.deepEqual([p.stdout.length, p.stdout[0], p.dropped], [RING_BYTES, "b", { stdout: 5, stderr: 0 }]);
+});
+
+test("an upload whose write fails is ended, and the write's error thrown", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "a.txt"), "a");
+  const real = f.backend.call.bind(f.backend);
+  f.backend.call = (id, method, params, timeoutMs) => (method === "tar.push.write" ? Promise.resolve({ ok: false, error: { code: "timeout", message: "no answer" } }) : real(id, method, params, timeoutMs));
+  await using c = await f.start();
+  await assert.rejects(c.push(src, "/work/code"), (error) => error instanceof ComputerCallError && error.code === "timeout");
+  assert.deepEqual(f.calls.map(([, method]) => method), ["tar.push.begin", "tar.push.end"]);
+});
+
+test("a mode change alone is a new tree, and reaches the computer", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "run.sh"), "#!/bin/sh\necho run\n", { mode: 0o644 });
+  chmodSync(join(src, "run.sh"), 0o644);
+  await using c = await f.start();
+  const first = await c.push(src, "/work/code");
+  chmodSync(join(src, "run.sh"), 0o755);
+  const again = await c.push(src, "/work/code");
+  assert.equal(again.skipped, false, "an executable bit is part of the tree");
+  assert.notEqual(again.filesHash, first.filesHash);
+  assert.equal(statSync(f.path(c.id, "/work/code/run.sh")).mode & 0o777, 0o755);
+  assert.equal((await c.run(["./run.sh"], { cwd: "/work/code" })).stdout, "run\n");
+  const [linked, written] = [join(f.root, "linked"), join(f.root, "written")];
+  mkdirSync(linked);
+  mkdirSync(written);
+  symlinkSync("x", join(linked, "l"));
+  writeFileSync(join(written, "l"), "x");
+  chmodSync(join(written, "l"), 0o777);
+  assert.notEqual(await filesHash(await filesOf(linked)), await filesHash(await filesOf(written)), "a symlink is not a file of its target's text");
+});
+
+test("directories go with their modes, an empty one too", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(join(src, "out"), { recursive: true });
+  mkdirSync(join(src, "conf"));
+  chmodSync(join(src, "conf"), 0o750);
+  writeFileSync(join(src, "conf", "c.toml"), "a = 1\n");
+  await using c = await f.start();
+  const pushed = await c.push(src, "/work/code");
+  assert.equal(pushed.files, 1, "files counts files and symlinks, not directories");
+  assert.equal(statSync(f.path(c.id, "/work/code/out")).isDirectory(), true, "an empty directory arrives");
+  assert.equal(statSync(f.path(c.id, "/work/code/conf")).mode & 0o777, 0o750);
+});
+
+test("a push's tar is made a piece at a time, none past one call's", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "big.bin"), randomBytes(CHUNK * 3 + 5));
+  const made = tarOf(await filesOf(src));
+  assert.equal(typeof made[Symbol.asyncIterator], "function", "tarOf yields the tar as it reads the tree");
+  let total = 0;
+  for await (const piece of made) {
+    assert.ok(piece.length <= CHUNK, `a piece of ${piece.length} bytes`);
+    total += piece.length;
+  }
+  assert.ok(total > CHUNK * 3 + 5);
+  await using c = await f.start();
+  const pushed = await c.push(src, "/work/code");
+  assert.equal(pushed.bytes, total);
+  assert.equal(statSync(f.path(c.id, "/work/code/big.bin")).size, CHUNK * 3 + 5);
+});
+
+test("a fake push replaces a symlink, never writing through it", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(src);
+  const outside = join(f.root, "outside.txt");
+  writeFileSync(outside, "keep\n");
+  symlinkSync(outside, join(src, "entry"));
+  await using c = await f.start();
+  await c.push(src, "/work/code");
+  rmSync(join(src, "entry"));
+  writeFileSync(join(src, "entry"), "new\n");
+  await c.push(src, "/work/code");
+  assert.equal(readFileSync(outside, "utf8"), "keep\n", "the link's target is untouched");
+  assert.equal(lstatSync(f.path(c.id, "/work/code/entry")).isSymbolicLink(), false);
+  assert.equal((await c.read("/work/code/entry")).toString(), "new\n");
+});
+
+test("a fake push refuses what the computer refuses", async (t) => {
+  await using c = await fake(t).start();
+  for (const [name, type, code] of [["h", "1", "invalid"], ["../up", "0", "denied"], ["p", "6", "invalid"]]) {
+    const push = String((await c.call("tar.push.begin", { path: "/work/x" })).id);
+    await c.call("tar.push.write", { id: push, data: rawTar(name, type, type === "1" ? "a" : "").toString("base64") });
+    await assert.rejects(c.call("tar.push.end", { id: push }), (error) => error instanceof ComputerCallError && error.code === code, name);
+  }
+});
+
 // ---- On the wire -----------------------------------------------------------------------------------------------------
 
-async function server(t, { waits = 3, refuse, ports = false } = {}) {
+async function server(t, { waits = 3, refuse, ports = false, readFails = false } = {}) {
   let left = waits;
   const seen = { waits: [] };
   const UP = { id: "c1", provider: "modal", kind: "sandbox", state: "started", until: null, image: null, gpu: null, size: null, size_file: null, run_status: "running" };
   const s = await listener(t, (req) => {
     const at = `${req.method} ${req.url}`;
     if (at === "POST /v2/computers/held") return refuse ? [422, JSON_TYPE, JSON.stringify({ error: { code: "input_invalid", message: "no", fields: refuse } })] : [202, JSON_TYPE, JSON.stringify({ id: "c1", kind: "sandbox", state: "starting", provider: "modal", tried: [] })];
-    if (at === "GET /v2/computers/held/c1") return [200, JSON_TYPE, JSON.stringify(UP)];
+    if (at === "GET /v2/computers/held/c1") return readFails ? [500, JSON_TYPE, JSON.stringify({ error: { code: "internal", message: "try again" } })] : [200, JSON_TYPE, JSON.stringify(UP)];
     if (at === "POST /v2/computers/held/c1/exec") return [200, JSON_TYPE, JSON.stringify({ id: "c1", process_id: "p1", pid: 7 })];
     if (at === "POST /v2/computers/held/c1/call") {
       const { method, params } = JSON.parse(req.body.toString("utf8"));
@@ -214,6 +364,12 @@ test("on the wire: a start under a key, a long wait in waits of 50 s at most, a 
   assert.ok(posted.headers["idempotency-key"]);
   assert.deepEqual(s.seen.waits, [50_000, 50_000, 50_000, 50_000]);
   assert.equal(s.requests.at(-1).method, "DELETE");
+});
+
+test("on the wire: a start whose read fails releases the computer it asked for", async (t) => {
+  const s = await server(t, { readFails: true });
+  await assert.rejects(s.computers.start(), (error) => error instanceof AgentRunRefused && error.status === 500);
+  assert.deepEqual(s.requests.map((r) => `${r.method} ${r.url}`), ["POST /v2/computers/held", "GET /v2/computers/held/c1", "DELETE /v2/computers/held/c1"], "no handle reached the caller, so the start releases it");
 });
 
 test("on the wire: a field the server keeps none of is NotSupportedYet; any other refusal stays one", async (t) => {

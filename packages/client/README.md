@@ -188,7 +188,8 @@ const p = await c.run(["python3", "train.py"], { cwd: "/work/recipe", timeoutMs:
 ```
 
 - **Release:** `await using` releases the computer however the block ends, and the server lets it go at `maxSeconds` whatever happens to the script.
-- **Waits:** `wait()` waits in waits of at most 50 seconds.
+- **Waits:** `wait()` waits in waits of at most 50 seconds, then reads both streams. The computer keeps the last 8 MiB of each; `process.dropped` counts what came before them.
+- **Pushes:** `push()` sends files, symlinks and directories with their modes, a piece at a time. It skips named pipes, sockets and devices.
 - **Older servers:** a server without a feature (volumes, a built image, `name`, `maxSeconds`, `port()`) throws `NotSupportedYet`.
 - **Tests:** `FakeComputers` from `@parcha/agentrun-client/computers/testing` runs it all in a temporary folder: commands run as child processes, or are answered by `fake.on(argvPrefix, fn)`.
 

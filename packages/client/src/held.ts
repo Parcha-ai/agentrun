@@ -11,10 +11,12 @@
 // POST /computers/held/{id}/call, so the fake answers the same calls and runs this same code. Node only: push reads a
 // local directory.
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, readFile, readdir, readlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { type AgentRun, SEND } from "./client.js";
 import { AgentRunError, AgentRunRefused } from "./errors.js";
+import { pause } from "./http.js";
 
 /** The longest one process.wait asks for: under the 60 s a client such as Claude Code gives a silent call. */
 export const WAIT_SLICE_MS = 50_000;
@@ -99,6 +101,7 @@ export function startBody(options: StartOptions): Json {
   if (options.volumes && Object.keys(options.volumes).length) needs.volumes = { ...options.volumes };
   return {
     kind: options.kind ?? "sandbox",
+    wait: false,
     ...(Object.keys(needs).length ? { needs } : {}),
     ...(options.name !== undefined ? { name: options.name } : {}),
     ...(options.maxSeconds !== undefined ? { limits: { max_seconds: options.maxSeconds } } : {}),
@@ -127,7 +130,8 @@ export function notSupported(error: unknown, body: Json): NotSupportedYet | unde
 
 // ---- The backend: the server's routes, or the fake's -----------------------------------------------------------------
 
-/** What a Computers needs of the server: its held-computer routes. `start` answers once the computer is up. */
+/** What a Computers needs of the server: its held-computer routes. `start` answers the start (wait: false), which
+ *  `get` reads until the computer is up. */
 export interface Backend {
   start(body: Json, idempotencyKey: string): Promise<Json>;
   get(id: string): Promise<Json>;
@@ -140,9 +144,9 @@ export interface Backend {
 
 /** The server's routes through an AgentRun client. */
 export class ServerBackend implements Backend {
-  constructor(readonly client: AgentRun, readonly pollMs = 1_000) {}
+  constructor(readonly client: AgentRun) {}
   async start(body: Json, idempotencyKey: string): Promise<Json> {
-    return (await this.client.computers.start(body as never, { "Idempotency-Key": idempotencyKey }, { pollMs: this.pollMs })) as Json;
+    return (await this.client.computers.start({ ...body, wait: false } as never, { "Idempotency-Key": idempotencyKey })) as Json;
   }
   async get(id: string): Promise<Json> {
     return (await this.client.computers.get(id)) as Json;
@@ -182,6 +186,9 @@ export class Process {
   signal: string | null = null;
   stdout = "";
   stderr = "";
+  /** The bytes of each stream the computer no longer held when it was read (it keeps each stream's last 8 MiB): not
+   *  0, and stdout or stderr is that stream's tail. */
+  dropped = { stdout: 0, stderr: 0 };
   constructor(readonly computer: Computer, readonly id: string, readonly argv: readonly string[]) {}
 
   /** Wait for the end, `timeoutMs` at most (none: as long as it takes); a TimeoutError past it, the process left
@@ -209,15 +216,20 @@ export class Process {
     if (!this.running) [this.exitCode, this.signal] = [(value.exitCode as number | null) ?? null, (value.signal as string | null) ?? null];
   }
 
-  /** Every byte of `stream` the computer still holds. */
+  /** Every byte of `stream` the computer still holds; what it no longer held is counted in `dropped`. */
   async read(stream: "stdout" | "stderr" = "stdout"): Promise<Buffer> {
     const chunks: Buffer[] = [];
+    let dropped = 0;
     for (let offset = 0; ; ) {
       const value = await this.computer.call("process.read", { id: this.id, stream, offset, maxBytes: CHUNK });
       const data = Buffer.from(String(value.data ?? ""), "base64");
       chunks.push(data);
+      dropped += Number(value.dropped ?? 0);
       offset = Number(value.nextOffset ?? offset + data.length);
-      if (!data.length || (value.exited === true && offset >= Number(value.size ?? offset))) return Buffer.concat(chunks);
+      if (!data.length || (value.exited === true && offset >= Number(value.size ?? offset))) {
+        this.dropped[stream] = dropped;
+        return Buffer.concat(chunks);
+      }
     }
   }
 
@@ -229,12 +241,20 @@ export class Process {
 
 // ---- Pushes ----------------------------------------------------------------------------------------------------------
 
-type Entry = { rel: string; path: string; link?: string; mode: number };
+/** One thing a push sends: its path relative to the tree, what it is, its permission bits, and a symlink's target. */
+export interface Entry {
+  rel: string;
+  path: string;
+  kind: "file" | "link" | "dir";
+  mode: number;
+  link?: string;
+}
 
 const globRe = (pattern: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")}$`);
 
-/** The files and symlinks under `dir` a push sends, sorted by path; one matching an `ignore` glob (by its relative path
- *  or its own name) is left out, with everything under it. A symlink is sent as the link, never followed. */
+/** The directories, files and symlinks under `dir` a push sends, sorted by path (a directory before what is in it);
+ *  one matching an `ignore` glob (by its relative path or its own name) is left out, with everything under it. A
+ *  symlink is sent as the link, never followed; anything else (a named pipe, a socket, a device) is left out unread. */
 export async function filesOf(dir: string, ignore: readonly string[] = []): Promise<Entry[]> {
   const globs = ignore.map(globRe);
   const skipped = (rel: string) => globs.some((glob) => glob.test(rel) || glob.test(rel.slice(rel.lastIndexOf("/") + 1)));
@@ -245,27 +265,35 @@ export async function filesOf(dir: string, ignore: readonly string[] = []): Prom
       if (skipped(rel)) continue;
       const path = join(here, name);
       const stat = await lstat(path);
-      if (stat.isSymbolicLink()) out.push({ rel, path, link: await readlink(path), mode: 0o777 });
-      else if (stat.isDirectory()) await walk(path, rel);
-      else if (stat.isFile()) out.push({ rel, path, mode: stat.mode & 0o7777 });
+      if (stat.isSymbolicLink()) out.push({ rel, path, kind: "link", link: await readlink(path), mode: 0o777 });
+      else if (stat.isDirectory()) {
+        out.push({ rel, path, kind: "dir", mode: stat.mode & 0o7777 });
+        await walk(path, rel);
+      } else if (stat.isFile()) out.push({ rel, path, kind: "file", mode: stat.mode & 0o7777 });
     }
   };
   await walk(dir, "");
   return out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 }
 
-/** sha256 over each file's relative path and content (a symlink's target): the Python client's files_hash. */
+/** sha256 over each entry's relative path, kind, mode and content (a symlink's target; a directory has none): the
+ *  Python client's files_hash. A file is read in pieces. */
 export async function filesHash(entries: readonly Entry[]): Promise<string> {
   const digest = createHash("sha256");
   for (const one of entries) {
-    const content = one.link !== undefined ? Buffer.from(one.link) : await readFile(one.path);
-    digest.update(`${one.rel}\0${createHash("sha256").update(content).digest("hex")}\n`);
+    const content = createHash("sha256");
+    if (one.kind === "link") content.update(one.link ?? "");
+    else if (one.kind === "file") for await (const piece of createReadStream(one.path, { highWaterMark: 1024 * 1024 })) content.update(piece as Buffer);
+    digest.update(`${one.rel}\0${one.kind}\0${one.mode.toString(8)}\0${content.digest("hex")}\n`);
   }
   return digest.digest("hex");
 }
 
-/** One ustar header block (with a PAX header block before it for a path or link past ustar's fields). */
-function header(name: string, size: number, mode: number, type: "0" | "2" | "x", link = ""): Buffer {
+/** The largest number a ustar numeric field of 12 holds (11 octal digits); a larger size goes in a PAX record. */
+const USTAR_MAX = 0o77777777777;
+
+/** One ustar header block. */
+function header(name: string, size: number, mode: number, mtime: number, type: "0" | "2" | "5" | "x", link = ""): Buffer {
   const block = Buffer.alloc(512);
   const put = (text: string, at: number, width: number) => block.write(text, at, Math.min(Buffer.byteLength(text), width), "utf8");
   const octal = (value: number, at: number, width: number) => put(value.toString(8).padStart(width - 1, "0"), at, width - 1);
@@ -273,8 +301,8 @@ function header(name: string, size: number, mode: number, type: "0" | "2" | "x",
   octal(mode, 100, 8);
   octal(0, 108, 8);
   octal(0, 116, 8);
-  octal(size, 124, 12);
-  octal(0, 136, 12);
+  octal(size > USTAR_MAX ? 0 : size, 124, 12);
+  octal(Math.min(mtime, USTAR_MAX), 136, 12);
   block.fill(" ", 148, 156);
   put(type, 156, 1);
   put(link, 157, 100);
@@ -285,7 +313,7 @@ function header(name: string, size: number, mode: number, type: "0" | "2" | "x",
   return block;
 }
 
-const padded = (data: Buffer) => Buffer.concat([data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+const padding = (size: number) => Buffer.alloc((512 - (size % 512)) % 512);
 
 function pax(records: Record<string, string>): Buffer {
   let body = "";
@@ -298,27 +326,42 @@ function pax(records: Record<string, string>): Buffer {
     body += `${length}${text}`;
   }
   const data = Buffer.from(body);
-  return Buffer.concat([header("PaxHeader", data.length, 0o644, "x"), padded(data)]);
+  return Buffer.concat([header("PaxHeader", data.length, 0o644, 0, "x"), data, padding(data.length)]);
 }
 
-/** The entries as a tar (ustar, PAX for long names): what tar.push.write takes. */
-export async function tarOf(entries: readonly Entry[]): Promise<Buffer> {
-  const parts: Buffer[] = [];
+/** The entries as a tar (ustar, PAX for a long path or link or a size past ustar's), made as it is read: each piece
+ *  CHUNK bytes at most, a file read a piece at a time, so the tree is never held whole. A file whose size changes
+ *  while it is read throws. */
+export async function* tarOf(entries: readonly Entry[]): AsyncGenerator<Buffer> {
   for (const one of entries) {
+    const stat = await lstat(one.path);
+    const size = one.kind === "file" ? stat.size : 0;
     const long = Buffer.byteLength(one.rel) > 100 || Buffer.byteLength(one.link ?? "") > 100;
-    if (long) parts.push(pax({ path: one.rel, ...(one.link !== undefined ? { linkpath: one.link } : {}) }));
+    const records = { ...(long ? { path: one.rel } : {}), ...(long && one.link !== undefined ? { linkpath: one.link } : {}), ...(size > USTAR_MAX ? { size: String(size) } : {}) };
+    if (Object.keys(records).length) yield pax(records);
     const name = long ? one.rel.slice(0, 100) : one.rel;
-    if (one.link !== undefined) parts.push(header(name, 0, one.mode, "2", long ? "" : one.link));
-    else {
-      const data = await readFile(one.path);
-      parts.push(header(name, data.length, one.mode, "0"), padded(data));
+    const type = one.kind === "dir" ? "5" : one.kind === "link" ? "2" : "0";
+    yield header(name, size, one.mode, Math.floor(stat.mtimeMs / 1000), type, long ? "" : (one.link ?? ""));
+    if (one.kind !== "file") continue;
+    const file = await open(one.path, "r");
+    try {
+      for (let at = 0; at < size; ) {
+        const piece = Buffer.alloc(Math.min(CHUNK, size - at));
+        const { bytesRead } = await file.read(piece, 0, piece.length, at);
+        if (bytesRead === 0) throw new Error(`${one.path} changed while it was read: ${size} bytes, then ${at}`);
+        at += bytesRead;
+        yield piece.subarray(0, bytesRead);
+      }
+    } finally {
+      await file.close();
     }
+    if (size % 512) yield padding(size);
   }
-  parts.push(Buffer.alloc(1024));
-  return Buffer.concat(parts);
+  yield Buffer.alloc(1024);
 }
 
-/** What push() sent: the tree's filesHash, how many files, the tar's bytes, and whether it was skipped. */
+/** What push() sent: the tree's filesHash, how many files and symlinks (its directories go too, uncounted), the tar's
+ *  bytes, and whether it was skipped. */
 export interface Pushed {
   filesHash: string;
   files: number;
@@ -411,18 +454,40 @@ export class Computer {
     }
   }
 
-  /** Copy the tree at `localDir` into `to` on the computer (made if missing; files there replaced, others kept).
-   *  `ignore` globs leave out matching paths. The same tree to the same place again on this handle sends nothing. */
+  /** Copy the tree at `localDir` into `to` on the computer (made if missing; files there replaced, others kept), its
+   *  directories and modes with it. `ignore` globs leave out matching paths. The same tree to the same place again on
+   *  this handle sends nothing. The tar is sent as it is made, a piece at a time. */
   async push(localDir: string, to: string, options: { ignore?: readonly string[] } = {}): Promise<Pushed> {
     const entries = await filesOf(localDir, options.ignore);
+    const files = entries.filter((one) => one.kind !== "dir").length;
     const hash = await filesHash(entries);
-    if (this.#pushed.get(to) === hash) return { filesHash: hash, files: entries.length, bytes: 0, skipped: true };
-    const tar = await tarOf(entries);
+    if (this.#pushed.get(to) === hash) return { filesHash: hash, files, bytes: 0, skipped: true };
     const push = String((await this.call("tar.push.begin", { path: to })).id);
-    for (let at = 0; at < tar.length; at += CHUNK) await this.call("tar.push.write", { id: push, data: tar.subarray(at, at + CHUNK).toString("base64") });
+    const send = (piece: Buffer) => this.call("tar.push.write", { id: push, data: piece.toString("base64") });
+    let bytes = 0;
+    try {
+      let pending: Buffer[] = [];
+      let held = 0;
+      for await (const part of tarOf(entries)) {
+        pending.push(part);
+        held += part.length;
+        bytes += part.length;
+        if (held < CHUNK) continue;
+        const all = Buffer.concat(pending);
+        let at = 0;
+        for (; all.length - at >= CHUNK; at += CHUNK) await send(all.subarray(at, at + CHUNK));
+        pending = [all.subarray(at)];
+        held = all.length - at;
+      }
+      if (held) await send(Buffer.concat(pending));
+    } catch (error) {
+      // The computer keeps an upload open until it ends: end this one, and throw what stopped it.
+      await this.call("tar.push.end", { id: push }).catch(() => undefined);
+      throw error;
+    }
     await this.call("tar.push.end", { id: push });
     this.#pushed.set(to, hash);
-    return { filesHash: hash, files: entries.length, bytes: tar.length, skipped: false };
+    return { filesHash: hash, files, bytes, skipped: false };
   }
 
   /** A URL that reaches `port` inside the computer, and how it is guarded: {url, auth}. */
@@ -450,21 +515,37 @@ export class Computer {
 /** Held computers on one server (`new Computers(new AgentRun())`), or on FakeComputers' backend. */
 export class Computers {
   readonly backend: Backend;
-  constructor(client: AgentRun | Backend) {
+  /** How often a start is read while its computer comes up. */
+  readonly pollMs: number;
+  constructor(client: AgentRun | Backend, options: { pollMs?: number } = {}) {
     this.backend = "computers" in client ? new ServerBackend(client) : client;
+    this.pollMs = options.pollMs ?? 1_000;
   }
 
-  /** A computer up and held for you. A field this server does not have yet throws NotSupportedYet; no other provider
-   *  or default is tried. */
+  /** A computer up and held for you: the start sent with wait: false, then read until it is up. A field this server
+   *  does not have yet throws NotSupportedYet; no other provider or default is tried. If a read fails, the computer
+   *  the start asked for is released before the error is thrown, as no handle reached the caller. */
   async start(options: StartOptions = {}): Promise<Computer> {
     const body = startBody(options);
-    let info: Json;
+    let started: Json;
     try {
-      info = await this.backend.start(body, randomUUID());
+      started = await this.backend.start(body, randomUUID());
     } catch (error) {
       throw notSupported(error, body) ?? error;
     }
-    return new Computer(this, { ...(options.name !== undefined ? { name: options.name } : {}), ...info });
+    // A retry under its key whose computer is up answers it: its start's id is its first attempt's, `tried` names first.
+    const tried = (started.tried ?? []) as Json[];
+    const id = String(started.state === "starting" ? started.id : (tried[0]?.run_id ?? started.id));
+    try {
+      for (;;) {
+        const info = await this.backend.get(id);
+        if ("run_status" in info) return new Computer(this, { ...(options.name !== undefined ? { name: options.name } : {}), ...info });
+        await pause(this.pollMs);
+      }
+    } catch (error) {
+      await new Computer(this, { id }).release().catch(() => undefined);
+      throw error;
+    }
   }
 
   /** `count` computers started at once; if any start fails, the others are released. Named `<name>-<i>`. */
