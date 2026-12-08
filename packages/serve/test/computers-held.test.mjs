@@ -530,7 +530,9 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 8, memory_gb: 16 } } });
   assert.equal(got.status, 201, JSON.stringify(got.body));
   assert.equal(got.body.size_file, SIZE_FILE);
-  assert.equal(SIZE_FILE, "/etc/agentrun/size");
+  // In the computer's home, which its programs' user owns: /etc is root's, and computerd's calls run as agentrun-tool
+  // (live 12-08 on Modal and Daytona: mkdir /etc/agentrun: permission denied).
+  assert.equal(SIZE_FILE, "/work/.agentrun/size");
   assert.equal(routes.computerCalls.length, 1, JSON.stringify(routes.computerCalls));
   const [write] = routes.computerCalls;
   assert.deepEqual([write.runId, write.method, write.params.path, write.params.parents, write.params.mode], [got.body.id, "files.write", SIZE_FILE, true, 0o644]);
