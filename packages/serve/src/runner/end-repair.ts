@@ -326,11 +326,13 @@ export function endRepairs(deps: EndRepairDeps): EndRepairs {
     running.set(runId, { epoch, abort, task });
   };
 
-  /** Takes up each pending repair whose mark is this runner's (a start under its own name) or a gone runner's: one with no
-   *  word that it is there within RUNNER_STALE_MS (Runners.live). A live runner's is never taken. With no word of who is
-   *  there (a store without runners, or one that did not answer), only this runner's own. A repair taken up is a new one
-   *  of this runner (its mark's compare-and-set takes the mark, so two runners never both take it), from the journal. */
-  const sweep = async (when: string): Promise<void> => {
+  /** Takes up each pending repair whose mark is a gone runner's: one with no word that it is there within RUNNER_STALE_MS
+   *  (Runners.live). A live runner's is never taken. With `own` (its start, before it claims anything: a mark of its own
+   *  name is its last process's), this runner's own too; a later sweep never takes its own, as one may be an end it is
+   *  still finishing, whose repair start() is about to begin with its metrics' reader. With no word of who is there (a
+   *  store without runners, or one that did not answer), no other runner's. A repair taken up is a new one of this runner
+   *  (its mark's compare-and-set takes the mark, so two runners never both take it), from the journal. */
+  const sweep = async (when: string, ownToo: boolean): Promise<void> => {
     if (!settings?.all || stopping.signal.aborted) return;
     let rows;
     try {
@@ -347,7 +349,7 @@ export function endRepairs(deps: EndRepairDeps): EndRepairs {
     const live = others && store.runners ? await store.runners.live(RUNNER_STALE_MS).then((rows) => new Set(rows.map((one) => one.runner)), () => undefined) : undefined;
     for (const { runId, mark } of marks) {
       const own = mark.runner === runner;
-      if (!own && (live === undefined || live.has(mark.runner))) continue;
+      if (own ? !ownToo : live === undefined || live.has(mark.runner)) continue;
       // Read at once, then on the same backoff: the store answers again by now, most likely.
       begin(runId, mark.epoch, { cost: mark.cost, metrics: mark.metrics }, [0, ...delays], own ? METRICS_GONE_RESTART : METRICS_GONE_RUNNER);
     }
@@ -360,12 +362,12 @@ export function endRepairs(deps: EndRepairDeps): EndRepairs {
     },
     async resume() {
       if (!settings?.all || !store.runs.repairEnd) return;
-      await sweep("at its start");
+      await sweep("at its start", true);
       // Again every sweepMs (unref'd, until stop()): a runner that died just before this one started is still there by
       // its last word for up to RUNNER_STALE_MS, and one may die later.
       const again = (): void => {
         if (stopping.signal.aborted) return;
-        sweeping = arm(() => void sweep("in a sweep").finally(again), sweepMs, sweepTimer);
+        sweeping = arm(() => void sweep("in a sweep", false).finally(again), sweepMs, sweepTimer);
       };
       again();
     },
