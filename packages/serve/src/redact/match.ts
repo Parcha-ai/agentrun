@@ -153,12 +153,12 @@ export function maybeIn(hay: string, needles: readonly string[]): readonly strin
       continue;
     }
     for (let index = heads[block & headMask]!; index >= 0; index = next[index]!) {
-      if (may[index]) continue;
-      const needle = needles[index]!;
-      scanned.chars += needle.length;
-      left -= needle.length;
+      // One found already is passed over, which counts too: a text can meet it again at every character.
+      const cost = may[index] ? 1 : needles[index]!.length;
+      scanned.chars += cost;
+      left -= cost;
       if (left < 0) return needles;
-      if (hay.startsWith(needle, end - size)) may[index] = 1;
+      if (!may[index] && hay.startsWith(needles[index]!, end - size)) may[index] = 1;
     }
     end++;
   }

@@ -72,4 +72,10 @@ test("a text made of the needles' first characters costs at most about two reads
     assert.equal(maybeIn("a".repeat(length), needles), needles);
     assert.ok(scanned.chars - before <= 2 * length + 50, `${scanned.chars - before} characters read of ${length}`);
   }
+  // Each needle found once, then their shared first characters over and over: passing over those found counts too.
+  const found = Array.from({ length: 24 }, (_, at) => `${"z".repeat(16)}${String(at).padStart(3, "0")}`);
+  const text = `${found.join(" ")} ${"z".repeat(100_000)}`;
+  const before = scanned.chars;
+  assert.equal(maybeIn(text, found), found);
+  assert.ok(scanned.chars - before <= 2 * text.length + 50, `${scanned.chars - before} characters read of ${text.length}`);
 });
