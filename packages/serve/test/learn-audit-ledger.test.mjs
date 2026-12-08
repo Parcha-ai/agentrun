@@ -403,27 +403,36 @@ test("(r2) rows go in in served order, never in the order shadows end: an older 
   assert.deepEqual((await w.audits()).map((row) => row.run), ["older", "middle", "newest"], "in served order once it ended");
 });
 
-test("(r2) a follow-up that reopened an older served run holds back no row: each is of the turn its audit drew", async (t) => {
+test("(r2) a served run whose end has not committed holds back the rows until it does; one a follow-up reopened since holds back none: each is of the turn its audit drew", async (t) => {
   const { addAuditLines } = await import("../dist/learn/audit.js");
   const { settleAudits } = await import("../dist/runner/audit.js");
   const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
-  const finish = async (id) => {
-    const claim = await w.store.claim(id, "runner-x", { leaseMs: 60_000 });
-    await w.store.runs.update(claim, { state: "ended", costUsd: 0.01 });
-  };
+  // Each served run's audit is drawn at its end, in its claim: its line keeps the claim's epoch.
+  const claims = new Map();
+  const end = (claim, costUsd) => w.store.runs.update(claim, { state: "ended", costUsd });
   for (const id of ["older", "middle", "newest"]) {
     await w.create(id, `Question for ${id}`);
     await w.server.runs.create({ id: `audit.${id}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: id, workflow: "answer", digest: DIGEST } } });
-    await finish(id);
+    claims.set(id, await w.store.claim(id, "runner-x", { leaseMs: 60_000 }));
     await new Promise((resolve) => setTimeout(resolve, 3));
   }
-  await addAuditLines(w.server.learning, "agent-1", ["older", "middle", "newest"].map((id) => ({ source: "started", run: id, shadow_run: `audit.${id}`, workflow: "answer", digest: DIGEST, promoted_at: null, at: new Date().toISOString() })));
-  for (const id of ["older", "middle", "newest"]) await finish(`audit.${id}`);
-  // The oldest served run took a follow-up after its shadow was drawn: it is at work again.
+  await addAuditLines(w.server.learning, "agent-1", ["older", "middle", "newest"].map((id) => ({ source: "started", run: id, shadow_run: `audit.${id}`, workflow: "answer", digest: DIGEST, promoted_at: null, epoch: claims.get(id).epoch, at: new Date().toISOString() })));
+  await end(claims.get("middle"), 0.01);
+  await end(claims.get("newest"), 0.01);
+  for (const id of ["older", "middle", "newest"]) await end(await w.store.claim(`audit.${id}`, "runner-x", { leaseMs: 60_000 }), 0.01);
+  const settle = () => settleAudits({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: () => {} });
+  // Every shadow ended, but the oldest served run's end, the one that drew its audit, is not committed: its cost is not
+  // final, and its row waits, holding back the newer ones.
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), [], "held back behind the older run's end");
+  await end(claims.get("older"), 0.02);
+  // Then it took a follow-up: it is at work again, at a later epoch.
   await w.server.runs.reopen("older", { kind: "steer", body: { text: "Go on." } });
   assert.equal((await w.server.runs.get("older")).state, "running");
-  await settleAudits({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: () => {} });
-  assert.deepEqual((await w.audits()).map((row) => row.run), ["older", "middle", "newest"], "every row written, in served order");
+  await settle();
+  const rows = await w.audits();
+  assert.deepEqual(rows.map((row) => row.run), ["older", "middle", "newest"], "every row written, in served order");
+  assert.equal(rows[0].served_cost, 0.02, "the older row has its run's cost at the end that drew it");
 });
 
 test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose hold write failed hold the workflow at the next claim, which adds no row", { timeout: 300_000 }, async (t) => {

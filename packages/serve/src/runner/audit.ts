@@ -276,7 +276,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       // (runner/child-learning.ts), read from this launch, as its process reads no other run's.
       audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS, ...(launch.learning?.settings ? { settings: launch.learning.settings } : {}) },
     };
-    const started: AuditStarted = { source: "started", run: runId, shadow_run: id, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, ...turn, at: iso((deps.now ?? Date.now)()) };
+    const started: AuditStarted = { source: "started", run: runId, shadow_run: id, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, ...turn, ...(row ? { epoch: row.epoch } : {}), at: iso((deps.now ?? Date.now)()) };
     // The ledger after (`all`, never `added`): a started line already there (a crash between it and its shadow) is in it,
     // and its shadow is made now. None there: the append refused it, as a purge took the digest since the draw (or the
     // run), and settleAudits would never settle a shadow with no line, so none is made.
@@ -340,7 +340,8 @@ async function handedTo(deps: Pick<AuditDeps, "store" | "sealKey">, from: string
 }
 
 /** Writes the row of each open audit (a started line with no row yet) whose shadow run, read by id, ended, oldest served
- *  run first and only while no older audit's shadow is still at work (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
+ *  run first and only while no older audit's shadow is still at work, nor its served run's end uncommitted (the ledger's
+ *  tail is its newest); a run that is gone (its shadow never created, say) ends it
  *  with no verdict. Then applies the hold rule over the ledger as it is now, rows added or not: the hold is a function of
  *  the ledger, so one a crash or a failed write lost after the rows were committed is made at the next claim. */
 export async function settleAudits(deps: AuditDeps): Promise<void> {
@@ -357,8 +358,10 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
     open.sort((a, b) => a.at - b.at || (a.line.run < b.line.run ? -1 : a.line.run > b.line.run ? 1 : 0));
     // Rows go in in served order, never in the order shadows end: the hold window (windowOf) is the ledger's tail, the
     // newest served runs. So a shadow still at work holds back every newer audit's row until it ends (its runner cancels
-    // it at LEARNING_CHILD_MS). The served run's own state never holds anything back: its row is of the turn it audited
-    // (the line's turn), whatever a follow-up since does.
+    // it at LEARNING_CHILD_MS), and so does a served run whose end that drew its audit is not committed yet (at the
+    // line's epoch): its row reads its cost, known once that end is, a moment later. A served run a follow-up reopened
+    // since (at work at a later epoch) holds nothing back: its row is of the turn it audited (the line's turn). A line
+    // written before it kept an epoch waits for its served run to end, as it did then.
     const rows: { row: AuditRow; at: number }[] = [];
     for (const { line, servedRow, shadow, at } of open) {
       if (shadow && !ended(shadow)) break;
@@ -366,6 +369,7 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
       // One missing while the served run is at work may still be made: it waits, and holds nothing back, since the row
       // of a shadow that never ran has no verdict, which the hold window never counts.
       if (!shadow && servedRow && !ended(servedRow)) continue;
+      if (servedRow && !ended(servedRow) && !(line.epoch !== undefined && servedRow.epoch > line.epoch)) break;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);
