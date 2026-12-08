@@ -539,6 +539,9 @@ export interface PeerVerdict {
   readonly holders: readonly ProcessPin[];
   /** The processes of the user that hide their files and are no pin and not the host (step unreadable-unknown-pid). */
   readonly unknown: readonly ProcessPin[];
+  /** The host the check let hide its files: this process and each of its parents, as read for this verdict (step
+   *  unreadable-unknown-pid). */
+  readonly host?: readonly ProcessPin[];
   /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
   readonly rescans?: number;
   /** Checks observed for a refused holder that was a direct child of a pin. */
@@ -724,9 +727,10 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   const close = await scan(true);
   if (close.stranger) return refused(close.held);
   if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
-  const trusted = [...live, ...(await hostChain())];
+  const host = await hostChain();
+  const trusted = [...live, ...host];
   const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
-  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, ...looked() };
+  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, host, ...looked() };
   return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [], ...looked() };
 }
 

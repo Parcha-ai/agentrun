@@ -329,6 +329,29 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
   return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE] };
 }
 
+/** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
+ *  by its settings (TIERED_FAMILIES) that is neither priced by its settings here (RATE_TIERS) nor of one rate (ONE_RATE),
+ *  whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
+ *  out the size or length its model would default (unitsBefore). */
+export function falRateDecided(endpoint: string): boolean {
+  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint)) return true;
+  return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
+}
+
+/** How a job of `endpoint` can be priced before it runs, as unitsBefore counts it, without fal's pricing: `{ length }`,
+ *  where serve names what sets the length fal bills it by (NAMED_LENGTH's field, BY_INPUT_MEDIA's media, a talking head's
+ *  voice, compose's timeline); `count`, for any other whose rate is decided, priced only where fal bills it per image,
+ *  megapixel, audio or 1000 characters and its input states how many (billed by a length, per video or another unit,
+ *  its every job is refused); undefined where its rate is not decided (falRateDecided). */
+export function falPricedBy(endpoint: string): { length: string } | "count" | undefined {
+  if (!falRateDecided(endpoint)) return undefined;
+  if (TALKING_HEADS.has(endpoint)) return { length: "the voice at its audio_url" };
+  if (BY_INPUT_MEDIA.has(endpoint)) return { length: "its input media" };
+  if (endpoint === COMPOSE) return { length: "its timeline" };
+  const field = NAMED_LENGTH.get(endpoint);
+  return field ? { length: field } : "count";
+}
+
 /** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
  *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
  *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), and `named`, the tables that name it. */
