@@ -213,7 +213,8 @@ const START = Date.now();
  *  - tunnel: the host has port (MachineHost.port): "ok" answers the port's URL on the fake's edge and its token, and
  *    records each in fake.tunnels; "fail" throws in the vendor's words. Give it a descriptor that declares ports.
  *    portOut: words port-out fails in (exit 4), as one whose port the vendor's own service holds; without it, port-out
- *    serves (m.portsOut) once a running process.start of port-in serves its socket, else exits 3.
+ *    serves (m.portsOut) once a running process.start of port-in serves its socket, else exits 3. oneStream: those
+ *    words come on stdout, as a vendor's exec that answers its output as one stream (Daytona's) says them.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -264,6 +265,7 @@ export function fakeHost({
 	readyBreaks = 0,
 	tunnel,
 	portOut,
+	oneStream = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -820,6 +822,7 @@ export function fakeHost({
 			// portOut's words make it fail as one whose port something else holds.
 			queueMicrotask(() => {
 				const [, port, socket, uid] = script.args;
+				if (portOut !== undefined && oneStream) return proc.out.push(`computerd: port-out: ${portOut}\n`), proc.exit(4);
 				if (portOut !== undefined) return proc.exit(4, `computerd: port-out: ${portOut}\n`);
 				const served = m.processes.some((p) => p.running && p.argv.join(" ") === `${DAEMON} port-in --port ${port} --socket ${socket}`);
 				if (!served) return proc.exit(3, `computerd: port-out: port-in does not serve ${socket}\n`);

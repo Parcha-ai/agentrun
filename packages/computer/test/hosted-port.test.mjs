@@ -80,6 +80,10 @@ test("a port something else in the machine listens on is refused in port-out's w
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /port 22 .*not carried out .*exit 4.*the vendor's own service/);
 	assert.deepEqual(held.fake.tunnels, []);
+	// A vendor's exec that answers one stream (Daytona's) has port-out's words on stdout: they are said all the same.
+	const one = setup({ portOut: "something else listens on port 2280 in the machine", oneStream: true });
+	const saidOnce = await one.provider.port(await computer(one.provider), 2280);
+	assert.match(saidOnce.error?.message ?? "", /port 2280 .*exit 4.*something else listens on port 2280/);
 	const unserved = setup();
 	const other = await computer(unserved.provider);
 	// port-in's process ended at once (no socket served): port-out waits for it and says so.

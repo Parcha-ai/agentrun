@@ -2894,7 +2894,7 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const out = await runToExit(this.host, ref.id, relays.out, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `port ${port}'s relay out of ${ref.name}` });
 		if (!out.ok) return out;
-		if (out.value.exitCode !== 0) return this.#fail("refused", `port ${port} of ${ref.name} was not carried out to ${this.#label}'s tunnel (exit ${out.value.exitCode}): ${out.value.stderr.trim().slice(-500) || "it said nothing"}`);
+		if (out.value.exitCode !== 0) return this.#fail("refused", `port ${port} of ${ref.name} was not carried out to ${this.#label}'s tunnel (exit ${out.value.exitCode}): ${(out.value.stderr.trim() || out.value.stdout.trim()).slice(-500) || "it said nothing"}`);
 		const open = this.host.port!.bind(this.host);
 		const tunnel = await this.#call(`${this.#label}'s tunnel to port ${port} of ${ref.name}`, (ctx) => open(ref.id, port, ctx), this.#timeouts.requestMs, signal);
 		return tunnel.ok ? tunnel : this.#fail(tunnel.error.code, `${this.#label} gave no tunnel to port ${port} of ${ref.name}: ${tunnel.error.message}`);
