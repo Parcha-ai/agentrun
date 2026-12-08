@@ -173,6 +173,19 @@ test("a start whose read finds its computer already ended (its cap between reads
   });
 });
 
+test("the fake says a let-go computer as the server does, state ended with ended_by, and a start whose read finds its computer ended (its cap passed before the read) throws ComputerEnded", async (t) => {
+  const f = fake(t);
+  const c = await f.start();
+  await c.release();
+  const info = await c.refresh();
+  assert.deepEqual([info.state, info.ended_by, info.run_status], ["ended", "release", "cancelled"]);
+  // The cap passes between the start and its first read.
+  const starting = f.start({ maxSeconds: 5 });
+  f.advance(10);
+  await assert.rejects(starting, (error) => error instanceof ComputerEnded && error.endedBy === "cap" && error.id === "fake-2");
+  assert.deepEqual(f.left(), []);
+});
+
 test("maxSeconds ends the computer, its commands with it", async (t) => {
   const f = fake(t);
   f.on(["train"], () => ({ hang: true }));
@@ -182,7 +195,7 @@ test("maxSeconds ends the computer, its commands with it", async (t) => {
   assert.equal((await c.refresh()).gpu_seconds, 80);
   f.advance(70);
   const info = await c.refresh();
-  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["released", "cap", 200]);
+  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["ended", "cap", 200]);
   assert.deepEqual(f.left(), []);
   await assert.rejects(p.wait({ timeoutMs: 1_000 }), (error) => error instanceof AgentRunRefused && error.status === 410);
   await c.release();

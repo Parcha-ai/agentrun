@@ -12,7 +12,8 @@ import { test } from "node:test";
 import { claimSeam, heldServer, memoryWalks } from "./computers-held-fixture.mjs";
 import { scratch } from "./support.mjs";
 
-const { HELD_CAP_WORDS, heldComputersRoute, JOB, MAX_NAME, MAX_SECONDS } = await import("../dist/computers-held.js");
+const { attemptId, HELD_CAP_WORDS, heldComputersRoute, JOB, MAX_NAME, MAX_SECONDS } = await import("../dist/computers-held.js");
+const { uuidv7 } = await import("../dist/ids.js");
 const { computerTools } = await import("../dist/mcp-computers.js");
 const { heldField } = await import("../dist/computer-held-routes.js");
 
@@ -241,6 +242,31 @@ test("age_s counts from a computer's start to now while it is held, and to its r
   const ended = await get();
   assert.deepEqual([ended.state, ended.age_s], ["ended", 120], JSON.stringify(ended));
   assert.deepEqual((await list()).map((one) => [one.state, one.age_s]), [["ended", 120]]);
+});
+
+test("a start still on its way counts age_s from its start to now, though its first provider's attempt failed and ended: it grows with each read until a computer is up", async () => {
+  const first = uuidv7();
+  const second = attemptId(first, 1);
+  const start = Date.now() - 20_000;
+  const labels = { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "modal daytona" };
+  const runs = {
+    // The first provider's attempt failed 10 s after the start, its run ended there.
+    [first]: { run_id: first, status: "failed", created_at: new Date(start).toISOString(), ended_at: new Date(start + 10_000).toISOString(), labels, computer: { kind: "sandbox", provider: "modal", held: { state: "released", minutes: 10, agent: false } } },
+    // The next is still coming up.
+    [second]: { run_id: second, status: "queued", created_at: new Date().toISOString(), labels, computer: { kind: "sandbox", provider: "daytona", held: { state: "starting", minutes: 10, agent: false } } },
+  };
+  const reply = (status, body) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path }) => {
+    const run = method === "GET" ? runs[path.split("/").at(-1)] : undefined;
+    return run ? reply(200, run) : reply(404, { error: { code: "not_found", message: path } });
+  };
+  let clock = start + 20_000;
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(clock), walks: memoryWalks(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const read = async () => (await heldComputersRoute("getHeldComputer", call, deps, { id: first, query: new URLSearchParams() }));
+  const before = await read();
+  assert.deepEqual([before.status, before.body.state, before.body.provider, before.body.age_s], [202, "starting", "daytona", 20], JSON.stringify(before.body));
+  clock += 15_000;
+  assert.equal((await read()).body.age_s, 35, "it grows: the walk's start to now, never the failed attempt's end");
 });
 
 test("computers_start sends name and max_seconds as the route's name and limits.max_seconds, a refusal named back as the tool's argument; computers_list sends its name as the list's", async () => {

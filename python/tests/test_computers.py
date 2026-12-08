@@ -479,6 +479,27 @@ def tar_bytes(entries: Any) -> bytes:
 
 
 class CapTest(FakeTest):
+    def test_the_fake_says_a_let_go_computer_as_the_server_does_and_a_start_onto_an_ended_one_raises_computer_ended(self) -> None:
+        fake = self.fake()
+        c = fake.start()
+        c.release()
+        info = c.refresh()
+        self.assertEqual((info["state"], info["ended_by"], info["run_status"]), ("ended", "release", "cancelled"))
+        # The cap passes between the start and its first read.
+        backend: Any = fake.backend
+        answered = backend.start
+
+        def start_then_cap(body: JsonObject, idempotency_key: str) -> JsonObject:
+            answer = answered(body, idempotency_key)
+            fake.advance(10)
+            return answer
+
+        backend.start = start_then_cap
+        with self.assertRaises(ComputerEnded) as raised:
+            fake.start(max_seconds=5)
+        self.assertEqual((raised.exception.id, raised.exception.ended_by), ("fake-2", "cap"))
+        self.assertEqual(fake.left(), [])
+
     def test_max_seconds_ends_the_computer_its_commands_with_it(self) -> None:
         fake = self.fake()
         fake.on(["train"], lambda call: FakeResult(hang=True))
@@ -488,7 +509,7 @@ class CapTest(FakeTest):
         self.assertEqual(c.refresh()["gpu_seconds"], 80)
         fake.advance(70)
         info = c.refresh()
-        self.assertEqual((info["state"], info["ended_by"], info["gpu_seconds"]), ("released", "cap", 200))
+        self.assertEqual((info["state"], info["ended_by"], info["gpu_seconds"]), ("ended", "cap", 200))
         self.assertEqual(fake.left(), [])
         with self.assertRaises(AgentRunRefused) as caught:
             p.wait(1)
