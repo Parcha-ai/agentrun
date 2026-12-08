@@ -1260,6 +1260,28 @@ export interface components {
         what: "compile" | "draft" | "check";
         n: number;
       } | {
+        kind: "compile";
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        kind: "compile";
+        outcome: "kept_nothing";
+        drafts: number;
+      } | {
+        kind: "compile";
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+      } | {
+        kind: "compile";
+        outcome: "errored";
+      } | {
+        kind: "compile";
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | {
         kind: "learning_cost_usd";
         usd: number | null;
       } | {
@@ -1403,7 +1425,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
     };
     limit?: "usd" | "requests";
   };
@@ -4034,6 +4056,26 @@ export interface operations {
         promoted: boolean | null;
       } | null;
       draft_errors: string[];
+      compile: {
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        outcome: "kept_nothing";
+        drafts: number;
+        first_error: string | null;
+      } | {
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+      } | {
+        outcome: "errored";
+        reason: string;
+      } | {
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | null;
       used: {
         workflows: {
           name: string;
@@ -5556,6 +5598,25 @@ export interface operations {
         host_tools?: string[];
         shell_note?: string;
       }[];
+    };
+  };
+  listFalModels: {
+    body: never;
+    answer: {
+      route: "gateway" | "direct" | "none";
+      models: {
+        id: string;
+        price_usd?: number;
+        name?: string;
+        priced_by?: "length" | "count";
+        category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+        featured?: true;
+        retires_at?: string;
+        replacement?: string;
+      }[];
+      pricing?: string;
+      next_cursor?: string;
+      note?: string;
     };
   };
   listFiles: {

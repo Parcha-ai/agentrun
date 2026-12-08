@@ -248,8 +248,15 @@ stdout gets one line per event, `at=<time> event=<name> key=value ...` (a value 
 at=2026-10-25T21:04:05.120Z event=request method=POST path=/v2/agents/calc/runs status=202 ms=41
 at=2026-10-25T21:04:05.121Z event=run_started run=01a1... agent=calc kind=agentic
 at=2026-10-25T21:04:06.802Z event=run_ended run=01a1... agent=calc status=completed cost_usd=0.0012
+at=2026-10-25T21:04:07.315Z event=run_ended run=01a2... agent=calc status=failed cost_usd=0 cause=model_error
 at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 ```
+
+A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
+`harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
+`workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
+was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
+more specific `details.reason` carries the same class there.
 
 A request's path has no query. `auth_failed` names the route and why (`no_credential`, `wrong_token`,
 `wrong_launch_code`, `wrong_password`, `sign_in_table_full`), never the token given nor any part of it. `AGENTRUN_LOG=quiet` leaves out the request lines; the
@@ -2718,6 +2725,14 @@ is used in its place.
 - **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
   stored is migrated. A save also warns of a listed model the operator prices no job of.
+- **The models to pick from.** `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists priced models
+  alone, read-only, and takes no price. On the gateway it is the operator's `AGENT_FAL_PRICES` and nothing else, each id
+  with the price of one job, searched with `q`; fal is not asked. With no prices that read, it lists none and says why.
+  On a server's own `FAL_KEY` it is a short featured order, then fal's public catalog of image, video and audio models
+  (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
+  marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  is priced at fal's list price for its input when it is made. With neither, it lists none.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the

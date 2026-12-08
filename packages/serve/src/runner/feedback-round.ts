@@ -32,6 +32,8 @@ export interface KeptEnd {
   readonly outcome?: EndData["outcome"];
   readonly stop?: EndData["stop"];
   readonly outputTokens?: EndData["outputTokens"];
+  /** A failed job's class (EndData.cause), as its end kept it: served while the run looks back as after. */
+  readonly cause?: EndData["cause"];
   readonly endedAt: number;
 }
 
@@ -81,7 +83,7 @@ export function jobEndOpen(entries: readonly { readonly kind: string }[]): boole
 export function keptEndOf(entries: readonly { readonly kind: string; readonly data?: unknown }[], commands: readonly Pick<Command, "kind" | "body" | "takenAt" | "refused">[]): KeptEnd | undefined {
   if (jobEndOpen(entries)) {
     const { end, endedAt } = entries.findLast((entry) => entry.kind === KINDS.jobEnd)!.data as JobEndData;
-    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), endedAt };
+    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.cause !== undefined ? { cause: end.cause } : {}), endedAt };
   }
   const steer = commands.find((command) => command.kind === "steer" && command.takenAt === null && command.refused === null && feedbackOf(command.body) !== undefined);
   return steer ? feedbackOf(steer.body)!.kept : undefined;
