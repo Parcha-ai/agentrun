@@ -190,7 +190,7 @@ test('the report: what is listed keeps the issue open, a check not configured is
 test('the issue: opened or rewritten while anything is listed or a check failed, closed only when every check passes with nothing listed', () => {
   const runUrl = 'https://github.com/o/r/actions/runs/1';
   assert.deepEqual(issuePlan({ behind: false, text: 't', runUrl }), { action: 'none' });
-  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The weekly fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
+  assert.deepEqual(issuePlan({ behind: false, text: 't', open: 7, runUrl }), { action: 'close', number: 7, body: `The daily fal model check ([run](${runUrl})) finds serve's fal table current with fal's catalog.` });
   const opened = issuePlan({ behind: true, text: 'the list', runUrl });
   assert.equal(opened.action, 'open');
   assert.match(opened.body, /A change to the table's prices, units or rates is a money change/);

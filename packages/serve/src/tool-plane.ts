@@ -227,8 +227,9 @@ export const ownSearchViaOpenRouter = (env: NodeJS.ProcessEnv, harness: string, 
 };
 
 /** Why a run of `input` has no native search, where it has none: `id`, as the unavailable text names it, and `why`, the
- *  same in a sentence (capabilities' `why`). */
-function noNative(input: ResolveInput): { id: string; why: string } | undefined {
+ *  same in a sentence (capabilities' `why`); `reason`, what a pick of native is also told, where `id` alone does not say
+ *  it. */
+function noNative(input: ResolveInput): { id: string; why: string; reason?: string } | undefined {
   // Native, where there is one: a harness's own (its facts' webSearch), else pi's, which asks Anthropic's or OpenAI's. A
   // harness's own search goes with its request on its wire, except on OpenRouter (which runs no harness's own search, nor
   // counts its searches), on a model the route translates onto its wire (wires.ts routed: the route asks that model, which
@@ -245,6 +246,9 @@ function noNative(input: ResolveInput): { id: string; why: string } | undefined 
     if (input.model && routedId(facts.wire, input.model)) return { id: `${input.harness} on a model the route translates`, why: `${facts.label}'s own search does not run on a model the route translates` };
     if (input.openRouter) return { id: `${input.harness} on OpenRouter`, why: `through OpenRouter ${facts.label}'s own search is not run, and its searches are not counted to price` };
     if (input.gateway && wireOf(facts.wire)?.gateway) return { id: `${input.harness} behind a gateway`, why: `behind a gateway ${facts.label} has no own search` };
+    // A model the harness offers no search of its own on (its facts' webSearchOff: Codex's code mode offers none).
+    const off = input.model ? facts.webSearchOff?.(input.model) : undefined;
+    if (off) return { id: `${input.harness} on ${input.model}`, why: off, reason: off };
     return input.capped ? cappedOwn(input.harness, facts.label, facts.webSearch) : undefined;
   }
   if (input.gateway) return { id: `${input.harness} behind a gateway`, why: `behind a gateway ${input.harness} has no hosted search` };
@@ -346,7 +350,7 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   // wait for a person, so it is unavailable; pi's is a tool of the run's, which the gate holds.
   const without = noNative(input);
   if (chosen === "native") {
-    if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}` };
+    if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}${without.reason ? `: ${without.reason}` : ""}` };
     return input.permission === "ask" && input.facts !== undefined ? { resolves: NATIVE_ASKS, why: "native search cannot wait for an approval: it runs inside the harness's CLI" } : { resolves: "native", why: nativeWhy(input) };
   }
   return autoWeb("web_search", input);

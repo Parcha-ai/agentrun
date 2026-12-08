@@ -5,13 +5,13 @@
 // S3 and S4 were first written in this sweep's security review; they are kept as written there, but for recorded() reading
 // the run's row (its epoch and its runner) and the hold each sweep now takes. Every planted file is inert text.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import fsPromises, { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
@@ -357,15 +357,70 @@ test("a runner's start sweep removes a folder set aside and left by a killed rem
   assert.equal(existsSync(join(young, "ro", "in", "x.js")), true, "the one set aside now stays");
 });
 
+async function plantSocket(folder, name = "sock", childPid = () => {}) {
+  // Only the fixture's bind uses a relative name. The sweep below receives the absolute harnesses path.
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { createServer } from "node:net";
+    const server = createServer();
+    server.once("error", (error) => {
+      process.stderr.write(String(error.code) + ": " + error.message + "\\n");
+      process.exitCode = 1;
+    });
+    server.listen("./" + process.argv.at(-1), () => process.exit(0));
+  `, name], { cwd: folder, stdio: ["ignore", "ignore", "pipe"] });
+  childPid(child.pid);
+  child.stderr.setEncoding("utf8");
+  let stderr = "";
+  child.stderr.on("data", (data) => { stderr += data; });
+  const closed = once(child, "close");
+  let timer;
+  try {
+    const [code, signal] = await Promise.race([
+      closed,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`socket fixture child ${child.pid} did not exit`)), 10_000);
+      }),
+    ]);
+    assert.equal(signal, null, `socket fixture child ${child.pid} exited on ${signal}`);
+    assert.equal(code, 0, `socket fixture child ${child.pid}: ${stderr.trim()}`);
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await closed;
+    }
+  }
+  const at = join(folder, name);
+  assert.equal((await stat(at)).isSocket(), true);
+  return { at, pid: child.pid };
+}
+
+test("a fixture socket bind failure reports its errno and leaves no child", async (t) => {
+  const { scratch } = await laid(t);
+  await mkdir(scratch, { recursive: true });
+  let pid;
+  await assert.rejects(plantSocket(scratch, "s".repeat(120), (value) => { pid = value; }), /EINVAL/);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("a socket in a long scratch path is removed by the sweep", async (t) => {
+  const { scratch, harnesses, parents, hold } = await laid(t);
+  const folder = join(scratch, "nested-".repeat(18));
+  await mkdir(folder, { recursive: true });
+  const planted = await plantSocket(folder);
+  assert.throws(() => process.kill(planted.pid, 0), { code: "ESRCH" });
+  await sweepScratch(harnesses, 1, parents, async () => undefined, hold);
+  assert.equal(existsSync(planted.at), false);
+  assert.equal(existsSync(scratch), false, "the absolute scratch path is gone");
+});
+
 // R5: entries a CLI or any writer can leave in its working directory: a FIFO, a socket, a folder past PATH_MAX deep,
 // a closed folder in a read-only one in a closed one, and a read-only file. All go, and the sweep never blocks on one.
 test("a FIFO, a socket, a folder 3,000 deep, 0000 in 0555 in 0000 and a 0444 file in the scratch all go, and the sweep never blocks", { timeout: 120_000 }, async (t) => {
   const { data, scratch, harnesses, parents, hold } = await laid(t);
   await mkdir(join(harnesses, "1"), { recursive: true });
   execFileSync("mkfifo", [join(scratch, "fifo")]);
-  const server = createServer();
-  await new Promise((resolve) => server.listen(join(scratch, "sock"), resolve));
-  server.close();
+  await plantSocket(scratch);
   const deep = join(scratch, "deep");
   await mkdir(deep);
   // 3,000 deep (2 bytes a level), made one level at a time relative to the last.

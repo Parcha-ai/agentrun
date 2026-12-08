@@ -13,6 +13,19 @@ export const INSTABOX = defineProvider({
 	label: "InstaBox",
 	keys: [{ name: "INSTABOX_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Its machine sizes, which its create sends as vcpus and memMiB (instabox.ts create). Source: instabox.sh/llms-full.txt
+	// (size catalog 12-07); availability is the plan's.
+	sizes: {
+		sandbox: {
+			types: [
+				{ name: "cpu-2x4", cpus: 2, memoryGb: 4 },
+				{ name: "cpu-4x8", cpus: 4, memoryGb: 8 },
+				{ name: "cpu-8x16", cpus: 8, memoryGb: 16 },
+				{ name: "cpu-16x32", cpus: 16, memoryGb: 32 },
+				{ name: "cpu-32x64", cpus: 32, memoryGb: 64 },
+			],
+		},
+	},
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: [],

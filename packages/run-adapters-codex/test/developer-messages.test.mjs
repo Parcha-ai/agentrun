@@ -14,6 +14,7 @@ import { after, test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
+import { NO_APPLY_PATCH } from '../dist/catalog.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 import { CLASSIC_MODEL } from './offer.mjs';
 
@@ -116,9 +117,26 @@ test("with the built-ins off, a code-mode model (luna, sol) is offered no apply_
     const exec = carrier?.tools.find((ns) => ns.name === 'functions')?.tools.find((t) => t.name === 'exec');
     assert.match(exec?.description ?? '', /declare const tools: \{ write\(args: \{/, `${model}: exec still carries the host's tools`);
     // Before: exec's description held `### apply_patch` and its declaration, and every call failed for want of an environment.
-    assert.doesNotMatch(JSON.stringify(request), /apply_patch/, `${model}: no apply_patch anywhere in what the model is offered`);
+    // The one mention left is the harness's own line saying there is none (NO_APPLY_PATCH).
+    const said = JSON.stringify(request);
+    assert.ok(said.includes(NO_APPLY_PATCH), `${model}: the model is told there is no apply_patch`);
+    assert.doesNotMatch(said.replaceAll(NO_APPLY_PATCH, ''), /apply_patch/, `${model}: no apply_patch anywhere else in what the model is offered`);
     assert.match(config, /^model_catalog_json = ".*\/codex-home\/model-catalog\.json"$/m, `${model}: the catalog Codex reads is the harness's`);
   }
+});
+
+test("a model Codex's catalog lacks gets Codex's fallback instructions, which say to run apply_patch as a command, and is then told there is none", { skip, timeout: 180_000 }, async () => {
+  // A gateway model id the pinned catalog has no entry for (gpt-6.1-terra on 0.164 is one): Codex runs it on its fallback
+  // metadata. Its instructions say "Use the `apply_patch` tool to edit files" with a shell command for an example, and with
+  // the built-ins off the model's one shell is the host's, which has no such command (autoqa hq96-2: "apply_patch: command
+  // not found", then the host's write on the next turn).
+  const { request } = await firstRequest('agentrun-unlisted-model');
+  const developer = messages(request).filter(({ role }) => role === 'developer').map(({ text }) => text);
+  const fallback = developer.findIndex((text) => text.includes('{"command":["apply_patch"'));
+  assert.ok(fallback >= 0, "Codex's fallback instructions show apply_patch as a command");
+  const told = developer.findIndex((text) => text.includes(NO_APPLY_PATCH));
+  assert.ok(told > fallback, `the model is told there is no apply_patch after Codex's instructions (${fallback}, ${told})`);
+  assert.ok(developer[told].includes(SYSTEM), "in the thread's developer instructions, after the host's");
 });
 
 test('a classic model is told nothing about a read-only sandbox, and is offered the host\'s write tool',{ skip, timeout: 180_000 }, async () => {

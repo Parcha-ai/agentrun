@@ -91,21 +91,27 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
 }
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
- *  (read 2026-11-23): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  Stable Audio's `seconds_total`, and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
  *  these are read: on another endpoint a length its input names may be a field fal ignores, or none it has, while fal
  *  bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. A listed endpoint
  *  whose input names no length is not priced at the model's default either. */
-const NAMED_LENGTH: ReadonlyMap<string, "duration" | "seconds_total" | "music_length_ms"> = new Map([
-  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
-  ["fal-ai/stable-audio-25/text-to-audio", "seconds_total"],
+// Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
+// like any other audio model and a per-second price for it is refused, never held at seconds_total.
+const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
+  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
 ]);
 
-/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number, seconds_total,
+/** The endpoints whose input may also split the video into shots (`multi_prompt`, each shot with its own duration), from
+ *  fal's OpenAPI for each (read 2026-12-08): Kling v3's text- and image-to-video. It does not say whether such a video is
+ *  billed at `duration` or at its shots' sum, so a job with shots is priced from neither. */
+const MULTI_SHOT: ReadonlySet<string> = new Set(["fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video"]);
+
+/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number,
  *  or music_length_ms; a music job with a composition plan is read by planSeconds. "bad" when it names one that is not
  *  above 0; `why`, in words, when what it names can't be the length fal bills. */
-function namedSeconds(input: Record<string, unknown>, field: "duration" | "seconds_total" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
+function namedSeconds(input: Record<string, unknown>, field: "duration" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
   if (field === "music_length_ms" && input.composition_plan !== undefined && input.composition_plan !== null) return planSeconds(input);
   const given = input[field];
   if (given === undefined) return undefined;
@@ -520,6 +526,9 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown): Uni
     }
     const field = NAMED_LENGTH.get(endpoint);
     if (!field) return { unknown: `${bills}, and no input of this endpoint is known to set the length fal bills, so a length it names is not read` };
+    if (MULTI_SHOT.has(endpoint) && Array.isArray(input.multi_prompt) && input.multi_prompt.length > 0) {
+      return { unknown: `${bills}, and this job's multi_prompt splits it into ${input.multi_prompt.length} shots, each with its own duration: fal's OpenAPI does not say whether such a video is billed at its duration or at its shots' sum, so it is priced only as one shot (multi_prompt left out)` };
+    }
     const named = namedSeconds(input, field);
     if (named === "bad") return { unknown: `${bills}, and the length this job's input names is not a number above 0` };
     if (named && "why" in named) return { unknown: `${bills}, and this job's input ${named.why}` };

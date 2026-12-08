@@ -62,10 +62,14 @@ async function moduleLaunch(env, tag) {
   return messagesLaunches().at(-1);
 }
 
-test("the rule is data: the route translates an Ollama model onto Anthropic's Messages and OpenAI's Responses and onto no other wire (a plan's), and an OpenRouter model onto Gemini's API alone; no other provider, nor a name off the object's prototype", () => {
+test("the rule is data: the route translates an Ollama model onto Anthropic's Messages and OpenAI's Responses and onto no other wire (a plan's), and an OpenRouter model onto those two and Gemini's API, but the wire's own vendor's; no other provider, nor a name off the object's prototype", () => {
   assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "ollama" })), [MESSAGES, "openai-responses"]);
   assert.equal(routed("plan", { provider: "ollama" }), false, "a harness on its own plan");
-  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter" })), ["gemini-generate"], "an OpenRouter model, translated for agy alone (gemini-chat-fetch.ts)");
+  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter" })), [MESSAGES, "openai-responses", "gemini-generate"], "an OpenRouter model, translated onto every model wire");
+  // The model OpenRouter serves on a wire as its vendor's own API keeps that route, untranslated.
+  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" })), ["openai-responses", "gemini-generate"]);
+  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter", modelId: "openai/gpt-6.2-sol" })), [MESSAGES, "gemini-generate"]);
+  assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider: "openrouter", modelId: "moonshotai/kimi-k2.5" })), [MESSAGES, "openai-responses", "gemini-generate"]);
   for (const provider of ["anthropic", "openai", "particle", "constructor", "toString", "__proto__", ""]) {
     assert.deepEqual(Object.keys(WIRES).filter((wire) => routed(wire, { provider })), [], provider);
   }
