@@ -302,7 +302,7 @@ function header(name: string, size: number, mode: number, mtime: number, type: "
   octal(0, 108, 8);
   octal(0, 116, 8);
   octal(size > USTAR_MAX ? 0 : size, 124, 12);
-  octal(Math.min(mtime, USTAR_MAX), 136, 12);
+  octal(mtime < 0 || mtime > USTAR_MAX ? 0 : mtime, 136, 12);
   block.fill(" ", 148, 156);
   put(type, 156, 1);
   put(link, 157, 100);
@@ -329,19 +329,25 @@ function pax(records: Record<string, string>): Buffer {
   return Buffer.concat([header("PaxHeader", data.length, 0o644, 0, "x"), data, padding(data.length)]);
 }
 
-/** The entries as a tar (ustar, PAX for a long path or link or a size past ustar's), made as it is read: each piece
- *  CHUNK bytes at most, a file read a piece at a time, so the tree is never held whole. A file whose size changes
- *  while it is read throws. */
+/** The entries as a tar (ustar, PAX for a long path or link, a size past ustar's, or an mtime before 1970 or past
+ *  ustar's), made as it is read: each piece CHUNK bytes at most, a file read a piece at a time, so the tree is never
+ *  held whole. A file whose size changes while it is read throws. */
 export async function* tarOf(entries: readonly Entry[]): AsyncGenerator<Buffer> {
   for (const one of entries) {
     const stat = await lstat(one.path);
     const size = one.kind === "file" ? stat.size : 0;
+    const mtime = Math.floor(stat.mtimeMs / 1000);
     const long = Buffer.byteLength(one.rel) > 100 || Buffer.byteLength(one.link ?? "") > 100;
-    const records = { ...(long ? { path: one.rel } : {}), ...(long && one.link !== undefined ? { linkpath: one.link } : {}), ...(size > USTAR_MAX ? { size: String(size) } : {}) };
+    const records = {
+      ...(long ? { path: one.rel } : {}),
+      ...(long && one.link !== undefined ? { linkpath: one.link } : {}),
+      ...(size > USTAR_MAX ? { size: String(size) } : {}),
+      ...(mtime < 0 || mtime > USTAR_MAX ? { mtime: String(mtime) } : {}),
+    };
     if (Object.keys(records).length) yield pax(records);
     const name = long ? one.rel.slice(0, 100) : one.rel;
     const type = one.kind === "dir" ? "5" : one.kind === "link" ? "2" : "0";
-    yield header(name, size, one.mode, Math.floor(stat.mtimeMs / 1000), type, long ? "" : (one.link ?? ""));
+    yield header(name, size, one.mode, mtime, type, long ? "" : (one.link ?? ""));
     if (one.kind !== "file") continue;
     const file = await open(one.path, "r");
     try {

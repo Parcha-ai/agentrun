@@ -210,7 +210,16 @@ class FilesTest(FakeTest):
 
 
 def alive(pid: int) -> bool:
-    """Whether `pid` runs: there, and not a zombie its new parent has yet to reap."""
+    """Whether `pid` runs: a signal 0 reaches it, and where there is a /proc (Linux), it is not a zombie its new parent
+    has yet to reap."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if not Path("/proc/self/stat").exists():
+        return True
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
     except (FileNotFoundError, ProcessLookupError):
@@ -406,6 +415,16 @@ class PushTreeTest(FakeTest):
             self.assertGreater(pushed.bytes, size)
             self.assertLess(peak, 12 * 1024 * 1024, f"a {size >> 20} MiB push peaked at {peak >> 20} MiB")
             self.assertEqual(self.f.path(c.id, "/work/code/big.bin").stat().st_size, size)
+
+    def test_a_file_dated_before_1970_pushes_its_mtime_kept(self) -> None:
+        src = self.tree()
+        (src / "old.txt").write_text("old\n")
+        when = -315619200  # 1960-01-01
+        os.utime(src / "old.txt", (when, when))
+        with self.f.start() as c:
+            c.push(src, "/work/code")
+            self.assertEqual(c.read("/work/code/old.txt"), b"old\n")
+            self.assertEqual(int(self.f.path(c.id, "/work/code/old.txt").stat().st_mtime), when)
 
     def test_a_fake_push_replaces_a_symlink_never_writing_through_it(self) -> None:
         src = self.tree()

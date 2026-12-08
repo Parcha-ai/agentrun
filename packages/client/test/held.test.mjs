@@ -4,7 +4,7 @@
 // as NotSupportedYet). The Python client's python/tests/test_computers.py, case for case where both have the case.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentRun, AgentRunRefused } from "../dist/index.js";
@@ -176,9 +176,18 @@ test("maxSeconds ends the computer, its commands with it", async (t) => {
   assert.equal(existsSync(f.root), false);
 });
 
+/** Whether `pid` runs: a signal 0 reaches it, and where there is a /proc (Linux), it is not a zombie its new parent has
+ *  yet to reap. */
 const alive = (pid) => {
   try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8").slice(readFileSync(`/proc/${pid}/stat`, "utf8").lastIndexOf(")") + 2)[0] !== "Z";
+    process.kill(pid, 0);
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+  if (!existsSync("/proc/self/stat")) return true;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2)[0] !== "Z";
   } catch {
     return false;
   }
@@ -297,6 +306,20 @@ test("a push's tar is made a piece at a time, none past one call's", async (t) =
   const pushed = await c.push(src, "/work/code");
   assert.equal(pushed.bytes, total);
   assert.equal(statSync(f.path(c.id, "/work/code/big.bin")).size, CHUNK * 3 + 5);
+});
+
+test("a file dated before 1970 pushes, its mtime kept", async (t) => {
+  const f = fake(t);
+  const src = join(f.root, "src");
+  mkdirSync(src);
+  writeFileSync(join(src, "old.txt"), "old\n");
+  const when = Date.UTC(1960, 0, 1) / 1000;
+  // A Date: utimes takes a negative number of seconds as now.
+  utimesSync(join(src, "old.txt"), new Date(when * 1000), new Date(when * 1000));
+  await using c = await f.start();
+  await c.push(src, "/work/code");
+  assert.equal((await c.read("/work/code/old.txt")).toString(), "old\n");
+  assert.equal(Math.floor(statSync(f.path(c.id, "/work/code/old.txt")).mtimeMs / 1000), when);
 });
 
 test("a fake push replaces a symlink, never writing through it", async (t) => {

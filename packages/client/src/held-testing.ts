@@ -247,7 +247,8 @@ function extract(tar: Buffer, root: string): number {
         else {
           writeFileSync(temp, entry.body, { flag: "wx", mode: 0o600 });
           chmodSync(temp, perm);
-          utimesSync(temp, entry.mtime, entry.mtime);
+          // A Date: utimes takes a negative number of seconds as now.
+          utimesSync(temp, new Date(entry.mtime * 1000), new Date(entry.mtime * 1000));
         }
         renameSync(temp, leaf);
       }
