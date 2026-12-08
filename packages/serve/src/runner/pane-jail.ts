@@ -260,16 +260,28 @@ async function childrenOf(pid: number): Promise<number[]> {
   }
 }
 
-/** The CLI a pane's jail (`jail`, its pid) started: its first child, the one the jail forks and then runs the CLI in
- *  (pane.go startPaneChild: the same pid from the fork on). Looked for until it shows, the jail ends, or CHILD_WAIT_MS
- *  pass (undefined then). The earliest started child, since any later one is a process the CLI left behind that the
- *  jail took in (it reaps the pane's orphans). */
+/** A process's command line as /proc has it, or undefined once it is gone (a zombie's reads empty). */
+async function cmdlineOf(pid: number): Promise<string | undefined> {
+  const line = await readFile(`/proc/${pid}/cmdline`, "latin1").catch(() => "");
+  return line === "" ? undefined : line;
+}
+
+/** The CLI a pane's jail (`jail`, its pid) started: the child the jail forks and then runs the CLI in (pane.go
+ *  startPaneChild: the same pid from the fork on, `agentrun-jail pane-child` from its first exec). Looked for until it
+ *  shows, the jail ends, or CHILD_WAIT_MS pass (undefined then). Never a fork of the jail that runs the jail's own
+ *  command line, exec'd nothing: the jail forks such a child before the CLI's to count its uid's tasks (layers.go
+ *  kernelTasks), and admitting it would leave the CLI refused. Of the rest, the earliest started, since any later one
+ *  is a process the CLI left behind that the jail took in (it reaps the pane's orphans). */
 export async function jailedProcessOf(jail: number, waitMs = CHILD_WAIT_MS): Promise<number | undefined> {
   const end = Date.now() + waitMs;
   for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+    // Read again each time: a terminal's host may hand over the jail's pid before its exec, while it still runs the
+    // host's own command line.
+    const own = await cmdlineOf(jail);
     const children = await childrenOf(jail);
-    if (children.length > 0) {
-      const started = await Promise.all(children.map(async (pid) => [pid, (await parentOf(pid))?.start ?? Number.POSITIVE_INFINITY] as const));
+    const ran = (await Promise.all(children.map(async (pid) => [pid, await cmdlineOf(pid)] as const))).filter(([, line]) => line !== undefined && line !== own).map(([pid]) => pid);
+    if (ran.length > 0) {
+      const started = await Promise.all(ran.map(async (pid) => [pid, (await parentOf(pid))?.start ?? Number.POSITIVE_INFINITY] as const));
       return started.reduce((first, each) => (each[1] < first[1] ? each : first))[0];
     }
     if ((await parentOf(jail)) === undefined || Date.now() >= end) return undefined;
