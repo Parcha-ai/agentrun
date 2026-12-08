@@ -18,7 +18,7 @@ const COUNT = 48;
 const SECRET = "a-server-secret-0123456789abcdef";
 /** The most of the journal the view and its cost may read. Each reads every input cut to its two ends, the call's entry
  *  and its task's: 48 calls × 2 records × 2 ends, the view's ends sized for the longest value it cuts (lightKeepOf of
- *  SECRET, about 14 KiB) and its cost's for the longest key taken (LIGHT_STRING_KEEP, about 70 KiB): about 16 MiB;
+ *  SECRET, about 18 KiB) and its cost's for the longest key taken (LIGHT_STRING_KEEP, about 90 KiB): about 20 MiB;
  *  twice that leaves room for the rest of the run's records. A read of the whole journal by each is over 190 MiB here. */
 const READ_MAX = 2 * (COUNT * 2 * 2 * (lightKeepOf([SECRET]) + LIGHT_STRING_KEEP));
 
