@@ -3335,8 +3335,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its hold, the most it can have cost (the kernel's CUT_AT_HOLD, as a lost claim's request is booked), and marked
         // as the end's (END_CUT_FIELD), before the end reads the run's cost. The provider may well have billed it (a pi
         // compaction cut at the end had its answer's headers), so it is never left open, read unpriced with no word of
-        // why, and never $0. One with no hold (a run with no cap) is booked cut at no known cost, said the same way; one
-        // billed to a plan at the plan's $0, and one on a free model at a known $0, as bookCut books them. Its own
+        // why, and never $0. One with no hold (a run with no cap, or a model listed at $0, which may still bill: a stop's
+        // own booking reads it unknown too) is booked cut at no known cost, said the same way; one billed to a plan at the
+        // plan's $0, as bookCut books it. Its own
         // booking, should its answer come after all, is never written (endCutTurns). A pi run's request marked on the
         // root as it left gets its end mark there too, as the booking's request_end would write it.
         const sessionWriter = writer;
@@ -3370,7 +3371,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const own = { turn, cut: true, [END_CUT_FIELD]: true };
             const host = data?.host;
             if (billedToPlan(data)) return { host, mark: {}, data: { ...own, usd: null, bookedUsd: 0, rule: CUT_AT_HOLD, billing: "plan" } };
-            if (data?.freeRequest === true || data?.localRequest === true) return { host, mark: { free: true }, data: { ...own, usd: 0, bookedUsd: 0, rule: "lost:cut", free: true } };
             const hold = holdOf(data);
             return hold === undefined ? { host, mark: {}, data: { ...own, usd: null } } : { host, hold, mark: { atMostUsd: hold }, data: { ...own, usd: null, bookedUsd: hold, rule: CUT_AT_HOLD, atMost: true } };
           });
