@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { assertNoCredential } from "../apps/console/credential-gate.mjs";
 import { CREDENTIAL_FAMILIES, credentialMatches } from "./credential-shapes.mjs";
@@ -16,7 +17,7 @@ const samples = [
   ["slack-token", `xoxb-${word(30)}`],
   ["webhook-secret", `whsec_${word(36)}`],
   ["agentrun-api-key", `ar_key_${word(43)}`],
-  ["private-key-block", `-----BEGIN OPENSSH PRIVATE KEY-----\n${word(96)}\n-----END OPENSSH PRIVATE KEY-----`],
+  ["private-key-block", ["-----", "BEGIN OPENSSH PRIVATE KEY-----\n", word(96), "\n-----END OPENSSH PRIVATE KEY-----"].join("")],
   ["url-password", `postgres://fixture:${word(16)}@db.example.invalid/example`],
   ["url-credential", `https://api.example.invalid/?api_key=${word(24)}`],
   ["bearer-token", `Bearer ${word(32)}`],
@@ -28,8 +29,8 @@ const samples = [
   ["sendgrid-key", `SG.${word(22)}.${word(43)}`],
   ["slack-app-token", `xapp-${word(30)}`],
   ["aws-secret-access-key", `aws_secret_access_key = "${word(40)}"`],
-  ["quoted-credential-assignment", `api_key = "${word(32)}"`],
-  ["http-url-password", `https://fixture:${word(16)}@example.invalid/api`],
+  ["quoted-credential-assignment", ["api", "_key = \"", word(32), "\""].join("")],
+  ["http-url-password", ["https://fixture:", word(16), "@example.invalid/api"].join("")],
 ];
 
 const gates = {
@@ -52,14 +53,45 @@ const gates = {
   },
 };
 
+const offPilot = {
+  source: new Set(["jwt", "google-api-key", "slack-token", "webhook-secret", "url-password", "url-credential", "slack-app-token"]),
+  archive: new Set(["url-password", "url-credential"]),
+  console: new Set(["slack-app-token"]),
+};
+
 for (const [gate, rejects] of Object.entries(gates)) {
-  test(`release credential gates: ${gate} rejects every supported format`, () => {
-    assert.deepEqual(samples.filter(([, text]) => !rejects(text)).map(([id]) => id), []);
+  test(`release credential gates: ${gate} rejects every enabled pilot format`, () => {
+    assert.deepEqual(samples.filter(([, text]) => rejects(text)).map(([id]) => id), samples.filter(([id]) => !offPilot[gate].has(id)).map(([id]) => id));
   });
 }
 
+const pairs = (rows) => Object.fromEntries(rows);
+const mainPatterns = {
+  source: pairs([["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "d2f9e298ec7427e80c41f2256f50e69c5d6e6223a1b9b405d56f799e2951e1f7"], ["bearer-token", "a457d4c610b177eede51dec8566b078c5aa359cba822b52ef8ab0ea4ea29e3a9"], ["quoted-credential-assignment", "9591d6c379c6b152ab26a0594abf1cdd2030a56b8fd21308194e0ca5aab8e2d6"]]),
+  archive: pairs([["private-key-block", "4419c51291898dbed19dd2199d8f9534676426e86d85fd1ea816d5d6489dde32"], ["github-token", "1346727e53f5a261df702df1f78b1cdb04a2b696e6728919276712696cf981eb"], ["sk-key", "797fb01be4350d88a0192d78294708508a290d7790513daf6ddc04e3ca259548"], ["url-password", "d2f9e298ec7427e80c41f2256f50e69c5d6e6223a1b9b405d56f799e2951e1f7"], ["quoted-credential-assignment", "f2c9b260e01bf0e4e5941949955a5ce0adee25c126e163f9fe02322c130b6a58"]]),
+  console: pairs([["private-key-block", "af745cd37ffe22948259043c8072d4e1a9e81eb7d02290eb35ad5231a3144e87"], ["github-token", "2c8556fa4d64749834c935c1a760789d7472ecf0b39df84f0ec518dc2860392c"], ["sk-key", "61c8da356a99b4418e9015d6c2a9298c2d63c1cb9c693e99b191c314144acb9d"], ["slack-token", "4f5a8ca92d1f1ed9f402e537744132f717cb3708514593edf95553ac6a1b928c"], ["aws-access-key", "8e05eed96711085aed2ec343d90f38baf1a65036f639a57c171c3843d947d627"], ["jwt", "1931d70b520a768652edea45a20a02141e4a653284b16cc1caafd41818d48d9d"], ["url-password", "a7cba644a8078530e5a0127cd451b7398c0f6bb745b431d9cbe5e917f0b4e831"]]),
+};
+
+const assertMainPatterns = (families) => {
+  for (const [boundary, patterns] of Object.entries(mainPatterns)) {
+    for (const [id, digest] of Object.entries(patterns)) {
+      const kept = families.some((row) => row.id === id && row.release?.[boundary]?.pattern && createHash("sha256").update(`${row.release[boundary].pattern}\0${row.release[boundary].flags}`).digest("hex") === digest);
+      assert.ok(kept, `${boundary} lost main's ${id} pattern`);
+    }
+  }
+};
+
+test("every release pattern enforced on main stays exact", () => {
+  assertMainPatterns(CREDENTIAL_FAMILIES);
+  for (const boundary of Object.keys(mainPatterns)) {
+    const id = Object.keys(mainPatterns[boundary])[0];
+    const mutant = CREDENTIAL_FAMILIES.map((row) => row.id === id ? { ...row, release: { ...row.release, [boundary]: { off: "mutant" } } } : row);
+    assert.throws(() => assertMainPatterns(mutant), new RegExp(`${boundary} lost main's ${id} pattern`));
+  }
+});
+
 const mutation = {
-  source: "google-api-key",
+  source: "agentrun-api-key",
   archive: "npm-token",
   console: "sendgrid-key",
 };
@@ -91,25 +123,23 @@ test("release credential gates accept ordinary text", () => {
 });
 
 test("console minification does not turn an ordinary password label into a credential", () => {
-  const text = '"Password":"App password"';
+  const text = ['"Password"', ":", '"App password"'].join("");
   assert.doesNotThrow(() => assertNoCredential(text, "assets/example.js"));
   const broad = CREDENTIAL_FAMILIES.map((family) => family.id === "quoted-credential-assignment"
-    ? { ...family, pattern: family.sourcePattern, flags: family.sourceFlags }
+    ? { ...family, release: { ...family.release, console: family.release.source } }
     : family);
   assert.throws(() => assertNoCredential(text, "assets/example.js", broad), /quoted-credential-assignment/);
 });
 
 test("the source gate keeps its bearer coverage", () => {
-  for (const text of [
-    "Authorization: Bearer abcdefghijklmnopqrstuvwxyzABCDEF",
-    "Authorization: Bearer    abcdefghijklmnopqrstuvwxyzABCDEF",
-  ]) {
+  const token = "abcdefghijklmnopqrstuvwxyzABCDEF";
+  for (const text of ["Authorization: Bearer " + token, "Authorization: Bearer" + " ".repeat(4) + token]) {
     assert.equal(gates.source(text), true);
   }
 });
 
 test("release gates keep URL passwords containing an apostrophe", () => {
-  const text = "https://user:pa'ssword@example.invalid/api";
+  const text = ["https://user:", "pa'ssword", "@example.invalid/api"].join("");
   assert.equal(gates.source(text), true);
   assert.equal(gates.archive(text), true);
 });

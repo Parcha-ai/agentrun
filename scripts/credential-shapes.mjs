@@ -105,22 +105,16 @@ function endAt(text, at, row, prefix) {
 export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
   const found = [];
   for (const row of families) {
-    const alternate = boundary === "source" && row.sourcePattern
-      ? [row.sourcePattern, row.sourceFlags]
-      : boundary === "archive" && row.archivePattern
-        ? [row.archivePattern, row.archiveFlags]
-        : undefined;
-    if (alternate) {
-      const flags = alternate[1].includes("g") ? alternate[1] : alternate[1] + "g";
-      const matches = [...text.matchAll(new RegExp(alternate[0], flags))];
-      for (const match of matches) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
-      if (row.scan === "release" || matches.length > 0) continue;
+    const release = boundary ? row.release?.[boundary] : undefined;
+    if (boundary && (!release || release.off)) continue;
+    if (release?.pattern) {
+      const flags = release.flags.includes("g") ? release.flags : release.flags + "g";
+      for (const match of text.matchAll(new RegExp(release.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      continue;
     }
     if (row.scan === "release") {
-      const source = boundary === "source" && row.sourcePattern ? row.sourcePattern : row.pattern;
-      const rawFlags = boundary === "source" && row.sourceFlags ? row.sourceFlags : row.flags;
-      const flags = rawFlags.includes("g") ? rawFlags : rawFlags + "g";
-      for (const match of text.matchAll(new RegExp(source, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      const flags = row.flags.includes("g") ? row.flags : row.flags + "g";
+      for (const match of text.matchAll(new RegExp(row.pattern, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
       continue;
     }
     const hay = row.ci ? text.toLowerCase() : text;

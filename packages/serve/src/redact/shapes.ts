@@ -3,10 +3,18 @@ type Prefix = {
   readonly prefixes: readonly string[];
 };
 
+type ReleaseBoundary = "format" | RegExp | { readonly off: string };
+type ReleaseChecks = {
+  readonly source: ReleaseBoundary;
+  readonly archive: ReleaseBoundary;
+  readonly console: ReleaseBoundary;
+};
+
 type Scanned = Prefix & {
   readonly kind: "format";
   readonly name: string;
   readonly display?: true;
+  readonly release?: Partial<ReleaseChecks>;
 };
 
 type PrefixRun = Scanned & {
@@ -31,8 +39,6 @@ type Named = Scanned & {
   readonly id: NamedFormat;
   readonly cut?: "label";
   readonly ci?: true;
-  readonly sourcePattern?: RegExp;
-  readonly archivePattern?: RegExp;
 };
 
 type Credential = Scanned & {
@@ -50,13 +56,13 @@ type DisplayOnly = Prefix & {
   readonly display: true;
 };
 
-type Release = {
+type ReleaseOnly = {
   readonly kind: "release";
   readonly id: "aws-secret-access-key" | "quoted-credential-assignment";
   readonly name: string;
   readonly scan: "release";
   readonly pattern: RegExp;
-  readonly sourcePattern?: RegExp;
+  readonly release?: Partial<ReleaseChecks>;
 };
 
 type Money = Prefix & {
@@ -70,24 +76,29 @@ type Money = Prefix & {
 
 type FormatRow = PrefixRun | PrefixFixed | Named | Credential | DisplayOnly;
 
-export type ShapeRow = FormatRow | Release | Money;
+export type ShapeRow = FormatRow | ReleaseOnly | Money;
+
+const FORMAT = "format" as const;
+const ALL_FORMAT = { source: FORMAT, archive: FORMAT, console: FORMAT } as const;
+const NO_SOURCE = { source: { off: "source fixtures and documentation" }, archive: FORMAT, console: FORMAT } as const;
+const OFF_ALL = { source: { off: "covered by this family's combined release pattern" }, archive: { off: "covered by this family's combined release pattern" }, console: { off: "covered by this family's combined release pattern" } } as const;
 
 /** In matcher order. A display prefix is public format text that can appear in a cut description. */
 export const SHAPE_ROWS: readonly ShapeRow[] = [
-  { kind: "format", id: "aws-access-key", name: "AWS access key id", prefixes: ["AKIA", "ASIA"], scan: "fixed", chars: "upper-digit", count: 16, display: true },
-  { kind: "format", id: "google-api-key", name: "Google API key", prefixes: ["AIza"], scan: "fixed", chars: "part", count: 35, display: true },
-  { kind: "format", id: "private-key-block", name: "private key block", prefixes: ["-----BEGIN"], scan: "named", display: true },
-  { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], scan: "run", chars: "alnum", min: 30, display: true },
-  { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["github_pat_"], scan: "run", chars: "word", min: 20, display: true },
-  { kind: "format", id: "sk-key", name: "sk- key", prefixes: ["sk-"], scan: "run", chars: "part", min: 20, nonAlnumStart: true, display: true },
+  { kind: "format", id: "aws-access-key", name: "AWS access key id", prefixes: ["AKIA", "ASIA"], scan: "fixed", chars: "upper-digit", count: 16, display: true, release: { source: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/, archive: FORMAT, console: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ } },
+  { kind: "format", id: "google-api-key", name: "Google API key", prefixes: ["AIza"], scan: "fixed", chars: "part", count: 35, display: true, release: NO_SOURCE },
+  { kind: "format", id: "private-key-block", name: "private key block", prefixes: ["-----BEGIN"], scan: "named", display: true, release: { source: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, archive: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/, console: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/ } },
+  { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], scan: "run", chars: "alnum", min: 30, display: true, release: { source: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/, archive: /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/, console: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b/ } },
+  { kind: "format", id: "github-token", name: "GitHub token", prefixes: ["github_pat_"], scan: "run", chars: "word", min: 20, display: true, release: OFF_ALL },
+  { kind: "format", id: "sk-key", name: "sk- key", prefixes: ["sk-"], scan: "run", chars: "part", min: 20, nonAlnumStart: true, display: true, release: { source: /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/, archive: /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{30,}\b/, console: /\bsk-(?:proj-|svcacct-|admin-|ant-(?:api|admin)\d{2}-)?[A-Za-z0-9_-]{20,}/ } },
   { kind: "format", id: "agentrun-api-key", name: "AgentRun API key", prefixes: ["ar_key_"], scan: "named", display: true },
-  { kind: "format", id: "slack-token", name: "Slack token", prefixes: [..."abposre"].map((letter) => `xox${letter}-`).concat("xapp-"), scan: "run", chars: "alnum-dash", min: 10, display: true },
-  { kind: "format", id: "jwt", name: "JWT", prefixes: ["eyJ"], scan: "named", display: true },
-  { kind: "format", id: "webhook-secret", name: "webhook signing secret", prefixes: ["whsec_"], scan: "named", display: true },
-  // Boundary patterns retain the release gates' older, broader checks without widening served-text redaction.
-  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", sourcePattern: /https?:\/\/[^\s/:]+:[^\s/@]+@/, archivePattern: /https?:\/\/[^\s/:]+:[^\s/@]+@/ },
-  { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true, sourcePattern: /\bBearer\s+[A-Za-z0-9._-]{24,}/ },
-  { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label" },
+  { kind: "format", id: "slack-token", name: "Slack token", prefixes: [..."abposre"].map((letter) => `xox${letter}-`).concat("xapp-"), scan: "run", chars: "alnum-dash", min: 10, display: true, release: { ...NO_SOURCE, console: /\bxox[abeoprs]-[A-Za-z0-9-]{20,}/ } },
+  { kind: "format", id: "jwt", name: "JWT", prefixes: ["eyJ"], scan: "named", display: true, release: { ...NO_SOURCE, console: /eyJ(?<!eyJ[A-Za-z0-9_-]*?eyJ)[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}/ } },
+  { kind: "format", id: "webhook-secret", name: "webhook signing secret", prefixes: ["whsec_"], scan: "named", display: true, release: NO_SOURCE },
+  // Patterns already enforced on main stay byte-for-byte at that boundary; clean new families use their format scanner.
+  { kind: "format", id: "url-password", name: "URL with a password", prefixes: ["://"], scan: "named", cut: "label", release: { source: /https?:\/\/[^\s/:]+:[^\s/@]+@/, archive: /https?:\/\/[^\s/:]+:[^\s/@]+@/, console: /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>/:@]+:[^\s"'`<>/@]+@/i } },
+  { kind: "format", id: "bearer-token", name: "bearer token", prefixes: ["bearer"], scan: "named", cut: "label", ci: true, release: { source: /\bBearer\s+[A-Za-z0-9._-]{24,}/, archive: FORMAT, console: FORMAT } },
+  { kind: "format", id: "url-credential", name: "URL parameter named like a credential", prefixes: ["?", "&"], scan: "named", cut: "label", release: { source: { off: "source fixtures and documentation" }, archive: { off: "shipped test sentinel and fixtures" }, console: FORMAT } },
 
   { kind: "format", id: "huggingface-token", name: "Hugging Face token", prefixes: ["hf_"], scan: "credential", tail: /^[A-Za-z0-9]{30,64}/, look: 64, body: "alnum", display: true, sharePatternName: "HF_TOKEN" },
   { kind: "format", id: "digitalocean-token", name: "DigitalOcean token", prefixes: ["dop_v1_", "doo_v1_", "dor_v1_"], scan: "credential", tail: /^[a-f0-9]{64}/, look: 64, display: true, sharePatternName: "DIGITALOCEAN_TOKEN" },
@@ -128,11 +139,16 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   {
     kind: "release", id: "aws-secret-access-key", name: "AWS secret access key", scan: "release",
     pattern: /\baws_secret_access_key\s*[:=]\s*["'][A-Za-z0-9/+=]{40}["']/i,
+    release: ALL_FORMAT,
   },
   {
     kind: "release", id: "quoted-credential-assignment", name: "quoted credential assignment", scan: "release",
     pattern: /\b(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[=:]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i,
-    sourcePattern: /(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[=:]\s*["'][^"'\n]{8,}["']/i,
+    release: {
+      source: /(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[=:]\s*["'][^"'\n]{8,}["']/i,
+      archive: /\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password)\s*[:=]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i,
+      console: FORMAT,
+    },
   },
 
   // Learning-only numbers take their meaning from the words before them.

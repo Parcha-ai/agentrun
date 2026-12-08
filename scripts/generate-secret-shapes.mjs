@@ -5,7 +5,15 @@ import { isMain } from "./is-main.mjs";
 
 const output = new URL("../packages/serve/src/redact/shapes.json", import.meta.url);
 
-const common = ({ id, name, prefixes, scan }) => ({ id, name, prefixes, scan });
+const portableBoundary = (boundary) => boundary === "format"
+  ? { format: true }
+  : boundary instanceof RegExp
+    ? { pattern: boundary.source, flags: boundary.flags }
+    : boundary;
+const portableRelease = (release = {}) => Object.fromEntries(
+  ["source", "archive", "console"].map((boundary) => [boundary, portableBoundary(release[boundary] ?? "format")]),
+);
+const common = ({ id, name, prefixes, scan, release }) => ({ id, name, prefixes, scan, release: portableRelease(release) });
 
 export function portableSecretShapes(rows) {
   const formats = [];
@@ -17,7 +25,7 @@ export function portableSecretShapes(rows) {
         scan: row.scan,
         pattern: row.pattern.source,
         flags: row.pattern.flags,
-        ...(row.sourcePattern ? { sourcePattern: row.sourcePattern.source, sourceFlags: row.sourcePattern.flags } : {}),
+        release: portableRelease(row.release),
       });
     } else if (row.kind !== "format" || !["run", "fixed", "named", "credential"].includes(row.scan)) {
       continue;
@@ -26,13 +34,7 @@ export function portableSecretShapes(rows) {
     } else if (row.scan === "fixed") {
       formats.push({ ...common(row), chars: row.chars, count: row.count });
     } else if (row.scan === "named") {
-      formats.push({
-        ...common(row),
-        ...(row.cut ? { cut: row.cut } : {}),
-        ...(row.ci ? { ci: true } : {}),
-        ...(row.sourcePattern ? { sourcePattern: row.sourcePattern.source, sourceFlags: row.sourcePattern.flags } : {}),
-        ...(row.archivePattern ? { archivePattern: row.archivePattern.source, archiveFlags: row.archivePattern.flags } : {}),
-      });
+      formats.push({ ...common(row), ...(row.cut ? { cut: row.cut } : {}), ...(row.ci ? { ci: true } : {}) });
     } else {
       formats.push({
         ...common(row),
