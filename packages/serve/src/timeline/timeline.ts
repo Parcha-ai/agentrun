@@ -1108,7 +1108,9 @@ function createProjector(options: TimelineOptions) {
       // A request the run's cap refused, never sent: no request. Its text is the error as written (a host reads its code
       // from it), its summary the cap's own words, after the code ("Not sent: ...").
       const why = redactedWhy(str(message.errorMessage) ?? "spend_cap_reached: Not sent: the run's spend cap refused the request.");
-      const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "");
+      // A run its computer's start stopped (paid-calls.ts stopRun) is refused in that end's words, whose code leads them
+      // (computer_unavailable: ...): the row says the words, its text keeps the code.
+      const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "").replace(/^computer_unavailable: /, "");
       add(make("error", conv, base, { summary: firstLine(words.startsWith("Not sent:") ? words : `Not sent: ${words}`), text: why }));
     } else if (metered === "charge") {
       // A paid tool's charge: counted in the cost, and shown on a line of its own, or a browser's on its call's row.
