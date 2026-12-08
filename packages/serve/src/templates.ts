@@ -261,7 +261,7 @@ export type Package = {
   workflow?: Json;
   /** The agent's instructions: agent.md's body. Empty for a workflow package, whose nodes carry their own. */
   instructions: string;
-  /** Skill files by path under the agent's skills folder (`review/SKILL.md`), each rule beside each SKILL.md. */
+  /** Skill files by path under the agent's skills folder (e.g. `review/SKILL.md`), each rule beside its SKILL.md. */
   skills: Record<string, string>;
   /** The names of its rules/ files (each one in `skills` beside every SKILL.md), so an export writes them as rules/ again. */
   rules?: string[];

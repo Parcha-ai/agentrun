@@ -179,9 +179,15 @@ const fromHost = (a: Obj) => {
 registerLabel("web_save", (a, result) => `${unfetched(result) ? "Tried to save" : "Saved"} ${savedAt(a, result)}${fromHost(a)}`, { many: (n) => `Saved ${n} files from the web`, subject: (input) => input ?? undefined }, { name: "Save files from the web" });
 registerOutcome("web_save", fetchOutcome);
 registerLabel("web_search", (a) => {
-  // Its first keyword query, else its objective, else the deprecated query alone.
+  // Its first keyword query, else its objective, else the deprecated query alone. A provider's own search can open a page
+  // (`url`) or look for words on one (`url`, `pattern`) instead: that page, and the words.
   const query = (Array.isArray(a.queries) ? a.queries.map(str).find(Boolean) : undefined) ?? str(a.objective) ?? str(a.query);
-  return query ? `Searched the web for "${cut(scrubUrls(query), 60)}"` : "Searched the web";
+  if (query) return `Searched the web for "${cut(scrubUrls(query), 60)}"`;
+  const url = str(a.url);
+  const pattern = str(a.pattern);
+  if (url && pattern) return `Looked for "${cut(scrubUrls(pattern), 40)}" on ${where(url)}`;
+  if (url) return `Opened ${where(url)}`;
+  return "Searched the web";
 }, { many: (n) => `Searched the web ${n} times`, subject: (input) => (input ? `"${cut(input, 40)}"` : undefined) }, { name: "Search the web" });
 // web_search answers its results and a line asking for citations, or `{error}` when the search gave no answer: failed.
 registerOutcome("web_search", (result) => {
