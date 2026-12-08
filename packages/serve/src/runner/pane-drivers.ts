@@ -22,17 +22,14 @@ import { scratchFolder } from "../workspace/paths.js";
 import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
-import { ROLLOUT } from "./pane-rollout.js";
+import { PANE_STATE, ROLLOUT } from "./pane-rollout.js";
 
 const MARK = "agentrun.pane";
-export { ROLLOUT };
+export { PANE_STATE, ROLLOUT };
 /** The pi session a pane was switched to (its path under sessions/), as pi said it at the switch: a woken claim goes on
  *  with it, the last one that grew when it has no file yet. */
 export const PI_SESSION = `${MARK}.pi_session`;
 
-/** A record of the snapshot of the files a CLI rewrites in place (agy's SQLite conversations): the ACP state mirror's
- *  own record (a piece of a file, by its sha256, or a file's pieces in order), read back by its restoreState. */
-export const PANE_STATE = "agentrun.pane.state";
 /** The most bytes one claim of a pane's run adds to its snapshot records, as an ACP session's (its STATE_BUDGET). Past it
  *  the snapshot stops for the rest of the claim and says so, and the next claim gets the files as of its last good take. */
 export const PANE_STATE_BUDGET = 8 * 1024 * 1024;
