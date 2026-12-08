@@ -371,8 +371,9 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
     images: entry ? imageChoicesOf(entry, imaged, kind) : [],
     own_images: own === undefined ? null : { names: own.names, builds: own.builds },
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
-    // The account's named volumes it mounts (needs.volumes), in words; null for none.
-    volumes: configuration?.volumes?.via ?? null,
+    // The account's named volumes it mounts (needs.volumes), in words; null for none, and where this server refuses
+    // them (its machines dial it: dialVolumes, which the router's skip names).
+    volumes: configuration?.volumes?.refused === undefined ? (configuration?.volumes?.via ?? null) : null,
   };
 }
 

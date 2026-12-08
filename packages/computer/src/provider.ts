@@ -272,8 +272,9 @@ export interface ComputerCapabilities {
 	/** The GPUs spec.gpu may ask for. Absent: none, and check() refuses any spec.gpu. */
 	gpu?: GpuCapability;
 	/** Present when spec.volumes is taken: the account's named volumes, made when missing and kept past the computer
-	 *  (deleteVolume). `via`: what they are, in words. Absent: check() refuses any spec.volumes. */
-	volumes?: { via: string };
+	 *  (deleteVolume). `via`: what they are, in words. Absent: check() refuses any spec.volumes. `refused`: a server's
+	 *  alone, never a descriptor's or a provider's own (dialVolumes: its machines dial it), why none is taken there. */
+	volumes?: { via: string; refused?: string };
 	/** With kind browser: what its sessions offer beyond the protocol, which spec.browser asks for. */
 	browser?: BrowserFeatures;
 }

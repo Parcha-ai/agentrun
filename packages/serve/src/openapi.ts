@@ -1715,7 +1715,7 @@ const HELD_PICK = closed({
   own_images:{ ...NULLABLE(closed({ names: { type: "string", description: "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name." }, builds: { type: "boolean", description: "Whether it builds an image from a spec (`needs.image` as `{from, build, env}`)." } })), description: "A sandbox's own images, beyond `images`, where the provider takes them: what `needs.image` may name there, and whether it builds a spec. Null where it takes its own images alone (a spec is skipped there, saying why)." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
-  volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none, and a start that names volumes skips it." },
+  volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes. Null: none (or none here: a provider whose machines dial this server mounts none, its skip saying why), and a start that names volumes skips it." },
 });
 const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });

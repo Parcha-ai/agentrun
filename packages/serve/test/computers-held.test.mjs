@@ -1126,6 +1126,21 @@ test("a volume outlives the computer that mounted it: once that one ended, the v
   await assert.rejects(routes.route("deleteComputerVolume", { id: "kept" }), (error) => (assert.deepEqual(error.extra.details.ids, [next.body.id]), true));
 });
 
+test("a provider whose machines dial this server mounts no named volumes: its pick says none, the router skips it in words naming its connect setting and exec, and a start naming it with volumes is 409 computer_unavailable before any run is made", async () => {
+  const dialed = async () => (await registryHere({ PROVIDERS }, async () => undefined, (id) => (id === "modal" ? { connect: "dial" } : {}))).PROVIDERS;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal", "daytona"], providers: dialed, table: [] });
+  const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  assert.equal(listed.picks.find((one) => one.provider === "modal")?.volumes, null, JSON.stringify(listed));
+  const words = /Modal's machines here dial this server.*modalConnect to exec/;
+  const asked = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.match(asked.skipped.find((one) => one.provider === "modal")?.reason ?? "", words, JSON.stringify(asked));
+  for (const body of [{ kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "v1" } } }, { kind: "sandbox", needs: { volumes: { "/data": "v1" } } }]) {
+    await assert.rejects(routes.route("startHeldComputer", { body }), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message + JSON.stringify(error.extra ?? {}), words), true), JSON.stringify(body));
+  }
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.equal(await routes.walks.get("computers.volume.v1"), undefined, "no volume kept");
+});
+
 test("a volume being deleted is marked first: a start naming it meanwhile is 409 volume_busy (retryable) and makes no run; the delete then ends, the row gone; a provider delete that fails clears the mark", async () => {
   let entered;
   const inDelete = new Promise((resolve) => (entered = resolve));

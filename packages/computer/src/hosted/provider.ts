@@ -15,7 +15,7 @@ import { gzip } from "node:zlib";
 import { ATTACH_EGRESS_ENV, ATTACH_PATH, type AttachHub, attachEgressOf, DAEMON_PATH, MACHINE_TOKEN_SOURCE, type MachineTokens } from "../attach.js";
 import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../create-requests.js";
 import { noDaemonWords } from "../daemon-fix.js";
-import { mountsOf, syncs } from "../descriptor.js";
+import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
@@ -690,8 +690,9 @@ export class HostedProvider implements ComputerProvider {
 			vendorAgentPorts: [...facts.vendorAgentPorts],
 			...(gpu === undefined ? {} : { gpu: structuredClone(gpu) }),
 			...(facts.user === undefined ? {} : { user: [...facts.user] }),
-			// The account's named volumes, where the configuration declares them and the host can delete one.
-			...(volumes === undefined || this.host.deleteVolume === undefined ? {} : { volumes: { ...volumes } }),
+			// The account's named volumes, where the configuration declares them and the host can delete one; none on dial,
+			// whose machines run nothing as root to make a mount the computer user's (check refuses them in words).
+			...(volumes === undefined || this.host.deleteVolume === undefined || this.#dialing ? {} : { volumes: { ...volumes } }),
 		};
 	}
 
@@ -743,7 +744,9 @@ export class HostedProvider implements ComputerProvider {
 			const over = this.#labelsOver(given as unknown as ComputerSpec);
 			if (over) refuse(archil && over.bytes ? "mount" : "labels", over.why);
 		}
-		refusals.push(...checkGpu(given.gpu, capabilities, mount), ...checkVolumes(given.volumes, capabilities, WORK));
+		refusals.push(...checkGpu(given.gpu, capabilities, mount));
+		if (given.volumes !== undefined && this.#dialing && this.#configuration.volumes !== undefined) refuse("volumes", dialVolumesRefusal(this.host.descriptor));
+		else refusals.push(...checkVolumes(given.volumes, capabilities, WORK));
 		for (const [field, value] of Object.entries(given)) {
 			if (SPEC_FIELDS.has(field) || (field === "user" && this.#takesUser) || value === undefined) continue;
 			if (field === "pids") refuse(field, `${a(label)} computer has the size of its image: name an image of the size you need, not ${field}`);

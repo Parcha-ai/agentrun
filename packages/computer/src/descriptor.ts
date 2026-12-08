@@ -312,6 +312,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.images !== undefined && (typeof d.images?.names !== "string" || d.images.names.trim() === "" || typeof d.images.builds !== "boolean")) problems.push("images is { names, builds }: what an image's name is here, in words, and whether it builds a spec");
 	else if (d.images !== undefined && !(Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.kind === "linux"))) problems.push("images is a sandbox's: no configuration is of kind linux");
 	else if (d.images?.refused !== undefined) problems.push("images.refused is a server's (dialImages), never a descriptor's");
+	if (Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.volumes?.refused !== undefined)) problems.push("volumes.refused is a server's (dialVolumes), never a descriptor's");
 	if (d.hostEnv !== undefined && (!Array.isArray(d.hostEnv) || d.hostEnv.some((name) => typeof name !== "string" || name === ""))) problems.push("hostEnv is a list of environment variable names");
 	if (d.hostCommand !== undefined) {
 		const { command, from, builds } = (d.hostCommand ?? {}) as Partial<HostCommand>;
@@ -389,6 +390,28 @@ export function dialImages(descriptor: Pick<ProviderDescriptor, "label" | "image
 	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
 	const fix = setting === undefined ? "its machines on exec take them" : `set ${setting} to exec to start one`;
 	return { images: { ...descriptor.images, refused: `${descriptor.label}'s machines here dial this server, which starts them with the box image's agentrun-dial: a caller's own image, by name, by id or built from a spec, has none, so its machine would end instead of dialing. Start from ${descriptor.label}'s own image, or ${fix}` } };
+}
+
+/**
+ * Why a provider whose machines dial the server mounts no named volumes, in words naming the server setting that
+ * selects the connect, and exec: a volume mounts root's, and a machine that dials runs nothing as root before its
+ * daemon starts (no exec), so the mount is never made the computer user's to write.
+ */
+export function dialVolumesRefusal(descriptor: Pick<ProviderDescriptor, "label" | "settings">): string {
+	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
+	const fix = setting === undefined ? "its machines on exec mount them" : `set ${setting} to exec to mount them`;
+	return `${descriptor.label}'s machines here dial this server, and a machine that dials runs nothing as root before its daemon starts: a named volume mounts root's and is never made the computer user's to write, so it takes no volumes. Start without volumes, or ${fix}`;
+}
+
+/**
+ * `descriptor`'s configurations on a server whose machines of it dial the server: each that declares named volumes
+ * with them refused (volumes.refused, dialVolumesRefusal's words), which the router skips a start that asks for volumes
+ * on. Nothing for a provider with none.
+ */
+export function dialVolumes(descriptor: Pick<ProviderDescriptor, "label" | "settings" | "capabilities">): { capabilities?: ProviderDescriptor["capabilities"] } {
+	if (!descriptor.capabilities.some((one) => one.volumes !== undefined)) return {};
+	const refused = dialVolumesRefusal(descriptor);
+	return { capabilities: descriptor.capabilities.map((one) => (one.volumes === undefined ? one : { ...one, volumes: { ...one.volumes, refused } })) };
 }
 
 /**

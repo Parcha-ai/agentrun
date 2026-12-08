@@ -1253,6 +1253,18 @@ test("connect dial: the sandbox's command is agentrun-dial with the boot env as 
 	assert.equal(typeof plain.provider.host.exec, "function");
 });
 
+test("connect dial: no named volumes (a machine that dials runs nothing as root to make a mount the computer user's): none offered, and a spec naming one is refused in words that name modalConnect exec, before any SDK call", async () => {
+	const { provider, rec } = setup({ connect: "dial", dial: dialOf() });
+	assert.equal(provider.capabilities().volumes, undefined, "none offered on dial");
+	const refusals = provider.check({ ...SPEC, volumes: { "/mnt/models": "weights" } });
+	assert.deepEqual(refusals.map((one) => one.field), ["volumes"]);
+	assert.match(refusals[0].message, /Modal's machines here dial this server.*volumes.*modalConnect to exec/);
+	const made = await create(provider, { ...SPEC, volumes: { "/mnt/models": "weights" } });
+	assert.equal(made.error?.code, "refused", "its check's refusal");
+	assert.equal(rec.calls.some(([name]) => name === "sandboxes.create" || name === "volumes.fromName"), false, "nothing made");
+	assert.ok(setup().provider.capabilities().volumes, "on exec they are");
+});
+
 test("connect dial: init is agentrun-dial's child, no Archil mount (refused in words), GPUs still offered; no value but exec or dial", () => {
 	const { provider, rec } = setup({ connect: "dial", dial: dialOf() });
 	const caps = provider.capabilities();
