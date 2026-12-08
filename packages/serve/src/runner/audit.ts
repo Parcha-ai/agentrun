@@ -338,8 +338,8 @@ async function handedTo(deps: Pick<AuditDeps, "store" | "sealKey">, from: string
   return sealed;
 }
 
-/** Writes the row of each open audit (a started line with no row yet) whose two runs, read by id, ended, the batch
- *  oldest served run first (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
+/** Writes the row of each open audit (a started line with no row yet) whose two runs, read by id, ended, oldest served
+ *  run first and only while every older open audit's runs ended too (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
  *  with no verdict. Then applies the hold rule over the ledger as it is now, rows added or not: the hold is a function of
  *  the ledger, so one a crash or a failed write lost after the rows were committed is made at the next claim. */
 export async function settleAudits(deps: AuditDeps): Promise<void> {
@@ -349,17 +349,23 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
     if (!(await promotionsOf(store.learning, deps.agentId)).length) return;
     const lines = await readLedger(deps);
     const now = (deps.now ?? Date.now)();
+    const open = await Promise.all(openAudits(lines).map(async (line) => {
+      const [servedRow, shadow] = [await store.runs.get(line.run), await store.runs.get(line.shadow_run)];
+      return { line, servedRow, shadow, at: servedRow?.startedAt ?? 0 };
+    }));
+    open.sort((a, b) => a.at - b.at || (a.line.run < b.line.run ? -1 : a.line.run > b.line.run ? 1 : 0));
+    // Rows go in in served order, never in the order shadows end: the hold window (windowOf) is the ledger's tail, the
+    // newest served runs. So an open audit not ended yet holds back every newer one's row until it ends (a shadow at work
+    // ends by LEARNING_CHILD_MS, its runner cancels it there).
     const rows: { row: AuditRow; at: number }[] = [];
-    for (const open of openAudits(lines)) {
-      const [servedRow, shadow] = [await store.runs.get(open.run), await store.runs.get(open.shadow_run)];
+    for (const { line, servedRow, shadow, at } of open) {
       // Its shadow is created after its line, at the served run's claim: one missing once the served run ended never ran.
-      if ((servedRow && !ended(servedRow)) || (shadow && !ended(shadow))) continue;
+      if ((servedRow && !ended(servedRow)) || (shadow && !ended(shadow))) break;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);
-      rows.push({ at: servedRow?.startedAt ?? 0, row: { run: open.run, shadow_run: open.shadow_run, workflow: open.workflow, digest: open.digest, promoted_at: open.promoted_at, source: "shadow", agreed: null, served_cost: servedRow?.costUsd ?? null, shadow_cost: shadow?.costUsd ?? null, ...turnOf(open.turn), ...(parked ? { parked: true as const } : {}), at: iso(now) } });
+      rows.push({ at, row: { run: line.run, shadow_run: line.shadow_run, workflow: line.workflow, digest: line.digest, promoted_at: line.promoted_at, source: "shadow", agreed: null, served_cost: servedRow?.costUsd ?? null, shadow_cost: shadow?.costUsd ?? null, ...turnOf(line.turn), ...(parked ? { parked: true as const } : {}), at: iso(now) } });
     }
-    rows.sort((a, b) => a.at - b.at || (a.row.run < b.row.run ? -1 : a.row.run > b.row.run ? 1 : 0));
     const { all, added } = rows.length ? await addLines(deps, rows.map(({ row }) => row), async (row) => {
       const shadow = await store.runs.get(row.shadow_run!);
       const served = await store.runs.get(row.run);

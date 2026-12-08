@@ -197,7 +197,7 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
     assert.ok(figures.audited && figures.shadow_usd > 0, JSON.stringify(figures));
     const [first, second, third] = receipt.items;
     assert.deepEqual(first, { kind: "workflow_served", workflow: "answer", served_usd: figures.cost_usd, by_hand_usd: line.by_hand.mean_usd }, JSON.stringify(receipt));
-    assert.deepEqual(second, { kind: "workflow_audited", workflow: "answer", agreed: true }, JSON.stringify(receipt));
+    assert.deepEqual(second, { kind: "workflow_audited", workflow: "answer", ended: true, agreed: true }, JSON.stringify(receipt));
     assert.equal(third.kind, "learning_cost_usd");
     assert.ok(Math.abs(third.usd - (figures.learning_usd + figures.share_usd)) < 1e-9, `${JSON.stringify(receipt)} against ${JSON.stringify(figures)}`);
     assert.equal(receipt.items.length, 3);

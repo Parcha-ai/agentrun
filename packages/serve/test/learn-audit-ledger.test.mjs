@@ -376,6 +376,33 @@ test("(r2) three shadows that end between two claims are each written as it ends
   assert.deepEqual(held.audit.disagreements.map((one) => one.served).sort(), ["batch-2", "batch-3"]);
 });
 
+test("(r2) rows go in in served order, never in the order shadows end: an older audit still at work holds back the newer ones' rows until it ends", async (t) => {
+  const { addAuditLines } = await import("../dist/learn/audit.js");
+  const { settleAudits } = await import("../dist/runner/audit.js");
+  // No runner: each run is ended here, in the order the test says.
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
+  const finish = async (id) => {
+    const claim = await w.store.claim(id, "runner-x", { leaseMs: 60_000 });
+    await w.store.runs.update(claim, { state: "ended", costUsd: 0.01 });
+  };
+  for (const id of ["older", "middle", "newest"]) {
+    await w.create(id, `Question for ${id}`);
+    await w.server.runs.create({ id: `audit.${id}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: id, workflow: "answer", digest: DIGEST } } });
+    await finish(id);
+    await new Promise((resolve) => setTimeout(resolve, 3));
+  }
+  await addAuditLines(w.server.learning, "agent-1", ["older", "middle", "newest"].map((id) => ({ source: "started", run: id, shadow_run: `audit.${id}`, workflow: "answer", digest: DIGEST, promoted_at: null, at: new Date().toISOString() })));
+  const settle = () => settleAudits({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: () => {} });
+  // The two newer shadows ended first; the older one is still at work: no row yet.
+  await finish("audit.newest");
+  await finish("audit.middle");
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), [], "held back behind the older audit");
+  await finish("audit.older");
+  await settle();
+  assert.deepEqual((await w.audits()).map((row) => row.run), ["older", "middle", "newest"], "in served order once it ended");
+});
+
 test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose hold write failed hold the workflow at the next claim, which adds no row", { timeout: 300_000 }, async (t) => {
   const ids = Array.from({ length: 400 }, (_, i) => `c-${i}`);
   const wrong = ids.filter((id) => drawn(id, 5)).slice(0, 3);

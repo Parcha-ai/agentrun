@@ -34,10 +34,10 @@ async function world(t, learning) {
   const revisionId = (await store.agents.get("source")).currentRevision;
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const create = (id, body = learns()) => store.runs.create({ id, agentId: "source", revisionId }, { body });
-  const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, created = false } = {}) => {
+  const end = async (id, { body = learns(), costUsd = 0.04, metrics = { path: "agent" }, kept = dropped, created = false, state = "ended" } = {}) => {
     if (!created) await create(id, body);
     const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
-    await store.runs.update(claim, { state: "ended", costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: kept } }] } : undefined);
+    await store.runs.update(claim, { state, costUsd, metrics }, kept ? { also: [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: kept } }] } : undefined);
     await sleep(3);
   };
   const run = async (id) => {
@@ -122,15 +122,26 @@ test("a served run lists its audit's shadow in learning_work from its start: run
   assert.deepEqual(running.learning_work.shadow, { run_id: shadow, state: "running", agreed: null, cost_usd: null }, JSON.stringify(running.learning_work));
   assert.equal(running.learning_work.state, "running");
   assert.deepEqual(running.learning_work.runs, [shadow]);
-  assert.deepEqual(running.learning_receipt.items.find((item) => item.kind === "workflow_audited"), { kind: "workflow_audited", workflow: "answer", agreed: null }, JSON.stringify(running.learning_receipt));
-  assert.match(running.learning_receipt.text, /An audit is rerunning this job to check the answer\./);
-  // The shadow ended and its row was written: listed still, with its verdict and its cost.
+  assert.deepEqual(running.learning_receipt.items.find((item) => item.kind === "workflow_audited"), { kind: "workflow_audited", workflow: "answer", ended: false, agreed: null }, JSON.stringify(running.learning_receipt));
+  assert.match(running.learning_receipt.text, /An audit is checking this job's answer\./);
+  // The shadow ended, its row not written yet: the audit is not over.
   await end(shadow, { created: true, costUsd: 0.12, metrics: { path: "audit", audit: { of: "served-1", workflow: "answer", digest: DIGEST } }, kept: null });
+  assert.deepEqual((await run("served-1")).learning_receipt.items.find((item) => item.kind === "workflow_audited"), { kind: "workflow_audited", workflow: "answer", ended: false, agreed: null });
+  // Its row written: listed still, with its verdict and its cost.
   await addAuditLines(store.learning, "source", [{ run: "served-1", shadow_run: shadow, workflow: "answer", digest: DIGEST, promoted_at: null, source: "shadow", agreed: true, served_cost: 0.04, shadow_cost: 0.12, at: new Date().toISOString() }]);
   const settled = await run("served-1");
   assert.deepEqual(settled.learning_work.shadow, { run_id: shadow, state: "completed", agreed: true, cost_usd: 0.12 }, JSON.stringify(settled.learning_work));
   assert.equal(settled.learning_work.state, "ended");
   assert.deepEqual(settled.learning_work.runs, []);
-  assert.deepEqual(settled.learning_receipt.items.find((item) => item.kind === "workflow_audited"), { kind: "workflow_audited", workflow: "answer", agreed: true });
+  assert.deepEqual(settled.learning_receipt.items.find((item) => item.kind === "workflow_audited"), { kind: "workflow_audited", workflow: "answer", ended: true, agreed: true });
   assert.match(settled.learning_receipt.text, /An audit reran this job and agreed with the answer\./);
+
+  // A shadow that failed with no row: the audit is over, with no verdict, never "checking" forever.
+  await end("served-2", { body: served, metrics: { path: "workflow", workflow: "answer", workflow_digest: DIGEST, workflow_calls: [{ workflow: "answer", digest: DIGEST, caller: "platform", outcome: "answered", usd: 0.04 }], first_choice: "served" }, kept: null });
+  const failed = shadowRunId("served-2");
+  await noteLearningChild(store.settings, "served-2", { run: failed, kind: "shadow", at: Date.now() });
+  await end(failed, { body: { input: served.input, title: "t", place: { mode: "runner" }, audit: { of: "served-2", workflow: "answer", digest: DIGEST } }, state: "failed", kept: null });
+  const over = await run("served-2");
+  assert.deepEqual([over.learning_work.shadow?.state, over.learning_receipt.items.find((item) => item.kind === "workflow_audited")], ["failed", { kind: "workflow_audited", workflow: "answer", ended: true, agreed: null }], JSON.stringify(over));
+  assert.match(over.learning_receipt.text, /An audit reran this job and reached no verdict\./);
 });

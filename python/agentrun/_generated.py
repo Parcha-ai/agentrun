@@ -7091,6 +7091,7 @@ class RunLearningReceiptItemsItem6(TypedDict):
 class RunLearningReceiptItemsItem7(TypedDict):
     kind: Literal["workflow_audited"]
     workflow: str
+    ended: bool
     agreed: bool | None
 
 

@@ -1013,6 +1013,7 @@ export type Run = {
     } | {
       kind: "workflow_audited";
       workflow: string;
+      ended: boolean;
       agreed: boolean | null;
     } | {
       kind: "workflow_called";

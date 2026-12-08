@@ -46,7 +46,7 @@ export type ReceiptItem =
   | { readonly kind: "workflow_compiled"; readonly workflow: string | null; readonly kept: boolean; readonly draft?: true; readonly check?: "started" }
   | { readonly kind: "workflow_served"; readonly workflow: string; readonly served_usd: number | null; readonly by_hand_usd: number | null }
   | { readonly kind: "workflow_handed_back"; readonly workflow: string }
-  | { readonly kind: "workflow_audited"; readonly workflow: string; readonly agreed: boolean | null }
+  | { readonly kind: "workflow_audited"; readonly workflow: string; readonly ended: boolean; readonly agreed: boolean | null }
   | { readonly kind: "workflow_called"; readonly workflow: string; readonly checked: boolean }
   | { readonly kind: "workflow_checking"; readonly workflow: string }
   | { readonly kind: "workflow_held"; readonly workflow: string; readonly reason: ReceiptHeld; readonly recompiling: boolean; readonly agreed?: number; readonly disagreed?: number; readonly of?: number; readonly served_usd?: number; readonly by_hand_usd?: number }
@@ -104,7 +104,9 @@ function sentenceOf(item: ReceiptItem): string | undefined {
       return `Served by my workflow ${named(item.workflow)}${cost}.`;
     }
     case "workflow_handed_back": return `My workflow ${named(item.workflow)} handed this run back to me.`;
-    case "workflow_audited": return item.agreed === null ? "An audit is rerunning this job to check the answer." : `An audit reran this job and ${item.agreed ? "agreed" : "disagreed"} with the answer.`;
+    case "workflow_audited":
+      if (!item.ended) return "An audit is checking this job's answer.";
+      return item.agreed === null ? "An audit reran this job and reached no verdict." : `An audit reran this job and ${item.agreed ? "agreed" : "disagreed"} with the answer.`;
     case "workflow_called": return item.checked ? `Called my workflow ${named(item.workflow)}.` : `Called my draft workflow ${named(item.workflow)} (not checked yet).`;
     case "workflow_checking": return `My workflow ${named(item.workflow)} is being checked; I answered this run myself.`;
     case "workflow_held": {
@@ -278,11 +280,14 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
       items.push({ kind: "workflow_served", workflow: name(servedName), served_usd: view.cost?.upper_bound === true ? null : usdOf(view.cost?.usd), by_hand_usd: past?.by_hand?.mean_usd ?? null });
       const down = answerStepDownOf(setting) ? stepDownOf(await promotions(), servedName, (row.metrics as { workflow_digest?: unknown } | null)?.workflow_digest) : undefined;
       if (down) items.push({ kind: "answer_step_down", workflow: name(servedName), state: down });
-      // Its audit's shadow, once the run named it (learning-work.ts): its verdict the ledger's row of this run, once written.
+      // Its audit's shadow, once the run named it (learning-work.ts): over once the ledger's row of this run is written (its
+      // verdict, or none), or once its shadow failed, was cancelled or is gone (no verdict comes).
       const shadow = children.find((child) => child.kind === "shadow" && child.run !== null);
-      if (shadow) {
-        const row = (await readAudits(store.learning, agentId).catch(() => [])).findLast((one) => one.source === "shadow" && one.run === runId && one.shadow_run === shadow.run);
-        items.push({ kind: "workflow_audited", workflow: name(servedName), agreed: row?.agreed ?? null });
+      if (shadow?.run) {
+        const audit = (await readAudits(store.learning, agentId).catch(() => [])).findLast((one) => one.source === "shadow" && one.run === runId && one.shadow_run === shadow.run);
+        const shadowRow = audit ? undefined : await store.runs.get(shadow.run).catch(() => undefined);
+        const ended = audit !== undefined || !shadowRow || shadowRow.state === "failed" || shadowRow.state === "stopped";
+        items.push({ kind: "workflow_audited", workflow: name(servedName), ended, agreed: audit?.agreed ?? null });
       }
     } else if (view.path === "handed_back") items.push({ kind: "workflow_handed_back", workflow: name(servedName) });
   }
