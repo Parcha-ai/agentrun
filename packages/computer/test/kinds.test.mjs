@@ -349,7 +349,8 @@ const BUILT = {
 	// Each configuration built by its own create() options over a server's connect exec, as serve builds the one a setting
 	// selects ({ ...the settings' options, ...the configuration's }): the sandbox on exec, the desktop on the dial its
 	// configuration selects.
-	daytona: PROVIDERS.find((one) => one.id === "daytona").capabilities.map(({ options }) => () => new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath: "/nonexistent/computerd", fetch: async () => new Response(null, { status: 500 }), connect: "exec", ...options })),
+	// An exact type (a sized default snapshot) is no build of its own: its image selects it on the sandbox's provider.
+	daytona: PROVIDERS.find((one) => one.id === "daytona").capabilities.filter((one) => one.type === undefined).map(({ options }) => () => new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath: "/nonexistent/computerd", fetch: async () => new Response(null, { status: 500 }), connect: "exec", ...options })),
 	modal: PROVIDERS.find((one) => one.id === "modal").capabilities.map(({ options }) => () => new ModalProvider({ sdk: MODAL_SDK, app: "computers", connect: "exec", ...options })),
 	browserbase: [() => new BrowserbaseProvider({ apiKey: BROWSERBASE_KEY, apiUrl: BROWSERBASE_URL, fetch: fakeBrowserbase().fetch })],
 	kernel: [() => new KernelProvider({ apiKey: KERNEL_KEY, apiUrl: KERNEL_URL, fetch: fakeKernel().fetch })],
@@ -388,7 +389,15 @@ test("a built provider's capabilities, in each configuration, are its entry's st
 		// are the descriptor's alone): Settings offers a persistent computer only where the built provider keeps one, and the
 		// router a computer isolated as asked only where the built provider isolates it so.
 		const shape = ({ kind, groups, isolation, gpu, persistence }) => ({ kind, groups, isolation, ...(gpu === undefined ? {} : { gpu }), ...(persistence === undefined ? {} : { persistence }) });
-		assert.deepEqual(built.map(shape), entry.capabilities.map(shape), `${id}: each configuration's kind, groups, isolation, GPUs and persistence`);
+		const own = entry.capabilities.filter((one) => one.type === undefined);
+		assert.deepEqual(built.map(shape), own.map(shape), `${id}: each configuration's kind, groups, isolation, GPUs and persistence`);
+		// An exact type is made by its kind's provider, from its pinned image: its kind, groups and isolation are that build's.
+		const base = ({ kind, groups, isolation }) => ({ kind, groups, isolation });
+		for (const typed of entry.capabilities.filter((one) => one.type !== undefined)) {
+			const made = built.find((one) => one.kind === typed.kind);
+			assert.ok(made, `${id}: ${typed.type}'s kind ${typed.kind} has a build`);
+			assert.deepEqual(base(typed), base(made), `${id}: ${typed.type}'s kind, groups and isolation are its kind's build's`);
+		}
 		// Each configuration's network is among its entry's, and together they are all of it (Orgo: Linux none, Windows open).
 		for (const { network } of built) assert.ok(network.every((form) => entry.network.includes(form)), `${id}: ${network} is among ${entry.network}`);
 		assert.deepEqual([...new Set(built.flatMap(({ network }) => network))].sort(), [...entry.network].sort(), `${id}: its configurations make every form its entry declares`);

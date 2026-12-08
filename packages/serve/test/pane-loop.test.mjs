@@ -51,6 +51,7 @@ const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
+const FAKE_CLAUDE_ASKS = fileURLToPath(new URL("./fixtures/fake-claude-asks.mjs", import.meta.url));
 const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
@@ -637,6 +638,9 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   // Said in the runner's log too, with why, not only on the run's row.
   assert.match(failing.logged.join("\n"), new RegExp(`pane ${RUN}: Codex failed: the pane's jail .* failed its probe, so the pane doesn't run: files: landlock_add_rule`), failing.logged.join("\n"));
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
+  // Its class, on the end the run's error is served from.
+  const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.deepEqual(failedView.error?.details, { reason: "harness_error" }, JSON.stringify(failedView.error));
 
   const jailed = await paneRun(t, {});
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
@@ -873,6 +877,59 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   for (const turn of booked) assert.equal(turn.usd, (2000 * 3 + 100 * 15) / 1e6, `booked at its price: ${JSON.stringify(turn)} ${said()}`);
   assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
 });
+
+for (const [stated, usd, basis, why] of [
+  [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
+  [{}, (4000 * 2 + 300 * 10) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
+]) {
+  test(`a Claude Code pane on OpenRouter's Claude, through the translated route, books each request at what OpenRouter says it charged: ${why}`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { routeOf } = await import("../dist/runner/model-route.js");
+    const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+    const { WebSocket } = await import("ws");
+    // OpenRouter's Messages API, as the route's translation asks it for Claude: one answer, 4000 tokens in and 300 out,
+    // and `stated` beside them in its usage (OpenRouter's usage accounting), or nothing more.
+    const asked = [];
+    const openRouter = async (_url, init) => {
+      asked.push(JSON.parse(String(init.body)).model);
+      const events = [
+        { type: "message_start", message: { id: "gen-1", type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 4000, output_tokens: 1 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { input_tokens: 4000, output_tokens: 300, ...stated } },
+        { type: "message_stop" },
+      ];
+      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter);
+    const { server, logged, entries } = await paneRun(t, {
+      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, maxCostUsd: 2 },
+      hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ASKS } },
+    });
+    const said = () => logged.join("\n");
+    const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+    await until(() => /ASKED [^\r]*\r/.exec(screen.written), `the CLI asked: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    await done;
+    assert.match(screen.written, /ASKED 200 Done\./, `answered: ${JSON.stringify(screen.written)} ${said()}`);
+    assert.deepEqual(asked, ["anthropic/claude-sonnet-5.5"], said());
+    const turns = await until(async () => {
+      const now = (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+      return now.length >= 1 ? now : undefined;
+    }, `the request booked: ${said()}`);
+    assert.equal(turns.length, 1, JSON.stringify(turns));
+    assert.equal(turns[0].bookedUsd ?? turns[0].usd, usd, `booked at ${usd}: ${JSON.stringify(turns[0])}`);
+    const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+    assert.equal(cost.usd, usd, JSON.stringify(cost));
+    assert.equal(cost.basis, basis, JSON.stringify(cost));
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  });
+}
 
 test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
   const statusOf = async (server) => {

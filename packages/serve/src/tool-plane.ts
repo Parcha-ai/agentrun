@@ -121,7 +121,7 @@ export const DECISION_PROVIDER_KEYS: readonly string[] = ["jev", "parallel", "op
 export const isSettingsKey = (name: string): boolean => parseToolName(name) !== undefined && (isTableTool(name) || SERVE_OWN_TOOLS.includes(name) || KIND_KEYS.includes(name) || DECISION_PROVIDER_KEYS.includes(name) || isCatalogName(name));
 /** One tool's settings: its provider (a capability that has a choice), its permission, and an MCP tool's pin (the
  *  arguments its calls must carry, tool-gate.ts pinRefusal). */
-export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown; /** fal's models and the price of one job of each, an agent's own only (fal-gateway-models.ts): what its fal tool may send to the model gateway, at what the run's cap holds for it. */ models?: Readonly<Record<string, number>> };
+export type ToolSetting = { provider?: string; permission?: Permission; pin?: Pin; /** On an MCP server's wildcard (`mcp:<server>/*`) in the server's settings only: the tools its server marks read-only run with no approval (tool-gate.ts readsLift). Kept only when true. */ allow_reads?: true; /** bash's policy, an agent's own only (bash-read-only.ts). */ policy?: BashPolicy; /** An email read tool's scope, an agent's own only (email/tools.ts): its email run's thread (the default), or the whole account. */ scope?: EmailScope; /** An MCP tool's file setting, an agent's own only, on the tool's own key (filed-tool.ts): its answers filed whole in the run's files, the model reading a summary. */ file?: FileSetting; /** Jev off for the agent's web tools, an agent's own only, on web_search or web_fetch: either turns it off for both (agentJevOff). */ jev?: "off"; /** Read as a stand-in for a value not offered (checkToolSettings); never shown or written. */ fallback?: true; /** The stand-in's value as written in the file, which a save that keeps the stand-in writes back (ToolSettings.put). Never shown. */ raw?: unknown; /** A pin in the file that does not read (readToolSettings): the gate refuses every call of the tool, and a save keeps it (ToolSettings.put) until the owner sets a valid pin or removes the tool's setting. Served as `pin_broken: true`. */ brokenPin?: true; /** The broken pin as written in the file, which a save that keeps it writes back. Never shown. */ rawPin?: unknown; /** fal's models, an agent's own only (fal-gateway-models.ts): the ids its fal tool may make a job on. The shape before, {id: price}, still reads for its ids; its prices are never used (a job's price is the operator's, or fal's own). */ models?: readonly string[] | Readonly<Record<string, number>> };
 /** The longest pinned string. */
 export const MAX_PIN_TEXT = 1024;
 /** A pinned argument's name: a top-level argument of the tool, as MCP tools name theirs. */
@@ -227,8 +227,9 @@ export const ownSearchViaOpenRouter = (env: NodeJS.ProcessEnv, harness: string, 
 };
 
 /** Why a run of `input` has no native search, where it has none: `id`, as the unavailable text names it, and `why`, the
- *  same in a sentence (capabilities' `why`). */
-function noNative(input: ResolveInput): { id: string; why: string } | undefined {
+ *  same in a sentence (capabilities' `why`); `reason`, what a pick of native is also told, where `id` alone does not say
+ *  it. */
+function noNative(input: ResolveInput): { id: string; why: string; reason?: string } | undefined {
   // Native, where there is one: a harness's own (its facts' webSearch), else pi's, which asks Anthropic's or OpenAI's. A
   // harness's own search goes with its request on its wire, except on OpenRouter (which runs no harness's own search, nor
   // counts its searches), on a model the route translates onto its wire (wires.ts routed: the route asks that model, which
@@ -245,6 +246,9 @@ function noNative(input: ResolveInput): { id: string; why: string } | undefined 
     if (input.model && routedId(facts.wire, input.model)) return { id: `${input.harness} on a model the route translates`, why: `${facts.label}'s own search does not run on a model the route translates` };
     if (input.openRouter) return { id: `${input.harness} on OpenRouter`, why: `through OpenRouter ${facts.label}'s own search is not run, and its searches are not counted to price` };
     if (input.gateway && wireOf(facts.wire)?.gateway) return { id: `${input.harness} behind a gateway`, why: `behind a gateway ${facts.label} has no own search` };
+    // A model the harness offers no search of its own on (its facts' webSearchOff: Codex's code mode offers none).
+    const off = input.model ? facts.webSearchOff?.(input.model) : undefined;
+    if (off) return { id: `${input.harness} on ${input.model}`, why: off, reason: off };
     return input.capped ? cappedOwn(input.harness, facts.label, facts.webSearch) : undefined;
   }
   if (input.gateway) return { id: `${input.harness} behind a gateway`, why: `behind a gateway ${input.harness} has no hosted search` };
@@ -346,7 +350,7 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   // wait for a person, so it is unavailable; pi's is a tool of the run's, which the gate holds.
   const without = noNative(input);
   if (chosen === "native") {
-    if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}` };
+    if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}${without.reason ? `: ${without.reason}` : ""}` };
     return input.permission === "ask" && input.facts !== undefined ? { resolves: NATIVE_ASKS, why: "native search cannot wait for an approval: it runs inside the harness's CLI" } : { resolves: "native", why: nativeWhy(input) };
   }
   return autoWeb("web_search", input);
@@ -685,8 +689,8 @@ export function settingsIssues(value: unknown, at = "", layer: "server" | "agent
         if (layer !== "agent" || !JEV_TOOLS.includes(name)) return [{ field: field(name, key), reason: "not_allowed", message: `Jev is turned off on web_search or web_fetch in an agent's own tool settings (definition.tool_settings.web_search.jev), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
         return given === "off" ? [] : [{ field: field(name, key), reason: "not_an_option", message: `${field(name, key)} is off: Jev ranks neither of the agent's web tools' results; leave it out for Jev on` }];
       }
-      // fal's models and their prices (fal-gateway-models.ts): an agent's own, on fal only, set as bash's policy is. The
-      // caller that owns the model gateway sends its price list with the agent; the server's settings never hold one.
+      // fal's models (fal-gateway-models.ts): an agent's own, on fal only, set as bash's policy is. Ids alone: the price of
+      // a job is the operator's (AGENT_FAL_PRICES) or fal's own, never the agent's or the server's settings'.
       if (key === "models") {
         if (layer !== "agent" || name !== FAL_TOOL) return [{ field: field(name, key), reason: "not_allowed", message: `fal's models are set on fal in an agent's own tool settings (definition.tool_settings.fal.models), never ${layer === "agent" ? `on ${name}` : "in the server's"}.` }];
         return falModelsIssues(given, field(name, key));
@@ -727,7 +731,7 @@ export function canonicalToolSettings(map: ToolSettingsMap): ToolSettingsMap {
   const sorted = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]!]));
   return sorted(Object.fromEntries(Object.entries(map).flatMap(([name, setting]) => {
     if (!setting) return [];
-    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.models ? { models: sorted(setting.models) } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
+    const kept: ToolSetting = sorted({ ...(setting.permission ? { permission: setting.permission } : {}), ...(setting.allow_reads === true ? { allow_reads: true as const } : {}), ...(setting.pin ? { pin: sortedPin(setting.pin) } : {}), ...(setting.policy ? { policy: setting.policy } : {}), ...(setting.scope ? { scope: setting.scope } : {}), ...(setting.jev ? { jev: setting.jev } : {}), ...(setting.file ? { file: { folder: setting.file.folder, show: [...setting.file.show] } } : {}), ...(setting.models ? { models: Array.isArray(setting.models) ? [...(setting.models as readonly string[])].sort() : sorted(setting.models as Readonly<Record<string, number>>) } : {}), ...(setting.provider ? { provider: setting.provider } : {}) });
     return Object.keys(kept).length ? [[name, kept]] : [];
   })));
 }

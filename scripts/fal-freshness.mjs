@@ -1,4 +1,4 @@
-// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every week
+// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every day
 // (.github/workflows/fal-freshness.yml). serve prices a fal job by the table in packages/serve/src/fal-price.ts (falTable):
 // the endpoints whose length or settings set what fal bills, each with the unit and rate it was decided in. Against that
 // table, the report lists:
@@ -31,7 +31,7 @@ import { isMain } from './is-main.mjs';
 export const ISSUE_TITLE = 'fal models: new, retired or repriced against serve\'s table';
 export const FAL_MODELS = 'https://api.fal.ai/v1/models';
 export const FAL_PRICING = 'https://api.fal.ai/v1/models/pricing';
-/** How far back a model fal dates counts as new: a week and a day, so a weekly run misses none. */
+/** How far back a model fal dates counts as new: a week and a day, so a model stays listed for a week of daily runs and a missed run misses none. */
 export const NEW_DAYS = 8;
 /** The longest the catalog read may take, waits for the rate limit included. */
 export const READ_DEADLINE_MS = 25 * 60_000;
@@ -115,36 +115,65 @@ export async function readCatalogPages({ fetch: get = fetch, now = Date.now, wai
 
 /** fal's unit price and unit for each of `ids` on its pricing API, on `key`, PRICING_BATCH a request: a Map of id to
  *  `{ unit, unitPrice }`, read by serve's own reading of an answer (`priceIn`). An id fal answers no USD price for is not
- *  in it, nor one priced at $0, which serve reads as no price. A read that can't finish (more pages and no cursor, or
- *  past 100 pages) is an error, never a short map. */
-export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS } = {}) {
+ *  in it, nor one priced at $0, which serve reads as no price. fal answers a batch that names an id it does not know with
+ *  a 404, so such a batch is asked again in halves until the 404 names one id alone: that id is added to `unpriced` (when
+ *  given), and every other is read; a 404 for every id alone is an error. Every request, the halves' too, is made within
+ *  `deadlineMs`. A read that can't finish
+ *  (more pages and no cursor, past 100 pages, or past the deadline) is an error, never a short map. */
+export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS, unpriced } = {}) {
   const deadline = now() + deadlineMs;
   const prices = new Map();
-  for (let at = 0; at < ids.length; at += PRICING_BATCH) {
-    const batch = ids.slice(at, at + PRICING_BATCH);
+  const late = () => new Error(`fal's pricing API was not read within ${deadlineMs / 60_000} minutes`);
+  /** One batch, its pages; false where fal answers 404 (an id in it it does not know), nothing read from it. */
+  const readBatch = async (batch) => {
     let cursor;
     for (let page = 0; page < 100; page += 1) {
+      const left = deadline - now();
+      if (left <= 0) throw late();
       const query = new URLSearchParams(batch.map((id) => ['endpoint_id', id]));
       if (cursor) query.set('cursor', cursor);
-      const response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(30_000) });
+      // Each request has at most what is left of the deadline (and 30 s), and a read that ends past it is late too.
+      let response;
+      let body;
+      try {
+        response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(Math.min(30_000, left)) });
+        if (response.ok) body = await response.json();
+      } catch (error) {
+        if (now() >= deadline) throw late();
+        throw error;
+      }
+      if (now() >= deadline) throw late();
       if (response.status === 429) {
         if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's pricing API stayed rate limited past ${deadlineMs / 60_000} minutes`);
         page -= 1;
         continue;
       }
+      if (response.status === 404 && page === 0) return false;
       if (!response.ok) throw new Error(`fal's pricing API answered ${response.status}`);
-      const body = await response.json();
       for (const id of batch) {
         const price = priceIn(body, id);
         // $0 is no price to serve (falMeter refuses the job under a cap), so it is none here too.
         if (price && price.unitPrice > 0 && !prices.has(id)) prices.set(id, price);
       }
-      if (!isObject(body) || body.has_more !== true) { cursor = undefined; break; }
+      if (!isObject(body) || body.has_more !== true) return true;
       if (typeof body.next_cursor !== 'string' || !body.next_cursor) throw new Error('fal\'s pricing API said it has more and named no cursor');
       cursor = body.next_cursor;
     }
-    if (cursor) throw new Error('fal\'s pricing API ran past 100 pages for one batch');
-  }
+    throw new Error('fal\'s pricing API ran past 100 pages for one batch');
+  };
+  /** A batch, or, where fal answers 404, each half of it in turn, down to the one id it does not know. */
+  const read = async (batch) => {
+    if (await readBatch(batch)) return;
+    if (batch.length === 1) { lone += 1; unpriced?.add(batch[0]); return; }
+    const half = Math.ceil(batch.length / 2);
+    await read(batch.slice(0, half));
+    await read(batch.slice(half));
+  };
+  // The ids fal answered 404 for alone, counted whether or not the caller asks for them (`unpriced`).
+  let lone = 0;
+  for (let at = 0; at < ids.length; at += PRICING_BATCH) await read(ids.slice(at, at + PRICING_BATCH));
+  // A 404 for every id alone says the request is wrong, not that fal knows none of them: an error, never all unpriced.
+  if (ids.length > 1 && lone === ids.length) throw new Error(`fal's pricing API answered 404 for each of the ${ids.length} ids alone`);
   return prices;
 }
 
@@ -176,9 +205,10 @@ export function diffTable(table, models, now) {
 
 /** Each named endpoint whose price on fal's pricing API (`prices`, readPrices) is not the shape the table decided: none
  *  there or $0 (`missing`), a unit it is not priced in here (`unit`), or a rate other than its tiers' base (`rate`). */
-export function priceShape(table, prices) {
+export function priceShape(table, prices, unpriced = new Set()) {
   return table.endpoints.flatMap((entry) => {
     const price = prices.get(entry.endpoint);
+    if (unpriced.has(entry.endpoint)) return [{ endpoint: entry.endpoint, unpriced: true }];
     if (!price) return [{ endpoint: entry.endpoint, missing: true }];
     const changes = [];
     if (entry.units && !entry.units.includes(price.unit)) changes.push(`priced per ${price.unit}, decided per ${entry.units.join(' or ')}`);
@@ -192,7 +222,7 @@ export const pricedOffers = (offer, prices, countedBefore) => offer.filter((mode
 
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced }) {
+export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -223,17 +253,17 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
     }
   }
   lines.push('', '## Price shape (fal\'s pricing API)');
-  if (shape.skipped) lines.push(`Not checked (${shape.skipped}).`);
+  if (shape.skipped) lines.push(`Skipped (${shape.skipped}).`);
   else if (shape.failed) { failed = true; lines.push(`The check failed (${shape.failed}).`); }
   else if (!shape.length) lines.push(`Each of the table's ${table.endpoints.length} endpoints is priced in the unit, and at the base rate, the table decided.`);
   else {
     behind = true;
-    for (const one of shape) lines.push(one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no price serve can hold a job at (none in USD, or $0).` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
+    for (const one of shape) lines.push(one.unpriced ? `- \`${one.endpoint}\`: unpriced: fal's pricing API does not know it (404 for it alone).` : one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no price serve can hold a job at (none in USD, or $0).` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
   }
   const offerable = catalogFailed ? undefined : diff.offer.length;
   if (offerable !== undefined) {
     lines.push('', '## Could offer');
-    lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}`);
+    lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}${unpricedOffers ? ` ${unpricedOffers} of them are unpriced: fal's pricing API does not know them (404 for each alone).` : ''}`);
   }
   return { behind, failed, text: lines.join('\n'), offerable };
 }
@@ -241,7 +271,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
 /** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. Closed only when every
  *  configured check succeeded and nothing is listed; a failed check keeps it open, or opens it, with the failure in it. */
 export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
-  const head = `The weekly fal model check ([run](${runUrl}))`;
+  const head = `The daily fal model check ([run](${runUrl}))`;
   if (!behind && !failed) return open === undefined ? { action: 'none' } : { action: 'close', number: open, body: `${head} finds serve's fal table current with fal's catalog.` };
   const failure = 'Some of its checks failed; each failure is below.';
   const says = behind
@@ -262,6 +292,9 @@ if (isMain(import.meta)) {
     console.log(`fal's catalog: ${models.length} models, written to ${out}`);
     process.exit(0);
   }
+  // Read before serve is imported: serve's secrets module takes every secret-named variable out of the environment as it
+  // loads (secrets.ts), FAL_KEY among them, so a read after the import finds none.
+  const falKey = process.env.FAL_KEY;
   const root = fileURLToPath(new URL('..', import.meta.url));
   const { falTable, priceIn } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'fal-price.js')).href);
   const table = falTable();
@@ -273,16 +306,20 @@ if (isMain(import.meta)) {
     catalogFailed = error.code === 'ENOENT' ? 'the step that reads it wrote nothing' : error.message;
   }
   const diff = catalog && diffTable(table, catalog.models, Date.now());
-  let shape, priced;
-  if (process.env.FAL_KEY) {
+  let shape, priced, unpricedOffers;
+  if (falKey) {
     try {
       const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id)])];
-      const prices = await readPrices(ids, process.env.FAL_KEY, priceIn);
-      shape = priceShape(table, prices);
-      if (diff) priced = pricedOffers(diff.offer, prices, table.countedBefore);
+      const unpriced = new Set();
+      const prices = await readPrices(ids, falKey, priceIn, { unpriced });
+      shape = priceShape(table, prices, unpriced);
+      if (diff) {
+        priced = pricedOffers(diff.offer, prices, table.countedBefore);
+        unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
+      }
     } catch (error) { shape = { failed: error.message }; }
   }
-  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced });
+  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';

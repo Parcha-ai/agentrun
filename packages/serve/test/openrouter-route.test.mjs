@@ -6,7 +6,9 @@
 // OpenRouter. The requests go through each adapter's real model proxy to a fake upstream (a fetch standing in for
 // openrouter.ai); nothing leaves this machine and no real key is used.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -19,6 +21,8 @@ import * as adapters from "../dist/adapters.js";
 import { agent, harnessData, scratch, serve, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { HarnessUnavailable, modelOn, providerFor } from "../dist/provider.js";
+import { factsOf } from "../dist/harness-table.js";
+import { startModelProxy, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { installGoose, needsGoose } from "./fixtures/goose-installed.mjs";
 
 /** OpenRouter's key in these tests: no real one. */
@@ -77,9 +81,15 @@ test("or-3: the harness's own settings win over OpenRouter, as on a host without
   // A model the definition names on OpenRouter (pi's name) goes there whatever key is beside it, and needs its key.
   assert.equal(providerFor("anthropic-messages", { ...ONLY, ANTHROPIC_API_KEY: OWN }, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "claude-agent").origin, "https://openrouter.ai/api");
   assert.throws(() => providerFor("anthropic-messages", { ANTHROPIC_API_KEY: OWN }, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "claude-agent"), refused(/OPENROUTER_API_KEY/));
-  // Another vendor's model through OpenRouter is not the harness's.
-  assert.throws(() => providerFor("anthropic-messages", ONLY, { provider: "openrouter", modelId: "openai/gpt-6.1-sol" }, "claude-agent"), refused(/claude-agent runs Anthropic models/));
-  assert.throws(() => providerFor("openai-responses", ONLY, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "codex"), refused(/codex runs OpenAI models/));
+  // Another vendor's model through OpenRouter goes on the runner's model route (wires.ts TRANSLATED), translated onto the
+  // harness's wire from OpenRouter's chat completions on the server's key: its proxy holds no key, and it is priced as the
+  // OpenRouter model it is. Behind a gateway it is the gateway's, as before.
+  for (const [wire, modelId, who] of [["anthropic-messages", "openai/gpt-6.1-sol", "claude-agent"], ["openai-responses", "anthropic/claude-sonnet-5.5", "codex"], ["anthropic-messages", "moonshotai/kimi-k2.5", "claude-agent"]]) {
+    const model = { provider: "openrouter", modelId };
+    const p = providerFor(wire, ONLY, model, who);
+    assert.deepEqual({ origin: p.origin, key: p.credential(), model: p.modelId, priced: p.priceModel, fetch: typeof p.fetch }, { origin: "https://model-route.invalid", key: "model-route", model: modelId, priced: model, fetch: "function" }, `${who} on openrouter/${modelId}`);
+  }
+  // With no OpenRouter key the route has none to spend: the model's own words name it at the run's start, not here.
   // No source at all: each names every key that would do.
   assert.throws(() => providerFor("anthropic-messages", {}, anthropic, "claude-agent"), refused(/ANTHROPIC_API_KEY.*OPENROUTER_API_KEY/));
   assert.throws(() => providerFor("openai-responses", {}, openai, "codex"), refused(/OPENAI_API_KEY.*OPENROUTER_API_KEY/));
@@ -113,7 +123,7 @@ test("or-7: a claude-agent run through OpenRouter is priced by OpenRouter's cata
 
 test("or-8: no model here names OpenRouter's key first, and claude-agent's names it too; a direct provider's key still wins the default", async () => {
   const { ADD_A_KEY, hostModel } = await import("../dist/model.js");
-  assert.equal(ADD_A_KEY, "add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or PARTICLE_API_KEY where AgentRun starts.");
+  assert.equal(ADD_A_KEY, "add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, PARTICLE_API_KEY, GEMINI_API_KEY, XAI_API_KEY or DEEPSEEK_API_KEY where AgentRun starts.");
   assert.equal((await modelOn("anthropic-messages", {}, undefined, "claude-agent")).why, "No model yet for claude-agent: add an OpenRouter or Anthropic key in Settings → Model keys, or set OPENROUTER_API_KEY or ANTHROPIC_API_KEY where AgentRun starts.");
   // OpenRouter alone: a default for every harness.
   assert.deepEqual(["pi", "claude-agent", "codex"].map((h) => hostModel(ONLY, "default", h)), ["openrouter/openai/gpt-6.1-terra", "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-terra"]);
@@ -205,9 +215,19 @@ test("or-9: on OpenRouter's key alone, the host's AGENT_MODEL named on OpenRoute
   const codexHost = { ...ONLY, AGENT_MODEL: "openrouter/openai/gpt-6.1-sol" };
   assert.equal(hostModel(codexHost, "default", "codex"), "openrouter/openai/gpt-6.1-sol", "the host's model, not OpenRouter's GPT-6.1 Terra default");
   assert.deepEqual((await modelOn("openai-responses", codexHost, undefined, "codex")), { model: { provider: "openrouter", modelId: "openai/gpt-6.1-sol" } });
-  // Another vendor's model on OpenRouter is not the harness's: it takes its own default, as before.
+  // Another vendor's model on OpenRouter, though the harness runs it through the route, is never its default from the
+  // host's AGENT_MODEL (pi's too): it keeps its own vendor's, as before.
   assert.equal(hostModel(codexHost, "default", "claude-agent"), "anthropic/claude-sonnet-5.5");
   assert.equal(hostModel(claudeHost, "default", "codex"), "openai/gpt-6.1-terra");
+  // Behind serve's gateway nothing is translated, and the host's AGENT_MODEL is the gateway's model for codex, as before.
+  const gatewayHost = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:4000/v1", AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: "openrouter/anthropic/claude-sonnet-5.5" };
+  assert.equal(hostModel(gatewayHost, "default", "codex"), "openrouter/anthropic/claude-sonnet-5.5", "the gateway's model, not skipped");
+  // The harness's own variable names one for it alone: that one is its default, on the route.
+  const ownHost = { ...claudeHost, AGENT_MODEL_CODEX: "openrouter/anthropic/claude-sonnet-5.5" };
+  assert.equal(hostModel(ownHost, "default", "codex"), "openrouter/anthropic/claude-sonnet-5.5");
+  const own = await modelOn("openai-responses", ownHost, undefined, "codex");
+  assert.deepEqual(own, { model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" } });
+  assert.equal(providerFor("openai-responses", ownHost, own.model, "codex").origin, "https://model-route.invalid");
 });
 
 test("or-10: a server on OpenRouter's key alone names the host's OpenRouter model as each harness's default, and a revision naming one there saves clean and runs it", { timeout: 60_000 }, async (t) => {
@@ -281,3 +301,137 @@ test("a key refused on an opencode run that reaches OpenAI's model through OpenR
   assert.deepEqual(runKeyOf(ONLY, "opencode"), { who: "OpenRouter", field: "OPENROUTER_API_KEY", saved: true }, "on its default there");
   assert.deepEqual(runKeyOf({ OPENAI_API_KEY: OWN }, "opencode"), { who: "OpenAI", field: "OPENAI_API_KEY", saved: true });
 });
+
+// Another vendor's OpenRouter model on a harness of Anthropic's Messages or OpenAI's Responses, with no gateway (wires.ts
+// TRANSLATED): the harness's own policy on the kernel's model proxy, forwarding with the route's fetch (provider.ts
+// routedProvider), sends each request to OpenRouter on the server's key and answers it on the harness's own wire (an
+// Anthropic model on OpenRouter's Messages endpoint, as pi-ai's catalog names it), and the request's usage is booked.
+// Claude Agents on Kimi K2.5 over Messages, Codex on DeepSeek V4 Pro and on Claude Sonnet 5.5 over Responses, against a
+// stand-in OpenRouter on loopback. (Kept in this file, not one of its own: a new test file moves every later file to
+// another Postgres shard.)
+const ROUTE_KEY = `sk-or-test-${Math.random().toString(36).slice(2, 10)}`;
+const PROXY_KEY = "proxy-key-for-test";
+
+/** A stand-in OpenRouter answering each chat completion with the stream `sse` (one data line each, then [DONE]); every
+ *  request kept, its path, headers and body. */
+async function openRouter(t, sse) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    requests.push({ url: req.url, headers: req.headers, body: JSON.parse(text) });
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    // OpenRouter's Messages endpoint, which pi-ai's catalog speaks for an Anthropic model there: Anthropic's own events.
+    if (req.url.split("?")[0].endsWith("/v1/messages")) {
+      for (const [event, data] of MESSAGES_ANSWER) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      return void res.end();
+    }
+    for (const chunk of sse) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    res.end("data: [DONE]\n\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return { base: `http://127.0.0.1:${server.address().port}/api`, requests };
+}
+
+const ANSWER = [
+  { id: "gen-1", choices: [{ index: 0, delta: { role: "assistant", content: "hi" }, finish_reason: null }] },
+  { id: "gen-1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  { id: "gen-1", choices: [], usage: { prompt_tokens: 30, completion_tokens: 4, total_tokens: 34 } },
+];
+
+const MESSAGES_ANSWER = [
+  ["message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 30, output_tokens: 0 } } }],
+  ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+  ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } }],
+  ["content_block_stop", { type: "content_block_stop", index: 0 }],
+  ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } }],
+  ["message_stop", { type: "message_stop" }],
+];
+
+/** `harness`'s proxy on `wire` for `model`, as the harness table's route builds it (providerFor, the harness's facts'
+ *  policy), with OpenRouter's origin sent to the stand-in; the usage it books. */
+async function proxyOn(t, wire, harness, model) {
+  const or = await openRouter(t, [...ANSWER]);
+  const real = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    return real(url.startsWith("https://openrouter.ai/api/") ? `${or.base}/${url.slice("https://openrouter.ai/api/".length)}` : input, init);
+  };
+  t.after(() => (globalThis.fetch = real));
+  const env = { OPENROUTER_API_KEY: ROUTE_KEY };
+  const provider = providerFor(wire, env, model, harness);
+  assert.equal(provider.origin, ROUTE_ORIGIN, "on the route");
+  assert.equal(await provider.credential(), "model-route", "the proxy holds no key of OpenRouter's");
+  const booked = [];
+  const proxy = await startModelProxy(
+    {
+      policy: factsOf(env, harness).policy({ model: provider.modelId, tools: [], auth: provider.auth }),
+      hooks: { beforeRequest: async () => undefined, afterRequest: async (usage) => void booked.push(usage) },
+      model: provider.modelId,
+      origin: provider.origin,
+      credential: async () => await provider.credential(),
+      fetch: provider.fetch,
+    },
+    PROXY_KEY,
+  );
+  t.after(() => proxy.close());
+  return { or, proxy, booked, real };
+}
+
+const bookedOnce = async (booked) => {
+  const end = Date.now() + 5000;
+  while (!booked.length && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(booked.length, 1, JSON.stringify(booked));
+  return booked[0];
+};
+
+test("Claude Agents on openrouter/moonshotai/kimi-k2.5: a Messages request through its proxy lands on OpenRouter's chat completions with the server's key, and comes back as Messages", async (t) => {
+  const model = { provider: "openrouter", modelId: "moonshotai/kimi-k2.5" };
+  const { or, proxy, booked, real } = await proxyOn(t, "anthropic-messages", "claude-agent", model);
+  const answer = await real(`${proxy.url}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${PROXY_KEY}`, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({ model: model.modelId, max_tokens: 100, stream: true, messages: [{ role: "user", content: "hello" }] }),
+  });
+  const text = await answer.text();
+  assert.equal(answer.status, 200, text);
+  assert.match(text, /event: message_start/);
+  assert.match(text, /"text_delta","text":"hi"/);
+  assert.match(text, /event: message_stop/);
+  assert.equal(or.requests.length, 1);
+  assert.equal(or.requests[0].url, "/api/v1/chat/completions");
+  assert.equal(or.requests[0].headers.authorization, `Bearer ${ROUTE_KEY}`, "the server's OpenRouter key, added past the proxy");
+  assert.equal(or.requests[0].body.model, "moonshotai/kimi-k2.5");
+  const last = or.requests[0].body.messages.at(-1);
+  assert.equal(last.role, "user");
+  assert.deepEqual([last.content].flat().map((part) => (typeof part === "string" ? part : part.text)), ["hello"], JSON.stringify(last));
+  const usage = await bookedOnce(booked);
+  assert.equal(usage.inputTokens ?? usage.input, 30, JSON.stringify(usage));
+});
+
+for (const modelId of ["deepseek/deepseek-v4-pro", "anthropic/claude-sonnet-5.5"]) {
+  test(`Codex on openrouter/${modelId}: a Responses request through its proxy lands on OpenRouter's chat completions with the server's key, and comes back as Responses`, async (t) => {
+    const model = { provider: "openrouter", modelId };
+    const { or, proxy, booked, real } = await proxyOn(t, "openai-responses", "codex", model);
+    const answer = await real(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROXY_KEY}`, "x-api-key": PROXY_KEY },
+      body: JSON.stringify({ model: modelId, stream: true, max_output_tokens: 100, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }] }),
+    });
+    const text = await answer.text();
+    assert.equal(answer.status, 200, text);
+    assert.match(text, /response\.output_text\.delta/, `OpenRouter was asked ${JSON.stringify(or.requests.map((r) => r.url))}: ${text.slice(-400)}`);
+    assert.match(text, /"delta":"hi"/);
+    assert.match(text, /response\.completed/);
+    assert.equal(or.requests.length, 1);
+    // Kimi and DeepSeek on OpenRouter's chat completions; Claude on OpenRouter's Messages endpoint, as pi-ai's catalog names it.
+    const onMessages = modelId.startsWith("anthropic/");
+    assert.equal(or.requests[0].url.split("?")[0], onMessages ? "/api/v1/messages" : "/api/v1/chat/completions");
+    assert.equal(onMessages ? or.requests[0].headers["x-api-key"] ?? or.requests[0].headers.authorization?.replace(/^Bearer /, "") : or.requests[0].headers.authorization, onMessages ? ROUTE_KEY : `Bearer ${ROUTE_KEY}`);
+    assert.equal(or.requests[0].body.model, modelId);
+    const usage = await bookedOnce(booked);
+    assert.equal(usage.inputTokens ?? usage.input, 30, JSON.stringify(usage));
+  });
+}

@@ -30,6 +30,8 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } } };
+
 export const MODAL = defineProvider({
 	id: "modal",
 	label: "Modal",
@@ -46,6 +48,10 @@ export const MODAL = defineProvider({
 	],
 	connect: "either",
 	metered: true,
+	// Each sandbox and desktop sized as asked (modal.ts create: the CPUs as half as many physical cores, the memory in
+	// MiB, both limits), up to Modal's allocation ceilings, which can be lower on some hardware and for a GPU computer.
+	// Source: modal.com/docs/guide/sandbox-scale#sandbox-bursting (size catalog 12-07).
+	sizes: { sandbox: MODAL_SIZES, desktop: MODAL_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: ["archil"],

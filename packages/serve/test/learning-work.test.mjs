@@ -46,11 +46,13 @@ test("running while any child it named has not ended, listing those in order; en
   const own = { learns: true, compiling: false, compiled: true, endedAt: T - 10, compileBy: null };
   const runs = { "replay-a": row("replay-a", "running"), "replay-b": row("replay-b", "queued"), "shadow-c": row("shadow-c", "ended", { endedAt: T + 50 }) };
   const by = iso(T + 2 + LEARNING_CHILD_MS);
-  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "running", runs: ["replay-a", "replay-b"], ended_at: null, deadline_at: by }, "one child ended, two have not: running, to the last start's bound");
+  // Its audit's shadow is listed apart, ended or not (ShadowWork): here it ended first, at no cost known.
+  const shadow = { run_id: "shadow-c", state: "completed", agreed: null, cost_usd: null };
+  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "running", runs: ["replay-a", "replay-b"], ended_at: null, deadline_at: by, shadow }, "one child ended, two have not: running, to the last start's bound");
   runs["replay-a"] = row("replay-a", "failed", { endedAt: T + 70 });
-  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "running", runs: ["replay-b"], ended_at: null, deadline_at: by }, "never earlier as children end");
+  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "running", runs: ["replay-b"], ended_at: null, deadline_at: by, shadow }, "never earlier as children end");
   runs["replay-b"] = row("replay-b", "stopped", { endedAt: T + 60 });
-  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "ended", runs: [], ended_at: iso(T + 70), deadline_at: null }, "a failed and a cancelled child count as ended");
+  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", own), { state: "ended", runs: [], ended_at: iso(T + 70), deadline_at: null, shadow }, "a failed and a cancelled child count as ended");
   // Its compile turn going keeps it running even when no child is.
   assert.deepEqual((await learningWorkOf(storeOf(settings, runs), "run-1", COMPILING)).state, "running");
 });
@@ -59,6 +61,8 @@ test("a lost child (named, never made, or its row gone) counts as ended at the t
   const settings = settingsStore();
   await noteLearningChild(settings, "run-1", { run: "lost-a", kind: "replay", at: T + 5, keyed: true });
   assert.deepEqual(await learningWorkOf(storeOf(settings), "run-1", NOT_YET), { state: "ended", runs: [], ended_at: iso(T + 5), deadline_at: null }, "never made: ended, never running forever");
+  await noteLearningChild(settings, "run-1", { run: "lost-shadow", kind: "shadow", at: T + 6 });
+  assert.deepEqual((await learningWorkOf(storeOf(settings), "run-1", NOT_YET)).shadow, { run_id: "lost-shadow", state: "lost", agreed: null, cost_usd: null }, "a shadow never made reads lost");
   const dropped = settingsStore();
   await noteLearningChild(dropped, "run-2", { run: null, kind: "replay", at: T + 9, keyed: true, dropped: "no_budget" });
   assert.deepEqual(await learningWorkOf(storeOf(dropped), "run-2", { learns: true, compiling: false, compiled: true, endedAt: T + 3, compileBy: null }), { state: "ended", runs: [], ended_at: iso(T + 9), deadline_at: null, dropped: [{ kind: "replay", reason: "no_budget", at: iso(T + 9), detail: "Skipped a check replay of its learned workflow: this run's cap left too little for it. Nothing was spent on it." }] }, "dropped: ended at the drop, and said in words");
@@ -124,7 +128,7 @@ test("deadline_at: null for none and ended, set while running (the compile turn'
   assert.equal(await read(after), iso(Math.max(T + 40 + LEARNING_CHILD_MS, COMPILE_BY + 5_000)));
   // Ended: null.
   for (const id of ["replay-a", "replay-b", "shadow-c"]) runs[id] = row(id, "stopped", { endedAt: T + 50 });
-  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", after), { state: "ended", runs: [], ended_at: iso(T + 50), deadline_at: null, dropped: [{ kind: "shadow", reason: "no_budget", at: iso(T + 25), detail: "Skipped the audit's shadow run: this run's cap left too little for it. Nothing was spent on it." }] });
+  assert.deepEqual(await learningWorkOf(storeOf(settings, runs), "run-1", after), { state: "ended", runs: [], ended_at: iso(T + 50), deadline_at: null, dropped: [{ kind: "shadow", reason: "no_budget", at: iso(T + 25), detail: "Skipped the audit's shadow run: this run's cap left too little for it. Nothing was spent on it." }], shadow: { run_id: "shadow-c", state: "cancelled", agreed: null, cost_usd: null } });
 });
 
 test("keyedBesideOf: what keyed replays took beside their run, at cost once ended, at their cap while not; the shadow counted apart", async () => {

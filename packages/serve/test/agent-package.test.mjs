@@ -391,8 +391,10 @@ test("what the agent may not do here, it may not do from the package: a tool its
   assert.throws(() => check("/agents/{agent_id}/package", "get", "200", unlisted), /not_a_kind|enum|one of/, "a kind the document does not list");
 });
 
-test("an agent with the fal tool exports its fal models as tool_policy.fal, which the package reads back as they were", async (t) => {
-  const models = { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 };
+test("an agent with the fal tool exports its fal models as tool_policy.fal, ids alone (never a price), which the package reads back as they were", async (t) => {
+  // Saved in the shape before ({id: price}): exported as its ids.
+  const models = { "fal-ai/flux/schnell": 0, "fal-ai/ideogram/v3": 0.03 };
+  const ids = Object.keys(models);
   const exported = (tools) => agentPackage({
     agent: { id: "agent-fal", name: "Fal images", description: "Makes images on fal." },
     definition: { version: 1, harness: "pi", model: "anthropic/claude-sonnet-4-6", tools, tool_settings: { fal: { models } }, instructions: "Make it." },
@@ -400,13 +402,13 @@ test("an agent with the fal tool exports its fal models as tool_policy.fal, whic
   });
   const manifestOf = (pkg) => parseYaml(pkg.files.find((f) => f.path === "agent.md").content.split("---\n")[1]);
   const pkg = exported(["read", "fal"]);
-  assert.deepEqual(manifestOf(pkg).tool_policy, { fal: { models } });
+  assert.deepEqual(manifestOf(pkg).tool_policy, { fal: { models: ids } });
   const dir = join(await scratch(t), pkg.name);
   for (const file of pkg.files) {
     mkdirSync(dirname(join(dir, file.path)), { recursive: true });
     writeFileSync(join(dir, file.path), file.content);
   }
-  assert.deepEqual(readPackage(dir).toolPolicy, { fal: { models } }, "read back as exported");
+  assert.deepEqual(readPackage(dir).toolPolicy, { fal: { models: ids } }, "read back as exported");
   assert.equal(manifestOf(exported(["read"])).tool_policy, undefined, "never without the fal tool: a package reads tool_policy.fal only beside it");
 });
 

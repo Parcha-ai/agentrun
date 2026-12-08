@@ -10,8 +10,8 @@
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
 import { heldNeedles, MIN_SECRET } from "./learn/secrets.js";
-import { cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
-import { DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
+import { credentialSpans, cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
+import { CREDENTIAL_FORMATS, DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";
 
 export type CutKind =
@@ -1305,6 +1305,19 @@ const VENDOR_RULES: readonly ScrubRule[] = SHARE_FORMATS.map(({ id, pattern }) =
   }),
 );
 
+// Each view searches the credential prefixes once, then lets each rule read its own spans.
+const credentialsByView = new WeakMap<ScrubContext, ReturnType<typeof credentialSpans>>();
+const CREDENTIAL_RULES = CREDENTIAL_FORMATS
+  .filter((row) => !row.sharePatternName)
+  .map(({ id }) => rule(id, "format", (text, ctx) => {
+    let spans = credentialsByView.get(ctx);
+    if (!spans) {
+      spans = credentialSpans(nestedBlanked(text, ctx.source));
+      credentialsByView.set(ctx, spans);
+    }
+    return (spans.get(id) ?? []).map(([start, end]) => ({ start, end }));
+  }));
+
 /** A PEM block stored base64'd (rulings LXII a, LXXIV): a k8s Secret's `tls.key`, a kubeconfig's `client-key-data`,
  *  `base64 key.pem`'s output. The anchor is `-----BEGIN ` as base64 writes it at any byte offset of the encoded text
  *  (a BOM, a line break, a blank, a pkcs12 `Bag Attributes` preamble before the block): at an offset 0, 1 or 2 (mod 3)
@@ -1745,7 +1758,7 @@ const assign = (text: string, lines: LineBounds, source?: string) => (m: RegExpE
   // it is a keyword argument's, never cut bare.
   const key = m.index - (DOTTED_KEY_BEFORE.exec(text.slice(Math.max(0, m.index - 320), m.index))?.[0].length ?? 0);
   if (CODE_KEYWORD.test(text.slice(key, m.index))) return undefined; // `self.token=token`: an attribute's, code's
-  // Before a command on its line (`db_password=x ./run.sh`), a lower-case name=value is that command's environment, as
+  // Before a command on its line (e.g. `db_password=x ./run.sh`), a lower-case name=value is that command's environment, as
   // an upper-case one is (ruling LXI c).
   // After a `;` alone (code's statement as much as a shell's) code's shapes stay no value (ruling LXX).
   const env = key === m.index ? commandEnv(text, m.index, end, lines) : undefined;
@@ -1905,7 +1918,7 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   const value = escapeQuoted(source, m, nameGroup + 4) ? undefined : m[nameGroup + 4];
   // `name= next=v`: `=` right after the name, then a blank, then a word that is itself an assignment. Where blanks
   // separate assignments that blank ends an empty value: another assignment right before it on its line (libpq's
-  // `host=db password= dbname=x`, a shell's `A=1 B= c=2`) or a command it prefixes (`TOKEN= OTHER=1 ./run.sh`). Nothing
+  // `host=db password= dbname=x`, a shell's `A=1 B= c=2`) or a command it prefixes (e.g. `TOKEN= OTHER=1 ./run.sh`). Nothing
   // else decides it: a .env's or a .properties' `DB_PASSWORD= realm=x` may hold the password `realm=x`, so the next
   // word is the value, cut (ruling LXVII, narrowing LXI's empty-value negative).
   if (value !== undefined && text[m.index + name.length] === "=" && NEXT_ASSIGNMENT.test(value) && emptyByContext(text, m.index, m.index + name.length + 1, lines)) return undefined;
@@ -2593,7 +2606,7 @@ const MEMBER_BREAK = /[ \t]{0,64}\r?\n\s{0,64}(?=\.[A-Za-z_$])/g;
  *  /proc file, awk's ENVIRON, Python's os.environ), environment (systemd's Environment property, /etc/environment),
  *  getenv and GetEnvironmentVariables, PHP's $_ENV and $_SERVER, compgen, systemd's show-environment, a container's
  *  inspect, xtrace. An env token in a file's name is read so too
- *  (`ls src/env.ts`, `cp .env.example .env`): an over-cut, ruled so. */
+ *  (e.g. `ls src/env.ts`, `cp .env.example .env`): an over-cut, ruled so. */
 const ENV_WORD = /^(?:(?:print)?env|envsubst|environ(?:ment)?|compgen|show-environment|inspect|_env|_server|xtrace)$|^getenv/;
 /** A variable's expansion: sh's `$NAME` and any `${...}` (`${!v}` too), cmd's `%NAME%`. */
 const VARIABLE_WORD = /\$(?:\{|[A-Za-z_])|%[A-Za-z_][A-Za-z0-9_]{0,127}%/;
@@ -2949,6 +2962,7 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
   ...VENDOR_RULES,
   rule("base64-pem", "format", (text, ctx) => base64Pems(nestedBlanked(text, ctx?.source), linesOfContext(text, ctx))),
   SECRETLINT,
+  ...CREDENTIAL_RULES,
   HELD,
   rule("env-dump", "dump", (text, ctx) => [...envDumps(text), ...commandDumps(text, ctx.facts), ...(ctx.flattened ? flatDumps(text) : [])]),
   rule("env-file", "dump", (text, ctx) => [...wholeText(text, ctx, envFilePath), ...fileReads(text, envFilePath, (body) => ENV_FILE_LINE.test(body))]),

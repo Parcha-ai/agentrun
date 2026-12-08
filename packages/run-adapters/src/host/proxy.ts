@@ -1702,7 +1702,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
           holders: await Promise.all(verdict.holders.map(holderNote)),
           ...(verdict.childChecks ? { childChecks: verdict.childChecks } : {}),
-          ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
+          // Each unknown process and the host by their parent and name (/proc/<pid>/stat and comm, which a process that
+          // hides its files still shows), so the line places them: never their command line or environment.
+          ...(verdict.unknown.length > 0 ? { unknown: await Promise.all(verdict.unknown.map(holderNote)) } : {}),
+          ...(verdict.host ? { host: await Promise.all(verdict.host.map(holderNote)) } : {}),
           ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
         });
         return mode !== "enforce";

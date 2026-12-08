@@ -7,7 +7,7 @@
 // Composio under the token's own namespace (`agentrun.token.<user_id>`), it never uses an auth config a server the owner
 // saved stands on, and an ACTIVE account it finds for its user must be one a server the token saved connected (every page
 // of them, up to the lookup's bound). The token saves no server at an address or with headers of its own: the generic save,
-// the list and the read stay refused there. The full profile is as before: its token's `api_key_env` is the one
+// the full list and read stay refused there. The full profile is as before: its token's `api_key_env` is the one
 // secret-write refusal. Fake Composio on loopback (fixtures/fake-composio.mjs, its MCP origin the composioMcpOrigin seam),
 // the faux MCP model (fixtures/faux-mcp.mjs). No key, no network.
 import assert from "node:assert/strict";
@@ -20,6 +20,7 @@ import { asOwner, follow, serve, serverLog, storeBytes, withEnv } from "./suppor
 const { SECRET_WRITE_REFUSAL, SECRET_WRITE_REFUSAL_API_ONLY } = await import("../dist/secret-writes.js");
 const { tokenWriteOverWords } = await import("../dist/mcp-secret-writes.js");
 const { composioMadeKey, storedMade } = await import("../dist/composio-made.js");
+const { composioServerId } = await import("../dist/composio-preset.js");
 const { mcpSourceKey, ownersRecord } = await import("../dist/mcp-sources.js");
 const { mcpClaim } = await import("../dist/runner/mcp-claim.js");
 
@@ -71,10 +72,13 @@ test("API-only: the token saves a per-run Composio server by api_key_env (200); 
   assert.equal(saved.body.server?.name, "mail");
   assert.ok(s.composio.calls.length > 0 && s.composio.calls.every((call) => call.keyOk), "every call the save made to Composio carried the variable's value");
 
-  // Its one listing: the names route (GET /settings/mcp-server-names), the saved servers' names and nothing else.
+  // The names route lists names alone. The Composio ID read below is a separate narrow view.
   const names = await s.token("GET", "/settings/mcp-server-names");
   assert.deepEqual([names.status, names.body], [200, { names: ["mail"] }], JSON.stringify(names.body));
+  const identity = await s.token("GET", "/settings/mcp-servers/mail/composio-id");
   const row = await s.server.store.mcp.server("mail");
+  assert.deepEqual([identity.status, identity.body], [200, { name: "mail", composio_server_id: composioServerId(row.url) }]);
+  assert.equal(JSON.stringify(identity.body).includes(KEY), false, "the identity does not disclose the Composio key");
   for (const value of [KEY, "x-api-key", new URL(row.url).host, KEY_ENV]) assert.equal(JSON.stringify(names.body).includes(value), false, `the names hold no ${value}`);
 
   assert.equal(row.sealed, null, "the row seals no credential");
