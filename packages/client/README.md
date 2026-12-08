@@ -173,6 +173,25 @@ await session.submit(events, outcome, {
 
 `events` is the bounded transcript sent to the server; `nativeEvents` is separate local evidence and is not uploaded by this argument. `onCheckpoint` must durably save each shadow `started` or `complete` marker before returning. A restored completed check reuses its result without calling tools again. A restored started check with no result records an unknown failure rather than repeat uncertain host work. Retry delivery with the same events and outcome through a restored session; this does not open another native task. `waitForLearning: false` waits for evidence submission only, while the server finishes learning independently.
 
+## Computers from a launcher
+
+`@parcha/agentrun-client/computers` (Node only) holds a computer for a script. It matches the Python client's `agentrun.computers`: the same calls, the same fake for tests.
+
+```ts
+import { AgentRun } from "@parcha/agentrun-client";
+import { Computers } from "@parcha/agentrun-client/computers";
+
+const computers = new Computers(new AgentRun());
+await using c = await computers.start({ gpu: "H100!", image: "registry.example/train:1", volumes: { "/mnt/cache": "model-cache" }, maxSeconds: 3600 });
+await c.push("recipe", "/work/recipe", { ignore: ["node_modules"] });
+const p = await c.run(["python3", "train.py"], { cwd: "/work/recipe", timeoutMs: 3_300_000, check: true });
+```
+
+- **Release:** `await using` releases the computer however the block ends, and the server lets it go at `maxSeconds` whatever happens to the script.
+- **Waits:** `wait()` waits in waits of at most 50 seconds.
+- **Older servers:** a server without a feature (volumes, a built image, `name`, `maxSeconds`, `port()`) throws `NotSupportedYet`.
+- **Tests:** `FakeComputers` from `@parcha/agentrun-client/computers/testing` runs it all in a temporary folder: commands run as child processes, or are answered by `fake.on(argvPrefix, fn)`.
+
 ## Errors
 
 Every error is an `AgentRunError`, and its `kind` says which one:
