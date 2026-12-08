@@ -36,7 +36,7 @@ export type ReceiptOff = "agent" | "server" | "use" | "other_disk";
 export type ReceiptHeld = "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
 /** The learning ends a receipt says kept nothing for a reason a person acts on (a plain `empty`, a cancel and `use` are
  *  not said this way). */
-export const RECEIPT_DROPPED = ["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"] as const;
+export const RECEIPT_DROPPED = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"] as const;
 export type ReceiptDropped = (typeof RECEIPT_DROPPED)[number];
 
 /** One fact of a receipt. */
@@ -85,6 +85,7 @@ const OFF_WORDS: Record<ReceiptOff, string> = {
 };
 const DROPPED_WORDS: Record<ReceiptDropped, string> = {
   seed_failed: "what I learned could not be read",
+  learning_bound: "learning reached its safety bound for this run",
   no_budget: "its cap left too little to learn",
   unknown_cost: "its cost was not known",
   crashed: "it crashed",
@@ -111,7 +112,7 @@ function compileSentence(item: ReceiptCompile, items: readonly ReceiptItem[]): s
         unknown_cost: "I did not write my workflow: its cost was not known.",
         secret_in_prompt: "I did not write my workflow: what it would be told holds a secret.",
         hook_withheld: "I did not revise my workflow: the launch hook's host did not keep it.",
-        safety_bound: "I stopped writing my workflow at a safety bound.",
+        learning_bound: "I did not write my workflow: learning reached its safety bound for this run.",
       }[item.reason];
     case "errored": return has((one) => one.kind === "dropped" && one.reason === "reflect_failed") ? undefined : "My workflow compile failed; the run's learning says why.";
     case "not_due":
@@ -279,15 +280,18 @@ export async function receiptOverStore(store: Store, runId: string, view: Receip
   let failed: ReceiptItem | undefined;
   let drafted = false;
   // What became of its compile asks: the newest a round kept (the revision `workflow_compiled` names), else its newest
-  // round's.
+  // round's. A compile learning's runaway bound refused says so there (`refused`, `learning_bound`), never as a draft
+  // that failed its checks: its record (`stopped`) is no draft here.
   let asked: LearningCompile | undefined;
   for (const round of rounds) {
     const kept = (round.proposal ?? {}) as { state?: unknown; corrections?: unknown; compiled?: unknown; draft_errors?: unknown; compile?: unknown };
     const compile = compileKept(kept.compile);
     if (compile && (compile.outcome === "kept" || asked?.outcome !== "kept")) asked = compile;
     if (kept.state === "merged" && typeof kept.corrections === "number" && Number.isInteger(kept.corrections) && kept.corrections > 0) corrections += kept.corrections;
-    const record = kept.compiled as { workflow?: unknown; digest?: unknown } | undefined;
-    if (record && typeof record === "object" && typeof record.workflow === "string") {
+    const record = kept.compiled as { workflow?: unknown; digest?: unknown; stopped?: unknown } | undefined;
+    if (record && typeof record === "object" && record.stopped === "learning_bound") {
+      // No draft: its compile's `refused` says it.
+    } else if (record && typeof record === "object" && typeof record.workflow === "string") {
       drafted = true;
       if (typeof record.digest !== "string") failed = { kind: "workflow_compiled", workflow: name(record.workflow), kept: false };
       else if (kept.state === "merged") {

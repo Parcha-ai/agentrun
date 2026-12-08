@@ -78,14 +78,12 @@ test("an answer that passed the cap, then an ask refused at it: the run ends spe
   assert.deepEqual([row.state, row.summary], ["failed", "spend_cap_reached: The run cost $0.02, $0.01 over its cap of $0.01."], `the run ended over its cap, never parked: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
 });
 
-test("an end-of-run answer that passes the cap fails that turn in the cap's words; the run keeps its job's end, completed, its spend booked", async (t) => {
-  // The job's answer is free and fits; the end-of-run turn's answer, asked after it, is booked at $0.02 (its model's hold
-  // was $0, so it was sent), past the $0.01 cap. The turn's ask reads the run's spend once it settled: past the cap, the
-  // step is told the turn failed in the cap's words (its learning dropped for the cap), and the run's status is how its
-  // job's own turn ended.
+/** A run whose job's answer is free and whose end-of-run turn's answer is booked at `usd` (its model's hold was $0, so it
+ *  was sent), against a $0.01 cap: what the end-of-run step's ask was told, the run's row and its requests. */
+async function endOfRunPriced(t, usd) {
   const script = [{ say: "the job's answer" }, { say: "a note" }];
   let answers = 0;
-  const price = () => (++answers === 1 ? 0 : 0.02);
+  const price = () => (++answers === 1 ? 0 : usd);
   const specOf = (sent) => piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent), price });
   const asked = [];
   const endOfRun = async (input) => {
@@ -95,7 +93,23 @@ test("an end-of-run answer that passes the cap fails that turn in the cap's word
   let capUsd = CAP;
   const runCap = { get capUsd() { return capUsd; }, park: (refusal) => cap.parkOf(refusal, capUsd), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
   const { row, sent } = await capRun(t, { script, specOf, cap: runCap, runCap: { capUsd: () => capUsd, modelOf: () => FREE }, endOfRun });
-  assert.deepEqual(asked, [{ failed: { code: "refused", message: "spend_cap_reached: The run cost $0.02, $0.01 over its cap of $0.01." } }], "the end-of-run turn was asked once; past the cap, it failed in the cap's words");
+  return { asked, row, sent };
+}
+
+test("an end-of-run answer past the cap but within learning's runaway bound is answered: the cap bounds the job, not its learning; the run ends completed", async (t) => {
+  // $0.02 passes the $0.01 cap, inside its learning bound ($0.01 and max($2, 2x the cap) past it).
+  const { asked, row, sent } = await endOfRunPriced(t, 0.02);
+  assert.deepEqual(asked, [{ ended: true, answer: "a note" }], "the end-of-run turn was asked once and answered past the cap");
+  assert.equal(row.state, "ended", `the run ends completed on its job's answer: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+  assert.equal(sent.length, 2, `both turns were sent: ${sent.length} requests`);
+});
+
+test("an end-of-run answer that passes learning's runaway bound fails that turn in the bound's words; the run keeps its job's end, completed, its spend booked", async (t) => {
+  // $2.50 passes the $0.01 cap and its learning bound ($2.01): the turn's ask reads the run's spend once it settled, the
+  // step is told the turn failed (its learning dropped at the bound), and the run's status is how its job's turn ended.
+  const { asked, row, sent } = await endOfRunPriced(t, 2.5);
+  // Said as learning's bound, never as "its cap" at the bound's figure: the cap the run's owner set is $0.01.
+  assert.deepEqual(asked, [{ failed: { code: "refused", message: "spend_cap_reached: The run cost $2.50, past learning's safety bound of $2.01: its cap of $0.01 and $2 past it." } }], "the end-of-run turn was asked once; past the bound, it failed in the bound's words");
   assert.equal(row.state, "ended", `the run ends completed on its job's answer, never failed for the end-of-run turn's spend: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
   assert.equal(sent.length, 2, `both turns were sent: ${sent.length} requests`);
 });

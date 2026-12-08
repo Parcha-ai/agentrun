@@ -4,8 +4,10 @@
 //     promotion serving it and the answer it audits, `turn`: the id of the run's newest answer row now), then starts its
 //     shadow run: the same agent and revision on the same input with learning off (no seed, no compile turn), marked as the
 //     audit of the served run (launch.audit), no row of the run list, billed to the agent as learning cost. Its cap is
-//     what the served run's cap left (the two together never pass it; the served run's later gates count it beside them,
-//     learning-end.ts shadowBesideOf); none left, no shadow (`skipped: "no allowance"`). A shadow never waits on a person: where
+//     what the served run's learning bound left (learning-end.ts auditRoomOf: the run's cap bounds its agent's work, never
+//     its learning, so a run that spent its whole cap is still audited, what the shadow spends past that cap the server's;
+//     the served run's later gates count it beside them, learning-end.ts shadowBesideOf); only with that runaway bound
+//     spent too is no shadow started (`skipped: "learning_bound"`, logged). A shadow never waits on a person: where
 //     it would park (an approval its owner's setting asks, a raise of that cap, a question) it ends at once in
 //     AUDIT_PARKED's words (AdapterRunSpec.neverWaits, the gate untouched: nothing is let through, no one is asked to
 //     answer), and its row is `parked`. Only a run whose whole context is its input (learn/audit.ts auditableLaunch: over
@@ -195,14 +197,15 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
 /** Starts the shadow of run `runId`, at its end, when the learned workflow `serve` served it first and its id is drawn:
  *  never for a replay or a shadow, a run that does not learn, one not auditable (auditableLaunch: a trigger whose context
  *  is more than its input started it, or it was handed files), nor a run of an agent that can call a tool that writes (auditWriterOf). A capped run's shadow
- *  is capped at what its cap leaves (`room`, read now: the served run spent all it will under it), so the two never
- *  spend past the served run's cap; with less than a run's smallest cap left (or a spend not known), no shadow is started
- *  and its row says `skipped: "no allowance"`. Its started line is appended first: a shadow is created only once the
+ *  is capped at what its learning bound leaves (`room`, read now: learning-end.ts auditRoomOf, the served run's cap and
+ *  its learning's runaway bound less all it spent), never at what its cap leaves: a run that spent its whole cap is
+ *  audited all the same. Only with less than a run's smallest cap left of that bound is no shadow started: its row says
+ *  `skipped: "learning_bound"`, its learning work names the drop, and the log says why. Its started line is appended first: a shadow is created only once the
  *  ledger names it (settlement finds it there, never in a window of runs), and one whose line could not be written is
  *  never created. Idempotent: one line and one shadow per run. A run the agent's learning reads no more starts none, as
  *  it adds no grade row (gradeRow): one before its learning's reset (sinceReset), ended again after it by a follow-up,
  *  or one on a named disk (learn/learning-of.ts). */
-export async function startAudit(deps: AuditDeps & { readonly runId: string; readonly launch: RunLaunch; readonly room?: () => Promise<number | null> }, serve: Pick<WorkflowFirst, "name" | "digest" | "replay"> | undefined): Promise<void> {
+export async function startAudit(deps: AuditDeps & { readonly runId: string; readonly launch: RunLaunch; readonly room?: () => Promise<number> }, serve: Pick<WorkflowFirst, "name" | "digest" | "replay"> | undefined): Promise<void> {
   const { store, agentId, runId, launch, log } = deps;
   if (!serve || serve.replay || launch.replay || launch.audit || !launch.learning || !auditableLaunch(launch)) return;
   // A shadow is a run of its own the runner starts: on the served run's own key while its claim holds it, else on the
@@ -242,14 +245,14 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
     // The answer audited: the run's newest answer now, at the end that drew it, kept by its row's id so a follow-up's
     // answer since is never the one compared.
     const turn = turnOf((await answerRowOf(store, runId, deps.context))?.id);
-    // What the served run's cap leaves its shadow (none for an uncapped run), to a millionth, never above it.
+    // What the served run's learning bound leaves its shadow (none for an uncapped run), to a millionth, never above it.
     const room = deps.room ? await deps.room() : undefined;
-    const allowance = room === undefined || room === null ? room : Math.floor(room * 1e6 + 1e-6) / 1e6;
-    if (allowance === null || (allowance !== undefined && allowance < RUN_CAP_MIN_USD)) {
-      const skipped: AuditRow = { run: runId, shadow_run: null, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, source: "shadow", agreed: null, served_cost: null, shadow_cost: null, ...turn, skipped: "no allowance", at: iso((deps.now ?? Date.now)()) };
+    const allowance = room === undefined ? room : Math.floor(room * 1e6 + 1e-6) / 1e6;
+    if (allowance !== undefined && allowance < RUN_CAP_MIN_USD) {
+      const skipped: AuditRow = { run: runId, shadow_run: null, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, source: "shadow", agreed: null, served_cost: null, shadow_cost: null, ...turn, skipped: "learning_bound", at: iso((deps.now ?? Date.now)()) };
       await addLines(deps, [skipped]);
-      await noteLearningChild(store.settings, runId, { run: null, kind: "shadow", at: (deps.now ?? Date.now)(), ...(deps.keyed?.() ? { keyed: true as const } : {}), dropped: "no_budget" });
-      log(`workflow-first: ${serve.name} at ${serve.digest} served this run, drawn for its audit (1 in ${k}); no shadow: ${allowance === null ? "what it spent under its cap is not known" : `its cap leaves $${allowance}, under a run's smallest cap`} (no allowance)`);
+      await noteLearningChild(store.settings, runId, { run: null, kind: "shadow", at: (deps.now ?? Date.now)(), ...(deps.keyed?.() ? { keyed: true as const } : {}), dropped: "learning_bound" });
+      log(`workflow-first: ${serve.name} at ${serve.digest} served this run, drawn for its audit (1 in ${k}); no shadow: its learning bound (its cap and learning's runaway bound past it) leaves $${allowance}, under a run's smallest cap (learning_bound)`);
       return;
     }
     // Its start, and its deadline from it (learning-work.ts LEARNING_CHILD_MS): its runner cancels it there.

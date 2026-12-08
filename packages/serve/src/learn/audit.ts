@@ -31,9 +31,17 @@ export const AUDITS_KEPT = 2_000;
  *  either answer is missing (a shadow that failed, parked or never ran), the grader's verdict on them could not be read
  *  (learn/promote.ts Compared.unread), or a grade contradicts itself: no evidence either way, never counted by the hold rule; the two runs' costs (null unknown). `turn`: the served run's answer the audit is
  *  of, the id of its answer row (its newest final answer when the audit began, or at the grade): a follow-up's later
- *  answer is never the one compared; absent when it had none. `skipped`: a drawn run whose cap left its shadow no
- *  allowance (less than a run's smallest cap): no shadow was started. `parked`: its shadow came to wait on a person (an
- *  approval, a question, a raise of its cap: what the served run's cap left) and ended there, so it has no answer. */
+ *  answer is never the one compared; absent when it had none. `skipped`: no shadow was started for a drawn run:
+ *  `learning_bound`, its learning's runaway bound (its cap and learningOverCapOf past it, learning-work.ts) left less
+ *  than a run's smallest cap; `no allowance`, on a row written before a run's cap stopped bounding its learning, its
+ *  cap left that little (kept as written, never written again). `parked`: its shadow came to wait on a person (an
+ *  approval, a question, a raise of its cap: what the served run's learning bound left) and ended there, so it has no
+ *  answer. */
+/** Why a drawn run's audit started no shadow (AuditRow.skipped): `learning_bound` as every row says it now, `no
+ *  allowance` as a row written before a run's cap stopped bounding its learning says it. */
+export const AUDIT_SKIPPED = ["learning_bound", "no allowance"] as const;
+export type AuditSkipped = (typeof AUDIT_SKIPPED)[number];
+
 export interface AuditRow {
   readonly run: string;
   readonly shadow_run: string | null;
@@ -45,7 +53,7 @@ export interface AuditRow {
   readonly served_cost: number | null;
   readonly shadow_cost: number | null;
   readonly turn?: string;
-  readonly skipped?: "no allowance";
+  readonly skipped?: AuditSkipped;
   readonly parked?: true;
   readonly at: string;
 }
@@ -165,7 +173,7 @@ const isLine = (value: unknown): value is LedgerLine => {
 
 /** Why a row has no verdict, as written (AuditRow.skipped, AuditRow.parked): never one of a row with one. */
 const noVerdictOf = (line: AuditRow): Pick<AuditRow, "skipped" | "parked"> =>
-  line.agreed !== null ? {} : line.skipped === "no allowance" ? { skipped: "no allowance" } : line.parked === true ? { parked: true } : {};
+  line.agreed !== null ? {} : AUDIT_SKIPPED.includes(line.skipped as AuditSkipped) ? { skipped: line.skipped } : line.parked === true ? { parked: true } : {};
 
 /** A line's turn (AuditRow.turn), as written: none when it has none. */
 const turnOf = (line: { readonly turn?: string }): Pick<AuditRow, "turn"> => (line.turn === undefined ? {} : { turn: line.turn });

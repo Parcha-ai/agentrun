@@ -1,0 +1,296 @@
+// A run's end never leaves a model request of the run unmetered because the end cut it. pi compacts a long context in the
+// background: when a turn's prepare finds the context past its background threshold (pi-durable's thresholdCompaction:
+// the window less its reserve less its background tokens, and below the window less its reserve), it starts a
+// compaction task in the same commit as the turn's own request, and the turn does not wait on it. When that turn is the
+// final answer, the run ends while the compaction's summary request is still streaming: before, the end waited CLOSE_MS
+// for it, then was written with the request admitted and never booked (its booking, written once the session closed,
+// was fenced), so the run's cost read unknown for good (`usd` null, `unpriced` 1) with no word of why.
+// A pi run through the adapter loop on the runner, its spec the server's own (adapterRunSpecFromLaunch), on a scripted
+// origin at a fixed price per request and a model window small enough that its third turn starts a background
+// compaction; GET /runs/{id} is viewOverStore.
+//   - the compaction answers past CLOSE_MS: the end waits for it (endSiblingsMs), books it at what it reported, and the
+//     run's cost is known, every request booked once;
+//   - the compaction never answers, on a capped run: past the end's bound it is booked cut at its hold, before the end
+//     reads the cost: the cost is a bound that says so (`upper_bound`, `cut_at_end`), never $0, never unpriced with no
+//     word of why;
+//   - the compaction answers while the cut reads the bookings: it is booked once, at what it reported, never cut too;
+//   - a cut that cannot finish (its read stalls) holds the end no longer than its bound;
+//   - the same with no cap (no hold): the cost is unknown, and says why (`cut_at_end`).
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+after(closeOpenSessions);
+
+const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
+const KEY = `not-a-secret-${"r"}`;
+const MODEL = "claude-sonnet-5-5";
+const REQUEST_USD = 0.125;
+/** The model's window here: pi's background threshold is 80,000 - 16,384 - 32,768 = 30,848 tokens, its blocking one
+ *  63,616. The second turn's context (a page of about 22,500 tokens) stays under the first; the third turn's (the second
+ *  answer reported 45,000 input tokens) is between the two, so its prepare starts a compaction beside its request. */
+const WINDOW = 80_000;
+/** The words pi's summary request opens with (pi-durable's SUMMARIZATION_SYSTEM_PROMPT): how the origin tells it. */
+const SUMMARY = "context summarization assistant";
+const PAGE = "lorem ipsum dolor sit amet ".repeat(3_400);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A Messages stream that sends its headers and its message_start at once, then holds the rest until `answer` resolves
+ *  (then a summary and its end, with its usage), or errors when the request is aborted. */
+function heldStream(signal, answer) {
+  const enc = new TextEncoder();
+  const event = (e) => enc.encode(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(event({ type: "message_start", message: { id: "msg_summary", type: "message", role: "assistant", model: MODEL, content: [], stop_reason: null, usage: { input_tokens: 12_000, output_tokens: 1 } } }));
+      const abort = () => controller.error(signal.reason ?? new Error("aborted"));
+      if (signal?.aborted) return abort();
+      signal?.addEventListener("abort", abort, { once: true });
+      answer.then(() => {
+        if (signal?.aborted) return;
+        signal?.removeEventListener("abort", abort);
+        for (const e of [
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "## Goal\nRead the page." } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 300 } },
+          { type: "message_stop" },
+        ]) controller.enqueue(event(e));
+        controller.close();
+      });
+    },
+  });
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** run-1, a pi run that reads a page twice and answers "done", on a model whose window has its last turn start a
+ *  background compaction; the compaction's summary request is held until `answer()`, asked as it reaches the origin,
+ *  resolves. `cap`: its launch's cap.
+ *  `over`: laid on its spec. Returns its row once it rests, its journal's entries, its view, the origin's requests and
+ *  what the runner warned. */
+async function endedRun(t, { answer, cap, over = (spec) => spec }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-end-inflight-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  const warned = [];
+  t.mock.method(console, "warn", (...args) => warned.push(args.join(" ")));
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Read the page, then say done.", tools: [] } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Read the page, then say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: MODEL }, ...(cap === undefined ? {} : { max_cost_usd: cap }) } });
+  const requests = [];
+  const summaries = [];
+  // The second answer reports 45,000 input tokens: pi's estimate of the third turn's context starts from it.
+  const scripted = scriptedOrigin([{ call: "read_page" }, { call: "read_page" }, { say: "done" }], requests, { inputOf: (body) => ((body.messages ?? []).filter((m) => m.role === "assistant").length === 1 ? 45_000 : 100) });
+  const fetch = async (url, init = {}) => {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    // A capped run's proxy counts a request's input first (Messages' count_tokens): answered here, never a request.
+    if (String(url).includes("count_tokens")) return Response.json({ input_tokens: 1_000 });
+    if (JSON.stringify(body.system ?? "").includes(SUMMARY)) {
+      summaries.push(Date.now());
+      return heldStream(init.signal, answer());
+    }
+    return scripted(url, init);
+  };
+  const route = {
+    model: MODEL, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
+    like: { contextWindow: WINDOW },
+    fetch,
+    price: () => REQUEST_USD,
+    cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 64_000,
+  };
+  let reads = 0;
+  const readPage = {
+    name: "read_page", description: "Reads the page.", inputSchema: { type: "object", properties: {} }, replay: "safe",
+    // The first read is the long page; the second a short one.
+    call: async () => ({ text: (reads += 1) === 1 ? PAGE : "That is the whole page." }),
+  };
+  const deps = {
+    env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => route,
+    computerForClaim: async () => ({ release: async () => {} }),
+  };
+  runner = startRunner({
+    store, name: "runner-a", ...TIMING,
+    createLoop: createDispatchLoop({
+      launchOf: (runId) => store.runs.launch(runId),
+      resolve: (_name, given) => createAdapterLoop(async (claim, run) => {
+        const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
+        return over({ ...spec, gate: undefined, session: { ...spec.session, tools: [...spec.session.tools, readPage] } });
+      }),
+    }),
+  });
+  let row;
+  for (const from = Date.now(); ; await sleep(20)) {
+    row = await server.runs.get("run-1");
+    if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) break;
+    if (Date.now() - from > 90_000) assert.fail(`the run never rested: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+  }
+  const entries = await inCommitOrder(server, row);
+  const view = await viewOverStore(server, "run-1", { origin: "", serverSecrets: () => [] });
+  // The usage row its timeline ends with (the run page's, and GET /runs/{id}/usage's rows).
+  const usage = (await runTimeline(server, "run-1", ctx, { settled: true })).findLast((one) => one.kind === "usage")?.usage;
+  return { row, entries, view, usage, requests, summaries, warned };
+}
+
+/** Every entry of run-1's journal in the order its commits landed. */
+async function inCommitOrder(server, row) {
+  const journal = server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state });
+  const entries = [];
+  for (let from = 0; ; ) {
+    const page = await journal.commitsAfter(from, 500, ctx);
+    for (const commit of page.commits) for (const entry of commit.entries ?? []) if (entry?.kind) entries.push(entry);
+    if (page.next === undefined) return entries;
+    from = page.next;
+  }
+}
+
+/** The booking's records of the run (every session's), by turn: its runner.request and each runner.turn of it. */
+function bookingOf(entries) {
+  const byTurn = new Map();
+  for (const entry of entries) {
+    if (entry.kind !== "runner.request" && entry.kind !== "runner.turn") continue;
+    const key = `${entry.conversationId}:${entry.data?.turn}`;
+    const one = byTurn.get(key) ?? { request: undefined, turns: [] };
+    if (entry.kind === "runner.request") one.request = entry.data;
+    else one.turns.push(entry.data);
+    byTurn.set(key, one);
+  }
+  return [...byTurn.values()];
+}
+
+/** Asserts the run's shape: three answers and one compaction summary, which started beside the final turn's request
+ *  (its fourth request, after the three of the run's own turns had left), and that the run completed. */
+function ranWithCompaction(got) {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row.summary));
+  assert.equal(got.requests.length, 3, `the run's three turns each sent one request: ${got.requests.length} ${JSON.stringify(got.requests.map((b) => [b.model, (b.messages ?? []).length, Object.keys(b)]))}`);
+  assert.equal(got.summaries.length, 1, "pi started one compaction, beside the final turn's request");
+  const booked = bookingOf(got.entries);
+  assert.equal(booked.length, 4, `four requests were admitted: ${JSON.stringify(booked)}`);
+}
+
+test("a compaction still streaming when the final answer comes is waited for and booked before the end: the run's cost is known, each request booked once", { timeout: 120_000 }, async (t) => {
+  // It answers 3 s after it reached the origin, past CLOSE_MS (2 s), the end's settle bound before.
+  const got = await endedRun(t, { answer: () => sleep(3_000), cap: 5 });
+  ranWithCompaction(got);
+  assert.equal(got.view.cost.usd, 4 * REQUEST_USD, `the run read's cost is the four requests' figure: ${JSON.stringify(got.view.cost)}`);
+  assert.equal(got.view.cost.unpriced, undefined, `nothing is unpriced: ${JSON.stringify(got.view.cost)}`);
+  assert.equal(got.view.cost.upper_bound, undefined, "no bound");
+  assert.equal(got.view.cost.cut_at_end, undefined, "the end cut nothing");
+  assert.deepEqual([got.view.cost.tokens?.requests, got.view.cost.tokens?.unmetered], [4, 0], `every request metered, the compaction's usage among them: ${JSON.stringify(got.view.cost.tokens)}`);
+  assert.equal(got.row.costUsd, 4 * REQUEST_USD, "the stored cost is the same figure, never unknown");
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  const summary = booked.find((one) => one.turns[0]?.usage?.input === 12_000);
+  assert.ok(summary, `the compaction is booked at what it reported: ${JSON.stringify(booked)}`);
+  assert.equal(summary.turns[0].usd, REQUEST_USD, "at its price");
+  assert.equal(summary.turns[0].endCut, undefined, "never as one the end cut");
+  const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
+  assert.equal(order.at(-1), "agentrun.end", `every booking lands before the end: ${JSON.stringify(order)}`);
+});
+
+/** The end's bound on its wait for the compaction, short here: it never answers. */
+const shortBound = (spec) => ({ ...spec, endSiblingsMs: 300 });
+const never = () => new Promise(() => {});
+
+test("a compaction that has not answered when the end's bound passes is booked cut at its hold before the end: the run's cost is a bound that says why, never $0, never unpriced with no reason", { timeout: 120_000 }, async (t) => {
+  const got = await endedRun(t, { answer: never, cap: 5, over: shortBound });
+  ranWithCompaction(got);
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  const cut = booked.filter((one) => one.turns[0]?.endCut === true);
+  assert.equal(cut.length, 1, `the compaction alone is booked cut by the end: ${JSON.stringify(booked)}`);
+  const hold = cut[0].request.heldUsd;
+  assert.ok(typeof hold === "number" && hold > 0, `it was held for under the cap: ${JSON.stringify(cut[0])}`);
+  assert.equal(cut[0].turns[0].bookedUsd, hold, "booked at its hold, the most it can have cost, never $0");
+  assert.equal(cut[0].turns[0].atMost, true, "said to be a bound");
+  const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
+  assert.equal(order.at(-1), "agentrun.end", `the cut is booked before the end: ${JSON.stringify(order)}`);
+  const bound = 3 * REQUEST_USD + hold;
+  assert.equal(got.row.costUsd, null, "no exact cost is stored: a bound is never spend");
+  assert.ok(Math.abs(got.row.costAtMostUsd - bound) < 1e-9, `the stored cost is the bound: ${got.row.costAtMostUsd} against ${bound}`);
+  const cost = got.view.cost;
+  assert.ok(Math.abs(cost.usd - bound) < 1e-9, `the run read says the bound: ${JSON.stringify(cost)}`);
+  assert.equal(cost.upper_bound, true, `said at most: ${JSON.stringify(cost)}`);
+  assert.equal(cost.so_far_usd, 3 * REQUEST_USD, "what is known beside it");
+  assert.equal(cost.unpriced, 1, "one request counted at its hold");
+  assert.equal(cost.cut_at_end, 1, `and why: the end cut it: ${JSON.stringify(cost)}`);
+  // The timeline's usage row reads the same bound, from the end mark the cut wrote on the root.
+  assert.ok(Math.abs(got.usage?.usd - bound) < 1e-6, `the usage row says the bound: ${JSON.stringify(got.usage)}`);
+  assert.equal(got.usage?.upper_bound, true, `said at most: ${JSON.stringify(got.usage)}`);
+  assert.ok(got.warned.some((line) => /1 model request\(s\) still out at the run's end, booked cut at their hold/.test(line)), `the runner says so: ${JSON.stringify(got.warned)}`);
+});
+
+test("a compaction that answers while the end's cut reads the bookings is booked once, at what it reported, never cut beside it", { timeout: 120_000 }, async (t) => {
+  let release;
+  const got = await endedRun(t, {
+    answer: () => new Promise((resolve) => (release = resolve)),
+    cap: 5,
+    over: (spec) => ({
+      ...shortBound(spec),
+      bookingWriteMs: 10_000,
+      // The cut has read the bookings, the compaction not among them: it answers now, and its own booking begins (its
+      // proxy sees the stream's end at once) before the cut goes on.
+      endCutRead: async () => {
+        release();
+        await sleep(1_000);
+      },
+    }),
+  });
+  ranWithCompaction(got);
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  assert.equal(booked.filter((one) => one.turns[0]?.endCut === true).length, 0, `the end cut nothing: ${JSON.stringify(booked)}`);
+  const summary = booked.find((one) => one.turns[0]?.usage?.input === 12_000);
+  assert.ok(summary, `the compaction is booked at what it reported: ${JSON.stringify(booked)}`);
+  assert.equal(got.view.cost.usd, 4 * REQUEST_USD, `the run's cost is known: ${JSON.stringify(got.view.cost)}`);
+  assert.equal(got.view.cost.cut_at_end, undefined, "the end cut nothing");
+  const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
+  assert.equal(order.at(-1), "agentrun.end", `its booking lands before the end: ${JSON.stringify(order)}`);
+});
+
+test("an end whose cut cannot finish goes on past its bound: the run ends, and says so", { timeout: 120_000 }, async (t) => {
+  let stalled;
+  const got = await endedRun(t, {
+    answer: never,
+    cap: 5,
+    over: (spec) => ({ ...shortBound(spec), bookingWriteMs: 300, endCutRead: () => new Promise((resolve) => (stalled = resolve)) }),
+  });
+  ranWithCompaction(got);
+  assert.ok(got.warned.some((line) => /not booked cut after 0\.3 s/.test(line)), `the runner says it went on: ${JSON.stringify(got.warned)}`);
+  const booked = bookingOf(got.entries);
+  assert.equal(booked.filter((one) => one.turns.some((turn) => turn.endCut === true)).length, 0, `no cut was written: ${JSON.stringify(booked)}`);
+  stalled?.();
+  assert.equal(got.view.cost.usd, null, "the compaction left open: the cost is unknown, never $0");
+});
+
+test("with no cap the cut compaction has no hold: the run's cost is unknown and says why, never $0", { timeout: 120_000 }, async (t) => {
+  const got = await endedRun(t, { answer: never, over: shortBound });
+  ranWithCompaction(got);
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  const cut = booked.filter((one) => one.turns[0]?.endCut === true);
+  assert.equal(cut.length, 1, `the compaction alone is booked cut by the end: ${JSON.stringify(booked)}`);
+  assert.equal(cut[0].turns[0].usd, null, "at no known cost, never $0");
+  assert.equal(got.row.costUsd, null, "the stored cost is unknown");
+  const cost = got.view.cost;
+  assert.equal(cost.usd, null, `the run read says unknown: ${JSON.stringify(cost)}`);
+  assert.equal(cost.so_far_usd, 3 * REQUEST_USD, "with what is known");
+  assert.equal(cost.unpriced, 1, "one request with no known cost");
+  assert.equal(cost.cut_at_end, 1, `and why: the end cut it: ${JSON.stringify(cost)}`);
+});

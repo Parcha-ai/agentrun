@@ -36,6 +36,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { threadInstructions } from './catalog.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -159,7 +160,8 @@ export interface CodexHarnessOptions {
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model?: string;
-  /** Developer instructions for the thread (`developerInstructions`). */
+  /** Developer instructions for the thread (`developerInstructions`). With the built-ins off, the thread's end with
+   *  NO_APPLY_PATCH (catalog.ts). */
   instructions?: string;
   /** This launch's withdrawable digests (SessionSpec.withdrawable). Codex keeps a thread's first developer instructions
    *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
@@ -1179,13 +1181,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       const init = early ? early.init : await guard(rpc.initialize());
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];
+      // With the built-ins off, the thread is told there is no apply_patch (catalog.ts NO_APPLY_PATCH): Codex's own
+      // instructions say to edit with it.
+      const developerInstructions = threadInstructions(options.instructions, builtinsOn);
       const threadParams = {
         model,
         cwd,
         approvalPolicy: 'untrusted',
         approvalsReviewer: 'user',
         sandbox: sandboxMode,
-        ...(options.instructions ? { developerInstructions: options.instructions } : {}),
+        ...(developerInstructions ? { developerInstructions } : {}),
         ...(options.baseInstructions ? { baseInstructions: options.baseInstructions } : {}),
       };
       if (resume) {

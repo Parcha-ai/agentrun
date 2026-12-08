@@ -427,7 +427,7 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided); null when
     // the run compiled nothing. A draft that never passed is never silent: its errors are `draft_errors`. Each text cut of
     // the host's secrets.
-    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null } : null,
+    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}) } : null,
     draft_errors: (learning.draft_errors ?? []).map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)),
     // What became of the compile the run's end could ask (learning.ts LearningCompile); null when it could ask none. Its
     // workflow cut as every name is, its words as every text.

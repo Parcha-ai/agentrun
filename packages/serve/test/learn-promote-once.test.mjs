@@ -154,10 +154,12 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
   /** Each run's compile asks: by run id, the asks its requests made (`compiles` reads them after the run). */
   const asks = new Map();
   /** Runs `id` on `question` at the agent's newest save now, as the server launches it (under `cap`, when given; at save
-   *  `seed`, when given: a run launched then, queued until now); its compile asks kept. */
-  const start = async (id, question, { cap, seed } = {}) => {
+   *  `seed`, when given: a run launched then, queued until now; `use`: a run that starts from what its agent learned and
+   *  keeps nothing, so asks no compile turn); its compile asks kept. */
+  const start = async (id, question, { cap, seed, use } = {}) => {
     const before = gw.requests.length;
-    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, startAt(seed ?? (await server.learning.seed("agent-1")).save.id), cap) });
+    const learningStart = startAt(seed ?? (await server.learning.seed("agent-1")).save.id);
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(question, use ? { ...learningStart, use: true } : learningStart, cap) });
     const row = await ended(id);
     asks.set(id, gw.requests.slice(before).map((request) => compileAskOf(request.body)).filter(Boolean));
     return row;
@@ -713,17 +715,18 @@ test("AQ-20 (ii): a correction merged before the promotion (while its check repl
 /** A cap the job's own requests fit under and the revise turn's does not (its prompt carries the workflow language). */
 const CAP_NO_REVISE = 0.06;
 
-test("AQ-20 (iii): run-3's cap can't cover the revise: it goes to the agent with no revise sent, the hold stays, and run-4 under a cap that covers it revises", { timeout: 300_000 }, async (t) => {
+// A run's cap bounds its job, never its learning (learning-work.ts learningCeilingOf): a revise its cap can't cover is
+// asked all the same, under learning's runaway bound past the cap, and the next run asks none.
+test("AQ-20 (iii): run-3's cap can't cover the revise: its job goes to the agent and its revise is asked all the same, past its cap; the hold stays, and run-4 asks none", { timeout: 300_000 }, async (t) => {
   const w = await promotedWorld(t, { revision: REVISION });
   await correct(w);
   const third = await w.start("run-3", "What is two times twenty-one", { cap: CAP_NO_REVISE });
   assert.deepEqual([third.state, third.metrics?.path], ["ended", "agent"], JSON.stringify(third));
-  assert.deepEqual(w.asks.get("run-3"), [], "no revise reached the model");
-  assert.ok(third.costUsd === null || third.costUsd <= CAP_NO_REVISE, `within its cap: ${third.costUsd}`);
+  assert.equal(revisesIn(w, "run-3").length, 1, `the hold's one revise is asked past the cap: ${JSON.stringify(w.asks.get("run-3").map((ask) => ask.slice(0, 120)))}`);
   assert.equal((await recordAt(w, DIGEST)).decided, "hold", "the hold stays");
   const fourth = await w.start("run-4", "What is three times fourteen", { cap: 5 });
   assert.equal(fourth.metrics?.path, "agent", JSON.stringify(fourth.metrics));
-  assert.equal(revisesIn(w, "run-4").length, 1, "the run whose cap covers it is asked the revise");
+  assert.equal(revisesIn(w, "run-4").length, 0, "the revise is spent: none asked");
 });
 
 test("AQ-20 (iv, v): the hold's one revise asked already: a correction then waits (said so on its follow-up), and the next fitting run asks no revise, the hold staying", { timeout: 300_000 }, async (t) => {
@@ -808,21 +811,21 @@ test("AQ-20 (v, r3): main's newest revision does not take the job's input and th
 
 // Review on #4296 (its thread ending K3uJ): a workflow held at its FIRST check (never promoted, so nothing serves the job
 // and the claim's first choice says not_promoted) is still revised: the next fitting run whose cap covers it asks the
-// hold's one revise (compileAskOf). run-2 settles the check (held) under a cap that can't cover the revise: none asked yet.
+// hold's one revise (compileAskOf). run-2 settles the check (held) and keeps nothing (`use`: it asks no compile turn): none
+// asked yet. (A cap no longer leaves a revise out: a run's cap bounds its job, never its learning.)
 const heldAtFirstCheck = async (t) => {
   const w = await world(t, { learning: { compile_after: 5 }, prior: 5, submit: twice(true), landsRevision: true });
   await w.start("run-1", "Question 10");
   await w.replaysEnded(5);
-  const second = await w.start("run-2", "Question 11", { cap: CAP_NO_REVISE });
+  const second = await w.start("run-2", "Question 11", { use: true });
   assert.deepEqual([second.state, second.metrics?.path], ["ended", "agent"], JSON.stringify(second));
-  assert.deepEqual(w.asks.get("run-2"), [], "the cap left the revise out");
+  assert.deepEqual(w.asks.get("run-2"), [], "a run that keeps nothing asks no revise");
   assert.deepEqual(await decisions(w.server), [[DIGEST, "replaying"], [DIGEST, "hold"]], "held at its first check, never promoted");
   return w;
 };
 
-// A round that merges a correction and asks no revise is one whose cap left the revise out; a follow-up's turn does not
-// fit under such a cap either (it parks for a raise), so the person's correction is merged by a save, and the words its
-// merge would carry are read as the reflect hook reads them (correctionAppliesOf), for a run of the job.
+// A correction merged while no revise was asked yet (run-2 kept nothing): the person's correction is merged by a save, and
+// the words its merge would carry are read as the reflect hook reads them (correctionAppliesOf), for a run of the job.
 test("AQ-20 (r1): a workflow held at its first check with its revise not asked yet: a correction applies after a revise, and the next fitting run asks it", { timeout: 300_000 }, async (t) => {
   const w = await heldAtFirstCheck(t);
   await correct(w);

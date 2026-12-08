@@ -74,7 +74,8 @@ test("a run's live view holds its running tool's name, args and output and its p
     assert.ok(![SECRET, DIGITS].some((held) => shown.includes(held)), `${what}, serialized or inspected, shows a held value`);
   }
   const args = { command: `echo ${SECRET}`, env: { TOKEN: SECRET }, count: Number(DIGITS), keyed: { [SECRET]: 1, [DIGITS]: 2 } };
-  const head = "x".repeat(300);
+  // Longer than the tail a live text holds back (held-form.ts widestForm: 9 times the secret, plus 16), so some of it shows.
+  const head = "x".repeat(600);
   const rowWith = async (mark) => {
     let row;
     await until(async () => JSON.stringify((row = (await server.live.read(["run-1"]))[0]?.state) ?? {}).includes(mark), `the run's live row with ${mark}`, 15_000);
@@ -93,7 +94,7 @@ test("a run's live view holds its running tool's name, args and output and its p
   assert.deepEqual(paused.tools[0].args, { command: "echo [redacted]", env: { TOKEN: "[redacted]" }, count: "[redacted]", keyed: "[redacted]" });
 
   // Streamed past it: the secret shows cut, what follows it kept up to the held-back tail.
-  const tail = "y".repeat(300);
+  const tail = "y".repeat(600);
   report({ tools: [{ callId: "call-1", name: "bash", args, output: `${head}token ${SECRET}\n${tail}` }], partial: { text: `${head}the key is ${SECRET} ${tail}` } });
   const past = await rowWith("[redacted]\\n");
   const pastText = JSON.stringify(past);
