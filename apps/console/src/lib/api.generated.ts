@@ -1129,7 +1129,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -1494,7 +1494,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -3371,7 +3371,8 @@ export interface operations {
       id: components["Id"];
       provider: string | null;
       kind: string | null;
-      state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+      state: "starting" | "waiting" | "ended" | null;
+      ended_by: "release" | "cap" | "idle" | "lost" | null;
       until: string | null;
       image: string | null;
       gpu: {
@@ -3386,6 +3387,12 @@ export interface operations {
         disk_gb?: number;
       } | null;
       size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       run_status: components["RunStatus"];
       tried?: {
         provider: string;
@@ -3395,11 +3402,23 @@ export interface operations {
         reason?: string;
         left?: string;
       }[];
+      processes?: {
+        process_id: string;
+        exit_code: number | null;
+        signal: string | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
+      }[];
     } | {
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];
@@ -3421,7 +3440,7 @@ export interface operations {
       ended_at: number | null;
       exit_code: number | null;
       signal: string | null;
-      ended_by: "itself" | "release" | null;
+      ended_by: "itself" | "release" | "cap" | "idle" | null;
       stdout: {
         size: number;
         from: number;
@@ -5792,7 +5811,8 @@ export interface operations {
         id: components["Id"];
         provider: string | null;
         kind: string | null;
-        state: string;
+        state: "starting" | "waiting" | "ended";
+        ended_by: "release" | "cap" | "idle" | "lost" | null;
         until: string | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
@@ -5801,6 +5821,12 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        name: string | null;
+        limits: {
+          max_seconds: number;
+        } | null;
+        age_s: number | null;
+        gpu_seconds: number;
       }[];
     };
   };
@@ -7525,7 +7551,7 @@ export interface operations {
         process_id: string;
         exit_code: number | null;
         signal: string | null;
-        ended_by: "itself" | "release" | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
       }[];
     };
   };
@@ -8424,6 +8450,10 @@ export interface operations {
       region?: string;
       hold_minutes?: number;
       wait?: boolean;
+      name?: string;
+      limits?: {
+        max_seconds?: number;
+      };
     };
     answer: {
       id: components["Id"];
@@ -8443,6 +8473,12 @@ export interface operations {
         disk_gb?: number;
       } | null;
       size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       why: {
         provider: string;
         unmeasured: boolean;
@@ -8516,6 +8552,12 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];

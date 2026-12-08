@@ -401,7 +401,7 @@ export type RunSummary = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -896,7 +896,7 @@ export type Run = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "timeout" | "lost";
+      why?: "release" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -2959,7 +2959,8 @@ export type GetHeldComputerResponse = {
   id: Id;
   provider: string | null;
   kind: string | null;
-  state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+  state: "starting" | "waiting" | "ended" | null;
+  ended_by: "release" | "cap" | "idle" | "lost" | null;
   until: string | null;
   image: string | null;
   gpu: {
@@ -2974,6 +2975,12 @@ export type GetHeldComputerResponse = {
     disk_gb?: number;
   } | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -2983,11 +2990,23 @@ export type GetHeldComputerResponse = {
     reason?: string;
     left?: string;
   }>;
+  processes?: Array<{
+    process_id: string;
+    exit_code: number | null;
+    signal: string | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
+  }>;
 } | {
   id: Id;
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3008,7 +3027,7 @@ export type GetHeldComputerExecResponse = {
   ended_at: number | null;
   exit_code: number | null;
   signal: string | null;
-  ended_by: "itself" | "release" | null;
+  ended_by: "itself" | "release" | "cap" | "idle" | null;
   stdout: {
     size: number;
     from: number;
@@ -3021,13 +3040,17 @@ export type GetHeldComputerExecResponse = {
   };
 };
 
-/** The computers held for you now (GET /computers/held). */
+/** The computers held for you now, and those let go in the last day (GET /computers/held). */
+export interface ListHeldComputersParams {
+  name?: string;
+}
 export type ListHeldComputersResponse = {
   computers: Array<{
     id: Id;
     provider: string | null;
     kind: string | null;
-    state: string;
+    state: "starting" | "waiting" | "ended";
+    ended_by: "release" | "cap" | "idle" | "lost" | null;
     until: string | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3036,6 +3059,12 @@ export type ListHeldComputersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    name: string | null;
+    limits: {
+      max_seconds: number;
+    } | null;
+    age_s: number | null;
+    gpu_seconds: number;
   }>;
 };
 
@@ -3197,7 +3226,7 @@ export type ReleaseHeldComputerResponse = {
     process_id: string;
     exit_code: number | null;
     signal: string | null;
-    ended_by: "itself" | "release" | null;
+    ended_by: "itself" | "release" | "cap" | "idle" | null;
   }>;
 };
 
@@ -3220,6 +3249,10 @@ export type StartHeldComputerBody = {
   region?: string;
   hold_minutes?: number;
   wait?: boolean;
+  name?: string;
+  limits?: {
+    max_seconds?: number;
+  };
 };
 export interface StartHeldComputerParams {
   "Idempotency-Key"?: string;
@@ -3242,6 +3275,12 @@ export type StartHeldComputerResponse = {
     disk_gb?: number;
   } | null;
   size_file: string | null;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   why: {
     provider: string;
     unmeasured: boolean;
@@ -3315,6 +3354,12 @@ export type StartHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  name: string | null;
+  limits: {
+    max_seconds: number;
+  } | null;
+  age_s: number | null;
+  gpu_seconds: number;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -8976,7 +9021,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9279,8 +9324,8 @@ export function resources(call: Call) {
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
-      /** The computers held for you now (GET /computers/held). */
-      list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
+      /** The computers held for you now, and those let go in the last day (GET /computers/held). */
+      list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
       providers: (params?: ListComputerProvidersParams, options?: RequestOptions): Promise<ListComputerProvidersResponse> => call("listComputerProviders", [], undefined, params, options),
       /** Let a held computer go (DELETE /computers/held/{id}). */
