@@ -234,7 +234,7 @@ export type DefinitionInput = {
     };
     fal?: {
       permission?: "allow" | "ask" | "deny";
-      models?: Record<string, number>;
+      models?: Array<string> | Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -289,6 +289,8 @@ export type DefinitionInput = {
   };
   approvals?: "ask" | "never";
   learning?: boolean | {
+    draft_after?: number;
+    serve_after?: number;
     compile_after?: number;
     agree_min?: number;
     alone_min?: number;
@@ -301,6 +303,7 @@ export type DefinitionInput = {
     stop_window?: number;
     repick?: boolean;
     repick_max_chars?: number;
+    answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
   max_requests?: number;
@@ -509,11 +512,6 @@ export type RunSummary = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
-  queued_for?: {
-    kind: "usage_limit";
-    since: string;
-    retry_at: string;
-  } | null;
   effort?: Effort;
   error?: RunError | null;
   learning?: {
@@ -600,6 +598,7 @@ export type RunSummary = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -661,7 +660,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
   };
   limit?: "usd" | "requests";
 };
@@ -842,11 +841,6 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
-  queued_for?: {
-    kind: "usage_limit";
-    since: string;
-    retry_at: string;
-  } | null;
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -985,6 +979,82 @@ export type Run = {
       detail: string;
     }>;
   };
+  learning_receipt?: {
+    text: string;
+    items: Array<{
+      kind: "off";
+      why: "agent" | "server" | "use" | "other_disk";
+    } | {
+      kind: "dropped";
+      reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+    } | {
+      kind: "corrections_added";
+      count: number;
+    } | {
+      kind: "workflow_compiled";
+      workflow: string | null;
+      kept: boolean;
+      draft?: true;
+    } | {
+      kind: "workflow_served";
+      workflow: string;
+      served_usd: number | null;
+      by_hand_usd: number | null;
+    } | {
+      kind: "workflow_handed_back";
+      workflow: string;
+    } | {
+      kind: "workflow_called";
+      workflow: string;
+      checked: boolean;
+    } | {
+      kind: "workflow_checking";
+      workflow: string;
+    } | {
+      kind: "workflow_held";
+      workflow: string;
+      reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+      recompiling: boolean;
+      agreed?: number;
+      disagreed?: number;
+      of?: number;
+      served_usd?: number;
+      by_hand_usd?: number;
+    } | {
+      kind: "runs_until";
+      what: "compile" | "draft" | "check";
+      n: number;
+    } | {
+      kind: "compile";
+      outcome: "kept";
+      workflow: string;
+      digest: string | null;
+    } | {
+      kind: "compile";
+      outcome: "kept_nothing";
+      drafts: number;
+    } | {
+      kind: "compile";
+      outcome: "refused";
+      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+    } | {
+      kind: "compile";
+      outcome: "errored";
+    } | {
+      kind: "compile";
+      outcome: "not_due";
+      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+      runs?: number;
+      compile_after?: number;
+    } | {
+      kind: "learning_cost_usd";
+      usd: number | null;
+    } | {
+      kind: "answer_step_down";
+      workflow: string;
+      state: "served" | "checking" | "fell_back";
+    }>;
+  } | null;
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
   workflow?: {
     name: string | null;
@@ -997,6 +1067,7 @@ export type Run = {
     caller: "platform" | "agent";
     outcome: "answered" | "handed_back" | "failed" | "refused";
     usd: number | null;
+    draft?: true;
   }> | null;
   first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
 };
@@ -1148,6 +1219,8 @@ export type RunCreate = {
   workflow_first?: boolean;
   learning?: "use" | {
     settings?: {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -1160,6 +1233,7 @@ export type RunCreate = {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
   };
   repo?: string;
@@ -1441,7 +1515,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -2174,6 +2248,9 @@ export type ListLearningPromotionsResponse = {
     replay_id?: string;
     commit?: string;
     via?: "sdk";
+    step_down?: {
+      from: string;
+    };
     audit?: {
       window: number;
       disagree: number;
@@ -2856,6 +2933,18 @@ export type CallHeldComputerResponse = {
     message: string;
     [key: string]: unknown;
   };
+};
+
+/** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+export type ExecHeldComputerBody = {
+  argv: Array<string>;
+  cwd?: string;
+  env?: Record<string, string>;
+};
+export type ExecHeldComputerResponse = {
+  id: Id;
+  process_id: string;
+  pid: number | null;
 };
 
 /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
@@ -4450,6 +4539,29 @@ export type ListComputersResponse = {
   }>;
 };
 
+/** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+export interface ListFalModelsParams {
+  q?: string;
+  category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+  cursor?: string;
+}
+export type ListFalModelsResponse = {
+  route: "gateway" | "direct" | "none";
+  models: Array<{
+    id: string;
+    price_usd?: number;
+    name?: string;
+    priced_by?: "length" | "count";
+    category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    featured?: true;
+    retires_at?: string;
+    replacement?: string;
+  }>;
+  pricing?: string;
+  next_cursor?: string;
+  note?: string;
+};
+
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
 export type ListGitHubRepositoriesResponse = {
   repositories: Array<{
@@ -5964,6 +6076,26 @@ export type GetRunLearningResponse = {
     promoted: boolean | null;
   } | null;
   draft_errors: Array<string>;
+  compile: {
+    outcome: "kept";
+    workflow: string;
+    digest: string | null;
+  } | {
+    outcome: "kept_nothing";
+    drafts: number;
+    first_error: string | null;
+  } | {
+    outcome: "refused";
+    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+  } | {
+    outcome: "errored";
+    reason: string;
+  } | {
+    outcome: "not_due";
+    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+    runs?: number;
+    compile_after?: number;
+  } | null;
   used: {
     workflows: Array<{
       name: string;
@@ -6776,7 +6908,7 @@ export type GetTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -6902,7 +7034,7 @@ export type ImportTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7021,7 +7153,7 @@ export type ListTemplatesResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7092,7 +7224,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -8654,6 +8786,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8733,6 +8866,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listComposioTriggers: {"method":"GET","path":"/settings/mcp-servers/{name}/composio/triggers","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerChoices: {"method":"GET","path":"/computers/{provider}/choices","pathParams":["provider"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputers: {"method":"GET","path":"/computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listFalModels: {"method":"GET","path":"/settings/fal/models","pathParams":[],"multiSegment":[],"query":["q","category","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listGitHubRepositories: {"method":"GET","path":"/integrations/github/repositories","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMarketplaceTemplates: {"method":"GET","path":"/marketplace/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServerNames: {"method":"GET","path":"/settings/mcp-server-names","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8950,6 +9084,8 @@ export function resources(call: Call) {
     computers: {
       /** Send a held computer one protocol call (POST /computers/held/{id}/call). */
       call: (id: string, body: CallHeldComputerBody, options?: RequestOptions): Promise<CallHeldComputerResponse> => call("callHeldComputer", [id], body, undefined, options),
+      /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
+      exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** The computers held for you now (GET /computers/held). */
@@ -9114,6 +9250,8 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
+      /** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+      listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
       /** The marketplace's templates: every package on marketplace.agentrun.ai, each with the package here that it is (GET /marketplace/templates). */

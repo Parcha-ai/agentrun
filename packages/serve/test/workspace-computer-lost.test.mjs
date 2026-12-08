@@ -84,9 +84,11 @@ function syncedComputer() {
  * The sandbox starts at the run's first call of it (computer-for-claim.ts lazyLaunch): the claim makes it as such a call
  * does, inside a tool call, before it answers, unless `lazy`, which leaves it unmade. The Timeline's starting and ready
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
- * were sent `record.calls` (method names).
+ * were sent `record.calls` (method names). `record.fail(id, method)`, when it answers an error, is that call's answer, the
+ * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
+ * runs, which the claim reads its own row from.
  */
-async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -98,12 +100,13 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
     computerIntervals: memoryIntervals(),
     settings: memorySettings(),
+    ...(runs === undefined ? {} : { runs }),
   };
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -134,6 +137,8 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
           record.calls.push(method);
           record.sent.push([method, params]);
           if (!held.has(ref.id)) return record.lostAnswer(ref.id);
+          const failed = await record.fail(ref.id, method);
+          if (failed) return { ok: false, error: failed };
           if (record.lose(ref.id, method)) {
             held.delete(ref.id);
             return record.lostAnswer(ref.id);
@@ -153,6 +158,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     },
     async release(ref, how) {
       record.released.push([ref.id, how]);
+      if (record.releaseFails) return { ok: false, error: { code: "vendor", message: "the delete failed" } };
       held.delete(ref.id);
       return { ok: true, value: undefined };
     },
@@ -198,6 +204,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     ...(recreates === undefined ? {} : { recreates }),
     launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
+    ...(signal === undefined ? {} : { signal }),
     ...(onLost === undefined ? {} : { onLost }),
   });
   const answer = await at(3);
@@ -260,6 +267,8 @@ function modesAndLinks(root) {
   chmodSync(join(root, "private"), 0o700);
   symlinkSync("tool.sh", join(root, "latest"));
   writeFileSync(join(root, "plain.txt"), "plain\n");
+  // The default mode whatever the umask (a host's 0077 would write it 0600, a mode the sync records).
+  chmodSync(join(root, "plain.txt"), 0o644);
 }
 
 test("an Archil mount's release where the disk runs commands: the computer is let go first, then one command on the disk records the folder's modes and links, never a listing through the computer (a big folder's took over 60 s over the network and was cut off)", async () => {
@@ -691,6 +700,62 @@ test("a Mode 2 filing made while the run's first start is underway waits for it 
   assert.equal(record.created.length, 1, "the one start");
   hands.ending();
   await answer.release();
+});
+
+/** A lazy synced claim's first start, its first sandbox answering `error` to a push's write, as `options` set the claim. */
+async function firstPush(error, { on = "tar.push.write", releaseFails = false, before, setUp, diskFails = false, ...options } = {}) {
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${SYNCED}/a.txt`, Buffer.from("a"));
+  const made = await claim({ synced: disk, lazy: true, ...options });
+  made.record.releaseFails = releaseFails;
+  made.record.fail = (id, method) => {
+    if (id !== "c1" || method !== on) return undefined;
+    before?.();
+    return error;
+  };
+  if (setUp) await made.answer.computer.lazy.setUp(setUp);
+  if (diskFails) {
+    // The file's own bytes, read as they are pushed.
+    const { getRange, getRangeStream } = disk;
+    const read = (key) => { if (key === `${SYNCED}/a.txt`) throw Object.assign(new Error("the disk's read failed"), { code: "gone" }); };
+    disk.getRange = async (key, range) => (read(key), getRange.call(disk, key, range));
+    disk.getRangeStream = async function* (key, range) { read(key); yield* getRangeStream.call(disk, key, range); };
+  }
+  return { ...made, stat: await made.inCall(...STAT) };
+}
+const NO_ANSWER = { code: "gone", message: "the daemon's stream failed: the connection closed" };
+
+test("a first synced sandbox that stops answering while the folder is pushed into it, its stream lost or its call past its bound, is let go and a second made under a request of its own, which serves the call", async () => {
+  for (const error of [NO_ANSWER, { code: "timeout", message: "tar.push.write did not answer within 60 s" }]) {
+    const { record, answer, stat, paused, store } = await firstPush(error, { runs: { get: async () => ({ epoch: 3 }) } });
+    assert.equal(stat.ok, true, JSON.stringify(stat));
+    assert.deepEqual(record.requests, ["run-1#3", "run-1#3#push-2"], error.code);
+    assert.deepEqual(record.released, [["c1", "delete"]]);
+    assert.deepEqual(paused, []);
+    assert.deepEqual((await intervalsOf(store)).map(([id, ended]) => [id, ended]).sort(), [["c1", true], ["c2", false]]);
+    await answer.release();
+  }
+});
+
+test("no second sandbox is made for a first one not proven let go, a claim that lost its run or was stopped, a push refused, a disk that failed, or a set-up that failed after the push: the run ends in the start's words", async () => {
+  const stopped = new AbortController();
+  for (const [what, error, options] of [
+    ["the delete failed", NO_ANSWER, { releaseFails: true }],
+    ["another claim has the run", NO_ANSWER, { runs: { get: async () => ({ epoch: 4 }) } }],
+    ["the run's row can't be read", NO_ANSWER, { runs: { get: async () => { throw new Error("the store is down"); } } }],
+    ["the claim's signal fired", NO_ANSWER, { signal: stopped.signal, before: () => stopped.abort() }],
+    ["the push was refused", { code: "refused", message: "the tripwire failed" }, {}],
+    ["the push was cut", { code: "aborted", message: "aborted" }, {}],
+    ["the disk's read failed", undefined, { diskFails: true }],
+    ["set-up after the push", undefined, { setUp: async () => { throw Object.assign(new Error(NO_ANSWER.message), NO_ANSWER); } }],
+  ]) {
+    const { record, answer, stat, paused } = await firstPush(error, options);
+    assert.equal(stat.ok, false, what);
+    assert.deepEqual(record.requests, ["run-1#3"], what);
+    assert.equal(record.released[0]?.[0], "c1", what);
+    assert.equal(paused.length, 1, `${what}: the run stopped`);
+    await answer.release().catch(() => {});
+  }
 });
 
 test("a first start whose run's folder its sandbox does not read back (the attach refused) ends the run in those words, code computer_unavailable as at the claim: the sandbox let go, its time ended, and a later call answers the same and makes no second one", async () => {

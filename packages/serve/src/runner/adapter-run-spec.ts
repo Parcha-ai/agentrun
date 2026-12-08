@@ -1,6 +1,5 @@
-// The runner's pi spec (design 2.1: "the runner takes every run"). What app.ts built for a run it launched — the run's
-// workspace, its computer, its tools, its model route, its spend cap and its end metrics — built here instead, from the
-// run's launch record and its revision, and handed to the kernel's adapter loop (adapter-loop.ts) as one AdapterRunSpec.
+// Build the runner's AdapterRunSpec from the launch record and revision. The spec supplies the workspace, computer,
+// tools, model route, spend cap and end metrics to the adapter loop.
 // The dispatch switch (dispatch.ts resolve) runs a pi run on `createAdapterLoop((claim, run) =>
 // adapterRunSpecFromLaunch(launch, run, deps, claim, runner))`, and so does a harness a module adds with no adapter facts
 // of its own: the session's adapter is the run's runner's (RunnerHarness.adapter), pi's for a pi run.
@@ -86,7 +85,7 @@ import { bookedSpend, cliRunMetrics, costBasisOf, endCostOf, runCostOf, runMetri
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
-import { type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
+import { fastModelOf, type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
 import { servedLearning } from "./learning-served.js";
 import type { ReplayCalls } from "../learn/replay-calls.js";
 import { servedOf, workflowDigest } from "./workflow-first.js";
@@ -793,7 +792,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
   // A run handed a browser sign-in this runner can't read back (its seal does not open here, or nothing of it is kept):
   // what it said could repeat a pointer nothing can cut, so it ends failed at its claim, in main's words (runs.ts).
-  if (!(await (deps.sealKey ? handedSignInReadsBack(deps.store, deps.sealKey, runRow) : heldOrThrow("a handed sign-in's read-back").signInReadsBack()))) throw new ClaimRefused(UNREADABLE_SIGN_IN);
+  if (!(await (deps.sealKey ? handedSignInReadsBack(deps.store, deps.sealKey, runRow) : heldOrThrow("a handed sign-in's read-back").signInReadsBack()))) throw new ClaimRefused(UNREADABLE_SIGN_IN, { failure: "harness_signin" });
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
@@ -839,7 +838,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // the run's folder on the disk.
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: cut, log });
   holds.hold({ ws });
   mark("child.workspace", at, { mode });
   at = stepNow();
@@ -1172,7 +1171,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them: it settles no audit and starts no replay run, starts on no workflow, and its tool runs
   // none (so no learned tier is routed, below).
-  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
   // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
   // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
@@ -1251,12 +1250,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const nonHandTools = (await bindNonHandTools(host, revision.kind, granted, run, context, results, root, launch.plane, workflows, native, gate.permissions, tiers, catalog, () => route.model, replay)).map((tool) => answersCut(tool, cut));
   const sessionTools = [...handTools, ...nonHandTools];
 
-  // The run's system prompt, as main's per-run process builds it (app.ts), in system-prompt.ts systemPrompt's order: the
-  // environment line first (environment.ts, as pi installs it before every other section), then the revision's
-  // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
-  // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
-  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
-  // never this process's environment). The one path for every harness.
+  // The shared system prompt builder orders the sections for every harness. This spec supplies the revision's
+  // instructions and skills, the learning section chosen for this claim and the launch record's effort guidance.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
@@ -1440,7 +1435,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // timeline says nothing of keeping it and no row is written.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
     ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
-    release: (how) => holds.release(how),
+    release: async (how) => holds.reportRelease(await holds.release(how)),
     ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
       workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
       secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
@@ -1472,9 +1467,8 @@ export function hostToolCtxOf(run: AdapterRun, context: Context, results: ToolRe
   };
 }
 
-/** Whether a run has the learned_workflow tool, by main's rule (app.ts): its revision is agentic and its agent learned
- *  a workflow it may run (`workflows`: the claim's seed lay chose them, runner/learning-seed.ts). A revision never names
- *  the tool among its own: the run has it beside them, so the harness is told of it as of theirs. */
+/** An agentic revision gets the learned_workflow tool when the claim's seed chose at least one runnable workflow.
+ *  The harness sees it alongside the revision's granted tools. */
 export const learnsWorkflows = (kind: string, workflows: readonly LearnedWorkflow[]): boolean => kind === "agentic" && workflows.length > 0;
 
 /** A tier a learned workflow's node names, as the run has it: its model's id, or why it could not be reached. */
@@ -1735,9 +1729,9 @@ export function buildToolHost(opts: {
 }
 
 /** Where the claim's viewers answer on a runner on another host than its server (live-reach.ts runnerLiveOf), under the
- *  claim's run's own proof key (liveForRun), or the server's public key for that run's proofs alone; none on the
+ *  claim's run's own proof key (liveForRun), or the server's public keys for that run's proofs alone; none on the
  *  server's machine. In a run's own process its runner's (held.ts liveAt): the process holds its run's key or the public
- *  key, never the runners' shared one. */
+ *  keys, never the runners' shared one. */
 export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">, runId: string): Promise<RunnerLive | undefined> {
   if (deps.sealKey) {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
@@ -1745,8 +1739,8 @@ export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">
   }
   const given = await runnerSeam()?.liveAt();
   if (!given) return undefined;
-  return "publicKey" in given
-    ? { host: given.host, bind: given.bind, run: runId, publicKey: createPublicKey(given.publicKey) }
+  return "publicKeys" in given
+    ? { host: given.host, bind: given.bind, run: runId, publicKeys: given.publicKeys.map((pem) => createPublicKey(pem)) }
     : { host: given.host, bind: given.bind, run: runId, key: Buffer.from(given.key) };
 }
 

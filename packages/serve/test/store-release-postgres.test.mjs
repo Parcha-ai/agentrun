@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { openPostgresStore } from "../dist/store/index.js";
+import { migrate, migrationsIn, openPostgresStore } from "../dist/store/index.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { fixtureTime } from "./store-fixtures/seed-release-store.mjs";
 import { expectedPostgres } from "./store-schema-known-differences.mjs";
 import { catalogAt, loadSnapshot } from "./store-schema-snapshot-support.mjs";
-import { dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-target.mjs";
+import { client, dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const deps = { origin: "https://runs.example.test", serverSecrets: () => [], now: () => fixtureTime };
 const answer = "The fixture was read.";
@@ -39,8 +40,19 @@ for (const [version, beforeVersion] of [["0.1.0-beta.230", 38], ["0.1.0-beta.363
     }
     assert.equal(rows.length, 23, "all seeded runs are in the dump");
 
-    const store = await openPostgresStore({ url: PG_URL, schema, role: "server", testClock: () => fixtureTime });
+    const warnings = [];
+    const store = await openPostgresStore({ url: PG_URL, schema, role: "server", testClock: () => fixtureTime, warn: (message) => warnings.push(message) });
     try {
+      const currentVersion = migrationsIn().at(-1).version;
+      if (beforeVersion === 38) {
+        assert.equal(warnings.length, 1);
+        const prefix = `the Postgres schema ${schema} is at migration 38 and is applying runner-breaking migrations `;
+        const suffix = ": a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.";
+        assert.ok(warnings[0].startsWith(prefix) && warnings[0].endsWith(suffix), warnings[0]);
+        assert.ok(warnings[0].slice(prefix.length, -suffix.length).split(", ").includes("0039_agent_panes.sql"), warnings[0]);
+      }
+      if (beforeVersion === currentVersion) assert.deepEqual(warnings, []);
+      assert.equal((await store.schemaState()).version, currentVersion);
       assert.equal(await store.runs.fetchScope("run-queued"), null);
       const claims = await store.runs.claimsOf("fixture-runner");
       assert.deepEqual(claims.map(({ runId }) => runId).sort(), ["run-claimed", "run-held-person"]);
@@ -74,3 +86,30 @@ for (const [version, beforeVersion] of [["0.1.0-beta.230", 38], ["0.1.0-beta.363
     assert.deepEqual(await catalogAt(place), expectedPostgres(await loadSnapshot()));
   });
 }
+
+test("fresh, current and additive-only Postgres upgrades stay quiet", postgresOnly("Postgres migration notice"), async (t) => {
+  const schema = await freshSchema();
+  t.after(() => dropSchema(schema));
+  const migrations = migrationsIn();
+  const current = migrations.at(-1).version;
+  const warnings = [];
+  const warn = (message) => warnings.push(message);
+  for (let open = 0; open < 2; open++) {
+    const store = await openPostgresStore({ url: PG_URL, schema, warn });
+    try {
+      assert.deepEqual(warnings, []);
+      assert.equal((await store.schemaState()).version, current);
+    } finally {
+      await store.close();
+    }
+  }
+  const sql = "CREATE TABLE notice_test (id INTEGER);";
+  const additive = { version: current + 1, name: "notice_test", sql, sha256: createHash("sha256").update(sql).digest("hex") };
+  const connection = await client(schema);
+  try {
+    assert.equal(await migrate(connection, schema, fixtureTime, [...migrations, additive], warn), additive.version);
+    assert.deepEqual(warnings, []);
+  } finally {
+    await connection.end();
+  }
+});

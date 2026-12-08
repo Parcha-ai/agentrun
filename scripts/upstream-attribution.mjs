@@ -71,7 +71,6 @@ export const ALLOWED_MARKS = {
     // Only the content hash varies; this does not exempt the asset, its other strings or its SVGs.
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, '"Vercel eve"', 1, 'the connected-agent runtime display label'],
     [/^dist\/console\/assets\/index-[A-Za-z0-9_-]+\.js$/, 'using Vercel eve. Read', 2, 'run and edit handoffs to the existing eve application'],
-    ['dist/workspace/run-end-computers.js', 'Vercel Sandbox', 1, "the Vercel Sandbox provider's label in a run's end line (nominative use)"],
   ],
 };
 
@@ -195,10 +194,13 @@ export async function attributionProblems(root, { shipped } = {}) {
 }
 
 /** The `files` field of a manifest as a predicate on package-relative paths (enough for the fields this repo uses:
- *  plain paths and directories), plus what npm packs whatever `files` says. A changelog ships only when `files` names it. */
+ *  plain paths and directories, and `!path` for a path under one of them that npm leaves out), plus what npm packs
+ *  whatever `files` says. A changelog ships only when `files` names it. */
 export function shippedBy(manifest) {
   const entries = ['package.json', ...(manifest.files ?? [])];
-  return (path) => entries.some((entry) => path === entry || path.startsWith(`${entry.replace(/\/$/, '')}/`) || /^(?:README|LICENSE|NOTICE)(?:\.[a-z]+)?$/i.test(path));
+  const under = (path, entry) => path === entry || path.startsWith(`${entry.replace(/\/$/, '')}/`);
+  const left = entries.filter((entry) => entry.startsWith('!')).map((entry) => entry.slice(1));
+  return (path) => /^(?:README|LICENSE|NOTICE)(?:\.[a-z]+)?$/i.test(path) || (entries.some((entry) => under(path, entry)) && !left.some((entry) => under(path, entry)));
 }
 
 /** Whether a package directory carries durable-harness code (it holds UPSTREAM.json). */

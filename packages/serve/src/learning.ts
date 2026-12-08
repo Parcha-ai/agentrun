@@ -62,9 +62,55 @@ export type Learning = {
   /** The compile turn's record, when the run's end-of-run turn wrote the agent's job as a learned workflow
    *  (learn/compile.ts): the workflow, and each attempt with what the checks refused. */
   compiled?: LearningCompiled;
+  /** What became of the run's ask for a compile turn (LearningCompile), on a run whose end could ask one. */
+  compile?: LearningCompile;
   /** What the checks refused of a compiled draft that never passed: never silent, on the run's learning and its API. */
   draft_errors?: string[];
 };
+/** Why a compile was refused before it asked a model: `no_budget`, the run's cap was reached (before the turn, or by
+ *  its first ask); `unknown_cost`, its spend under its cap is unknown; `secret_in_prompt`, its prompt held a secret;
+ *  `hook_withheld`, the launch hook's host did not keep the held workflow's text a revise would show; `safety_bound`, a
+ *  bound on learning's own work stopped it (kept for that bound's writer: nothing here writes it yet). */
+export const COMPILE_REFUSED = ["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"] as const;
+export type CompileRefused = (typeof COMPILE_REFUSED)[number];
+/** Why no compile was due: `runs`, fewer of the caller's own completed runs than its threshold (`runs` of
+ *  `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not
+ *  complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a
+ *  recompile's failed drafts until new evidence restarts it; `revise_asked`, its held workflow was asked its one revise
+ *  already. */
+export const COMPILE_NOT_DUE = ["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"] as const;
+export type CompileNotDue = (typeof COMPILE_NOT_DUE)[number];
+export const COMPILE_OUTCOMES = ["kept", "kept_nothing", "refused", "errored", "not_due"] as const;
+/** What became of a run's ask for a compile turn (runner/reflect-hook.ts), kept with its learning: `kept`, a draft passed
+ *  its checks and merged (the revision: its workflow and digest); `kept_nothing`, every draft failed its checks (how
+ *  many, and the first one's first error); `refused` (CompileRefused); `errored`, its facts or its turn failed (why);
+ *  `not_due` (CompileNotDue; with `runs` of `compile_after` when it counts runs, no reason when the facts gave none). */
+export type LearningCompile =
+  | { readonly outcome: "kept"; readonly workflow: string; readonly digest: string | null }
+  | { readonly outcome: "kept_nothing"; readonly drafts: number; readonly first_error: string | null }
+  | { readonly outcome: "refused"; readonly reason: CompileRefused }
+  | { readonly outcome: "errored"; readonly reason: string }
+  | { readonly outcome: "not_due"; readonly reason?: CompileNotDue; readonly runs?: number; readonly compile_after?: number };
+/** What a compile's facts say when they ask no compile turn (runner/learning-end.ts compileAskOf). */
+export type CompileSkip = Extract<LearningCompile, { readonly outcome: "refused" | "errored" | "not_due" }>;
+/** A kept `compile`, read as untrusted: one in shape, else undefined. */
+export function compileKept(value: unknown): LearningCompile | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const one = value as Record<string, unknown>;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
+  switch (one.outcome) {
+    case "kept": return typeof one.workflow === "string" ? { outcome: "kept", workflow: one.workflow, digest: typeof one.digest === "string" ? one.digest : null } : undefined;
+    case "kept_nothing": return count(one.drafts) ? { outcome: "kept_nothing", drafts: one.drafts, first_error: typeof one.first_error === "string" ? one.first_error : null } : undefined;
+    case "refused": return (COMPILE_REFUSED as readonly unknown[]).includes(one.reason) ? { outcome: "refused", reason: one.reason as CompileRefused } : undefined;
+    case "errored": return typeof one.reason === "string" ? { outcome: "errored", reason: one.reason } : undefined;
+    case "not_due": {
+      const reason = (COMPILE_NOT_DUE as readonly unknown[]).includes(one.reason) ? { reason: one.reason as CompileNotDue } : {};
+      const runs = count(one.runs) && count(one.compile_after) ? { runs: one.runs, compile_after: one.compile_after } : {};
+      return { outcome: "not_due", ...reason, ...runs };
+    }
+    default: return undefined;
+  }
+}
 /** A compile turn's record (learn/compile.ts CompiledRecord): `digest`, the kept draft's; `promoted`, read from the agent's
  *  promotion records when the run's learning is read, absent while undecided. */
 export type LearningCompiled = { workflow: string; attempts: { ok: boolean; errors: string[] }[]; digest?: string; promoted?: boolean };
@@ -148,18 +194,21 @@ export type Triggered = { source: string; text: string };
  *  learning queue), which the agent's reset watermark is set in too: a seed read at or before it predates the reset. */
 export type Seed = { sha: string | null; corrections: string; workflows: LearnedWorkflow[]; at?: number };
 /** A workflow the agent learned, as a run may run it: its name, the line its README says what it does with, and its
- *  workflow.json whole. */
-export type LearnedWorkflow = { name: string; description: string; workflow: string };
+ *  workflow.json whole. `draft`: an unchecked draft the agent may call (runner/promotion.ts toolFlowsFor), no revision of
+ *  it promoted yet; its line in the tool's description says so (workflowLine). */
+export type LearnedWorkflow = { name: string; description: string; workflow: string; draft?: true };
 /** The most bytes the `learned_workflow` tool's description gives its workflows, each one's line (workflowLine)
  *  together: every harness sends the description with each request, so it never grows with what an agent learned. */
 export const LEARNED_WORKFLOWS_BUDGET = 8 * 1024;
 /** A learned workflow's line in the `learned_workflow` tool's description: its name, its input's fields (inputFields;
  *  none for a workflow whose input names no schema) and what its README says it does. One line: the tool's own line says
  *  once that `*` marks a required field. */
-export const workflowLine = ({ name, description, workflow }: Pick<LearnedWorkflow, "name" | "description"> & { workflow?: string }): string => {
+export const workflowLine = ({ name, description, workflow, draft }: Pick<LearnedWorkflow, "name" | "description" | "draft"> & { workflow?: string }): string => {
   const fields = inputFields(workflow);
-  return `- ${name}${fields ? ` ${fields}` : ""}: ${description || "(no description)"}`;
+  return `- ${name}${draft ? ` ${DRAFT_MARK}` : ""}${fields ? ` ${fields}` : ""}: ${description || "(no description)"}`;
 };
+/** What marks an unchecked draft's line (workflowLine). */
+export const DRAFT_MARK = "(unchecked draft)";
 
 /** The most of a field's description a workflow's input line carries. */
 const FIELD_DESCRIPTION = 60;
@@ -275,7 +324,9 @@ export function chooseWorkflows(seed: Seed, shown: Shown): { flows: LearnedWorkf
       if (!shown.holds(flow.name)) left.push(flow.name);
       continue;
     }
-    const bytes = Buffer.byteLength(`${workflowLine(flow)}\n`, "utf8");
+    // Counted as a draft's line (its DRAFT_MARK), the longest it may be given as: whether it is one is the claim's to say
+    // after this choice (runner/promotion.ts toolFlowsFor).
+    const bytes = Buffer.byteLength(`${workflowLine({ ...flow, draft: true })}\n`, "utf8");
     if (bytes > room) left.push(flow.name);
     else (room -= bytes), flows.push(flow);
   }

@@ -31,8 +31,6 @@ after(closeOpenSessions);
 const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 /** pi-ai's words for a tool's image a model without image input is sent instead (transform-messages.ts). */
 const TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
-/** pi's read's note when the calling model takes no images (pi-durable tools/read.ts). */
-const READ_NO_VISION_NOTE = "The current model does not support images";
 
 /** A valid `width` x `height` RGB PNG, all grey. */
 function png(width, height) {
@@ -134,26 +132,29 @@ test("a gateway's Responses route carries its catalog model's thinking levels to
 });
 
 test("a route carries what its catalog model takes as input, on every wire: a text-only model's route says so, an image model's says it takes images", async () => {
-  const key = { OPENAI_API_KEY: `not-a-secret-${"o"}`, ANTHROPIC_API_KEY: `not-a-secret-${"a"}` };
-  // o3-mini takes text alone in pi-ai's catalog: through the route's own Messages translation, and on OpenAI's Responses.
-  const translated = await routeOf("openai/o3-mini", key);
+  const key = { OPENAI_API_KEY: `not-a-secret-${"o"}`, ANTHROPIC_API_KEY: `not-a-secret-${"a"}`, OPENROUTER_API_KEY: `not-a-secret-${"r"}` };
+  // DeepSeek's chat model takes text alone in pi-ai's catalog: through the route's own Messages translation.
+  const translated = await routeOf("openrouter/deepseek/deepseek-chat", key);
   assert.deepEqual(translated.like?.input, ["text"], `the translated route says text alone: ${JSON.stringify(translated.like)}`);
-  const responses = await routeOf("openai/o3-mini", key, "default", ["anthropic-messages", "openai-responses"]);
+  // On OpenAI's Responses the route says what the catalog says too (pi-ai 1.8.0 lists no OpenAI model that takes text
+  // alone, so this one takes images).
+  const responses = await routeOf("openai/gpt-6.1-sol", key, "default", ["anthropic-messages", "openai-responses"]);
   assert.equal(responses.provider.api, "openai-responses");
-  assert.deepEqual(responses.like?.input, ["text"], `the Responses route says text alone: ${JSON.stringify(responses.like)}`);
+  assert.deepEqual(responses.like?.input, ["text", "image"], `the Responses route says text and images: ${JSON.stringify(responses.like)}`);
   // An Anthropic model, on Anthropic's own route, takes images.
   const anthropic = await routeOf("anthropic/claude-sonnet-5-5", key);
   assert.ok(anthropic.like?.input?.includes("image"), `the Anthropic route says it takes images: ${JSON.stringify(anthropic.like)}`);
 });
 
-test("a model without image input reading an image is sent pi-ai's placeholder, not the image, and pi's read says so", { timeout: 60_000 }, async (t) => {
+test("a model without image input reading an image is sent pi-ai's placeholder, not the image", { timeout: 60_000 }, async (t) => {
   const { row, requests } = await piRun(t, { tools: ["read"], like: { input: ["text"] }, script: [READ_PIC, { say: "done" }], files: { "pic.png": png(40, 20) } });
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   const [result] = toolResults(requests[1]);
   assert.ok(result, `the read's result was sent back: ${JSON.stringify(toolResults(requests[1]))}`);
   assert.equal(result.images, 0, "no image sent to a model that takes none");
   assert.ok(result.text.includes(TOOL_IMAGE_PLACEHOLDER), `pi-ai's placeholder in its place: ${result.text}`);
-  assert.ok(result.text.includes(READ_NO_VISION_NOTE), `pi's read knew the calling model takes no images: ${result.text}`);
+  // pi 1.8.0's read adds no note of its own: the placeholder is what says the model takes no images.
+  assert.ok(result.text.startsWith("Read image file [image/png]"), `pi's read named the file it read: ${result.text}`);
 });
 
 test("an image over the calling model's limits is held to them: pi's read refuses it in its words, never sending it at pi's defaults", { timeout: 60_000 }, async (t) => {

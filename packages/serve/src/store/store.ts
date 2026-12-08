@@ -13,19 +13,20 @@ import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
  *  failed are final. A running run whose runner died is claimable once its claim runs out. */
 export type RunState = "queued" | "running" | "parked" | "ended" | "stopped" | "failed";
-export const FINAL_STATES: readonly RunState[] = ["ended", "stopped", "failed"];
+export const FINAL_STATES: readonly RunState[] = FINAL_RUN_STATES;
 /** A state a release may leave a run in: never a final one (Store.release). */
-export type ReleasedState = Exclude<RunState, "ended" | "stopped" | "failed">;
+export type ReleasedState = Exclude<RunState, FinalRunState>;
 
 /** Why a command row still untaken when its run went final is refused: the write that makes a run final refuses each
  *  such row with these words, in that same transaction (a final run takes no new row, so none is left for good). */
-export function endedReason(state: "ended" | "stopped" | "failed"): string {
+export function endedReason(state: FinalRunState): string {
   const how = state === "ended" ? "ended" : state === "stopped" ? "was stopped" : "failed";
   return `the run ${how} before this command was taken`;
 }
@@ -46,7 +47,33 @@ export interface Claim {
    *  took the run, absent on a claim read back (claimsOf) and on a store that keeps none (a test's). */
   readonly turn?: number;
   readonly attempt?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its own process died
+   *  (run_attempts.died): read in the claim's own transaction, so a run whose process dies every time is ended by its
+   *  turn's count across the fleet (run-death.ts RUN_DEATH_RESUMES), never by one runner's memory. 0 on a claim that
+   *  starts a turn: a turn's deaths never count against the next. Absent where `turn` is. */
+  readonly deaths?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because the store failed its step with
+   *  a fault a retry can mend (run_attempts.fault, store/fault.ts): read in the same statement as `deaths`, so a turn the
+   *  store keeps failing ends after RUN_STORE_FAULT_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a
+   *  turn. Absent where `turn` is. */
+  readonly storeFaults?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its harness Session closed
+   *  itself (runner.ts selfClosed): released cut `retry` with neither `died` nor `fault`, the one hand-back the runner cuts
+   *  so (a busy runner's give-back is cut `drain`). Read in the same statement as `deaths`, so a turn whose Session keeps
+   *  closing ends after RUN_SELF_CLOSE_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a turn. Absent
+   *  where `turn` is. */
+  readonly selfCloses?: number;
 }
+
+/** How a run's own process died under its runner, said on the claim's attempt when its runner hands the run back to be
+ *  resumed (run_attempts.died, the release's `died`): the kernel's OOM kill, a signal, a crash, a hang its runner killed,
+ *  or a lost process. */
+export type AttemptDeath = "oom-kill" | "signal" | "crash" | "hung" | "gone";
+
+/** Why a claim handed its run back that is no death of its process: `store`, the store failed the run's step with a fault
+ *  a retry can mend (a deadline, a lock, a lost connection: store/fault.ts), said on the claim's attempt
+ *  (run_attempts.fault, the release's `fault`) so the next claim counts it (Claim.storeFaults). */
+export type AttemptFault = "store";
 
 /** Why a claim let its run go while the run was still at work, so another claim does that work again: `drain`, its
  *  runner closed (a deploy, a scale-down) and handed the run back; `retry`, its loop ended interrupted on its own (or its
@@ -223,6 +250,15 @@ export interface ListedRun {
   /** The listing is behind now (Runs.behind's three ways): a list builds it before it shows it. */
   readonly behind: boolean;
 }
+
+/** A run's journal head, row state and held state as seen together by the timeline wake. */
+export type TimelineActivity = readonly [
+  nextSeq: number,
+  state: RunState,
+  epoch: number,
+  runner: string | null,
+  held: string | null,
+];
 /** A run's listing as its row keeps it (Runs.putListing's item and cut, and what it kept for the Agent Factory). */
 export interface KeptListing {
   readonly item: Record<string, unknown>;
@@ -444,7 +480,7 @@ export interface ImportRunInput {
   readonly importedFrom: ImportedFrom;
   readonly launch: RunLaunchInput;
   /** How the imported run ended (default 'ended'); `outcome` an ended run's (completed is the default). */
-  readonly state?: "ended" | "failed" | "stopped";
+  readonly state?: FinalRunState;
   readonly outcome?: RunOutcome | null;
   readonly costUsd?: number | null;
   readonly summary?: string | null;
@@ -703,7 +739,18 @@ export interface Journal extends Storage {
 export type JournalReads = Pick<
   Journal,
   "runId" | "conversation" | "scanConversations" | "entry" | "findLatestHeadMarker" | "scanEntries" | "task" | "scanTasks" | "submission" | "scanSubmissions" | "submissionByRequest" | "findDocument" | "document" | "scanDocuments" | "commitsAfter" | "close"
->;
+> & {
+  /** What its scans of entries and tasks keep of each end of a call's long input string, in bytes as stored
+   *  (readJournal's `keep`); undefined when it reads whole. */
+  readonly keep?: number;
+};
+
+/** How Store.readJournal reads a run's journal light (journal/light-record.ts): each string of a call's input longer than
+ *  four times `keep` bytes as stored read as its first and last `keep` bytes. A reader that cuts held values from what it
+ *  shows sizes `keep` from the longest of them (lightKeepOf); one that cuts none, by the longest key taken
+ *  (LIGHT_STRING_KEEP). Its two fields are a read-ahead's key (read-ahead.ts): a read with one `keep` never serves one
+ *  with another. */
+export type JournalReadOptions = { readonly light: true; readonly keep: number };
 
 export interface ChannelPost {
   readonly id: string;
@@ -1379,6 +1426,8 @@ export interface Runs {
   putListing(runId: string, mark: number, listing: RunListing): Promise<boolean>;
   /** Run `runId`'s list_mark now (the mark a build of its listing starts from), or undefined when there is no such run. */
   listMark(runId: string): Promise<number | undefined>;
+  /** The timeline wake's read for this run. Undefined once the run is missing or purged. */
+  timelineActivity(runId: string): Promise<TimelineActivity | undefined>;
   /** Moves the mark of every run whose listing read something outside the run (`flags`, RUN_LISTING_COLUMNS' listing_flags),
    *  of agent `agentId` when given: the server's keys changed, or an agent's learning did. The number of runs moved. */
   relist(options: { flags: number; agentId?: string }): Promise<number>;
@@ -1682,11 +1731,17 @@ export interface SettingRow {
   readonly updatedAt: number;
 }
 
+export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
+export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
+  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
+   *  forget and reconcile. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -2203,8 +2258,8 @@ export interface LiveViewers {
    *  stale (its epoch moved on, or its lease ran out), and nothing written. */
   put(claim: Claim, viewer: { kind: ViewerKind; tag: string; host?: string; port: number; id: string; sealed: Uint8Array }): Promise<boolean>;
   /** The runner's drop, fenced by its claim's epoch: with no kind every row of the run; a kind with no tag that kind's
-   *  rows; a kind and a tag that one row. */
-  drop(claim: Claim, kind?: ViewerKind, tag?: string): Promise<void>;
+   *  rows; a kind and a tag that one row. With an expected viewer ID, the kind and tag must match that exact viewer. */
+  drop(claim: Claim, kind?: ViewerKind, tag?: string, expectedId?: string): Promise<void>;
   /** The server's read: the run's rows, newest first, only those of its epoch, under a live claim, by its runner (a runner
    *  that died, or a claim lost, names no viewer), each carrying its kind. */
   of(runId: string): Promise<LiveViewerRow[]>;
@@ -2336,8 +2391,13 @@ export interface Store {
   renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean; deadlineMs?: number }): Promise<RenewResult[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
-   *  that makes it final (a release asked for one is refused with a TypeError). */
-  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" }): Promise<void>;
+   *  that makes it final (a release asked for one is refused with a TypeError). `died`, with `cut` "retry": the claim lets
+   *  the run go because its own process died, said on its attempt (run_attempts.died) in the release's own transaction, so
+   *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
+   *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
+   *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
+   *  which the next claim of the turn counts as such (Claim.selfCloses). */
+  release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2351,8 +2411,11 @@ export interface Store {
    *  network or disk. Its deadline is the transaction's (StoreDeadline). */
   snapshot<T>(read: (store: Store) => Promise<T>): Promise<T>;
   /** A run's journal opened for reading only (JournalReads): the server's reads of a run, which hold no claim. Its reads
-   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. */
-  readJournal(runId: string): JournalReads;
+   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. `options`:
+   *  its scans of entries and tasks read each long string of a call's input as its two ends (JournalReadOptions), for a
+   *  view that never shows an input whole (a run's GET), so its read follows the run's calls, not the bytes its tools
+   *  wrote; a `keep` that is not a positive whole number reads whole. */
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
   /** The run started under origin `key` (runs.create's origin), with the fingerprint recorded then; undefined when no run
    *  was started under it. The one read a retry under a key makes to find the run its first request started. */
   runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined>;
@@ -2362,8 +2425,10 @@ export interface Store {
    *  leaves nothing. StoreConstraint on a duplicate run id or import (source, session). */
   importRun(run: ImportRunInput): Promise<RunRow>;
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
-   *  not run twice, at a run's end and when a claim is released. */
-  flush(): Promise<void>;
+   *  not run twice, at a run's end and when a claim is released. With `claim`, a run's loop's own flush: it also proves,
+   *  inside its own transaction, that the store holds every commit that claim's journal was told it stored (a journal's
+   *  lazy commit, RunStorage.landed), and is Fenced, committing nothing, when a crash of the database lost one. */
+  flush(claim?: Pick<Claim, "runId" | "epoch">): Promise<void>;
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;

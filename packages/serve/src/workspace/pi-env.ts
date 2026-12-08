@@ -294,6 +294,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     }))),
     truncateFile: unoffered("truncateFile"),
     flushFile: unoffered("flushFile"),
+    flushDir: unoffered("flushDir"),
     renameFile: unoffered("renameFile"),
     openDirReader: unoffered("openDirReader"),
     watch: unoffered("watch"),

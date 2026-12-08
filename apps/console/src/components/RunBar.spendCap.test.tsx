@@ -1,10 +1,12 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunBar } from "./RunBar";
 import type { Agent } from "@/lib/agentForm";
 import { SERVED_AGENT } from "@/test/agent";
 import { ClientError } from "@/lib/client";
+import { CODING_AGENT_PREFERENCE } from "@/lib/codingAgentLinks";
+import "@/test/picker";
 
 // The run bar's Spend cap box: a cap for this run alone, on an agentic agent. A typed amount goes out as the start's
 // max_cost_usd; an empty box sends none, so the agent's default cap applies, and the box shows that default as its
@@ -12,7 +14,13 @@ import { ClientError } from "@/lib/client";
 // takes no cap (the server refuses one), so a workflow agent's bar has no box.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
-afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; });
+afterEach(() => {
+  act(() => root?.unmount());
+  document.body.innerHTML = "";
+  localStorage.clear();
+  Reflect.deleteProperty(navigator, "clipboard");
+  vi.restoreAllMocks();
+});
 
 const agent = (definition: Partial<Agent["definition"]> = {}, kind: Agent["kind"] = "agentic"): Agent => ({
   ...SERVED_AGENT, agent_id: "capper", kind, revision: "rv1", revisions: 1, archived_at: null,
@@ -24,7 +32,9 @@ function mount(a: Agent, refuse?: ClientError, freeNote?: string | null) {
   const v2 = { startRun: async (_id: string, body: Record<string, unknown>) => { starts.push(body); if (refuse) throw refuse; return { run: { run_id: "r1" }, status: 202 }; } };
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(RunBar, { agent: a, efforts: ["low", "high"], v2: v2 as never, go: () => {}, freeNote })));
+  act(() => root!.render(createElement(RunBar, { agent: a, efforts: ["low", "high"], v2: v2 as never, go: () => {}, freeNote,
+    upload: async (file) => ({ file_id: "attached", path: file.name, size_bytes: file.size, content_type: file.type, sha256: "", status: "ready" }),
+  })));
   const set = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => act(() => {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")!.set!.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -88,11 +98,11 @@ describe("RunBar, the Spend cap box", () => {
     expect(m.starts).toEqual([]);
   });
 
+  const handoffButton = (m: ReturnType<typeof mount>) => [...m.host.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Run with your coding agent")!;
   const handoff = async (m: ReturnType<typeof mount>) => {
-    const b = [...m.host.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Run with your coding agent")!;
-    await act(async () => { b.click(); });
+    await act(async () => { handoffButton(m).click(); });
     for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-    return { b, prompt: document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value ?? "" };
+    return document.querySelector<HTMLElement>('[role="dialog"]')!;
   };
 
   it("a typed cap reaches the coding-agent handoff's request, and an empty box hands over none", async () => {
@@ -100,22 +110,70 @@ describe("RunBar, the Spend cap box", () => {
     typed.write("hi");
     typed.set(typed.box()!, "0.75");
     const withCap = await handoff(typed);
-    expect(withCap.prompt).toContain('"max_cost_usd": 0.75');
+    expect(withCap.querySelector("textarea")!.value).toContain('"max_cost_usd": 0.75');
     act(() => root?.unmount()); document.body.innerHTML = "";
     const empty = mount(agent());
     empty.write("hi");
     const without = await handoff(empty);
-    expect(without.prompt).toContain("POST /v2/agents/capper/runs");
-    expect(without.prompt).not.toContain("max_cost_usd");
+    expect(without.querySelector("textarea")!.value).toMatch(/POST (?:https?:\/\/[^/]+)?\/v2\/agents\/capper\/runs/);
+    expect(without.querySelector("textarea")!.value).not.toContain("max_cost_usd");
   });
 
   it("a cap that is not a number turns the handoff off and says why at the button", () => {
     const m = mount(agent());
     m.write("hi");
     m.set(m.box()!, "abc");
-    const b = [...m.host.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Run with your coding agent")!;
+    const b = handoffButton(m);
     expect(b.disabled).toBe(true);
     expect(b.getAttribute("title")).toContain("spend cap");
+  });
+
+  it("disables the handoff while a picked file belongs to the run bar", async () => {
+    const m = mount(agent());
+    const input = m.host.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(input, "files", { value: [new File(["notes"], "notes.txt")] });
+    await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(handoffButton(m).disabled).toBe(true);
+    expect(handoffButton(m).title).toContain("Remove the attached files first");
+  });
+
+  it.each([false, true])("reviews and copies the edited run without starting it (clipboard refused: %s)", async (refused) => {
+    localStorage.setItem(CODING_AGENT_PREFERENCE, "codex");
+    const writeText = refused ? vi.fn().mockRejectedValue(new Error("Clipboard refused")) : vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const m = mount(agent());
+    m.write("First draft");
+    m.write("The latest input");
+    act(() => m.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!.click());
+    act(() => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((item) => item.textContent?.trim() === "high")!.click());
+    const dialog = await handoff(m);
+    const draft = dialog.querySelector("textarea")!;
+    expect(draft.value).toContain('"content": "The latest input"');
+    expect(draft.value).toContain('"revision": "rv1"');
+    expect(draft.value).toContain('"effort": "high"');
+    expect(writeText).not.toHaveBeenCalled();
+    m.set(draft, "Review and run this later.");
+    const copy = [...dialog.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Copy prompt")!;
+    await act(async () => { copy.click(); });
+    expect(writeText).toHaveBeenCalledWith("Review and run this later.");
+    expect(m.starts).toEqual([]);
+    if (refused) {
+      expect(document.activeElement).toBe(draft);
+      expect(draft.value.slice(draft.selectionStart, draft.selectionEnd)).toBe("Review and run this later.");
+    }
+  });
+
+  it.each([
+    { current: null, blocked: false, destination: "Codex CLI", saved: "codex-cli" },
+    { current: "claude", blocked: false, destination: "Claude Code app", saved: "claude" },
+    { current: null, blocked: true, destination: "Codex CLI", saved: null },
+  ])("uses $destination when the current key is $current and writes are blocked: $blocked", async ({ current, blocked, destination, saved }) => {
+    localStorage.setItem("agentrun.coding-agent", "codex-cli");
+    if (current) localStorage.setItem(CODING_AGENT_PREFERENCE, current);
+    if (blocked) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Write blocked", "QuotaExceededError"); });
+    const dialog = await handoff(mount(agent()));
+    expect(dialog.textContent).toContain(destination);
+    expect(localStorage.getItem(CODING_AGENT_PREFERENCE)).toBe(saved);
   });
 
   it("the phone's controls wrap instead of overflowing the row", () => {

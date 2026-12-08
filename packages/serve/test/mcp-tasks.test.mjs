@@ -206,7 +206,7 @@ function scripted(run, answer = () => ({ status: 202, body: {} })) {
   };
   return { context, calls };
 }
-const { TASKS_EXTENSION } = await import("../dist/mcp-tasks.js");
+const TASKS_EXTENSION = (await import("../dist/mcp-tasks.js")).tasksExtension();
 const PAGE = "http://agentrun.test/#/runs/run-1";
 const waitingOn = (pending) => ({ run_id: "run-1", status: "input_required", state: "waiting", created_at: "2026-12-06T00:00:00.000Z", updated_at: "2026-12-06T00:00:01.000Z", console_url: PAGE, pending });
 const declared = (more = {}) => ({ extensions: { [TASKS]: {} }, ...more });

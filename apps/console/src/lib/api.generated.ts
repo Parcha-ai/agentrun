@@ -274,7 +274,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     }[];
     workflows?: {
       nodes: string[];
@@ -480,7 +480,7 @@ export interface components {
       };
       fal?: {
         permission?: "allow" | "ask" | "deny";
-        models?: Record<string, number>;
+        models?: string[] | Record<string, number>;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -558,7 +558,7 @@ export interface components {
         jev?: "off";
       } | {
         permission?: "allow" | "ask" | "deny";
-        models?: Record<string, number>;
+        models?: string[] | Record<string, number>;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -569,6 +569,8 @@ export interface components {
     };
     approvals?: "ask" | "never";
     learning?: boolean | {
+      draft_after?: number;
+      serve_after?: number;
       compile_after?: number;
       agree_min?: number;
       alone_min?: number;
@@ -581,6 +583,7 @@ export interface components {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
     checkout?: "pull_request" | "repository" | "none";
     max_requests?: number;
@@ -1073,11 +1076,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -1216,6 +1214,82 @@ export interface components {
         detail: string;
       }[];
     };
+    learning_receipt?: {
+      text: string;
+      items: ({
+        kind: "off";
+        why: "agent" | "server" | "use" | "other_disk";
+      } | {
+        kind: "dropped";
+        reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+      } | {
+        kind: "corrections_added";
+        count: number;
+      } | {
+        kind: "workflow_compiled";
+        workflow: string | null;
+        kept: boolean;
+        draft?: true;
+      } | {
+        kind: "workflow_served";
+        workflow: string;
+        served_usd: number | null;
+        by_hand_usd: number | null;
+      } | {
+        kind: "workflow_handed_back";
+        workflow: string;
+      } | {
+        kind: "workflow_called";
+        workflow: string;
+        checked: boolean;
+      } | {
+        kind: "workflow_checking";
+        workflow: string;
+      } | {
+        kind: "workflow_held";
+        workflow: string;
+        reason: "audits" | "check" | "correction" | "draft_failed" | "unchecked" | "cost" | "no_by_hand_cost";
+        recompiling: boolean;
+        agreed?: number;
+        disagreed?: number;
+        of?: number;
+        served_usd?: number;
+        by_hand_usd?: number;
+      } | {
+        kind: "runs_until";
+        what: "compile" | "draft" | "check";
+        n: number;
+      } | {
+        kind: "compile";
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        kind: "compile";
+        outcome: "kept_nothing";
+        drafts: number;
+      } | {
+        kind: "compile";
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+      } | {
+        kind: "compile";
+        outcome: "errored";
+      } | {
+        kind: "compile";
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | {
+        kind: "learning_cost_usd";
+        usd: number | null;
+      } | {
+        kind: "answer_step_down";
+        workflow: string;
+        state: "served" | "checking" | "fell_back";
+      })[];
+    } | null;
     path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
     workflow?: {
       name: string | null;
@@ -1228,6 +1302,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
@@ -1259,6 +1334,8 @@ export interface components {
     workflow_first?: boolean;
     learning?: "use" | {
       settings?: {
+        draft_after?: number;
+        serve_after?: number;
         compile_after?: number;
         agree_min?: number;
         alone_min?: number;
@@ -1271,6 +1348,7 @@ export interface components {
         stop_window?: number;
         repick?: boolean;
         repick_max_chars?: number;
+        answer_step_down?: boolean;
       };
     };
     repo?: string;
@@ -1347,7 +1425,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
     };
     limit?: "usd" | "requests";
   };
@@ -1524,11 +1602,6 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
-    queued_for?: {
-      kind: "usage_limit";
-      since: string;
-      retry_at: string;
-    } | null;
     effort?: components["Effort"];
     error?: components["RunError"] | null;
     learning?: {
@@ -1615,6 +1688,7 @@ export interface components {
       caller: "platform" | "agent";
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
+      draft?: true;
     }[] | null;
     first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
@@ -2934,6 +3008,18 @@ export interface operations {
       created: string[];
     };
   };
+  execHeldComputer: {
+    body: {
+      argv: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+    };
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      pid: number | null;
+    };
+  };
   finishChatGPTSignIn: {
     body: {
       redirect_url: string;
@@ -3970,6 +4056,26 @@ export interface operations {
         promoted: boolean | null;
       } | null;
       draft_errors: string[];
+      compile: {
+        outcome: "kept";
+        workflow: string;
+        digest: string | null;
+      } | {
+        outcome: "kept_nothing";
+        drafts: number;
+        first_error: string | null;
+      } | {
+        outcome: "refused";
+        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+      } | {
+        outcome: "errored";
+        reason: string;
+      } | {
+        outcome: "not_due";
+        reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+        runs?: number;
+        compile_after?: number;
+      } | null;
       used: {
         workflows: {
           name: string;
@@ -4470,7 +4576,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5142,7 +5248,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -5494,6 +5600,25 @@ export interface operations {
       }[];
     };
   };
+  listFalModels: {
+    body: never;
+    answer: {
+      route: "gateway" | "direct" | "none";
+      models: {
+        id: string;
+        price_usd?: number;
+        name?: string;
+        priced_by?: "length" | "count";
+        category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+        featured?: true;
+        retires_at?: string;
+        replacement?: string;
+      }[];
+      pricing?: string;
+      next_cursor?: string;
+      note?: string;
+    };
+  };
   listFiles: {
     body: never;
     answer: {
@@ -5755,6 +5880,9 @@ export interface operations {
         replay_id?: string;
         commit?: string;
         via?: "sdk";
+        step_down?: {
+          from: string;
+        };
         audit?: {
           window: number;
           disagree: number;
@@ -6220,7 +6348,7 @@ export interface operations {
         tool_policy: {
           bash?: "read-only";
           fal?: {
-            models: Record<string, number>;
+            models: string[] | Record<string, number>;
           };
         } | null;
         computer: ("shell" | "none")[] | null;
@@ -6290,7 +6418,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
         kind: "tool" | "model" | "vault";
         label: string;
         unlocks: string[];

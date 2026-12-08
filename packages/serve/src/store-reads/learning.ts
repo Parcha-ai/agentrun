@@ -5,7 +5,7 @@
 // what its compile turn cost. What the server keeps on a run before its end (its seed, its answer's time and costs) is
 // the run's launch's and journal's, not this.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
+import { compileKept, currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
 import { runLearningBody } from "../learning-routes.js";
 import { learningStartOf, learningStartOfStored, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import { appliesKept, said, seedStopped } from "../learning-words.js";
@@ -40,7 +40,7 @@ export type RunLearningEnd = Learning;
 type KeptRow = {
   readonly state?: unknown; readonly reason?: unknown; readonly detail?: unknown; readonly problems?: Learning["problems"]; readonly merged?: unknown;
   readonly workflows?: Learning["workflows"]; readonly corrections?: unknown; readonly dropped_lines?: unknown; readonly correction_applies?: unknown; readonly compiled?: unknown; readonly draft_errors?: unknown;
-  readonly answered_at?: unknown; readonly job_cost_usd?: unknown; readonly look_back_usd?: unknown;
+  readonly compile?: unknown; readonly answered_at?: unknown; readonly job_cost_usd?: unknown; readonly look_back_usd?: unknown;
 };
 
 const timeOf = (ms: number) => new Date(ms).toISOString();
@@ -98,12 +98,13 @@ export async function runLearningEnd(store: Pick<RunRecords, "learning">, runId:
   return { ...endOfKept(kept.createdAt, row), ...answeredOf(row), ...compiledOf(row) };
 }
 
-/** What a kept row says of its compile turn (runner/reflect-hook.ts): the record, and a failed draft's errors; read as
- *  untrusted, an entry out of shape left out. */
-function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors"> {
+/** What a kept row says of its compile turn (runner/reflect-hook.ts): the record, a failed draft's errors, and what
+ *  became of the compile it could ask (`compile`); read as untrusted, an entry out of shape left out. */
+function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors" | "compile"> {
   const texts = (list: unknown): string[] => (Array.isArray(list) ? list.filter((one): one is string => typeof one === "string") : []);
   const errors = texts(row.draft_errors);
-  const out: Pick<Learning, "compiled" | "draft_errors"> = errors.length ? { draft_errors: errors } : {};
+  const compile = compileKept(row.compile);
+  const out: Pick<Learning, "compiled" | "draft_errors" | "compile"> = { ...(errors.length ? { draft_errors: errors } : {}), ...(compile ? { compile } : {}) };
   const record = row.compiled;
   if (record && typeof record === "object" && typeof (record as { workflow?: unknown }).workflow === "string") {
     const { workflow, attempts, digest } = record as { workflow: string; attempts?: unknown; digest?: unknown };

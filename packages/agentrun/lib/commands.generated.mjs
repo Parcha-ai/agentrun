@@ -1183,6 +1183,37 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "exec"
+    ],
+    "operationId": "execHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/exec",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "cwd",
+        "type": "string",
+        "required": false,
+        "description": "Where it runs, absolute or from the user's home. Absent: the computer's own."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Start a command in the background on a held computer"
+  },
+  {
+    "command": [
+      "computers",
       "get"
     ],
     "operationId": "getHeldComputer",
@@ -2957,6 +2988,61 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved"
+  },
+  {
+    "command": [
+      "local",
+      "list-fal-models"
+    ],
+    "operationId": "listFalModels",
+    "method": "GET",
+    "path": "/settings/fal/models",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "q",
+        "type": "string",
+        "required": false,
+        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "enum": [
+          "text-to-image",
+          "image-to-image",
+          "text-to-video",
+          "image-to-video",
+          "video-to-video",
+          "audio-to-video",
+          "text-to-audio",
+          "audio-to-audio",
+          "video-to-audio",
+          "text-to-speech",
+          "speech-to-speech",
+          "speech-to-text",
+          "audio-to-text",
+          "video-to-text"
+        ],
+        "required": false,
+        "description": "One category of fal's catalog (a server's own fal key alone)."
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The fal models an agent can pick: priced models alone, read-only; stores nothing"
   },
   {
     "command": [

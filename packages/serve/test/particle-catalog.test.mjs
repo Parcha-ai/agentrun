@@ -1,5 +1,5 @@
-// OpenRouter's particle-ai/particle-1, as pi-ai 1.5.0's own catalog lists it, at Particle's own list price ($0.25 input,
-// $0.03 cached input, $1.00 output; never OpenRouter's current promotional $0.05/$0.003/$0.50, which is the catalog's):
+// OpenRouter's particle-ai/particle-1, as pi-ai's own catalog lists it, at Particle's own list price ($0.25 input,
+// $0.03 cached input, $1.00 output; never OpenRouter's current promotional $0.07/$0.03/$0.50, which is pi-ai 1.8.0's):
 // serve sets the price over the catalog's entry (local-models.ts PRICE_OVERRIDES; kernel-cap-catalog.test.mjs holds the cap to it), so a cap's hold never prices a request
 // below what can be billed. Every place serve reads a model's price or capabilities finds it: the run's models
 // (providerModels), the gateway price table (catalogPrices, catalogPrice), and the models a capped run would have no price
@@ -13,11 +13,12 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 const ID = "particle-ai/particle-1";
 const PRICE = { input: 0.25, output: 1, cacheRead: 0.03, cacheWrite: 0 };
 
-test("pi-ai 1.5.0's own catalog lists particle-ai/particle-1 at OpenRouter's promotional price; serve copies no entry, only sets its price", async () => {
+test("pi-ai's own catalog lists particle-ai/particle-1 at OpenRouter's promotional price; serve copies no entry, only sets its price and its output ceiling", async () => {
   const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
   const catalog = builtinModels().getModel("openrouter", ID);
   assert.ok(catalog, "pi-ai lists it");
-  assert.deepEqual(catalog.cost, { input: 0.05, output: 0.5, cacheRead: 0.003, cacheWrite: 0 }, "the catalog's promotional price");
+  assert.deepEqual(catalog.cost, { input: 0.07, output: 0.5, cacheRead: 0.03, cacheWrite: 0 }, "the catalog's promotional price (pi-ai 1.8.0)");
+  assert.equal(catalog.maxTokens, 943_718, "the catalog's default ceiling, 90% of the context, where OpenRouter names none");
   assert.deepEqual(PRICE_OVERRIDES.filter(({ id }) => id === ID).map(({ provider, id }) => `${provider}/${id}`), [`openrouter/${ID}`]);
 });
 
@@ -32,11 +33,13 @@ test("a later catalog whose entry carries promotional price tiers still holds at
   assert.deepEqual(listed.getModels()[0].cost, { ...PARTICLE_1_PRICE }, "the list price, whole: no promotional tier left");
 });
 
-test("the run's models know particle-ai/particle-1 on OpenRouter, as pi-ai 1.5.0 lists it, at Particle's list price", async () => {
+test("the run's models know particle-ai/particle-1 on OpenRouter, as pi-ai lists it, at Particle's list price and output ceiling", async () => {
   const model = (await providerModels({})).getModel("openrouter", ID);
   assert.ok(model, "listed");
   assert.deepEqual([model.api, model.baseUrl, model.reasoning, model.input, model.contextWindow, model.maxTokens, model.cost], ["openai-completions", "https://openrouter.ai/api/v1", true, ["text", "image"], 1_048_576, 131_072, PRICE]);
-  assert.deepEqual([model.compat?.thinkingFormat, model.compat?.supportsDeveloperRole, model.compat?.supportsStrictMode, model.compat?.sendSessionAffinityHeaders], ["openrouter", false, true, true]);
+  assert.deepEqual([model.compat?.thinkingFormat, model.compat?.supportsDeveloperRole, model.compat?.supportsStrictMode, model.compat?.sendSessionAffinityHeaders], ["openrouter", undefined, true, true]);
+  // pi-ai 1.8.0 leaves supportsDeveloperRole unset and detects it per request: false off OpenAI, so the system prompt
+  // still goes as a system message.
 });
 
 test("the gateway price table prices it at Particle's list price, $0.25/$1.00 (cache read $0.03), whole and by its OpenRouter name", async () => {

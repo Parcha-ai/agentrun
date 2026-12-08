@@ -32,11 +32,19 @@ function missing(code = 'ENOENT') {
 // Each read of the process directory starts a scan.
 async function checked(t, scenario) {
   let scans = 0;
+  // close-after-link: the child closes the socket in a microtask queued by the very read that finds it, before anything
+  // that waits on a promise could judge it.
+  let closed = false;
+  let scheduled = false;
+  const closeAfterLink = scenario === 'close-after-link';
   const mixed = scenario === 'mixed';
   const inExec = () => scenario === 'exec-window' && scans === 2;
-  const released = () => ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
-  const changed = () => scenario === 'changed' || inExec() || released();
+  const released = () => (closeAfterLink && closed) || ((scenario === 'release' || mixed) && scans > 1) || (scenario === 'exec-window' && scans > 2);
+  const changed = () => closeAfterLink || scenario === 'changed' || inExec() || released();
   const restarted = () => scenario === 'restarted' || (scenario === 'restart-on-rescan' && scans > 1);
+  // hidden: the pin and the child both hide their files (not dumpable). hidden-host: so do they, and the child is this
+  // process's parent, the host.
+  const hidden = scenario === 'hidden' || scenario === 'hidden-host';
   function owns(pid) {
     if (pid === PIN.pid) return true;
     if (pid === LEGACY_CHILD) return mixed && scans <= 6;
@@ -55,7 +63,8 @@ async function checked(t, scenario) {
     if (entry === 'stat') {
       const fields = Array(50).fill('0');
       fields[0] = 'S';
-      fields[1] = Number(pid) !== PIN.pid && scenario !== 'unrelated' ? PIN.pid : 1;
+      fields[1] = scenario === 'hidden-host' && Number(pid) === process.pid ? CHILD
+        : Number(pid) !== PIN.pid && scenario !== 'unrelated' ? PIN.pid : 1;
       fields[19] = child ? 200 : PIN.start;
       for (const field of [26, 27, 28, 48, 49, 50, 51]) {
         fields[field - 3] = child && scenario === 'unreadable-layout' ? '0' : 10000 + field;
@@ -78,20 +87,32 @@ async function checked(t, scenario) {
   }
   intercept(fsp, 'readFile', async (path) => contents(path));
   intercept(fs, 'readFileSync', contents);
+  // The walk lists /proc off the event loop (fs/promises); either listing starts a scan.
+  function listed() {
+    scans++;
+    const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
+    return pids.map(String);
+  }
+  intercept(fsp, 'readdir', async (path) => (path === '/proc' ? listed() : missing()));
   intercept(fs, 'readdirSync', (path) => {
-    if (path === '/proc') {
-      scans++;
-      const pids = mixed ? [PIN.pid, CHILD, LEGACY_CHILD] : [PIN.pid, CHILD];
-      return pids.map(String);
+    if (path === '/proc') return listed();
+    if (path.endsWith('/fd')) {
+      if (hidden) return missing('EACCES');
+      return owns(Number(path.split('/')[2])) ? ['8'] : [];
     }
-    if (path.endsWith('/fd')) return owns(Number(path.split('/')[2])) ? ['8'] : [];
     return missing();
   });
   intercept(fs, 'readlinkSync', (path) => {
     const [, , pid, entry, fd] = path.split('/');
     if (entry === 'exe') return executable(Number(pid));
     if (entry === 'ns') return 'user:[fixture]';
-    if (entry === 'fd' && fd === '8' && owns(Number(pid))) return LINK;
+    if (entry === 'fd' && fd === '8' && owns(Number(pid))) {
+      if (closeAfterLink && Number(pid) === CHILD && !scheduled) {
+        scheduled = true;
+        queueMicrotask(() => { closed = true; });
+      }
+      return LINK;
+    }
     return missing();
   });
   intercept(fsp, 'readlink', async (path) => executable(Number(path.split('/')[2])));
@@ -160,6 +181,27 @@ test('another child keeps its normal settle time after the first child lets go',
   assert.equal(verdict.ok, true);
   assert.equal(verdict.step, 'pinned');
   assert.equal(verdict.rescans, 6);
+});
+
+test('a process that hides its files and is neither a pin nor the host is unknown, and the verdict names the host it let hide', async (t) => {
+  const verdict = await checked(t, 'hidden');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.unknown], [false, 'unreadable-unknown-pid', [{ pid: CHILD, start: '200' }]]);
+  // This process, then each parent up to PID 1, each by its pid and start time.
+  assert.deepEqual(verdict.host, [{ pid: process.pid, start: PIN.start }, { pid: PIN.pid, start: PIN.start }, { pid: 1, start: PIN.start }]);
+});
+
+test('the host hides its files: the pin that hides its own is admitted, and no host is named', async (t) => {
+  const verdict = await checked(t, 'hidden-host');
+  assert.deepEqual([verdict.ok, verdict.step, verdict.unknown, verdict.host], [true, 'pinned-unreadable', [], undefined]);
+});
+
+test('a child that runs another program, read holding the socket, is judged at that read: a close queued right after it does not let it through', async (t) => {
+  const verdict = await checked(t, 'close-after-link');
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.step, 'pid-chain');
+  assert.equal(verdict.rescans, undefined);
+  assert.equal(verdict.childChecks?.[0]?.pid, CHILD);
+  assert.equal(verdict.childChecks?.[0]?.kept, true);
 });
 
 // Measure the spawn call on the client side, including the time until the new program has started.

@@ -361,6 +361,8 @@ __all__ = [
     "EnsureWorkspaceDiskResponse",
     "EnsureWorkspaceDiskResponseWorkspaceDisk",
     "EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem",
+    "ExecHeldComputerBody",
+    "ExecHeldComputerResponse",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -556,6 +558,11 @@ __all__ = [
     "GetRunLearningDiffResponseFilesItem",
     "GetRunLearningResponse",
     "GetRunLearningResponseObject",
+    "GetRunLearningResponseObjectCompile1",
+    "GetRunLearningResponseObjectCompile2",
+    "GetRunLearningResponseObjectCompile3",
+    "GetRunLearningResponseObjectCompile4",
+    "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
     "GetRunLearningResponseObjectGraded",
@@ -807,6 +814,8 @@ __all__ = [
     "ListComputersResponsePairedItemDevice",
     "ListComputersResponsePairedItemFeaturesValue",
     "ListComputersResponsePairedItemScreen",
+    "ListFalModelsResponse",
+    "ListFalModelsResponseModelsItem",
     "ListFilesResponse",
     "ListGitHubRepositoriesResponse",
     "ListGitHubRepositoriesResponseRepositoriesItem",
@@ -849,6 +858,7 @@ __all__ = [
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueAgent",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueGrade",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsOutcomes",
+    "ListLearningPromotionsResponsePromotionsItemStepDown",
     "ListLearningPromotionsResponseServingItem",
     "ListLearningPromotionsResponseServingItemAudit",
     "ListLearningPromotionsResponseServingItemChampion",
@@ -1183,6 +1193,24 @@ __all__ = [
     "RunFileList",
     "RunImportedFrom",
     "RunLearning",
+    "RunLearningReceipt",
+    "RunLearningReceiptItemsItem1",
+    "RunLearningReceiptItemsItem10",
+    "RunLearningReceiptItemsItem11",
+    "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem13",
+    "RunLearningReceiptItemsItem14",
+    "RunLearningReceiptItemsItem15",
+    "RunLearningReceiptItemsItem16",
+    "RunLearningReceiptItemsItem17",
+    "RunLearningReceiptItemsItem2",
+    "RunLearningReceiptItemsItem3",
+    "RunLearningReceiptItemsItem4",
+    "RunLearningReceiptItemsItem5",
+    "RunLearningReceiptItemsItem6",
+    "RunLearningReceiptItemsItem7",
+    "RunLearningReceiptItemsItem8",
+    "RunLearningReceiptItemsItem9",
     "RunLearningWork",
     "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
@@ -1201,7 +1229,6 @@ __all__ = [
     "RunPending6",
     "RunPlace1",
     "RunPlace2",
-    "RunQueuedFor",
     "RunRecordingsItem",
     "RunResult",
     "RunResultCut",
@@ -1238,7 +1265,6 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
-    "RunSummaryQueuedFor",
     "RunSummaryReview",
     "RunSummarySdk",
     "RunSummarySdk2",
@@ -1875,7 +1901,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -1943,6 +1969,8 @@ class DefinitionToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -1955,6 +1983,7 @@ class DefinitionLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class Source(TypedDict):
@@ -2397,7 +2426,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -2465,6 +2494,8 @@ class DefinitionInputToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionInputLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -2477,6 +2508,7 @@ class DefinitionInputLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -2988,6 +3020,7 @@ class ListLearningPromotionsResponsePromotionsItem(_ListLearningPromotionsRespon
     replay_id: str
     commit: str
     via: Literal["sdk"]
+    step_down: ListLearningPromotionsResponsePromotionsItemStepDown
     audit: ListLearningPromotionsResponsePromotionsItemAudit
 
 
@@ -3147,6 +3180,9 @@ class _ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemEx
 
 class ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItem(_ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItemRequired, total=False):
     value: str
+
+
+ListLearningPromotionsResponsePromotionsItemStepDown = TypedDict("ListLearningPromotionsResponsePromotionsItemStepDown", {"from": "str"})
 
 
 class _ListLearningPromotionsResponsePromotionsItemAuditRequired(TypedDict):
@@ -3689,7 +3725,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    queued_for: RunSummaryQueuedFor | None
     effort: Effort
     error: RunError | None
     learning: RunSummaryLearning | None
@@ -3935,12 +3970,6 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     label: str | None
 
 
-class RunSummaryQueuedFor(TypedDict):
-    kind: Literal["usage_limit"]
-    since: str
-    retry_at: str
-
-
 Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
 
 
@@ -3980,7 +4009,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -4095,12 +4124,16 @@ class RunSummaryWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunSummaryWorkflowCallsItem(TypedDict):
+class _RunSummaryWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class SetSourceSyncBody(TypedDict):
@@ -4537,6 +4570,21 @@ class CallHeldComputerResponseObject2(TypedDict):
 class CallHeldComputerResponseObject2Error(TypedDict):
     code: str
     message: str
+
+
+class _ExecHeldComputerBodyRequired(TypedDict):
+    argv: list[str]
+
+
+class ExecHeldComputerBody(_ExecHeldComputerBodyRequired, total=False):
+    cwd: str
+    env: dict[str, str]
+
+
+class ExecHeldComputerResponse(TypedDict):
+    id: Id
+    process_id: str
+    pid: int | None
 
 
 GetHeldComputerResponse: TypeAlias = "GetHeldComputerResponseObject1 | GetHeldComputerResponseObject2"
@@ -6541,6 +6589,31 @@ class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=Fal
     images: list[str]
 
 
+class _ListFalModelsResponseRequired(TypedDict):
+    route: Literal["gateway", "direct", "none"]
+    models: list[ListFalModelsResponseModelsItem]
+
+
+class ListFalModelsResponse(_ListFalModelsResponseRequired, total=False):
+    pricing: str
+    next_cursor: str
+    note: str
+
+
+class _ListFalModelsResponseModelsItemRequired(TypedDict):
+    id: str
+
+
+class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
+    price_usd: float
+    name: str
+    priced_by: Literal["length", "count"]
+    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
+    featured: Literal[True]
+    retires_at: str
+    replacement: str
+
+
 class ListGitHubRepositoriesResponse(TypedDict):
     repositories: list[ListGitHubRepositoriesResponseRepositoriesItem]
     truncated: bool
@@ -6633,7 +6706,6 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    queued_for: RunQueuedFor | None
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
@@ -6651,6 +6723,7 @@ class Run(_RunRequired, total=False):
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
+    learning_receipt: RunLearningReceipt | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
@@ -6806,12 +6879,6 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
-
-
-class RunQueuedFor(TypedDict):
-    kind: Literal["usage_limit"]
-    since: str
-    retry_at: str
 
 
 class _RunToolQuotasItemRequired(TypedDict):
@@ -7004,18 +7071,142 @@ class RunLearningWorkDroppedItem(TypedDict):
     detail: str
 
 
+class RunLearningReceipt(TypedDict):
+    text: str
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17]
+
+
+class RunLearningReceiptItemsItem1(TypedDict):
+    kind: Literal["off"]
+    why: Literal["agent", "server", "use", "other_disk"]
+
+
+class RunLearningReceiptItemsItem2(TypedDict):
+    kind: Literal["dropped"]
+    reason: Literal["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+
+
+class RunLearningReceiptItemsItem3(TypedDict):
+    kind: Literal["corrections_added"]
+    count: int
+
+
+class _RunLearningReceiptItemsItem4Required(TypedDict):
+    kind: Literal["workflow_compiled"]
+    workflow: str | None
+    kept: bool
+
+
+class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
+    draft: Literal[True]
+
+
+class RunLearningReceiptItemsItem5(TypedDict):
+    kind: Literal["workflow_served"]
+    workflow: str
+    served_usd: float | None
+    by_hand_usd: float | None
+
+
+class RunLearningReceiptItemsItem6(TypedDict):
+    kind: Literal["workflow_handed_back"]
+    workflow: str
+
+
+class RunLearningReceiptItemsItem7(TypedDict):
+    kind: Literal["workflow_called"]
+    workflow: str
+    checked: bool
+
+
+class RunLearningReceiptItemsItem8(TypedDict):
+    kind: Literal["workflow_checking"]
+    workflow: str
+
+
+class _RunLearningReceiptItemsItem9Required(TypedDict):
+    kind: Literal["workflow_held"]
+    workflow: str
+    reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
+    recompiling: bool
+
+
+class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=False):
+    agreed: int
+    disagreed: int
+    of: int
+    served_usd: float
+    by_hand_usd: float
+
+
+class RunLearningReceiptItemsItem10(TypedDict):
+    kind: Literal["runs_until"]
+    what: Literal["compile", "draft", "check"]
+    n: int
+
+
+class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class RunLearningReceiptItemsItem12(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept_nothing"]
+    drafts: int
+
+
+class RunLearningReceiptItemsItem13(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class RunLearningReceiptItemsItem14(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["errored"]
+
+
+class _RunLearningReceiptItemsItem15Required(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["not_due"]
+
+
+class RunLearningReceiptItemsItem15(_RunLearningReceiptItemsItem15Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
+
+
+class RunLearningReceiptItemsItem16(TypedDict):
+    kind: Literal["learning_cost_usd"]
+    usd: float | None
+
+
+class RunLearningReceiptItemsItem17(TypedDict):
+    kind: Literal["answer_step_down"]
+    workflow: str
+    state: Literal["served", "checking", "fell_back"]
+
+
 class RunWorkflow(TypedDict):
     name: str | None
     digest: str | None
     repick: Literal["found", "missed"] | None
 
 
-class RunWorkflowCallsItem(TypedDict):
+class _RunWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunWorkflowCallsItem(_RunWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class ListSuggestionsResponse(TypedDict):
@@ -9078,6 +9269,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
+    compile: GetRunLearningResponseObjectCompile1 | GetRunLearningResponseObjectCompile2 | GetRunLearningResponseObjectCompile3 | GetRunLearningResponseObjectCompile4 | GetRunLearningResponseObjectCompile5 | None
     used: GetRunLearningResponseObjectUsed
 
 
@@ -9118,6 +9310,38 @@ class GetRunLearningResponseObjectCompiled(TypedDict):
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class GetRunLearningResponseObjectCompile1(TypedDict):
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class GetRunLearningResponseObjectCompile2(TypedDict):
+    outcome: Literal["kept_nothing"]
+    drafts: int
+    first_error: str | None
+
+
+class GetRunLearningResponseObjectCompile3(TypedDict):
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class GetRunLearningResponseObjectCompile4(TypedDict):
+    outcome: Literal["errored"]
+    reason: str
+
+
+class _GetRunLearningResponseObjectCompile5Required(TypedDict):
+    outcome: Literal["not_due"]
+
+
+class GetRunLearningResponseObjectCompile5(_GetRunLearningResponseObjectCompile5Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
 
 
 class GetRunLearningResponseObjectUsed(TypedDict):
@@ -9314,6 +9538,8 @@ class RunCreateLearning(TypedDict, total=False):
 
 
 class RunCreateLearningSettings(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -9326,6 +9552,7 @@ class RunCreateLearningSettings(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -10293,7 +10520,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -10886,7 +11113,7 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -11069,7 +11296,7 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -11232,7 +11459,7 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
 
 
 class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
@@ -11313,7 +11540,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
     kind: Literal["tool", "model", "vault"]
     label: str
     unlocks: list[str]
@@ -13676,6 +13903,7 @@ OPERATIONS: dict[str, Operation] = {
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13755,6 +13983,7 @@ OPERATIONS: dict[str, Operation] = {
     "listComposioTriggers": Operation(method="GET", path="/settings/mcp-servers/{name}/composio/triggers", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerChoices": Operation(method="GET", path="/computers/{provider}/choices", path_params=("provider",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputers": Operation(method="GET", path="/computers", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listFalModels": Operation(method="GET", path="/settings/fal/models", path_params=(), multi_segment=(), query=("q", "category", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listGitHubRepositories": Operation(method="GET", path="/integrations/github/repositories", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMarketplaceTemplates": Operation(method="GET", path="/marketplace/templates", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMcpServerNames": Operation(method="GET", path="/settings/mcp-server-names", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14046,6 +14275,10 @@ class ComputersResource(Group):
     def call(self, id: str, body: CallHeldComputerBody, *, timeout: float | None = None) -> CallHeldComputerResponse:
         """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
         return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
+
+    def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
+        """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
+        return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
 
     def get(self, id: str, *, timeout: float | None = None) -> GetHeldComputerResponse:
         """A held computer: where its start is, or the computer (GET /computers/held/{id})."""
@@ -14386,6 +14619,10 @@ class LocalResource(Group):
     def list_computers(self, *, timeout: float | None = None) -> ListComputersResponse:
         """Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers)."""
         return self._call("listComputers", (), None, None, timeout=timeout)
+
+    def list_fal_models(self, *, q: str | None = None, category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] | None = None, cursor: str | None = None, timeout: float | None = None) -> ListFalModelsResponse:
+        """The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models)."""
+        return self._call("listFalModels", (), None, {"q": q, "category": category, "cursor": cursor}, timeout=timeout)
 
     def list_git_hub_repositories(self, *, timeout: float | None = None) -> ListGitHubRepositoriesResponse:
         """The repositories this server's GitHub App is installed on (GET /integrations/github/repositories)."""

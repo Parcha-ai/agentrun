@@ -19,6 +19,7 @@ import type { TemplatePackage } from "./store/store.js";
 import { TOOL_FIELDS } from "./tool-keys.js";
 import { isObject } from "./validate.js";
 import { RUN_KEYS_ENV } from "./env-switch.js";
+import { MAX_KEY } from "./run-key-max.js";
 
 /** A run's own tool keys, by name. */
 export type RunKeys = Readonly<Record<string, string>>;
@@ -38,8 +39,8 @@ export async function declaredKeys(revision: Pick<Revision, "kind" | "body"> & o
   return declaredFrom(await needsOf(revision as Revision), revision);
 }
 
-/** The longest key value taken. */
-export const MAX_KEY = 8192;
+/** The longest key value taken (run-key-max.ts). */
+export { MAX_KEY } from "./run-key-max.js";
 
 /** `keys` as a body gives it, checked: tool key names (TOOL_FIELDS) to their values, each checked as every handed key is
  *  (handed-secret.ts), up to MAX_KEY. Each problem goes to `issues` by name, never with its value. */

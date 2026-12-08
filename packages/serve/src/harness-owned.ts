@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { type AcpPackage, type AcpPin, acpPackage } from "./acp-package.js";
 import { type ArchiveInstallOptions, installArchive } from "./harness-archive.js";
-import { archiveBakeAt, archiveBakeChanged, bakedDirOf, installDirOf, sealArchiveBake, shellWord } from "./harness-install.js";
+import { archiveBakeAt, archiveBakeChanged, archiveBakeLook, type BakedSeen, bakedDirOf, installDirOf, sealArchiveBake, shellWord } from "./harness-install.js";
 import { DATA_ENV, defaultData } from "./server-fs.js";
 
 /** Why an owner-installed harness does not run here: a code (HARNESS_NOT_INSTALLED, ACP_BINARY_MISMATCH,
@@ -59,6 +59,10 @@ export interface OwnerInstalled {
   /** What the image's install of it finds under `env` (the image's root, as a server finds it): none, the folder when it
    *  holds (its seal, its files and its binary's pin), or why not. The image's build reads its bake back by it. */
   bakedLook(env: NodeJS.ProcessEnv): Promise<{ at: string } | { why: string } | undefined>;
+  /** A runner's look at the image's install of it for a claim (harness-install.ts archiveBakeLook; runner/harness-look.ts):
+   *  none where the image holds none at the pin, the folder with every entry's stat line where it holds, or why not. Its
+   *  run's process, where it can't see owners, holds the install to it (heldOwnedLook) in place of its own look. */
+  ownedLook(env: NodeJS.ProcessEnv): Promise<BakedSeen | { why: string } | undefined>;
   /** The folder's name an image's bake of it lays for this host's platform (`<id>@<version>-<platform>`), the root's
    *  only other entry its seal beside it; none where it bakes none (no package, no platform, no release for it, or a
    *  release pinned by its tree). */
@@ -182,6 +186,12 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
       const platform = acp?.acpPlatform();
       if (!acp || !platform || tree || !acp.pinnedRelease(spec.pin(acp), platform)) return undefined;
       return posix.basename(bakedDirOf("/", id, { version: spec.pin(acp).version, platform }));
+    },
+    ownedLook: async (env) => {
+      const acp = acpPackage();
+      const platform = acp?.acpPlatform();
+      const release = acp && platform && !tree ? acp.pinnedRelease(spec.pin(acp), platform) : undefined;
+      return acp && platform && release ? archiveBakeLook(env, id, spec.pin(acp).version, platform, release.sha256) : undefined;
     },
     bakedLook: async (env) => {
       const acp = acpPackage();

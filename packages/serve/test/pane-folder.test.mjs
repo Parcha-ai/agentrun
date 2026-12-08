@@ -79,7 +79,8 @@ test("paneTakeOver: an orphaned hold whose box is not confirmed gone, or Archil 
 
 test("openRunWorkspace with view: an agent's workspace whose computer mount has the whole disk at /ws too; never a run's folder, never Mode 1", async () => {
   await assert.rejects(openRunWorkspace({ mode: 1, folder: "agent", view: true, agentId: "a1", runId: "r1", data: "/nonexistent", log: () => {} }), /Mode 2 alone/);
-  await assert.rejects(openRunWorkspace({ mode: 2, folder: "run", view: true, agentId: "a1", runId: "r1", archil: { disk: {}, region: "aws-us-east-1" }, log: () => {} }), /agent's workspace alone/);
+  const { keepText } = await import("../dist/runner/redact.js");
+  await assert.rejects(openRunWorkspace({ mode: 2, folder: "run", view: true, agentId: "a1", runId: "r1", archil: { disk: {}, region: "aws-us-east-1" }, redact: keepText, log: () => {} }), /agent's workspace alone/);
 });
 
 test("instructionLayers: the workspace's desk/AGENTS.md and the agent's agents/<agent>/AGENTS.md (CLAUDE.md where there is no AGENTS.md), cut at 64 KiB; one that can't be read is said and left out", async () => {

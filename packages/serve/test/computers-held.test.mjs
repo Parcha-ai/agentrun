@@ -86,6 +86,40 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");
 });
 
+test("POST /computers/held/{id}/exec starts a command in the background (process.start through the computer's call channel) and answers its process's id and pid; a body not right is 422 naming its field, nothing started; the computer's refusal is 424 in its words; once let go, 409", { timeout: 240_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
+  const box = seam.boxes[0];
+  box.overrides["process.start"] = () => ({ id: "p7", pid: 77 });
+  const starts = () => box.calls.filter(([method]) => method === "process.start");
+
+  const before = (await server.api("GET", `/computers/held/${got.id}`)).body.until;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const ran = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["make", "test"], cwd: "/workspace", env: { CI: "1" } });
+  assert.deepEqual([ran.status, ran.body], [200, { id: got.id, process_id: "p7", pid: 77 }], JSON.stringify(ran.body));
+  assert.deepEqual(starts().map(([, params]) => params), [{ argv: ["make", "test"], cwd: "/workspace", env: { CI: "1" } }]);
+  // The owner's call through the computer's call channel, as POST /held/{id}/call sends one: it starts the hold's count
+  // again, and its process.start is what keeps the hold while the process runs (runner/held-run.ts).
+  const after = (await server.api("GET", `/computers/held/${got.id}`)).body.until;
+  assert.ok(Date.parse(after) > Date.parse(before), `the owner's call moved the hold's until: ${before} then ${after}`);
+
+  for (const [body, field, reason] of [[{}, "argv", "missing"], [{ argv: "make test" }, "argv", "wrong_type"], [{ argv: [] }, "argv", "wrong_type"], [{ argv: ["true"], cwd: "" }, "cwd", "wrong_type"], [{ argv: ["true"], env: { A: 1 } }, "env", "wrong_type"], [{ argv: ["true"], shell: true }, "shell", "not_allowed"]]) {
+    const refused = await server.api("POST", `/computers/held/${got.id}/exec`, body);
+    assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.fields?.[0]?.field, refused.body.error?.fields?.[0]?.reason], [422, "input_invalid", field, reason], `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal(starts().length, 1, "nothing started for a body not right");
+
+  box.overrides["process.start"] = { result: { ok: false, error: { code: "not_found", message: "no such program: nope" } } };
+  const said = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["nope"] });
+  assert.deepEqual([said.status, said.body.error?.code, said.body.error?.details], [424, "upstream_failed", { computer_error: { code: "not_found", message: "no such program: nope" } }], JSON.stringify(said.body));
+  assert.match(said.body.error.message, /no such program: nope/);
+
+  await server.api("DELETE", `/computers/held/${got.id}`);
+  const late = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["true"] });
+  assert.deepEqual([late.status, late.body.error?.code], [409, "computer_not_live"], JSON.stringify(late.body));
+});
+
 test("POST /computers/held with an Idempotency-Key, retried, answers the same computer and makes no second run; another computer under the key is 409; once let go, the key starts none", { timeout: 240_000 }, async (t) => {
   const { server, seam } = await heldServer(t);
   const first = await server.api("POST", "/computers/held", { kind: "desktop" }, { "idempotency-key": "job-42" });
@@ -182,7 +216,7 @@ test("the /computers/held/{id} routes answer 404 for any run that is not a compu
   const plain = await server.api("POST", "/runs", { external: { source: "test", kind: "job", id: "plain-held", version: "1" }, definition: { name: "A job of its own", instructions: "Hold a desktop.", tools: [], computer: { kind: "desktop", provider: "faux-desktop" } }, input: { content: "hold it" }, hold: true, labels: { "agentrun.mcp": "computer" } });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
   for (const id of [agentRun, plain.body.run_id, "no-such-run"]) {
-    for (const [method, path, body] of [["GET", `/computers/held/${id}`], ["DELETE", `/computers/held/${id}`], ["POST", `/computers/held/${id}/call`, { method: "ping" }]]) {
+    for (const [method, path, body] of [["GET", `/computers/held/${id}`], ["DELETE", `/computers/held/${id}`], ["POST", `/computers/held/${id}/call`, { method: "ping" }], ["POST", `/computers/held/${id}/exec`, { argv: ["true"] }]]) {
       const answer = await server.api(method, path, body);
       assert.deepEqual([answer.status, answer.body.error?.code], [404, "not_found"], `${method} ${path}: ${JSON.stringify(answer.body)}`);
     }
