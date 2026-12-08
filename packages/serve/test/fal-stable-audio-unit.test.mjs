@@ -34,6 +34,6 @@ test("a per-second price for Stable Audio is refused, never held as 30 seconds: 
   const { falMeter } = await load();
   // The table's old rule read seconds_total and held this job at 30 × $0.20 = $6.00, thirty times fal's per-audio price.
   const quote = await falMeter().quote("run_model", job, pricing(0.2, "seconds"), signal);
-  assert.equal(quote.holdUsd, undefined, `held at ${quote.holdUsd}`);
-  assert.ok(typeof quote.unpriceable === "string", "refused as unpriceable");
+  assert.match(quote.unpriceable ?? "", /no input of this endpoint is known to set the length fal bills/, `not refused: held at ${quote.holdUsd}`);
+  assert.equal(quote.holdUsd, 0, "nothing is held for a job that is refused");
 });
