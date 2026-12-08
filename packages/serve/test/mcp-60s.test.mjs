@@ -333,7 +333,7 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
   const answer = await listOver(runs).run({});
   assert.deepEqual(answer.structuredContent.computers, [
     { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
-    { id: "w-fresh", provider: "docker", state: "starting" },
+    { id: "w-fresh", provider: "docker", state: "starting", name: null },
   ], "only the start within its deadline");
 });
 
@@ -347,8 +347,8 @@ test("computers_list counts a run once when GET /runs's offset pages list it twi
   const answer = await list.run({});
   assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}${one.query?.cursor ? ` ${one.query.cursor}` : ""}`), ["GET /computers/held", "GET /runs", "GET /runs p2"]);
   assert.deepEqual(answer.structuredContent.computers, [
-    { id: "w-new", provider: "daytona", state: "starting" },
-    { id: "w-between", provider: "docker", state: "starting" },
+    { id: "w-new", provider: "daytona", state: "starting", name: null },
+    { id: "w-between", provider: "docker", state: "starting", name: null },
   ]);
 });
 
@@ -362,7 +362,8 @@ test("GET /computers/held lists a computer once when GET /runs's offset pages li
     if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
     return assert.fail(`no step: ${method} ${path}`);
   };
-  const got = await heldComputersRoute("listHeldComputers", runs, {}, { query: new URLSearchParams() });
+  const deps = { now: () => new Date(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const got = await heldComputersRoute("listHeldComputers", runs, deps, { query: new URLSearchParams() });
   assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });
 
@@ -380,8 +381,8 @@ test("computers_list only reads: a start on its way is listed starting from its 
   assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}`), ["GET /computers/held", "GET /runs"]);
   assert.deepEqual(answer.structuredContent.computers, [
     { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
-    { id: "w-coming", provider: "daytona", state: "starting" },
-    { id: "w-between", provider: "docker", state: "starting" },
+    { id: "w-coming", provider: "daytona", state: "starting", name: null },
+    { id: "w-between", provider: "docker", state: "starting", name: null },
   ]);
   const tool = computerTools().find((one) => one.name === "computers_list");
   assert.equal(tool.annotations.readOnlyHint, true);
