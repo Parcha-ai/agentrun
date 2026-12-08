@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CACHE_MS, DIRECT_PRICING, offerOf, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, GATEWAY_UNLISTED, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
+import { CACHE_MS, DIRECT_PRICING, offerOf, FAL_CATALOG, FAL_FEATURED, FAL_MEDIA_CATEGORIES, falCatalogModels, falModelOptions, forgetFalCatalog, GATEWAY_PRICING, NO_ROUTE, offeredOf, PAGE } from "../dist/fal-catalog.js";
 import { falStartWords } from "../dist/fal-gateway.js";
 import { falMeter, falPricedBy, falRateDecided, falTable } from "../dist/fal-price.js";
 import { falModelIdIssue } from "../dist/fal-gateway-models.js";
@@ -128,30 +128,67 @@ test("a rate is decided for any endpoint outside the families fal bills by their
   assert.equal(falRateDecided("ideogram/v4/new-variant"), false, "a variant fal adds to a family");
 });
 
-test("on the gateway, the listing is the operator's price list alone: sorted by id, searched by q, and fal never asked", async () => {
-  const fal = faked();
-  const all = await falModelOptions(query(), PRICES, { fetch: fal.fetch });
-  assert.deepEqual(all, { route: "gateway", pricing: GATEWAY_PRICING, models: [{ id: "fal-ai/flux/dev", price_usd: 0.025 }, { id: "fal-ai/flux/schnell", price_usd: 0.003 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }] });
-  assert.deepEqual((await falModelOptions(query("q=FLUX/S"), PRICES, { fetch: fal.fetch })).models, [{ id: "fal-ai/flux/schnell", price_usd: 0.003 }]);
-  assert.deepEqual((await falModelOptions(query("q=nothing"), PRICES, { fetch: fal.fetch })).models, []);
-  assert.equal(fal.asked.length, 0);
+test("on the gateway with no operator prices, the listing is fal's catalog as on a server's own key: featured first, priced models alone, read with no key, no price shown", async () => {
+  forgetFalCatalog();
+  const fal = faked(json({ models: [entry("fal-ai/flux/schnell", "text-to-image"), entry("fal-ai/new-image", "text-to-image"), entry("fal-ai/veo3.1/new-ultra", "text-to-video")], has_more: true, next_cursor: "Mg" }));
+  const answer = await falModelOptions(query(), { ...GATEWAY, FAL_KEY: "fal-server-key-1" }, { fetch: fal.fetch });
+  assert.equal(answer.route, "gateway");
+  assert.equal(answer.pricing, GATEWAY_PRICING);
+  assert.match(answer.pricing, /priced when it runs/);
+  assert.equal(answer.next_cursor, "Mg");
+  assert.deepEqual(answer.models.slice(0, FAL_FEATURED.length).map((model) => [model.id, model.featured]), FAL_FEATURED.map((model) => [model.id, true]), "the featured order first");
+  const rest = answer.models.slice(FAL_FEATURED.length);
+  assert.deepEqual(rest, [{ id: "fal-ai/new-image", name: "fal-ai/new-image name", category: "text-to-image", priced_by: "count" }], "a model serve can't price (no rate decided) is left out");
+  assert.ok(answer.models.every((model) => model.priced_by === "count" || model.priced_by === "length"), "each priced by its input");
+  assert.ok(answer.models.every((model) => !("price_usd" in model)), "no price is shown: each job is priced when it runs");
+  assert.equal(fal.asked.length, 1);
+  assert.equal(fal.asked[0].init.headers.authorization, undefined, "no key is sent to fal's catalog");
+  assert.ok(!JSON.stringify(fal.asked).includes("fal-server-key-1"));
 });
 
-test("on the gateway with no prices that read, no model and the server's start line as the note (none set: why); never an error", async () => {
+test("on the gateway, category and cursor go to fal's catalog as on a server's own key", async () => {
+  forgetFalCatalog();
+  const fal = faked(json({ models: [entry("fal-ai/kling-video/v3/pro/text-to-video", "text-to-video")], has_more: false }));
+  const answer = await falModelOptions(query("category=text-to-video&cursor=Mw"), GATEWAY, { fetch: fal.fetch });
+  assert.match(String(fal.asked[0].url), /category=text-to-video/);
+  assert.match(String(fal.asked[0].url), /cursor=Mw/);
+  assert.deepEqual(answer.models.map((model) => [model.id, model.priced_by]), [["fal-ai/kling-video/v3/pro/text-to-video", "length"]]);
+  await assert.rejects(falModelOptions(query("limit=5"), GATEWAY, { fetch: faked().fetch }), (error) => error.code === "input_invalid");
+});
+
+test("on the gateway with an operator price list, its models carry its price, and those fal's page does not list follow on the first page", async () => {
+  forgetFalCatalog();
+  const page = () => json({ models: [entry("fal-ai/flux/schnell", "text-to-image"), entry("fal-ai/new-image", "text-to-image")], has_more: false });
+  const all = await falModelOptions(query(), PRICES, { fetch: faked(page()).fetch });
+  const byId = new Map(all.models.map((model) => [model.id, model]));
+  assert.equal(byId.get("fal-ai/flux/schnell").price_usd, 0.003, "fal's entry, with the operator's price");
+  assert.equal(byId.get("fal-ai/flux/schnell").featured, true);
+  assert.equal(byId.get("fal-ai/new-image").price_usd, undefined, "a model the operator does not price is priced when it runs");
+  assert.deepEqual(all.models.slice(-2), [{ id: "fal-ai/flux/dev", price_usd: 0.025 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }], "the operator's other models, by id");
+  forgetFalCatalog();
+  const searched = await falModelOptions(query("q=recraft"), PRICES, { fetch: faked(json({ models: [], has_more: false })).fetch });
+  assert.deepEqual(searched.models, [{ id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }], "q searches the operator's ids too");
+  forgetFalCatalog();
+  const later = await falModelOptions(query("cursor=Mw"), PRICES, { fetch: faked(json({ models: [entry("fal-ai/new-image", "text-to-image")], has_more: false })).fetch });
+  assert.deepEqual(later.models.map((model) => model.id), ["fal-ai/new-image"], "a later page lists fal's models alone");
+});
+
+test("on the gateway, a catalog fal does not answer leaves the operator's priced models, said in a note; with none, it is the catalog's error", async () => {
+  forgetFalCatalog();
+  const busy = () => json({ detail: "slow down" }, 429, { "retry-after": "30" });
+  const answer = await falModelOptions(query(), PRICES, { fetch: faked(busy()).fetch });
+  assert.deepEqual(answer.models, [{ id: "fal-ai/flux/dev", price_usd: 0.025 }, { id: "fal-ai/flux/schnell", price_usd: 0.003 }, { id: "fal-ai/recraft/v3/text-to-image", price_usd: 0.04 }]);
+  assert.match(answer.note, /fal's model catalog is busy/);
+  forgetFalCatalog();
+  await assert.rejects(falModelOptions(query(), GATEWAY, { fetch: faked(busy()).fetch }), (error) => error.code === "upstream_failed");
+});
+
+test("on the gateway with operator prices that do not read, no model and the server's start line as the note; fal is not asked", async () => {
   for (const env of [{ ...GATEWAY, AGENT_FAL_PRICES: "[]" }, { ...GATEWAY, AGENT_FAL_PRICES: '{"fal-ai/flux/schnell": 0}' }]) {
-    const answer = await falModelOptions(query(), env, { fetch: faked().fetch });
+    const fal = faked();
+    const answer = await falModelOptions(query(), env, { fetch: fal.fetch });
     assert.deepEqual(answer, { route: "gateway", pricing: GATEWAY_PRICING, models: [], note: falStartWords(env).line }, JSON.stringify(env));
-  }
-  assert.deepEqual(await falModelOptions(query(), GATEWAY, { fetch: faked().fetch }), { route: "gateway", pricing: GATEWAY_PRICING, models: [], note: GATEWAY_UNLISTED });
-});
-
-test("on the gateway, category and cursor are refused in words: the operator's list has neither", async () => {
-  for (const [text, words] of [["category=text-to-image", /names no categories/], ["cursor=Mw", /answered whole, on one page/], ["limit=5", /q is/], ["q=" + "x".repeat(101), /at most 100/]]) {
-    await assert.rejects(falModelOptions(query(text), PRICES), (error) => {
-      assert.equal(error.code, "input_invalid");
-      assert.match(error.extra.fields[0].message, words);
-      return true;
-    }, text);
+    assert.equal(fal.asked.length, 0);
   }
 });
 
@@ -167,8 +204,9 @@ test("on a server's own fal key, fal's catalog less every model whose rate is no
 test("a server with no route to fal offers nothing, with a note; the gateway wins over a fal key, as the tool's route does", async () => {
   const fal = faked();
   assert.deepEqual(await falModelOptions(query(), {}, { fetch: fal.fetch }), { route: "none", models: [], note: NO_ROUTE });
-  assert.equal((await falModelOptions(query(), { ...PRICES, FAL_KEY: "k" }, { fetch: fal.fetch })).route, "gateway");
   assert.equal(fal.asked.length, 0);
+  forgetFalCatalog();
+  assert.equal((await falModelOptions(query(), { ...PRICES, FAL_KEY: "k" }, { fetch: faked(json({ models: [], has_more: false })).fetch })).route, "gateway");
 });
 
 test("no answer of the listing carries a field that takes or suggests a price but the operator's own", async () => {
