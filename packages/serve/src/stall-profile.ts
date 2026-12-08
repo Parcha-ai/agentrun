@@ -1,0 +1,115 @@
+// What code held the server's event loop: a `server_stall_profile` line with the busiest functions of a CPU profile taken
+// while the loop was held. A stall's own line (server.ts, server_loop_stall) names the requests and builds under way, and
+// on a busy server most of those only waited behind the one that held the loop.
+//
+// The loop cannot profile itself while it is held, so a worker thread watches it (stall-profile-worker.ts): this thread
+// counts up a shared number, and once the count stands still for STALL_PROFILE_AFTER_MS the worker starts V8's CPU
+// profiler on this thread, through an inspector session inside the process. No port is opened. The profiler goes on for
+// STALL_PROFILE_FOR_MS and then at most one more is taken each STALL_PROFILE_EVERY_MS, so a server whose loop turns
+// never runs it. V8 starts the profiler between two steps of JavaScript: one long native call (a JSON.parse of a huge text)
+// is over before it starts, and only a second one within the profile's time is seen. A function whose one call has looped
+// since before the profiler started may read as its caller, since V8 does not name code it compiled mid-loop.
+//
+// A profile holds function names, files and line numbers, never a value. AGENTRUN_STALL_PROFILE=0 turns it off.
+import { Worker } from "node:worker_threads";
+import { logLine } from "./print.js";
+import { serveFile } from "./serve-file.js";
+
+/** The variable that turns the profile off ("0"). */
+export const STALL_PROFILE_ENV = "AGENTRUN_STALL_PROFILE";
+/** How long the loop is held before it is profiled (ms): past a busy server's ordinary holds, and soon enough that a hold
+ *  of 2 s (liveness.ts DEFAULT_LIVE_STALL_MS) is mostly seen. */
+export const STALL_PROFILE_AFTER_MS = 500;
+/** How long a profile goes on (ms): stalls come in runs, and the ones after the first are seen whole. */
+export const STALL_PROFILE_FOR_MS = 10_000;
+/** The least time from one profile's start to the next one's (ms). */
+export const STALL_PROFILE_EVERY_MS = 10 * 60_000;
+/** How often this thread counts up (ms). */
+const BEAT_MS = 100;
+/** How many functions a line names, and how many callers of each. */
+const NAMED = 3;
+const CALLERS = 4;
+
+/** A CPU profile, as far as a line reads it (V8's Profiler.Profile). */
+export interface StallProfile {
+  readonly nodes: readonly { readonly id: number; readonly callFrame: { readonly functionName: string; readonly url: string; readonly lineNumber: number }; readonly children?: readonly number[] }[];
+  readonly samples?: readonly number[];
+}
+
+/** The worker's settings. */
+export interface StallProfileWatch {
+  readonly beat: Int32Array;
+  readonly afterMs: number;
+  readonly forMs: number;
+  readonly everyMs: number;
+}
+
+/** V8's own names for time in no function. */
+const NO_WORK = new Set(["(root)", "(idle)", "(program)"]);
+
+/** The functions a profile's busy samples were in, busiest first: each with its share of them (a whole percent), its file
+ *  and line, and the functions that called it, nearest first. `busy`: how many samples were not idle. */
+export function busiest(profile: StallProfile): { busy: number; top: { percent: number; path: string }[] } {
+  const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
+  const parents = new Map(profile.nodes.flatMap((node) => (node.children ?? []).map((child) => [child, node.id] as const)));
+  const place = ({ callFrame: at }: StallProfile["nodes"][number]) => {
+    const file = at.url.split("/").at(-1);
+    return `${at.functionName || "(anonymous)"}${file ? ` ${file}:${at.lineNumber + 1}` : ""}`;
+  };
+  const counts = new Map<string, number>();
+  let busy = 0;
+  for (const sample of profile.samples ?? []) {
+    const node = nodes.get(sample);
+    if (!node || NO_WORK.has(node.callFrame.functionName)) continue;
+    busy++;
+    const path = [place(node)];
+    for (let id = parents.get(sample); id !== undefined && path.length <= CALLERS; id = parents.get(id)) {
+      const caller = nodes.get(id)!;
+      // A function that calls itself is named once, and node's own frames say nothing of the server's work.
+      if (NO_WORK.has(caller.callFrame.functionName) || caller.callFrame.url.startsWith("node:") || path.at(-1) === place(caller)) continue;
+      path.push(place(caller));
+    }
+    const key = path.join(" < ");
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, NAMED);
+  return { busy, top: top.map(([path, count]) => ({ percent: Math.round((count * 100) / busy), path })) };
+}
+
+/** The line of a profile that started once the loop was held `heldMs`; undefined for one that saw no work. */
+export function stallProfileLine(profile: StallProfile, heldMs: number): string | undefined {
+  const { busy, top } = busiest(profile);
+  if (!busy) return undefined;
+  return logLine("server_stall_profile", { started_after_ms: Math.round(heldMs), samples: busy, ...Object.fromEntries(top.map(({ percent, path }, at) => [`top${at + 1}`, `${percent}% ${path}`])), level: "warn" });
+}
+
+/** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
+ *  the worker nor the timer holds the process up, and a worker that fails ends the watch alone. */
+export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number }): { stop: () => Promise<void> } {
+  const beat = new Int32Array(new SharedArrayBuffer(4));
+  const timer = setInterval(() => void Atomics.add(beat, 0, 1), BEAT_MS);
+  timer.unref();
+  let worker: Worker | undefined;
+  try {
+    // No process flags and none of its environment: it needs neither, and the environment holds keys.
+    worker = new Worker(serveFile("dist/stall-profile-worker.js"), { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
+    worker.on("message", (line: string) => {
+      try {
+        write(line);
+      } catch {
+        // A line it could not write never stops the server.
+      }
+    });
+    worker.on("error", () => clearInterval(timer));
+    worker.unref();
+  } catch {
+    // No thread to start: the server goes on without its profile.
+    clearInterval(timer);
+  }
+  return {
+    stop: async () => {
+      clearInterval(timer);
+      await worker?.terminate();
+    },
+  };
+}

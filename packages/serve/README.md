@@ -929,6 +929,13 @@ readiness or traffic check at `GET /v2/health`: a server whose store stops answe
 busy one is not restarted, which would only start it cold under the same load. A platform with one check takes `GET /v2/health`, as
 before.
 
+A server whose event loop is held says what held it, in two log lines. `server_loop_stall`, after each hold of
+`AGENTRUN_LIVE_STALL_MS` or more, names the requests and builds under way. `server_stall_profile` names the code: once the
+loop is held for 500 ms a worker thread profiles the server's thread for 10 s, at most once in 10 minutes, and the line
+gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
+value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
+`AGENTRUN_STALL_PROFILE=0` turns it off.
+
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
