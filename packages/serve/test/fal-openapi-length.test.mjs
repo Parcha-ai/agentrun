@@ -217,7 +217,7 @@ test("a shared read its first job cancelled is read again for a job still live",
   const cancelled = rules.ruleFor(FLASH, first.signal);
   const live = rules.ruleFor(FLASH, signal);
   first.abort();
-  assert.match((await cancelled).why ?? "", /could not be read \(the job was cancelled\)/);
+  assert.match((await cancelled).why ?? "", /could not be read \(this job was cancelled while it was read\)/);
   assert.equal((await live).rule?.field, "duration", "the live job reads for itself");
   assert.equal(reads.length, 2);
 });

@@ -227,7 +227,8 @@ export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): P
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
  *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
  *  for an endpoint at once share one read; one whose read failed because the job that sent it was cancelled, while its
- *  own job is live, reads again with its own signal. */
+ *  own job is live, reads again with its own signal. A job cancelled while it waits stops waiting at once and is handed
+ *  no rule, whatever the read gives the others. */
 export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs = FAL_SCHEMA_TTL_MS, max = FAL_SCHEMA_CACHE_MAX }: { read?: FalSchemaReader; now?: () => number; ttlMs?: number; max?: number } = {}): FalLengthRules {
   type Read = { derived: FalDerived; failed: boolean };
   const kept = new Map<string, { derived: FalDerived; at: number }>();
@@ -251,25 +252,40 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
     while (kept.size > max) kept.delete(kept.keys().next().value as string);
     return { derived, failed: false };
   };
+  /** `read`, or a refusal as soon as `signal` (the asking job's own) ends: a job that stops waiting is handed no rule,
+   *  and the read goes on for any other job waiting on it. */
+  const cancelled: Read = { derived: { why: "could not be read (this job was cancelled while it was read)" }, failed: true };
+  const until = (read: Promise<Read>, signal: AbortSignal): Promise<Read> => {
+    if (signal.aborted) return Promise.resolve(cancelled);
+    return new Promise((resolve) => {
+      const stop = () => resolve(cancelled);
+      signal.addEventListener("abort", stop, { once: true });
+      void read.then((result) => {
+        signal.removeEventListener("abort", stop);
+        resolve(result);
+      });
+    });
+  };
   return {
     async ruleFor(endpoint, signal) {
       for (;;) {
         const hit = known(endpoint);
         if (hit) return hit;
+        if (signal.aborted) return cancelled.derived;
         const shared = reading.get(endpoint);
         if (!shared) break;
-        const result = await shared.read;
+        const result = await until(shared.read, signal);
         // A read that failed after its own job was cancelled says nothing of the endpoint: a live job reads again.
         if (!result.failed || !shared.signal.aborted || signal.aborted) return result.derived;
         if (reading.get(endpoint) === shared) reading.delete(endpoint);
       }
       const mine = { read: readOnce(endpoint, signal), signal };
       reading.set(endpoint, mine);
-      try {
-        return (await mine.read).derived;
-      } finally {
+      // Kept as under way until the read itself ends, not until this job stops waiting for it.
+      void mine.read.then(() => {
         if (reading.get(endpoint) === mine) reading.delete(endpoint);
-      }
+      });
+      return (await until(mine.read, signal)).derived;
     },
   };
 }
