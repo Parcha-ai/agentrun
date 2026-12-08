@@ -2850,6 +2850,10 @@ export interface operations {
       image?: string;
     };
   };
+  deleteWorkspaceDiskFile: {
+    body: never;
+    answer: never;
+  };
   discardSuggestion: {
     body: never;
     answer: {

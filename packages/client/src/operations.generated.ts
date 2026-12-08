@@ -3666,6 +3666,8 @@ export type ListWorkspaceDiskFilesResponse = {
   truncated: boolean;
 };
 
+/** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+
 /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
 export type EnsureWorkspaceDiskResponse = {
   on: boolean;
@@ -9043,6 +9045,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9376,6 +9379,8 @@ export function resources(call: Call) {
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
       ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+      rm: (path: string, options?: RequestOptions): Promise<void> => call("deleteWorkspaceDiskFile", [path], undefined, undefined, options),
       /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
       setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */

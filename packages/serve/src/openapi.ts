@@ -3564,6 +3564,13 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json(HOME_FILE, "The file, as the list shows it."), ...errors(400, 401, 403, 404, 413, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not take the write.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...ARCHIL_MARK,
     },
+    delete: {
+      operationId: "deleteWorkspaceDiskFile", tags: ["agents"], summary: "EXPERIMENTAL: delete one file under desk/ or an agent's folder",
+      description: `Removes the file, under the write's rules: only under \`desk/\` and an agent's folder \`agents/<agent>/\`; \`wt/\`, \`repos/\` and the disk's root are \`403 system_file_forbidden\` with \`details.reason\` \`not_written_here\`. A folder is \`400 invalid_file_path\`: name a file in it. ${HOME_PATHS} 404 when the workspace has no disk yet, or no such file; 424 when the disk does not remove it.`,
+      parameters: [WORKSPACE_DISK_PATH],
+      responses: { "204": { description: "The file is gone." }, ...errors(400, 401, 403, 404, 429, 500, 503), "424": { description: "`upstream_failed`: the disk did not remove the file.", content: { "application/json": { schema: ref("schemas/Error") } } } },
+      ...ARCHIL_MARK,
+    },
   },
   "/agents/{agent_id}/archil": {
     get: {
