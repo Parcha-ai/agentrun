@@ -241,7 +241,7 @@ test("a gone runner's pending repair is taken up by another runner's sweep, neve
   repairs.stop();
 });
 
-test("a sweep never takes this runner's own pending mark: an end it is still finishing gets its full repair from start(), its metrics read", async () => {
+test("a sweep never takes this runner's own pending mark of a run it still holds: the end gets its full repair from start(), its metrics read", async () => {
   const clock = movedClock();
   const { store, settings, wrote } = repairStore({ epoch: 2 });
   store.runners = { live: async () => [{ runner: "runner-b" }] };
@@ -249,13 +249,17 @@ test("a sweep never takes this runner's own pending mark: an end it is still fin
   store.journal = () => {
     throw new Error("the store stalls");
   };
-  const repairs = endRepairs({ store, runner: "runner-b", delaysMs: [1_000, 1_000], timer: clock, now: clock.now, sweepMs: 30_000, sweepTimer: clock, log: () => {} });
+  // The runs this runner holds, an end it is handing to start() included (runner.ts runs, handing).
+  const holding = new Set();
+  const repairs = endRepairs({ store, runner: "runner-b", delaysMs: [1_000, 1_000], timer: clock, now: clock.now, sweepMs: 30_000, sweepTimer: clock, holds: (runId) => holding.has(runId), log: () => {} });
   await repairs.resume();
   await settled();
   // This runner's end commits its mark; a sweep comes before the runner hands the end's repair to start().
+  holding.add("run-1");
   settings.rows.set(KEY, JSON.stringify({ ...endMark(2), runner: "runner-b", cost: true }));
   clock.advance(30_000);
   await settled();
+  holding.delete("run-1");
   repairs.start({ runId: "run-1", epoch: 2 }, { cost: true, metrics: true, metricsRead: async () => ({ path: "agent" }) });
   await settled();
   clock.advance(1_000);
@@ -263,4 +267,32 @@ test("a sweep never takes this runner's own pending mark: an end it is still fin
   assert.deepEqual(wrote.map((one) => one.patch.metrics), [{ path: "agent" }], "the end's own repair read its metrics");
   repairs.stop();
   await repairs.idle();
+});
+
+test("a start whose read of the marks failed takes its last process's pending repairs at a later sweep: never left pending under its own name", async () => {
+  const clock = movedClock();
+  const { store, settings } = repairStore({ epoch: 2 });
+  store.runners = { live: async () => [{ runner: "runner-a" }] };
+  // The last process of runner-a (the same name, as --name or AGENTRUN_RUNNER_NAME gives) left its mark pending.
+  settings.rows.set(KEY, JSON.stringify(endMark(2)));
+  // The store does not answer the start's read; it does from then on.
+  const all = settings.all;
+  let reads = 0;
+  settings.all = async (query) => {
+    if (reads++ === 0) throw new Error("the store stalls");
+    return all(query);
+  };
+  const lines = [];
+  const repairs = endRepairs({ store, runner: "runner-a", delaysMs: [1_000], timer: clock, now: clock.now, sweepMs: 30_000, sweepTimer: clock, holds: () => false, log: (line) => lines.push(line) });
+  await repairs.resume();
+  await settled();
+  assert.equal(JSON.parse(settings.rows.get(KEY)).state, "pending", "the start read nothing");
+  clock.advance(30_000);
+  await settled();
+  await repairs.idle();
+  const mark = JSON.parse(settings.rows.get(KEY));
+  assert.equal(mark.state, "gave_up", `taken up at the sweep, its metrics given up: ${JSON.stringify(mark)}`);
+  assert.match(mark.reason, /restarted/);
+  assert.ok(lines.some((line) => /could not be read at its start/.test(line)), JSON.stringify(lines));
+  repairs.stop();
 });
