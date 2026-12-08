@@ -105,7 +105,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
@@ -281,7 +281,8 @@ import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
 import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
-import { runOver } from "./computer-commands.js";
+import { entriesOf, runOver } from "./computer-commands.js";
+import { heldIn } from "./computer-held.js";
 import { mintViewerCredential, VIEWER_PARAM, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
 import { ATTACH_PATH, AttachHub, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
@@ -5572,7 +5573,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
       // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS).
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: true as const } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req) } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
@@ -7276,17 +7277,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
           // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
           const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
           return send(res, 200, await heldRoute("callRunComputer", run.run_id, sizedCall(await bodyOf(req), sizeEnv(sizedOf(run))), store, { context: ctx }), { "cache-control": "no-store" });
         }
         if (found.name === "execHeldComputer") {
           // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
           // with the size the computer got as its env (computers-held.ts sizeEnv).
           const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
           const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
           // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
           // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") await execStarted(heldComputers, run.run_id, started.process_id, onComputer);
+          if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
           return send(res, 200, started, { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
@@ -8496,7 +8499,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
   // A provider is ready for one as the create of a computer held with no agent checks it (computerReady with noFolder): it
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
-  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
+  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
+    // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
+    runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
+    intervals: (runId) => store.computerIntervals.forRun(runId) };
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });

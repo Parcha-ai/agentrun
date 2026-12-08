@@ -8,7 +8,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, stat
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentRun, AgentRunRefused } from "../dist/index.js";
-import { CHUNK, CommandFailed, ComputerCallError, Computers, NotSupportedYet, filesHash, filesOf, gpuOf, tarOf } from "../dist/held.js";
+import { CHUNK, CommandFailed, ComputerCallError, ComputerEnded, Computers, NotSupportedYet, filesHash, filesOf, gpuOf, tarOf } from "../dist/held.js";
 import { FakeComputers, RING_BYTES } from "../dist/held-testing.js";
 import { listener } from "./helpers.mjs";
 
@@ -159,6 +159,50 @@ test("a volume outlives its computer and the next one reads it", async (t) => {
   assert.equal(readFileSync(join(f.volume("cache"), "weights", "w.bin"), "utf8"), "w");
 });
 
+test("a start whose read finds its computer already ended (its cap between reads, a retry onto one let go) throws ComputerEnded with why, never hands back a dead computer", async () => {
+  const released = [];
+  const backend = {
+    start: async () => ({ id: "walk-1", kind: "sandbox", state: "starting", provider: "modal", tried: [] }),
+    get: async (id) => ({ id, provider: "modal", kind: "sandbox", state: "ended", ended_by: "cap", until: null, run_status: "cancelled", processes: [] }),
+    release: async (id) => (released.push(id), { id, released: true }),
+  };
+  await assert.rejects(new Computers(backend, { pollMs: 5 }).start({ maxSeconds: 30 }), (error) => {
+    assert.ok(error instanceof ComputerEnded, String(error));
+    assert.deepEqual([error.id, error.endedBy], ["walk-1", "cap"]);
+    return true;
+  });
+});
+
+test("the fake says a let-go computer as the server does, state ended with ended_by, and a start whose read finds its computer ended (its cap passed before the read) throws ComputerEnded", async (t) => {
+  const f = fake(t);
+  const c = await f.start();
+  await c.release();
+  const info = await c.refresh();
+  assert.deepEqual([info.state, info.ended_by, info.run_status], ["ended", "release", "cancelled"]);
+  // The cap passes between the start and its first read.
+  const starting = f.start({ maxSeconds: 5 });
+  f.advance(10);
+  await assert.rejects(starting, (error) => error instanceof ComputerEnded && error.endedBy === "cap" && error.id === "fake-2");
+  assert.deepEqual(f.left(), []);
+});
+
+test("the fake lists a computer let go for a day after it ended, as the server does (by name too), its state ended and why; left() says only the live ones", async (t) => {
+  const f = fake(t);
+  const released = await f.start({ name: "job" });
+  const capped = await f.start({ name: "other", maxSeconds: 10 });
+  const live = await f.start({ name: "job" });
+  await released.release();
+  f.advance(20);
+  const listed = (await f.list()).map((one) => [one.id, one.info.state, one.info.ended_by ?? null]);
+  assert.deepEqual(listed, [[released.id, "ended", "release"], [capped.id, "ended", "cap"], [live.id, "started", null]], JSON.stringify(listed));
+  assert.deepEqual((await f.list({ name: "job" })).map((one) => one.id), [released.id, live.id]);
+  assert.deepEqual(f.left(), [live.id]);
+  // A day after each ended, it is listed no more.
+  f.advance(24 * 3600);
+  assert.deepEqual((await f.list()).map((one) => one.id), [live.id]);
+  await live.release();
+});
+
 test("maxSeconds ends the computer, its commands with it", async (t) => {
   const f = fake(t);
   f.on(["train"], () => ({ hang: true }));
@@ -168,7 +212,7 @@ test("maxSeconds ends the computer, its commands with it", async (t) => {
   assert.equal((await c.refresh()).gpu_seconds, 80);
   f.advance(70);
   const info = await c.refresh();
-  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["released", "cap", 200]);
+  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["ended", "cap", 200]);
   assert.deepEqual(f.left(), []);
   await assert.rejects(p.wait({ timeoutMs: 1_000 }), (error) => error instanceof AgentRunRefused && error.status === 410);
   await c.release();

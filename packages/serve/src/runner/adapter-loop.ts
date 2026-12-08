@@ -70,7 +70,7 @@ import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
-import { type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
+import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
@@ -1739,7 +1739,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         done = await projectCall(() => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal));
         // A process the owner started in the background keeps a held computer while it runs (runner/held-run.ts).
         const started = done.answer.ok && call.method === "process.start" ? (done.answer.value as { id?: unknown } | undefined)?.id : undefined;
-        if (typeof started === "string") theHeld?.ownerStarted(started);
+        const argv = (call.params as { argv?: unknown } | undefined)?.argv;
+        if (typeof started === "string") theHeld?.ownerStarted(started, Array.isArray(argv) ? argv.filter((one): one is string => typeof one === "string") : []);
       } finally {
         liveCalls -= 1;
         theHeld?.callEnded(now());
@@ -3599,7 +3600,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [journalOf, rootOf] = [harness, root];
           heldNow = journalHeld(spec.held, (entries) => journalOf.commit(async (tx) => {
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
-          }, context), now, spec.computer ? runningOn(spec.computer.client) : undefined);
+          }, context), now, spec.computer ? runningOn(spec.computer.client) : undefined, spec.computer ? endsOn(spec.computer.client) : undefined);
           const up = await heldNow.up(await entriesOf(gate.journal, root.id, context));
           if (up === "lost") return await writeEnd(harness, root, gate, { state: "failed", summary: heldWords.lost, cause: "setup" }, []);
           heldBeforeStart = up === "held";
@@ -3691,7 +3692,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
           if (heldNow.state() === "released") {
-            const why = heldNow.lapse() === "timeout" ? heldWords.timeout(spec.held!.minutes) : "The owner released the computer before the agent started";
+            const lapse = heldNow.lapse();
+            const why = lapse === "timeout" ? heldWords.timeout(spec.held!.minutes) : lapse === "cap" ? heldWords.cap(spec.held!.cap!.seconds) : "The owner released the computer before the agent started";
             return await writeEnd(harness, root, gate, { state: "stopped", outcome: "cancelled", summary: why }, []);
           }
         }
