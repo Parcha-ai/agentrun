@@ -88,6 +88,7 @@ import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type 
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../learn/secrets.js";
 import type { Workspace } from "./workspace.js";
+import { BOX_ALLOW_ENV } from "../box-settings.js";
 
 /** What the claim knows of the run: its id, the claim's epoch, and where its computer setting is (the launch's own, else
  *  the revision's, else the launch's place, its v2 view). */
@@ -740,11 +741,17 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
   };
 }
 
+/** Why a computer made with no network opens no port (portOf), on every provider: a port's answers would leave a computer
+ *  that reaches nowhere, which is what its network setting promised. */
+export const NO_NETWORK_PORT_WORDS =
+  `This computer was made with no network (its network is none: this server's ${BOX_ALLOW_ENV} is none, or its provider makes no other), so it opens no port: a port would carry its programs' answers out of a computer that reaches nowhere. To open one, start the computer on a server whose ${BOX_ALLOW_ENV} is a host list, or unset for the default list, on a provider that makes a network.`;
+
 /** Port `port` of the computer `keeps` holds, through its provider's tunnel (ClaimComputer.port): refused unsupported in
  *  words while there is none yet (a sandbox made at the run's first call of it, not made) and for a provider that opens
- *  no port. */
-async function portOf(keeps: { readonly provider: ComputerProvider; readonly entry: string; readonly computer: { readonly ref: ComputerRef } } | undefined, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+ *  no port; refused denied, before its provider is asked, for a computer made with no network (`reach` none). */
+async function portOf(keeps: { readonly provider: ComputerProvider; readonly entry: string; readonly computer: { readonly ref: ComputerRef } } | undefined, reach: Reach | undefined, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
   if (!keeps) return { ok: false, error: { code: "unsupported", message: "The run's sandbox is not made yet: it starts at the run's first call of it, and its ports open once it is." } };
+  if (reach === "none") return { ok: false, error: { code: "denied", message: NO_NETWORK_PORT_WORDS } };
   if (typeof keeps.provider.port !== "function") return { ok: false, error: { code: "unsupported", message: `A computer of ${keeps.entry} opens no port: the provider has no tunnel this server uses (computers_providers shows ports: null for it).` } };
   return keeps.provider.port(keeps.computer.ref, port, signal ? { signal } : {});
 }
@@ -2170,7 +2177,7 @@ export async function computerForClaim(
     ...(meter ? { settle: () => meter.stopAll() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
-    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, port, signal) } : {}),
+    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, reach, port, signal) } : {}),
     release,
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;

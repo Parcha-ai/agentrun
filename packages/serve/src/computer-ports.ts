@@ -9,7 +9,8 @@
 // (descriptor ports) and opens none. The port closes with the computer; there is no other close.
 //
 // A security boundary: whoever holds the URL and its auth reaches the program on the port, from anywhere, and the
-// program's answers leave the computer whatever its network setting says of the connections its programs make. The
+// program's answers leave the computer whatever an allow list says of the connections its programs make. So a computer
+// made with no network opens no port at all, on any provider: the claim refuses it before the provider is asked. The
 // header value is a credential: the answer is no-store, and the run's journal records the call (its method, whether it
 // answered, its time), never the URL or the token.
 //
@@ -35,8 +36,9 @@ export function portOf(body: unknown): number {
 }
 
 /** POST /computers/held/{id}/ports, once server.ts found computer `computerId` held by run `runId` (heldRunOf): the port
- *  opened through its provider, `{ id, port, url, auth }`. The provider's refusal (one that opens no port, a port the
- *  vendor's own service holds, a computer whose network the vendor keeps closed) is 424 upstream_failed in its words. */
+ *  opened through its provider, `{ id, port, url, auth }`. The refusal of a computer made with no network (the claim's,
+ *  before its provider is asked: computer-for-claim.ts NO_NETWORK_PORT_WORDS, code denied) and the provider's (one that
+ *  opens no port, a port the vendor's own service holds) are 424 upstream_failed in their words. */
 export async function portRoute(store: ChannelStore, computerId: string, runId: string, body: unknown, options: ChannelOptions = {}): Promise<Json> {
   const port = portOf(body);
   const opened = valueOf(PORT_OPEN, await callComputer(store, runId, { method: PORT_OPEN, params: { port } }, options));
