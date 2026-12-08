@@ -48,6 +48,8 @@ const SENTENCE = {
   other: (p) => `${p} answered with an error. The server log has the details.`,
   // This server's own build missing, never the provider's doing: the provider is named by the lead the site says it in.
   daemon: (_p, kind) => `this server has no computerd build for it (the daemon every ${kind} computer runs); the server log says how to build or reinstall it, then try again.`,
+  // This server's own parts on two releases, never the provider's doing, and no retry finds a match until they're on one.
+  release: (_p, kind) => `this server's parts are on different AgentRun releases (usually an update still rolling out), so the daemon every ${kind} computer runs didn't match and nothing started. Starting the run again won't help until they're on one release.`,
 };
 
 /** One row per class, each told by its structure alone (the computer package's code), and an unknown one: a code that
@@ -59,6 +61,7 @@ const ROWS = [
   { name: "machine refused or gone", cls: "machine", error: (lead) => ({ code: "not_found", message: RAW(lead) }) },
   { name: "other (the vendor's own failure)", cls: "other", error: (lead) => ({ code: "vendor", vendor: "docker", message: RAW(lead) }) },
   { name: "this server's computerd build missing", cls: "daemon", error: (lead) => ({ code: "no_daemon", message: RAW(lead) }) },
+  { name: "a daemon whose sha256 is not this release's", cls: "release", error: (lead) => ({ code: "daemon_mismatch", message: RAW(lead) }) },
   { name: "unknown", cls: "other", error: (lead) => ({ code: "invalid", message: RAW(lead) }) },
 ];
 
@@ -312,6 +315,29 @@ test("a create its provider fails for this server's missing computerd build ends
   assert.equal(error.code, "computer_unavailable");
   assert.equal(error.message, "Docker could not start a sandbox computer: this server has no computerd build for it (the daemon every sandbox computer runs); the server log says how to build or reinstall it, then try again.");
   assert.deepEqual(record.lines.filter((line) => line.includes("no daemon binary")), [`run run-1 claim: daemon: ${said}`]);
+});
+
+test("a create whose daemon is not this release's ends the run saying the server's parts are on different releases, never that the provider refused it or that trying again starts a new one; both sha256s on the claim's release line", async () => {
+  const { record, run } = await claim();
+  const said = "agentrun-dial said: agentrun-dial: the daemon from https://attach.example/v2/computers/daemon?arch=amd64 reads sha256 278de50694b0, not b15aaf591b4f, so nothing runs; computer-6da4eb300dbf did not dial this server: agentrun-dial exited 4";
+  record.createFails = { code: "daemon_mismatch", message: said };
+  const error = await firstStart(await run());
+  assert.ok(error);
+  assert.equal(error.code, "computer_unavailable");
+  assert.equal(error.message, `Docker could not start a sandbox computer: ${SENTENCE.release("Docker", "sandbox")}`);
+  assert.doesNotMatch(error.message, /refused|no longer has it|try again|attach\.example|278de506|AGENTRUN_/i);
+  assert.equal(record.created.length, 0, "no second computer is started for it");
+  assert.deepEqual(record.lines.filter((line) => line.includes("278de50694b0")), [`run run-1 claim: release: ${said}`]);
+});
+
+test("the release class is read from code daemon_mismatch alone, never from text; CLASS_CODE says it again as daemon_mismatch", async () => {
+  const { CLASS_CODE, providerErrorClass, providerErrorWords, providerError, reworded } = await import("../dist/workspace/provider-error-words.js");
+  assert.equal(CLASS_CODE.release, "daemon_mismatch");
+  const skewed = { code: "daemon_mismatch", message: "the daemon from https://attach.example/v2/computers/daemon reads sha256 ab, not cd, so nothing runs" };
+  for (const error of [skewed, providerError(skewed), reworded(providerError(skewed), "again"), { code: CLASS_CODE.release, message: "" }]) assert.equal(providerErrorClass(error), "release", JSON.stringify(error));
+  assert.deepEqual(providerErrorWords(skewed, { provider: "Render", kind: "sandbox" }), { class: "release", words: SENTENCE.release("Render", "sandbox") });
+  assert.equal(providerErrorClass({ ...skewed, code: "refused" }), "machine");
+  assert.equal(providerErrorClass({ message: skewed.message }), "other");
 });
 
 test("the daemon class is read from code no_daemon alone, never from text; CLASS_CODE says it again as no_daemon", async () => {

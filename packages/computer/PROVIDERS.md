@@ -937,6 +937,7 @@ The codes are a closed set (`ComputerErrorCode` in `src/result.ts`). A provider 
 | `not_dir`, `is_dir`, `stale` | A file call's path is the wrong kind; a `ui` ref or point no longer holds. |
 | `unauthorized`, `unreachable` | From `testConnection` alone: the vendor refused the key; the vendor was not reached. |
 | `no_daemon` | No daemon binary where the provider reads it on this machine (`create`, a bake, a daemon replaced): a checkout that never ran `build:daemon`, or a broken install. Never the vendor's doing; the message names the file and how to get it. |
+| `daemon_mismatch` | A dial machine fetched a daemon whose sha256 is not the one this release expects (`create`; agentrun-dial's exit 4): the server that serves the daemon runs another release, as mid-rollout. Never the vendor's doing, and no machine started again finds a match; the message carries agentrun-dial's line with both sha256s. |
 | `vendor` | The vendor failed (its API, CLI or device); the error's `vendor` names the descriptor's id. |
 
 ### How the report judges a run

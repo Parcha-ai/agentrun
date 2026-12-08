@@ -374,6 +374,11 @@ const DIAL_LOG_CHARS = 800;
  * (3), or its init never listened and was ended (5). Neither leaves anything of it running; any other exit is final.
  */
 const DIAL_AGAIN: ReadonlySet<number> = new Set([3, 5]);
+/** agentrun-dial's exit for a daemon whose sha256 is not the one this release expects (box/install.sh): the server it was
+ *  fetched from runs another release, so the create fails daemon_mismatch, and no machine started again finds a match. */
+const DIAL_DAEMON_MISMATCH = 4;
+/** What a daemon_mismatch create needs, after its cause. */
+const DAEMON_MISMATCH_NEEDS = "this runner and the server the daemon is fetched from must run the same release";
 /** The step by which a dial's wait goes past createMs while agentrun-dial runs and writes, up to twice createMs. */
 const DIAL_STEP_MS = 30_000;
 /** What a dial machine needs, after the cause of a dial failure. */
@@ -2278,7 +2283,8 @@ export class HostedProvider implements ComputerProvider {
 					}
 					const restart = again === undefined || again.ok ? "" : `, and starting it once more failed (${again.error.message})`;
 					const before = first === undefined ? "" : `, and its first start exited ${first} before it was started once more`;
-					return this.#fail("refused", `${said === undefined ? "" : `${said}; `}${this.#notDialed(ref)}: agentrun-dial exited ${read.exited}${before}${restart}: ${DIAL_NEEDS}`);
+					const mismatch = read.exited === DIAL_DAEMON_MISMATCH;
+					return this.#fail(mismatch ? "daemon_mismatch" : "refused", `${said === undefined ? "" : `${said}; `}${this.#notDialed(ref)}: agentrun-dial exited ${read.exited}${before}${restart}: ${mismatch ? DAEMON_MISMATCH_NEEDS : DIAL_NEEDS}`);
 				}
 			}
 			if (signal?.aborted) return this.#fail("aborted", `create was aborted while it waited for ${ref.name} to dial`);
