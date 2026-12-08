@@ -78,9 +78,12 @@ async function blankTab(cdp: CDP): Promise<string> {
   return (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" })).targetId;
 }
 
+/** The raw-CDP driver's own type: a page driver whose `run` also takes scroll, wait and back. */
+export type CdpPageDriver = PageDriver & { run(input: Omit<Parameters<PageDriver["run"]>[0], "actions"> & { actions?: PageAction[] }): Promise<unknown> };
+
 /** The raw-CDP page driver: snapshot ids and actions only, as its factory says of itself (`actionsOnly`). */
-export function cdpDriver(): DriverFactory<PageDriver> {
-  const open: DriverFactory<PageDriver> = async (target, signal) => {
+export function cdpDriver(): DriverFactory<CdpPageDriver> {
+  const open: DriverFactory<CdpPageDriver> = async (target, signal) => {
     signal?.throwIfAborted();
     const cdp = await CDP.open(openDial(target), COMMAND_MS);
     let page: Page;
@@ -207,7 +210,7 @@ export function cdpDriver(): DriverFactory<PageDriver> {
         return moved ? `${moved}\n${shot}` : shot;
       },
 
-      run: async ({ code, actions, checked, rest: after = 0, signal: stop }: Parameters<PageDriver["run"]>[0] & { actions?: PageAction[] }) => {
+      run: async ({ code, actions, checked, rest: after = 0, signal: stop }: Parameters<CdpPageDriver["run"]>[0]) => {
         movedTab = false;
         if (code !== undefined) throw refusedError(CDP_CODE_REFUSED);
         if (!actions?.length) throw refusedError(RUN_NEEDS_ACTIONS);

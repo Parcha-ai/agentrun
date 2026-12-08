@@ -222,9 +222,21 @@ const actionWords = (action: Obj | undefined): string => {
   if (action?.op === "wait") return typeof action.seconds === "number" ? `waited ${action.seconds} second${action.seconds === 1 ? "" : "s"}` : "waited";
   return action?.op === "back" ? "went back a page" : ACTED;
 };
+/** The actions of a run's batch that it reached: a failed batch's, up to the one that failed (its failure's `completed`
+ *  ran before it); and of one that stopped because an action moved to another tab, those before the rest it says were not run. */
+const reached = (actions: unknown, result: ToolResultView | undefined): unknown[] => {
+  const all = Array.isArray(actions) ? actions : [];
+  if (!result) return all;
+  if (result.isError) {
+    const completed = obj(json(result.text))?.completed;
+    return all.slice(0, (typeof completed === "number" ? completed : 0) + 1);
+  }
+  const unrun = Number([...result.text.matchAll(/^\[stopped\] (\d+) more actions? not run/gm)].at(-1)?.[1] ?? 0);
+  return all.slice(0, Math.max(1, all.length - unrun));
+};
 /** A run's batch as one line: each thing it did, said once where it repeats in a row ("Opened a.example, waited 5 seconds"). */
-const batchWords = (actions: unknown): string => {
-  const words = (Array.isArray(actions) ? actions : []).map((action) => actionWords(obj(action))).filter((word, i, all) => word !== all[i - 1]);
+const batchWords = (actions: unknown[]): string => {
+  const words = actions.map((action) => actionWords(obj(action))).filter((word, i, all) => word !== all[i - 1]);
   const said = words.length ? list(words) : ACTED;
   return said.charAt(0).toUpperCase() + said.slice(1);
 };
@@ -239,7 +251,7 @@ registerLabel(
     const requests = Array.isArray(sent)
       ? sent.flatMap((request) => { const r = obj(request); const [method, url] = [str(r?.method), str(r?.url)]; return method && url ? `${method} ${where(url)}` : []; })
       : [];
-    const did = batchWords(a.actions);
+    const did = batchWords(reached(a.actions, result));
     return requests.length ? `${did} (${requests.length} request${requests.length === 1 ? "" : "s"} sent: ${list(requests)})` : did;
   },
   { many: (n) => `Acted on the page ${n} times` },

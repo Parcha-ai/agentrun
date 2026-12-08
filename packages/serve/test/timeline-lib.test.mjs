@@ -210,6 +210,10 @@ test("a run's actions read in plain words, a mixed batch in order, with the requ
     [[click, { op: "wait", seconds: 2 }], "Acted on the page, waited 2 seconds (1 request sent: POST shop.example/pay)", "ok", { details: sent }],
     [[{ op: "back" }], "The browser refused the action: There is no earlier page in this tab.", refused, { isError: true }],
     [[goto, { op: "back" }], "The browser refused the action: There is no earlier page in this tab.", refused, { isError: true }],
+    // Steps the batch never reached are not claimed: the rest after a click that opened a tab, and those after a failure.
+    [[goto, click, { op: "wait", seconds: 5 }, { op: "back" }], "Opened shop.example/cart, acted on the page", "[ok] click\n[stopped] 2 more actions not run: they name the old tab's snapshot ids."],
+    [[goto, { op: "wait", seconds: 5 }, { op: "back" }], "Opened shop.example/cart, waited 5 seconds failed: The page closed.", JSON.stringify({ ok: false, code: "command_failed", effect: "partial", completed: 1, message: "The page closed." }), { isError: true }],
+    [[goto, { op: "wait", seconds: 5 }], "Opened shop.example/cart failed: The page did not load.", JSON.stringify({ ok: false, code: "command_failed", effect: "possibly_effected", message: "The page did not load." }), { isError: true }],
   ];
   for (const [actions, words, answer = "ok", more] of cases) {
     const rows = timelineOf([assistant([call("a", "run", { actions })], 0), result("a", "run", answer, 1, more)]);

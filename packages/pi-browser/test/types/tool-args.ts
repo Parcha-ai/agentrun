@@ -1,4 +1,5 @@
 import { pageTools, type CustodyPort, type DriverFactory, type MoveAction, type PageAction, type PageDriver, type RunAction, type ToolCall } from "../../src/index.js";
+import { cdpDriver, type CdpPageDriver } from "../../src/driver/cdp.js";
 import type { RefAction } from "../../src/vendor/stagehand-facade/contract.js";
 import { MOVE_ACTION_OPS, RUN_ACTION_OPS } from "./run-action-ops.mjs";
 
@@ -26,7 +27,16 @@ const movesAgree: Same<(typeof MOVE_ACTION_OPS)[number], MoveAction["op"]> = tru
 const pageActions: Same<PageAction["op"], RunAction["op"] | MoveAction["op"]> = true;
 // A host's own driver factory, a plain function with no mark, is still one.
 const plain: DriverFactory<PageDriver> = async () => undefined as unknown as PageDriver;
-void [facadeAgrees, opsAgree, movesAgree, pageActions, plain];
+// The raw-CDP driver's own run takes them, and its factory still goes wherever a page driver's does; any other driver's run does not.
+const cdp: DriverFactory<PageDriver> = cdpDriver();
+declare const cdpPage: CdpPageDriver;
+declare const anyPage: PageDriver;
+void cdpPage.run({ actions: [{ op: "goto", url: "https://example.test/" }, { op: "scroll", to: "down" }, { op: "wait", seconds: 5 }, { op: "back" }] });
+// @ts-expect-error
+void cdpPage.run({ actions: [{ op: "scroll", to: "left" }] });
+// @ts-expect-error
+void anyPage.run({ actions: [{ op: "back" }] });
+void [facadeAgrees, opsAgree, movesAgree, pageActions, plain, cdp];
 
 void tools.run({ actions: [{ op: "scroll", to: "down" }, { op: "scroll", to: "top", id: "3" }, { op: "wait", seconds: 5 }, { op: "back" }] }, port, call);
 // @ts-expect-error
