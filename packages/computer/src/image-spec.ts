@@ -85,7 +85,10 @@ const quoted = (value: string): string => `"${value.replace(/[\\"]/g, "\\$&")}"`
  * /x first), never from another entry of the spec; a backslash and a quote are taken as they are. There is no escaped $
  * (Modal's builder refuses one, live 12-08). USER root before them all: a base image that declares another user still
  * runs each step as root (the env file under /etc, a package install), as E2B's runCmd runs them with user root; the
- * computer's programs run as computerd's account whatever the image's user. None for a bare ref.
+ * computer's programs run as computerd's account whatever the image's user. The built image's user stays root: no
+ * vendor's builder reads the base image's own USER back to restore it (Modal's dockerfileCommands, Daytona's buildInfo
+ * and E2B's Template take lines and steps, and answer no base config), and a Dockerfile can't name it unread. None for a
+ * bare ref.
  */
 export const imageSpecLayers = (spec: ImageSpec): string[] => {
 	const { env, build } = canonicalSpec(spec);
