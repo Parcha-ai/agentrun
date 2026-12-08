@@ -160,19 +160,23 @@ For either choice, explain before confirmation: "Deploying makes this agent avai
 start a run." Creating or deploying an agent is separate from running it. Do not start a task, test run, loop or
 schedule as part of deployment; a first run needs its own explicit request.
 
-Draft a new agent as soon as you know its task. Complete these steps in order before uploading or creating an agent:
+For **Create a new agent**, go directly to the shared creation skill below before funding or CLI authorization.
+The following account setup and CLI steps apply to **Deploy an existing agent**.
 
 1. **Sign in to the Console.** Open [Credits](https://console.agentrun.ai/settings?section=credits) and have the person
    sign in. Reuse the Console's selected workspace unless the person named another. For a named preview or another
    Cloud server, use that server's Console and its Credits and Billing pages throughout, not these production links.
-2. **Fund the account or claim credits.** If that workspace is not funded or has no available credit, guide the person
-   to [Credits](https://console.agentrun.ai/settings?section=credits), where they can claim $1,000 in free credits
-   subject to the displayed offers and eligibility, or to [Billing](https://console.agentrun.ai/settings?section=billing)
-   to add funds. They complete any required verification or payment in the Console; never collect payment details or
-   verification codes in chat. Do not require every offer or a new payment when the workspace already has funding and
-   available credit. Wait until the Console confirms the funding or credit claim and shows available credit. If you
-   cannot observe that confirmation, use the question tool to confirm completion and wait for the answer. Opening the
-   page, saving a payment method or starting a claim is not completion.
+2. **Resolve funding when needed.** Reuse available funding or credits. Otherwise use the question tool to offer
+   relevant partner credits or [Billing](https://console.agentrun.ai/settings?section=billing) to add funds. For
+   credits, first establish the selected agent's instructions, harness, model and compute as the deployment recipe
+   below describes, reading only the chosen content. Load the shared creation skill described below with an explicit
+   **credit-only handoff for this existing-agent deployment**. Preserve that configuration, prepare its plan, obtain
+   confirmation, and let the person claim relevant offers in the Console. If API access is unavailable, the shared
+   skill uses Build's browser plan/claim flow. Stop at the claim and return to this deployment recipe; do not start
+   a second agent build. Use current displayed amounts and eligibility. The person completes any verification or
+   payment in the Console; never collect those details in chat. Wait until the Console shows available credit. If
+   you cannot observe completion, use the question tool to ask and wait. Opening a page or starting a claim is not
+   completion.
 3. **Authorize the CLI only after funding is confirmed.** Device authorization cannot finish for an unfunded Cloud
    workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
    authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
@@ -205,27 +209,36 @@ setup. Cloud supplies model access. Never request a provider key or transfer a l
 
 #### Create a new agent
 
-Reuse the task and result the person already described, or ask for the missing part (free text, one plain message).
-Draft the name, description and instructions for review. Do not scan or copy local setup on this path.
-Read `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` and
-`~/.agentrun/bin/agentrun local list-computers --base-url "$BASE"`. Use the question tool to choose its harness,
-exact provider/model and compute, one choice at a time. Offer an available harness and its `ready_models`, not the
-broader model catalogue that may need keys. Take compute providers and images from the returned compute catalogue;
-`none` needs no provider. If discovery is refused or a catalogue is missing, finish through the existing signed-in
-Console creation flow and read back that agent below; do not guess, request broader credentials or create a second copy.
-Explain usage costs and
-recommend the available option that fits the task; do not invent model identifiers or silently accept platform defaults.
-Start with no external tools, repository access or skills unless requested.
+Load the chosen Console's `<console-origin>/agentrun-skills/SKILL.md`, then its `references/setup.md`. Follow
+its installation and access guidance, reusing a working connection for the same account and server. Resolve the
+shared creation skill only at this step:
 
-Prepare `new-agent.json` with the reviewed `definition`: a unique `id`, `name`, `description`, `instructions`, explicit
-`harness`, `model` and `computer`, and `tools: []`. Review the destination workspace and the complete definition with
-the person. After approval, create it once with `~/.agentrun/bin/agentrun agents create --base-url "$BASE" --body @new-agent.json`.
-If the deployment credential cannot create it, use the person's authorized Console session and its existing
-agent-creation flow; do not request broader credentials. On an uncertain response, read the chosen agent ID rather
-than blindly creating it again. Read the saved agent with `~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"`
-and compare its instructions, harness, model, compute and empty tools/skills with the review. Stop on a mismatch or
-run blocker. Share a clickable link to its existing Console page and say "Available in AgentRun; no runs started."
-Then follow the first-run guidance in step 8 below; skip the deployment recipe.
+```sh
+node ~/.agentrun-skills/current/scripts/cli.mjs skill --name agentrun-create
+```
+
+Read the returned immutable skill path and its relevant host reference. Keep its bundle and workflow hashes for
+this task; use the same release through clarification, plan confirmation and creation. Check for updates at the
+start of a new task, not halfway through a reviewed plan. The Console's coding-agent handoff uses this same skill.
+Do not scan or copy local setup on the creation path.
+
+Use the host's question tool for unresolved choices, including suggested agents or a custom goal, required access,
+and available model, harness and compute. Reuse the person's existing answers. The shared skill reads the current
+catalogue, prepares a concrete plan, and asks for explicit confirmation of that revision before its relevant
+partner offers can unlock. Credit amounts and eligibility come from the current service response. Confirmation,
+claiming, creating and running are separate actions; never claim credits or start a run for the person.
+
+Reading or installing the skill needs no API credential. If personal API access is unavailable or device sign-in
+requires funding, open the chosen Console's `/build?view=onboarding` to prepare and confirm the plan before the
+person claims relevant credits. Preserve their brief and choices in the handoff. Resume supported authentication
+only when its requirements are met; do not send them through repeated device codes or a claim-before-plan loop.
+If the shared skill is unavailable, explain that and finish creation in the chosen Console; do not invent its API.
+
+After creation, read the saved agent and report its title, description, model, harness, compute and Console link.
+Do not treat a confirmed plan or pending build as a created agent. Ask through the question tool whether they want
+an optional first run or to stop here, unless they already requested a run. Start it only after that explicit request,
+using the shared package's run workflow and the saved agent ID. Otherwise stop with the agent available and no run
+started. Skip the deployment recipe.
 
 #### Deploy an existing agent
 
