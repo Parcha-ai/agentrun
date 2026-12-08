@@ -59,7 +59,7 @@ import { ExecError, type ExecRead, killExec, type ProcessCall, readExec, type St
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { isTerminalStatus } from "./run-status.js";
-import { pinnedImage } from "./image-builds.js";
+import { STARTED_IMAGE_PREFIX, startedImage } from "./image-builds.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
@@ -815,7 +815,7 @@ const imageOf = async (deps: ComputersDeps, run: RunRead): Promise<Json | null> 
   if (run.labels?.[WALK.image] === undefined && isObject(sized) && sized.via === "configuration") return null;
   const image = run.computer?.image;
   if (isImageSpec(image) && imageSpecIssues(image, "image").length > 0) return null;
-  return askedImage(deps, image, String(run.computer?.provider ?? ""));
+  return askedImage(deps, image, run.run_id);
 };
 
 /** How a walk's first run differs from what a retry under its key asks (`kind`, `named` unless auto, `needs`), in words;
@@ -853,7 +853,8 @@ async function walkOf(call: Dispatch, first: string): Promise<Walk> {
 
 /** Where a walk is after one step: still starting on `provider`; up, its computer the run `run`; or over, with its
  *  refusal. `tried` says what came of each attempt so far. */
-type Step = { state: "starting"; provider: string; tried: Json[] } | { state: "up"; run: RunRead; provider: string; tried: Json[] } | { state: "over"; refusal: Error };
+/** `runId`: a starting step's attempt, where it has one to read (its image's id, askedImage). */
+type Step = { state: "starting"; provider: string; tried: Json[]; runId?: string } |{ state: "up"; run: RunRead; provider: string; tried: Json[] } | { state: "over"; refusal: Error };
 
 /** A walk's record (deps.walks, under walkKey): `at`, the attempt that is on, each one before it done for (let go, or
  *  being let go); `stopped`, let go by DELETE, so nothing more is made. A walk has none until it first moves on to a
@@ -894,14 +895,17 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
   // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
   // up that long is kept up by calls, and its next read must not write the file again.
-  const files = await deps.walks.all({ prefix: SIZE_FILE_PREFIX });
-  await Promise.all(
-    files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
-      // A read refused another way says nothing of the run: kept for the next sweep.
-      const run = await readRun(call, row.key.slice(SIZE_FILE_PREFIX.length)).catch(() => null);
-      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
-    }),
-  );
+  // The image a held computer's run started from (image-builds.ts keepStartedImage) goes the same way.
+  for (const prefix of [SIZE_FILE_PREFIX, STARTED_IMAGE_PREFIX]) {
+    const files = await deps.walks.all({ prefix });
+    await Promise.all(
+      files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+        // A read refused another way says nothing of the run: kept for the next sweep.
+        const run = await readRun(call, row.key.slice(prefix.length)).catch(() => null);
+        if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+      }),
+    );
+  }
   // A command's kept end goes EXEC_KEEP_MS after it was kept; one never kept, past the same age as a size file's, once
   // its computer's run has ended (nothing is left to read it from).
   const execs = await deps.walks.all({ prefix: EXEC_PREFIX });
@@ -981,14 +985,14 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   }
   const age = Date.now() - Date.parse(run.created_at ?? "");
   // Still coming up; or released and its end on its way, read again next step.
-  if (!over && (run.computer?.held?.state === "released" || !(age >= startMs))) return { state: "starting", provider, tried };
+  if (!over && (run.computer?.held?.state === "released" || !(age >= startMs))) return { state: "starting", provider, tried, runId: run.run_id };
   // Done for, its provider the last: let go, and the walk over. No record is needed: nothing comes after it.
   if (k + 1 >= walk.plan.length) return moveOn(call, deps, walk, k + 1, replay, record);
   // Done for. The record moves on first, so the attempt's end (the cancel that lets it go) is never read as the walk's:
   // a reader after this one, here or on a server after this one stopped, makes the next attempt this step would have.
   const now = await recordSet(deps, first, record, { at: k + 1 });
   if (now?.stopped) return endStep(call, deps, walk, replay, "stopped");
-  if (now === undefined || now.at <= k) return { state: "starting", provider, tried };
+  if (now === undefined || now.at <= k) return { state: "starting", provider, tried, runId: run.run_id };
   return moveOn(call, deps, walk, now.at, replay, now);
 }
 
@@ -1064,14 +1068,15 @@ const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, {
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}), and
  *  the image it asked as imageOf says it on the provider it is on (a spec's id null while it is built), null for none. */
-const startingAnswer = async (deps: ComputersDeps, first: string, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first, kind, state: "starting", provider: at.provider, image: await askedImage(deps, needs.image, at.provider), tried: at.tried });
+const startingAnswer = async (deps: ComputersDeps, first: string, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first, kind, state: "starting", provider: at.provider, image: await askedImage(deps, needs.image, at.runId), tried: at.tried });
 
-/** An image asked of `provider` as imageOf answers it: a name, itself; a spec, its FROM ref and its pin there (null
- *  until it is built); null for none asked. */
-async function askedImage(deps: ComputersDeps, image: CallerImage | undefined, provider: string): Promise<Json | null> {
+/** An image asked as imageOf answers it: a name, itself; a spec, its FROM ref and the image run `runId`'s claim started
+ *  from (image-builds.ts startedImage), never the shared pin, which another account's build or a heal moves: null until
+ *  that claim has it (a first build takes minutes), and for a walk still starting (no run to read); null for none asked. */
+async function askedImage(deps: ComputersDeps, image: CallerImage | undefined, runId: string | undefined): Promise<Json | null> {
   if (image === undefined) return null;
   if (typeof image === "string") return { ref: image, id: image };
-  return { ref: image.from, id: (await pinnedImage(deps.walks, provider, image))?.id ?? null };
+  return { ref: image.from, id: (runId === undefined ? undefined : await startedImage(deps.walks, runId)) ?? null };
 }
 
 /** Steps walk `first` every pollMs until it ends: 201 with its computer up, or its refusal. */
@@ -1151,7 +1156,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     throw passed(created);
   }
   const whyOf = (provider: string): Json | string => candidates.find((one) => one.provider === provider)?.why ?? "named";
-  if (!ask.wait) return { status: 202, body: await startingAnswer(deps, first, ask.kind, ask.needs, { state: "starting", provider: plan[0]!, tried: [] }), headers: { location: `/v2/computers/held/${first}` } };
+  if (!ask.wait) return { status: 202, body: await startingAnswer(deps, first, ask.kind, ask.needs, { state: "starting", provider: plan[0]!, tried: [], runId: first }), headers: { location: `/v2/computers/held/${first}` } };
   return untilDone(call, deps, first, ask.kind, whyOf, false);
 }
 

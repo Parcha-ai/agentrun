@@ -241,10 +241,12 @@ __all__ = [
     "DefinitionCliLearning",
     "DefinitionComputer",
     "DefinitionComputerGpu",
+    "DefinitionComputerImage",
     "DefinitionInput",
     "DefinitionInputCliLearning",
     "DefinitionInputComputer",
     "DefinitionInputComputerGpu",
+    "DefinitionInputComputerImage",
     "DefinitionInputLearning",
     "DefinitionInputModelTiers",
     "DefinitionInputNative",
@@ -1195,6 +1197,7 @@ __all__ = [
     "RunComputer",
     "RunComputerGpu",
     "RunComputerHeld",
+    "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateInline",
@@ -1278,6 +1281,7 @@ __all__ = [
     "RunSummaryComputer",
     "RunSummaryComputerGpu",
     "RunSummaryComputerHeld",
+    "RunSummaryComputerImage",
     "RunSummaryFactory",
     "RunSummaryFactoryChildrenItem",
     "RunSummaryFactoryControls",
@@ -1867,7 +1871,7 @@ class _DefinitionComputerRequired(TypedDict):
 
 class DefinitionComputer(_DefinitionComputerRequired, total=False):
     provider: str
-    image: str
+    image: str | DefinitionComputerImage
     gpu: DefinitionComputerGpu
     cpus: float
     memory_mb: int
@@ -1876,6 +1880,14 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     exec: bool
     record: bool
     needs: list[str]
+
+
+_DefinitionComputerImageRequired = TypedDict("_DefinitionComputerImageRequired", {"from": "str"})
+_DefinitionComputerImageOptional = TypedDict("_DefinitionComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class DefinitionComputerImage(_DefinitionComputerImageRequired, _DefinitionComputerImageOptional):
+    pass
 
 
 class DefinitionComputerGpu(TypedDict):
@@ -2394,7 +2406,7 @@ class _DefinitionInputComputerRequired(TypedDict):
 
 class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     provider: str
-    image: str
+    image: str | DefinitionInputComputerImage
     gpu: DefinitionInputComputerGpu
     cpus: float
     memory_mb: int
@@ -2403,6 +2415,14 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     exec: bool
     record: bool
     needs: list[str]
+
+
+_DefinitionInputComputerImageRequired = TypedDict("_DefinitionInputComputerImageRequired", {"from": "str"})
+_DefinitionInputComputerImageOptional = TypedDict("_DefinitionInputComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class DefinitionInputComputerImage(_DefinitionInputComputerImageRequired, _DefinitionInputComputerImageOptional):
+    pass
 
 
 class DefinitionInputComputerGpu(TypedDict):
@@ -3881,12 +3901,20 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
-    image: str
+    image: str | RunSummaryComputerImage
     gpu: RunSummaryComputerGpu
     cpus: float
     memory_mb: int
     why: str
     held: RunSummaryComputerHeld
+
+
+_RunSummaryComputerImageRequired = TypedDict("_RunSummaryComputerImageRequired", {"from": "str"})
+_RunSummaryComputerImageOptional = TypedDict("_RunSummaryComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class RunSummaryComputerImage(_RunSummaryComputerImageRequired, _RunSummaryComputerImageOptional):
+    pass
 
 
 class RunSummaryComputerGpu(TypedDict):
@@ -7323,12 +7351,20 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
-    image: str
+    image: str | RunComputerImage
     gpu: RunComputerGpu
     cpus: float
     memory_mb: int
     why: str
     held: RunComputerHeld
+
+
+_RunComputerImageRequired = TypedDict("_RunComputerImageRequired", {"from": "str"})
+_RunComputerImageOptional = TypedDict("_RunComputerImageOptional", {"build": "list[str]", "env": "dict[str, str]"}, total=False)
+
+
+class RunComputerImage(_RunComputerImageRequired, _RunComputerImageOptional):
+    pass
 
 
 class RunComputerGpu(TypedDict):

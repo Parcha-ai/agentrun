@@ -445,13 +445,16 @@ export function shellPlaceOf(mounts: boolean, mode: 1 | 2, noExec: string | unde
 /** The kind of the run's folder a computer of `kind` on `entry` holds in `mode` (folderKindOf), or undefined for none:
  *  the kind has files and exec (a configuration of the provider that serves the kind offers both) and the provider takes
  *  the mode's folder. A phone and a browser never do. `gpuMounts`: folderKindOf's. */
-function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: readonly KindCapabilities[], mode: 1 | 2, gpuMounts?: readonly string[]): MountKind | undefined {
+function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: readonly KindCapabilities[], mode: 1 | 2, gpuMounts?: readonly string[], callerImage = false): MountKind | undefined {
   const shell = serving.some((one) => one.groups.includes("files") && one.groups.includes("exec"));
   if (!((kind === "sandbox" || kind === "desktop") && shell)) return undefined;
   // Configurations made on dial by their own options take no Archil mount either (mountsOf), as entryHere's settings'
   // dial. `entry` holds its keyed mounts already: no key is read again.
   const dialed = serving.every((one) => dials(entry, one.options ?? {}));
-  return folderKindOf(dialed ? { ...entry, ...mountsOf(entry, () => false, true) } : entry, mode, gpuMounts);
+  const here = dialed ? { ...entry, ...mountsOf(entry, () => false, true) } : entry;
+  // A caller's own image (by name, or built from a spec) has no Archil client or root helper (box/Dockerfile's): no
+  // Archil mount in it, a synced folder where the provider takes one.
+  return folderKindOf(callerImage ? { mounts: here.mounts } : here, mode, gpuMounts);
 }
 
 /** The configurations of `entry` that serve `kind`. */
@@ -460,27 +463,27 @@ const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: Provi
 /** What computer `setting` selects before anything starts, as the claim picks it (resolveComputer): its kind, its
  *  provider's entry, and the configuration serving the kind that its image selects (imageChoice). Undefined for kind
  *  none, an unknown kind or provider, or no such configuration. `registry` is as this server has it (registryHere). */
-function selectedFor(setting: ComputerSetting, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">): { kind: ComputerSettingKind; entry: ProviderEntry; configuration: KindCapabilities } | undefined {
+function selectedFor(setting: ComputerSetting, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">): { kind: ComputerSettingKind; entry: ProviderEntry; configuration: KindCapabilities; callerImage: boolean } | undefined {
   const kind = setting.kind as ComputerSettingKind;
   if (kind === "none" || !Object.hasOwn(registry.SETTING_KINDS, kind)) return undefined;
   const entry = registry.PROVIDERS.find((one) => one.id === setting.provider);
   const chosen = entry && imageChoice(entry, servingOf(registry, entry, kind), setting.image, kind);
-  return entry && chosen && "configuration" in chosen ? { kind, entry, configuration: chosen.configuration } : undefined;
+  return entry && chosen && "configuration" in chosen ? { kind, entry, configuration: chosen.configuration, callerImage: chosen.caller !== undefined } : undefined;
 }
 
 /** The kind of the run's folder a computer of `setting` on `entry`'s `configuration` holds in `mode` (folderOf), or
- *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs. By what the
- *  computer is, whatever its agent may run there (`exec`): the mount is serve's own calls. resolveComputer's folder, and
- *  runFolderOf's. */
-const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2): MountKind | undefined =>
-  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
+ *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs; never Archil's in
+ *  a caller's own image (`callerImage`). By what the computer is, whatever its agent may run there (`exec`): the mount
+ *  is serve's own calls. resolveComputer's folder, and runFolderOf's. */
+const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2, callerImage: boolean): MountKind | undefined =>
+  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined, callerImage);
 
 /** The kind of the run's folder a run of an agent with computer `setting` holds in `mode`, read off the setting and the
  *  kind registry before anything starts (selectedFor, settingFolderOf): a bind, an Archil mount or a synced folder, or
  *  undefined for none (kind none, a computer that holds no folder, or a setting the claim refuses). */
 export function runFolderOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">): MountKind | undefined {
   const selected = selectedFor(setting, registry);
-  return selected && settingFolderOf(setting, selected.kind, selected.entry, selected.configuration, mode);
+  return selected && settingFolderOf(setting, selected.kind, selected.entry, selected.configuration, mode, selected.callerImage);
 }
 
 /**
@@ -497,7 +500,7 @@ export function runShellOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick
   const selected = selectedFor(setting, registry);
   // An agent whose computer runs no programs of its own has no shell anywhere: not its computer's, not Archil's exec.
   if (!selected || noPrograms(setting)) return "none";
-  const mounts = folderOf(selected.kind, selected.entry, [selected.configuration], mode) !== undefined;
+  const mounts = folderOf(selected.kind, selected.entry, [selected.configuration], mode, undefined, selected.callerImage) !== undefined;
   if (selected.kind === "sandbox" && !mounts) return "none";
   return shellPlaceOf(mounts, mode, noExec);
 }
@@ -595,9 +598,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files. None at all where it is
   // held with no agent (noFolder).
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
-  const folder = noFolder ? undefined : settingFolderOf(setting, kind, entry, configuration, mode);
+  const folder = noFolder ? undefined : settingFolderOf(setting, kind, entry, configuration, mode, caller !== undefined);
   const mounts = folder !== undefined;
   if (kind === "sandbox" && folder === undefined && !noFolder) {
+    // Archil's client and root helper are in the provider's own image alone: a caller's image holds no Archil mount.
+    if (mode === 2 && caller !== undefined && settingFolderOf(setting, kind, entry, configuration, mode, false) === "archil") return { refused: `${aLabel(entry.label, true)} sandbox holds the run's folder through an Archil mount, whose client is in ${entry.label}'s own image alone: one started from this agent's own image can't hold it. Remove the image for this agent's computer in ${SETTINGS}, or pick a sandbox that syncs the folder.` };
     if (mode === 1) return { refused: `Mode 1 runs a sandbox only on Docker: ${aLabel(entry.label)} sandbox can't reach the run's folder on this machine. Pick Docker for this agent's computer in ${SETTINGS}, or another kind of computer.` };
     if (entry.mounts.includes("bind")) return { refused: `Mode 2 keeps workspaces on Archil; a local Docker computer can't mount them. Pick a remote sandbox for this agent's computer in ${SETTINGS}, or no computer.` };
     const why = unmountedWhy(entry);

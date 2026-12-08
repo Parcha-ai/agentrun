@@ -524,7 +524,7 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   }
 });
 
-test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that names that template is taken, as one that names none; another is refused naming it; unset, E2B offers no image to name", async () => {
+test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that names that template is taken, as one that names none; another name is the caller's own template, whose sandbox syncs the run's folder (no Archil client in it); unset, the name is the caller's own too", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { registryHere, resolveComputer: resolveHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");
   const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
@@ -539,11 +539,31 @@ test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that n
     assert.deepEqual(resolved.folder, (await resolveHere({ kind, provider: "e2b" }, mode, named, side)).folder, "as the setting that names none");
   }
   assert.equal(shellOf({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, named), "computer");
-  assert.deepEqual(await resolveHere({ kind: "sandbox", provider: "e2b", image: "windows" }, 2, named, side), { refused: 'E2B has no sandbox image "windows". It offers the sandbox image osworld-ubuntu: pick one for this agent\'s computer in Settings → Computers.' });
+  const own = await resolveHere({ kind: "sandbox", provider: "e2b", image: "windows" }, 2, named, side);
+  assert.deepEqual([own.refused, own.folder], [undefined, "sync"], "another name: the caller's own template, its folder synced");
   const unset = await registryHere(real, async () => undefined);
   assert.equal(unset.PROVIDERS.find((one) => one.id === "e2b"), REAL.find((one) => one.id === "e2b"), "E2B as it is");
-  assert.deepEqual(await resolveHere({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset, side), { refused: 'E2B has no sandbox image "osworld-ubuntu". It offers no sandbox image to choose: remove the image for this agent\'s computer in Settings → Computers.' });
-  assert.equal(shellOf({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset), "none", "a refused setting runs nothing");
+  const ownUnset = await resolveHere({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset, side);
+  assert.deepEqual([ownUnset.refused, ownUnset.folder], [undefined, "sync"], "unset: the caller's own template");
+  assert.equal(shellOf({ kind: "sandbox", provider: "e2b", image: "osworld-ubuntu" }, 2, unset), "computer");
+  // A desktop names E2B's own images alone: another is refused, naming the one it offers.
+  assert.match((await resolveHere({ kind: "desktop", provider: "e2b", image: "windows" }, 2, named, side)).refused, /E2B has no desktop image "windows"\. It offers the desktop image osworld-ubuntu/);
+});
+
+test("a sandbox started from the caller's own image, by name or built from a spec, holds the run's folder synced in Mode 2, never Archil's mount (its client is in the provider's own image alone); the provider's own image keeps Archil's", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
+  const { runFolderOf } = await import("../dist/workspace/resolve-computer.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-key", MODAL_TOKEN_SECRET: "not-a-secret", E2B_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts") };
+  const spec = { from: "python:3.12-slim", build: ["pip install requests"] };
+  for (const provider of ["modal", "e2b"]) {
+    assert.equal(runFolderOf({ kind: "sandbox", provider }, 2, real), "archil", `${provider}'s own image`);
+    for (const image of [spec, "my-own-image"]) {
+      assert.equal(runFolderOf({ kind: "sandbox", provider, image }, 2, real), "sync", `${provider}, ${JSON.stringify(image)}`);
+      assert.equal((await resolveHere({ kind: "sandbox", provider, image }, 2, real, side)).folder, "sync", `${provider}'s start, as the run reads it`);
+    }
+  }
 });
 
 test("registryHere: a connect setting no provider knows leaves that provider on exec, for it to refuse when made, and every other provider as it is", async () => {

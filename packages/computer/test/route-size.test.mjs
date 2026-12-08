@@ -108,7 +108,9 @@ test("Daytona's sizes: its default 1 CPU / 1 GB, and its three sized snapshots, 
 	assert.deepEqual(route({ type: "daytona-medium", cpus: 1 }, [daytona]).picks[0].size, { via: "configuration", name: "daytona-medium", cpus: 2, memoryGb: 4, diskGb: 8 }, "a type by name: its own size, never the default's");
 	assert.equal(reasons(route({ image: "daytona-small", cpus: 2 }, [daytona]).skipped).daytona, 'Daytona\'s sandbox image "daytona-small" is its "daytona-small" type, which is not the size asked: that is "daytona-medium"');
 	assert.equal(reasons(route({ type: "daytona-small", cpus: 2 }, [daytona]).skipped).daytona, 'Daytona\'s sandbox type "daytona-small" is not the size asked: that is "daytona-medium"');
-	assert.equal(reasons(route({ image: "nope" }, [daytona]).skipped).daytona, 'Daytona has no sandbox image "nope": its sandbox images are daytona-small, daytona-medium, daytona-large');
+	// Another name is the caller's own snapshot (needs.image): routed with no type of Daytona's pinned.
+	const own = route({ image: "nope" }, [daytona]);
+	assert.deepEqual([own.picks.map((pick) => pick.provider), own.picks[0].setting, own.skipped], [["daytona"], undefined, []]);
 	assert.match(reasons(route({ cpus: 8 }, [daytona]).skipped).daytona, /^Daytona gives no computer of 8 CPUs or more: its sizes are daytona-small \(1 CPUs, 1 GB, 3 GB disk\); daytona-medium/);
 });
 

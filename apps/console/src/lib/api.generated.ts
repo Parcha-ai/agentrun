@@ -450,7 +450,11 @@ export interface components {
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
       provider?: string;
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
@@ -1129,7 +1133,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
@@ -1518,7 +1526,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;

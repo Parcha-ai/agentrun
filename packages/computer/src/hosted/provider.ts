@@ -1424,8 +1424,8 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	async buildImage(image: ImageSpec, { signal, onProgress }: CallContext & { onProgress?: (words: string) => void } = {}): Promise<Result<string>> {
 		const build = this.host.buildImage;
-		if (build === undefined) return this.#fail("unsupported", `${this.#label} builds no image from a spec`);
-		if (this.host.facts.connect === "dial") return this.#fail("unsupported", `${this.#label} computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone`);
+		const refused = this.buildRefusal();
+		if (build === undefined || refused !== undefined) return this.#fail("unsupported", refused ?? `${this.#label} builds no image from a spec`);
 		const issues = imageSpecIssues(image, "image");
 		if (issues.length > 0) return this.#fail("invalid", issues.map(({ message }) => message).join("; "));
 		const name = builtImageName(image);
@@ -1437,6 +1437,14 @@ export class HostedProvider implements ComputerProvider {
 			}
 		};
 		return this.#call(`the build of the image ${name} (FROM ${image.from})`, (ctx) => build.call(this.host, image, name, say, ctx), BAKE_BUILD_MS, signal);
+	}
+
+	/** The provider contract's buildRefusal: none where the host builds and its machines are exec'd; a machine that dials
+	 *  this server takes the box image's agentrun-dial, which an image built from a spec lacks. */
+	buildRefusal(): string | undefined {
+		if (this.host.buildImage === undefined) return `${this.#label} builds no image from a spec`;
+		if (this.host.facts.connect === "dial") return `${this.#label} computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone`;
+		return undefined;
 	}
 
 	/** The provider contract's hasImage: the host's (MachineHost.hasImage), within requestMs; unsupported where it has none. */

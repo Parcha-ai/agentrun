@@ -30,6 +30,21 @@ export async function pinnedImage(settings: Pick<Settings, "get">, provider: str
   return pinOf(await settings.get(imageKey(provider, spec)));
 }
 
+/** Where the image a held computer's run started from is kept, by run: the pin is shared and moves (another account's
+ *  build, a heal), so a held computer reads its own image here, never the pin (computers-held.ts imageOf). */
+export const STARTED_IMAGE_PREFIX = "computers.started-image.";
+
+/** The image run `runId`'s claim starts its computer from, kept for its read. */
+export async function keepStartedImage(settings: Pick<Settings, "put">, runId: string, id: string): Promise<void> {
+  await settings.put(`${STARTED_IMAGE_PREFIX}${runId}`, { id });
+}
+
+/** The image run `runId`'s computer started from (keepStartedImage), where one is kept. */
+export async function startedImage(settings: Pick<Settings, "get">, runId: string): Promise<string | undefined> {
+  const row = (await settings.get(`${STARTED_IMAGE_PREFIX}${runId}`)) as { id?: unknown } | null | undefined;
+  return typeof row?.id === "string" && row.id !== "" ? row.id : undefined;
+}
+
 /** The spec's pin on `provider` dropped, while it is still `pin`: its image is gone at the vendor (hasImage false). */
 export async function dropPin(settings: Pick<Settings, "removeIf">, provider: string, spec: ImageSpec, pin: PinnedImage): Promise<boolean> {
   return settings.removeIf(imageKey(provider, spec), pin);
@@ -37,14 +52,12 @@ export async function dropPin(settings: Pick<Settings, "removeIf">, provider: st
 
 /**
  * `pin` kept for the spec on `provider`: put where none is; where `had` was read (another account's), replaced while it
- * still holds it. The pin kept after: this one, or one another claim put first for the same account, whose image is the
- * same spec's.
+ * still holds it. The image the claim starts from after: the pin kept where it is this account's (this one, or one
+ * another claim of the same account put first, whose image is the same spec's), else this claim's own build, which its
+ * keys can read where another account's image they can't.
  */
 export async function pinImage(settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, provider: string, spec: ImageSpec, pin: PinnedImage, had: PinnedImage | undefined): Promise<PinnedImage> {
   const key = imageKey(provider, spec);
-  if (had !== undefined) {
-    if (await settings.replaceIf(key, had, pin)) return pin;
-    return (await pinnedImage(settings, provider, spec)) ?? pin;
-  }
-  return pinOf(await settings.putIfAbsent(key, pin)) ?? pin;
+  const kept = had !== undefined ? ((await settings.replaceIf(key, had, pin)) ? pin : await pinnedImage(settings, provider, spec)) : pinOf(await settings.putIfAbsent(key, pin));
+  return kept?.account === pin.account ? kept : pin;
 }

@@ -57,7 +57,10 @@ test("a spec's Dockerfile: FROM its ref, its env as one ENV of double-quoted val
 	const declared = `mkdir -p /etc/agentrun && printf '%s\\n' "B=$B" "PATH=$PATH" "Z=$Z" > /etc/agentrun/image.env`;
 	assert.equal(imageEnvStep(spec), declared);
 	assert.equal(imageEnvStep({ from: "python:3.12-slim" }), undefined);
-	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', `RUN ${declared}`, "RUN pip install requests", 'RUN echo "$APP_MODE" > /etc/mode']);
+	// USER root first: a base image that declares another user still runs every step as root (the env file under /etc,
+	// a package install), as E2B's runCmd does with user root.
+	assert.deepEqual(imageSpecLayers(spec), ["USER root", 'ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', `RUN ${declared}`, "RUN pip install requests", 'RUN echo "$APP_MODE" > /etc/mode']);
+	assert.deepEqual(imageSpecLayers({ from: "python:3.12-slim", env: { A: "1" } })[0], "USER root", "an env alone writes the env file as root too");
 	assert.equal(imageSpecDockerfile(spec), `FROM public.ecr.aws/org/app:vllm-0.32.0\n${imageSpecLayers(spec).join("\n")}\n`);
 	assert.deepEqual(imageSpecLayers({ from: "python:3.12-slim" }), []);
 });
@@ -171,6 +174,9 @@ test("buildImage refuses before any vendor call: an invalid spec, and computers 
 	const refused = await dialing.buildImage(SPEC);
 	assert.deepEqual([refused.ok, refused.error?.code], [false, "unsupported"]);
 	assert.match(refused.error.message, /builds no image from a spec|dial this server/);
+	// The same words with no call at all, for a caller that holds a pin of an earlier build (buildRefusal).
+	assert.equal(dialing.buildRefusal(), refused.error.message);
+	assert.equal(provider.buildRefusal(), undefined, "Modal on exec builds");
 });
 
 /** Daytona's API as a recorder: routes "<METHOD> <path>" to a reply or a function of the request; anything else 404. */

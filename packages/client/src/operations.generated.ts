@@ -191,7 +191,11 @@ export type DefinitionInput = {
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
     provider?: string;
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -401,7 +405,11 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -908,7 +916,11 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;

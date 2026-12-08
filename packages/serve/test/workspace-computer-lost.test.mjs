@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
+import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { KEEP_MS, readKept, writeKept } from "../dist/workspace/computer-kept.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -88,7 +89,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, image, pins = {} } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -105,8 +106,12 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
+  // The image pins the store holds before the claim (image-builds.ts), by key.
+  for (const [key, pin] of Object.entries(pins)) await store.settings.put(key, pin);
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
+  // `gone`: the images the vendor no longer holds (a create from one is refused, hasImage says false); `built`: each
+  // build of a spec, which answers img-<n>.
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, fail: () => undefined, releaseFails: false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE, gone: new Set(), built: [] };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -119,9 +124,16 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     check: () => [],
     prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
     list: async () => ({ ok: true, value: [] }),
+    buildRefusal: () => undefined,
+    async buildImage(spec) {
+      record.built.push(spec);
+      return { ok: true, value: `img-${record.built.length}` };
+    },
+    hasImage: async (image) => ({ ok: true, value: !record.gone.has(image) }),
     async create(spec, context) {
       record.requests.push(context.requestId);
       await record.gate;
+      if (record.gone.has(spec.image)) return { ok: false, error: { code: "invalid", message: `Snapshot ${spec.image} not found` } };
       if (record.refuse > 0) {
         record.refuse -= 1;
         return { ok: false, error: record.refusal };
@@ -186,7 +198,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   }
   const workspace = new Proxy(local, { get: (target, key) => (key in own ? own[key] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
-  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "sandbox", provider: vendor } }, store, {
+  const at = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "sandbox", provider: vendor, ...(image === undefined ? {} : { image }) } }, store, {
     mode: 2,
     kinds: KINDS,
     sealKey,
@@ -308,6 +320,22 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
   const puts = disk.calls.slice(before).filter((call) => call.op === "putObject" && call.key.startsWith(`${SYNCED}/`)).map((call) => call.key);
   assert.deepEqual(puts, [`${SYNCED}/out.txt`], "the one file the exec wrote: the folder pushed into c2 is not put back");
+  await answer.release();
+});
+
+test("a sandbox whose stale image pin its start healed, then lost: the new one starts from the rebuilt image, never the gone one", async () => {
+  const disk = new FakeArchilDisk();
+  const spec = { from: "python:3.12-slim", build: ["pip install requests"] };
+  const pins = { [imageKey("daytona", spec)]: { id: "img-gone", account: accountOf("daytona", { DAYTONA_API_KEY: "fake-test-key" }) } };
+  const { record, answer, inCall } = await claim({ synced: disk, image: spec, pins, lazy: true, keys: { DAYTONA_API_KEY: "fake-test-key" } });
+  record.gone.add("img-gone");
+  assert.equal((await inCall(...STAT)).ok, true, `made at the first call: ${record.lines.join("\n")}`);
+  assert.deepEqual([record.built.length, record.created.map((one) => one.image)], [1, ["img-1"]], "the gone pin built again once, started from");
+  record.lose = (id, method) => id === "c1" && method === "files.stat";
+  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
+  assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
+  assert.deepEqual(record.created.map((one) => one.image), ["img-1", "img-1"], "the new one from the rebuilt image");
+  assert.equal(record.built.length, 1, "built once");
   await answer.release();
 });
 

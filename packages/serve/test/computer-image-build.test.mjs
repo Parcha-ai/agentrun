@@ -9,14 +9,16 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import Ajv from "ajv";
 import { imageSpecLayers } from "../../computer/dist/index.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
-import { accountOf, imageKey, pinImage, pinnedImage } from "../dist/image-builds.js";
+import { accountOf, imageKey, pinImage, pinnedImage, startedImage } from "../dist/image-builds.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { serve } from "./support.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
 import { memoryWalks } from "./computers-held-fixture.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -63,7 +65,7 @@ function recorder({ gone = new Set(), failing = {} } = {}) {
 
 /** A store with Modal's keys, and a claim of a Modal sandbox from SPEC over `sdk`, its first computer use made (each
  *  create refused by the recorder): what the run is answered, in words. */
-async function claimer(t, sdk) {
+async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
   const { store } = await storeOn(t);
   const sealKey = randomBytes(32);
   await putSealedKey(store, sealKey, "MODAL_TOKEN_ID", "fake-test-modal-token-id-0001");
@@ -71,12 +73,13 @@ async function claimer(t, sdk) {
   const lines = [];
   const claim = async (runId) => {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
-    const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
-      mode: 2, kinds: KINDS, sealKey,
-      providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
-      spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
-    });
     try {
+      // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
+      const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+        mode: 2, kinds: KINDS, sealKey,
+        providers: { modal: async ({ app }) => new Provider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
+        spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line), ...extra,
+      });
       await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     } catch (error) {
       return error.message;
@@ -115,6 +118,41 @@ test("a stale pin heals: a start whose pinned image the vendor no longer has dro
   assert.equal(sdk.builds.length, 3, "one rebuild tried, no more");
   assert.match(refused, /no longer has the image .* built for this spec, and building it again failed/, refused);
   assert.equal(await pinnedImage(store.settings, "modal", SPEC), undefined);
+});
+
+test("a held computer's claim (noFolder) keeps the image its run started from, by run, as the held read says it: the build's, then the pin's, then a heal's rebuild; an agent's run keeps none", async (t) => {
+  const sdk = recorder();
+  const held = await claimer(t, sdk, ModalProvider, { noFolder: true });
+  await held.claim("01a1d0b9-3e8b-7352-9497-a407e2909f31");
+  assert.equal(await startedImage(held.store.settings, "01a1d0b9-3e8b-7352-9497-a407e2909f31"), "im-built1", held.lines.join("\n"));
+  await held.claim("01a1d0b9-3e8b-7352-9497-a407e2909f32");
+  assert.equal(await startedImage(held.store.settings, "01a1d0b9-3e8b-7352-9497-a407e2909f32"), "im-built1", "from the pin");
+  sdk.gone.add("im-built1");
+  await held.claim("01a1d0b9-3e8b-7352-9497-a407e2909f33");
+  assert.equal(await startedImage(held.store.settings, "01a1d0b9-3e8b-7352-9497-a407e2909f33"), "im-built2", "the heal's rebuild");
+  const agent = await claimer(t, recorder());
+  await agent.claim("01a1d0b9-3e8b-7352-9497-a407e2909f34");
+  assert.equal(await startedImage(agent.store.settings, "01a1d0b9-3e8b-7352-9497-a407e2909f34"), undefined);
+});
+
+test("a pin is no start where the provider builds no spec now (its machines dial this server): refused in its words before any create, as a build would be", async (t) => {
+  const sdk = recorder();
+  const { store, claim } = await claimer(t, sdk);
+  await claim("01a1d0b9-3e8b-7352-9497-a407e2909f21");
+  assert.equal((await pinnedImage(store.settings, "modal", SPEC)).id, "im-built1");
+  const words = "Modal computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone";
+  class Dialing extends ModalProvider {
+    buildRefusal() {
+      return words;
+    }
+  }
+  const dialing = await claimer(t, sdk, Dialing);
+  await dialing.store.settings.putIfAbsent(imageKey("modal", SPEC),await pinnedImage(store.settings, "modal", SPEC));
+  const opened = sdk.opened.length;
+  const refused = await dialing.claim("01a1d0b9-3e8b-7352-9497-a407e2909f22");
+  assert.ok(refused.includes(words), refused);
+  assert.equal(sdk.opened.length, opened, "no create from the pin");
+  assert.equal(sdk.builds.length, 1, "nothing built");
 });
 
 test("a sandbox's spec image: built by the provider at its run's first computer use, pinned by provider and spec digest with the account it was built in; the next claim starts from the pin with no build; another account builds again and the pin is its", async (t) => {
@@ -162,6 +200,25 @@ test("a sandbox's spec image: built by the provider at its run's first computer 
   assert.equal((await pinnedImage(store.settings, "modal", SPEC)).id, "im-built2");
 });
 
+test("the served document says a spec wherever an agent's computer.image is: the agent setting it is saved as, and the run's computer field that reads it back, as needs.image does", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const found = [];
+  const walk = (node) => {
+    if (node === null || typeof node !== "object") return;
+    if (typeof node.description === "string" && node.description.startsWith("The image the computer starts from")) found.push(node);
+    for (const value of Object.values(node)) walk(value);
+  };
+  walk(doc);
+  assert.ok(found.length >= 2, `the agent's setting and the run's computer field, wherever the document has them: ${found.length}`);
+  for (const schema of found) {
+    const check = new Ajv({ strict: false }).compile(schema);
+    assert.ok(check(SPEC), `a spec: ${JSON.stringify(check.errors)}`);
+    assert.ok(check("python:3.12-slim"), "a name");
+    assert.ok(!check({ from: "python:3.12-slim", other: 1 }), "a spec takes from, build and env alone");
+  }
+});
+
 test("image pins: one per provider and spec digest (env order aside); the first put for an account is kept; another account's is replaced only while it holds; the account is a hash of the provider and its keys, never a key", async () => {
   const settings = memoryWalks();
   const reordered = { env: { APP_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" };
@@ -177,7 +234,12 @@ test("image pins: one per provider and spec digest (env order aside); the first 
   assert.deepEqual(await pinImage(settings, "modal", reordered, { id: "im-2", account: a }, undefined), { id: "im-1", account: a }, "a race's second put keeps the first");
   const first = await pinnedImage(settings, "modal", SPEC);
   assert.deepEqual(await pinImage(settings, "modal", SPEC, { id: "im-3", account: "b" }, first), { id: "im-3", account: "b" });
-  assert.deepEqual(await pinImage(settings, "modal", SPEC, { id: "im-4", account: "c" }, first), { id: "im-3", account: "b" }, "replaced only while it holds what was read");
+  // Replaced only while it holds what was read; a claim that loses the race to another account starts from its own
+  // build, never from an image its keys can't read.
+  assert.deepEqual(await pinImage(settings, "modal", SPEC, { id: "im-4", account: "c" }, first), { id: "im-4", account: "c" }, "its own build");
+  assert.deepEqual(await pinnedImage(settings, "modal", SPEC), { id: "im-3", account: "b" }, "the pin kept is the winner's");
+  assert.deepEqual(await pinImage(settings, "modal", SPEC, { id: "im-5", account: "d" }, undefined), { id: "im-5", account: "d" }, "a put that finds another account's pin: its own build too");
+  assert.deepEqual(await pinImage(settings, "modal", SPEC, { id: "im-6", account: "b" }, undefined), { id: "im-3", account: "b" }, "the same account's: the pin kept");
   await settings.replaceIf(imageKey("modal", SPEC), await settings.get(imageKey("modal", SPEC)), { id: "", account: "b" });
   assert.equal(await pinnedImage(settings, "modal", SPEC), undefined, "a row with no id is no pin");
 });

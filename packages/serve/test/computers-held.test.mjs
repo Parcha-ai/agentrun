@@ -15,7 +15,7 @@ import { scratch, startRun } from "./support.mjs";
 const { attemptBody, attemptId, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
-const { pinImage } = await import("../dist/image-builds.js");
+const { imageKey, keepStartedImage, pinImage } = await import("../dist/image-builds.js");
 
 const LABEL = "agentrun.mcp:computer";
 const runsLabelled = async (server) => (await server.api("GET", `/runs?label=${LABEL}`)).body.runs;
@@ -969,8 +969,12 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   assert.deepEqual(started.body.image, { ref: "python:3.12-slim", id: null }, "not built yet");
   assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", image: spec });
   assert.equal(routes.bodies[0].labels[WALK.image], builtImageName(spec));
-  // The claim's build pinned (image-builds.ts), as computer-for-claim.ts builtImage puts it.
-  await pinImage(routes.walks, "modal", spec, { id: "im-built1", account: "0123456789abcdef" }, undefined);
+  // A pin alone (another account's build, or another run's) is not this computer's image: id stays null.
+  await pinImage(routes.walks, "modal", spec, { id: "im-other", account: "0123456789abcdef" }, undefined);
+  assert.deepEqual((await routes.route("getHeldComputer", { id: started.body.id })).body.image, { ref: "python:3.12-slim", id: null }, "the shared pin is never read as this computer's");
+  // The image its run's claim started from (computer-for-claim.ts builtImage: keepStartedImage), whatever the pin says after.
+  await keepStartedImage({ put: (key, value) => routes.walks.putIfAbsent(key, value) }, started.body.id, "im-built1");
+  await routes.walks.replaceIf(imageKey("modal", spec), await routes.walks.get(imageKey("modal", spec)), { id: "im-moved", account: "fedcba9876543210" });
   const up = await routes.route("getHeldComputer", { id: started.body.id });
   assert.deepEqual([up.status, up.body.provider, up.body.image], [200, "modal", { ref: "python:3.12-slim", id: "im-built1" }], JSON.stringify(up.body));
   // Reused by its id: a name, as it is.

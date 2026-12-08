@@ -257,7 +257,9 @@ class ModalHost implements MachineHost {
 		const layers = imageSpecLayers(spec);
 		const base = this.#sdk.images.fromRegistry(spec.from);
 		const image = layers.length === 0 ? base : base.dockerfileCommands(layers);
-		say(`Modal builds ${name} FROM ${spec.from}${layers.length === 0 ? "" : ` with ${layers.length} step${layers.length === 1 ? "" : "s"}`}`);
+		// Its steps: the env and each RUN, never the USER root every spec's layers open with.
+		const steps = layers.filter((line) => !line.startsWith("USER ")).length;
+		say(`Modal builds ${name} FROM ${spec.from}${steps === 0 ? "" : ` with ${steps} step${steps === 1 ? "" : "s"}`}`);
 		const built = await image.build((await this.#theApp(true)) as App);
 		if (typeof built?.imageId !== "string" || !MODAL_IMAGE_ID.test(built.imageId)) throw new HostError("vendor", `Modal's build of ${name} answered no image id`);
 		return built.imageId;

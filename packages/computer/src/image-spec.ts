@@ -83,12 +83,15 @@ const quoted = (value: string): string => `"${value.replace(/[\\"]/g, "\\$&")}"`
  * The spec's Dockerfile lines after FROM: its env as one ENV (so the steps see it too), then each step as RUN. One ENV
  * is Docker's rule for every value at once: `$NAME` and `${NAME}` expand from the base image's env (PATH=/x:$PATH puts
  * /x first), never from another entry of the spec; a backslash and a quote are taken as they are. There is no escaped $
- * (Modal's builder refuses one, live 12-08).
+ * (Modal's builder refuses one, live 12-08). USER root before them all: a base image that declares another user still
+ * runs each step as root (the env file under /etc, a package install), as E2B's runCmd runs them with user root; the
+ * computer's programs run as computerd's account whatever the image's user. None for a bare ref.
  */
 export const imageSpecLayers = (spec: ImageSpec): string[] => {
 	const { env, build } = canonicalSpec(spec);
 	const declared = imageEnvStep(spec);
-	return [...(env.length === 0 ? [] : [`ENV ${env.map(([name, value]) => `${name}=${quoted(value)}`).join(" ")}`]), ...(declared === undefined ? [] : [`RUN ${declared}`]), ...build.map((step) => `RUN ${step}`)];
+	const layers = [...(env.length === 0 ? [] : [`ENV ${env.map(([name, value]) => `${name}=${quoted(value)}`).join(" ")}`]), ...(declared === undefined ? [] : [`RUN ${declared}`]), ...build.map((step) => `RUN ${step}`)];
+	return layers.length === 0 ? [] : ["USER root", ...layers];
 };
 
 /** Where a built image declares its env for computerd, which gives every program it (daemon execrun imageEnvPath). */
