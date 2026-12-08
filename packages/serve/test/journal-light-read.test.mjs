@@ -249,6 +249,18 @@ test("what a light read keeps of each end of a string holds the longest key take
   assert.ok(LIGHT_STRING_MAX > 2 * LIGHT_STRING_KEEP, `cut past ${LIGHT_STRING_MAX} bytes, two ends of ${LIGHT_STRING_KEEP}`);
 });
 
+test("a light read keeps of each end what the redactor reads past a shown head, character for character: the two factors are one", async () => {
+  const { WIDEST_FORM_PER_CHARACTER } = await import("../dist/held-form.js");
+  const { MAX_KEY } = await import("../dist/run-keys.js");
+  const { CAPS } = await import("../dist/timeline/index.js");
+  // As stored, a held value's character takes at most WIDEST_FORM_PER_CHARACTER bytes (\uXXXX text seven, percent-encoded
+  // text nine), so the light read's factor is the redactor's own (held-form.ts), never a second figure.
+  const factor = lightKeepOf(["v"]) - lightKeepOf([""]);
+  assert.equal(factor, WIDEST_FORM_PER_CHARACTER, `the light read keeps ${factor} bytes a character; the redactor reads ${WIDEST_FORM_PER_CHARACTER}`);
+  assert.equal(lightKeepOf(["v".repeat(100)]), WIDEST_FORM_PER_CHARACTER * (100 + CAPS.text + 16));
+  assert.equal(LIGHT_STRING_KEEP, WIDEST_FORM_PER_CHARACTER * (MAX_KEY + CAPS.text + 16));
+});
+
 /** `store` counting the bytes (as JSON) of what every journal read hands back, its snapshots' reads too. */
 function counted(store, seen) {
   const reads = (reader) =>
