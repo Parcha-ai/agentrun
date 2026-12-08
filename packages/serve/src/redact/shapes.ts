@@ -48,6 +48,15 @@ type DisplayOnly = Prefix & {
   readonly display: true;
 };
 
+type Release = {
+  readonly kind: "release";
+  readonly id: "aws-secret-access-key" | "quoted-credential-assignment";
+  readonly name: string;
+  readonly scan: "release";
+  readonly pattern: RegExp;
+  readonly sourcePattern?: RegExp;
+};
+
 type Money = Prefix & {
   readonly kind: "money";
   readonly scan: "word";
@@ -57,7 +66,9 @@ type Money = Prefix & {
   readonly digits?: true;
 };
 
-export type ShapeRow = PrefixRun | PrefixFixed | Named | Credential | DisplayOnly | Money;
+type FormatRow = PrefixRun | PrefixFixed | Named | Credential | DisplayOnly;
+
+export type ShapeRow = FormatRow | Release | Money;
 
 /** In matcher order. A display prefix is public format text that can appear in a cut description. */
 export const SHAPE_ROWS: readonly ShapeRow[] = [
@@ -110,6 +121,17 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
   { kind: "format", id: "age-key", prefixes: ["AGE-SECRET-KEY-"], scan: "display", display: true },
   { kind: "format", id: "model-api-key", prefixes: ["sk-ant-", "sk-proj-"], scan: "display", display: true },
 
+  // Release artifacts also refuse credential assignments whose value has no identifying prefix.
+  {
+    kind: "release", id: "aws-secret-access-key", name: "AWS secret access key", scan: "release",
+    pattern: /\baws_secret_access_key\s*[:=]\s*["'][A-Za-z0-9/+=]{40}["']/i,
+  },
+  {
+    kind: "release", id: "quoted-credential-assignment", name: "quoted credential assignment", scan: "release",
+    pattern: /\b(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[=:]\s*["'][A-Za-z0-9_./+=-]{24,}["']/i,
+    sourcePattern: /(?:api[_-]?key|password|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[=:]\s*["'][^"'\n]{8,}["']/i,
+  },
+
   // Learning-only numbers take their meaning from the words before them.
   // Account numbers have at least six digits. A count before the word, a date, a year, or a card's last four stays.
   {
@@ -135,11 +157,11 @@ export const SHAPE_ROWS: readonly ShapeRow[] = [
 
 /** The more specific spelling comes first when public prefixes overlap. */
 export const DISPLAY_PREFIXES = SHAPE_ROWS
-  .filter((row) => row.kind === "format" && row.display)
+  .filter((row): row is FormatRow => row.kind === "format" && row.display === true)
   .flatMap((row) => row.prefixes)
   .sort((a, b) => b.length - a.length);
 
-export const CREDENTIAL_FORMATS = SHAPE_ROWS.filter((row) => row.scan === "credential");
+export const CREDENTIAL_FORMATS = SHAPE_ROWS.filter((row): row is Credential => row.scan === "credential");
 
 export function literalPrefixes(prefixes: readonly string[]): string {
   return prefixes.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");

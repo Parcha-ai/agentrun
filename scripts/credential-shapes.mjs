@@ -1,0 +1,123 @@
+import { readFileSync } from "node:fs";
+
+const artifact = JSON.parse(readFileSync(new URL("../packages/serve/src/redact/shapes.json", import.meta.url), "utf8"));
+if (artifact.version !== 1 || !Array.isArray(artifact.formats)) throw new Error("packages/serve/src/redact/shapes.json has an unsupported credential shape schema");
+
+export const CREDENTIAL_FAMILIES = Object.freeze(artifact.formats);
+const literal = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const credentialProbe = new RegExp(CREDENTIAL_FAMILIES.flatMap((row) => row.prefixes ?? []).map(literal).concat([
+  "aws_secret_access_key",
+  "api[_-]?key",
+  "password",
+  "access[_-]?token",
+  "auth[_-]?token",
+  "client[_-]?secret",
+]).join("|"), "i");
+
+export const couldHoldCredential = (text) => credentialProbe.test(text);
+
+const alnum = (char) => char !== undefined && /[A-Za-z0-9]/.test(char);
+const classes = {
+  "upper-digit": /[A-Z0-9]/,
+  alnum: /[A-Za-z0-9]/,
+  word: /[A-Za-z0-9_]/,
+  part: /[A-Za-z0-9_.-]/,
+  "alnum-dash": /[A-Za-z0-9-]/,
+};
+const bodies = {
+  alnum: /[A-Za-z0-9]/,
+  base64: /[A-Za-z0-9+/=]/,
+  dotted: /[A-Za-z0-9_.-]/,
+  signed: /[A-Za-z0-9_+\/=\-]/,
+};
+
+const runEnd = (text, from, pattern, limit = text.length) => {
+  let end = from;
+  while (end < limit && pattern.test(text[end])) end++;
+  return end;
+};
+
+function namedEnd(text, at, row, prefix) {
+  if (row.id === "private-key-block") {
+    const found = /^-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/.exec(text.slice(at, at + 150));
+    return found ? at + found[0].length : -1;
+  }
+  if (row.id === "agentrun-api-key") {
+    const from = at + prefix.length;
+    const end = runEnd(text, from, classes.part);
+    const body = text.slice(from, end);
+    return body.length >= 43 && /[A-Z0-9]/.test(body) ? end : -1;
+  }
+  if (row.id === "jwt") {
+    const found = /^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.exec(text.slice(at));
+    return found ? at + found[0].length : -1;
+  }
+  if (row.id === "webhook-secret") {
+    const found = /^whsec_[A-Za-z0-9+/]{24,}={0,2}/.exec(text.slice(at));
+    return found ? at + found[0].length : -1;
+  }
+  if (row.id === "url-password") {
+    const found = /^:\/\/[^\s"'\x60<>/:@]+:[^\s"'\x60<>/@]+@/.exec(text.slice(at));
+    return found ? at + found[0].length : -1;
+  }
+  if (row.id === "bearer-token") {
+    if (at > 0 && classes.word.test(text[at - 1])) return -1;
+    const found = /^bearer\s{1,3}([A-Za-z0-9._~+\/-]{20,}={0,2})/i.exec(text.slice(at));
+    return found && /\d/.test(found[1]) ? at + found[0].length : -1;
+  }
+  if (row.id === "url-credential") {
+    const found = /^[?&]([A-Za-z_-]{1,20})=([^&#"'\x60<>\\[\]]{16,})/.exec(text.slice(at));
+    const names = new Set(["apikey", "api_key", "api-key", "accesstoken", "access_token", "access-token", "authtoken", "auth_token", "auth-token", "idtoken", "id_token", "id-token", "refreshtoken", "refresh_token", "refresh-token", "clientsecret", "client_secret", "client-secret", "x-amz-signature", "x-amz-security-token", "x-goog-signature", "token", "secret", "password", "passwd", "signature", "sig"]);
+    return found && names.has(found[1].toLowerCase()) ? at + found[0].length : -1;
+  }
+  return -1;
+}
+
+function endAt(text, at, row, prefix) {
+  if (row.scan === "fixed") {
+    const from = at + prefix.length;
+    return runEnd(text, from, classes[row.chars], from + row.count) === from + row.count ? from + row.count : -1;
+  }
+  if (row.scan === "run") {
+    if (row.nonAlnumStart && alnum(text[at - 1])) return -1;
+    const from = at + prefix.length;
+    const end = runEnd(text, from, classes[row.chars]);
+    return end - from >= row.min ? end : -1;
+  }
+  if (row.scan === "named") return namedEnd(text, at, row, prefix);
+  const previous = text[at - 1];
+  if (alnum(previous) && !(text[at - 2] === "\\" && "nrt".includes(previous))) return -1;
+  const from = at + prefix.length;
+  const end = runEnd(text, from, row.body ? bodies[row.body] : classes.part, Math.min(text.length, from + row.look));
+  const found = new RegExp(row.tail).exec(text.slice(from, end));
+  if (!found) return -1;
+  return row.extend ? runEnd(text, from + found[0].length, classes.part) : from + found[0].length;
+}
+
+export function credentialMatches(text, families = CREDENTIAL_FAMILIES, boundary) {
+  const found = [];
+  for (const row of families) {
+    if (row.scan === "release") {
+      const source = boundary === "source" && row.sourcePattern ? row.sourcePattern : row.pattern;
+      const rawFlags = boundary === "source" && row.sourceFlags ? row.sourceFlags : row.flags;
+      const flags = rawFlags.includes("g") ? rawFlags : rawFlags + "g";
+      for (const match of text.matchAll(new RegExp(source, flags))) found.push({ id: row.id, name: row.name, start: match.index, end: match.index + match[0].length });
+      continue;
+    }
+    const hay = row.ci ? text.toLowerCase() : text;
+    for (const literal of row.prefixes) {
+      const prefix = row.ci ? literal.toLowerCase() : literal;
+      let from = 0;
+      for (;;) {
+        const at = hay.indexOf(prefix, from);
+        if (at < 0) break;
+        const end = endAt(text, at, row, text.slice(at, at + literal.length));
+        if (end >= 0) found.push({ id: row.id, name: row.name, start: at, end });
+        from = at + Math.max(1, literal.length);
+      }
+    }
+  }
+  return found.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export const credentialFamilyIds = (text, families) => [...new Set(credentialMatches(text, families).map(({ id }) => id))];
