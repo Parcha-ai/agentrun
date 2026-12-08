@@ -53,7 +53,7 @@
 // asks one is refused.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { asksSize, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { ExecError, type ExecRead, killExec, type ProcessCall, readExec, type StreamTail } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
@@ -268,19 +268,33 @@ function startAsk(body: Json): StartAsk {
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
  *  the images a GPU computer starts from where the provider takes no other; null for none), the images `image` may
  *  name (imageChoicesOf: the operator's here first; none, the kind's default alone), its sizes, and how its ports are
- *  guarded (its descriptor's ports, "provider_token"; null for a provider that opens none: computer-ports.ts).
+ *  guarded (its descriptor's ports, "provider_token"; null for a provider that opens none: computer-ports.ts, and for a
+ *  computer that dials this server, as its descriptor's connect or its configuration's says, Modal's and Daytona's
+ *  desktops: a port opens through the provider's own exec, which such a computer has none of). A held computer's claim
+ *  makes its provider with no connect setting of the server's, so the configuration is all that can make it dial.
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
   const configuration = configurationOf(serving, entry ? selectingImage(entry, needs.image) : needs.image, entry?.defaultImage?.[kind]);
   const gpu = configuration?.gpu;
+  const dials = entry !== undefined && dialsHere(entry, configuration?.options ?? {});
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
-    ports: entry?.ports ?? null,
+    ports: dials ? null : (entry?.ports ?? null),
   };
+}
+
+/** Whether a computer of `entry` made with `options` dials this server (the computer package's connectOf). A connect it
+ *  doesn't know reads as exec: the provider refuses it in its own words when it is made. */
+function dialsHere(entry: ProviderEntry, options: Readonly<Record<string, unknown>>): boolean {
+  try {
+    return connectOf(entry, options) === "dial";
+  } catch {
+    return false;
+  }
 }
 
 /** A size as these routes answer it (snake case): how the provider gives it (`range`, sized as asked; `type`, a named
