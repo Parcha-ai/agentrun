@@ -16,6 +16,18 @@ not, a `reason`. For a search report:
 - `email_send` sends from the server's own email account. The person saves that account in the console; the token
   can't.
 
+On AgentRun Cloud, start with its tool catalogue: every tool Cloud hosts, each with the exact string that grants it.
+
+```sh
+agentrun api GET '/tools/catalog?source=composio&q=slack'
+```
+
+`source` takes a comma list of `builtin`, `monid`, `fal` and `composio`, and `q` searches; `limit` (1 to 100) and
+`cursor` page through it. A Composio entry says whether the person's own account is `connected`, and points at the
+connect route of step 3 when it is not. `sources.monid.available` says whether Monid tools can run (null when unknown).
+A Monid entry may carry its price; the others carry none, and say why. An MCP client gets the same list from the
+`tools_catalog` tool. The catalogue is Cloud's alone; `agentrun server capabilities` does not include it.
+
 `agentrun mcp-servers list` lists the MCP servers already saved, with their tools. Slack, Gmail and many other apps
 come from Composio. List the toolkits Composio offers, then one toolkit's actions. The body goes on stdin: these routes
 also take a Composio key, so the CLI refuses a body on the command line.
@@ -60,24 +72,47 @@ agentrun agents create --body @report-agent.json
 agentrun agents get morning-report
 ```
 
-Add `harness`, `model` and `computer` as the person chose them. For Slack, grant the send action the toolkit listed,
-as `mcp:<server>/<action slug>` in `tools`, with `<server>` the saved server's name.
+Add `harness`, `model` and `computer` as the person chose them. Each entry of `tools` is a grant string:
+
+- a built-in tool by its name in `capabilities.tools` (`tools_search`, `tools_call` and `codemode` are never granted);
+- fal as `fal`, with the model ids it may use in `tool_settings.fal.models`;
+- a Monid endpoint as `monid:<provider>/<endpoint>`, or a provider's every endpoint as `monid:<provider>/*`;
+- a Composio action on AgentRun Cloud as `mcp:composio-agentrun-<toolkit>/<ACTION>`, or a toolkit's every action as
+  `mcp:composio-agentrun-<toolkit>/*`, the actions as step 1's tools listing names them;
+- any other MCP tool as `mcp:<server>/<tool>`, with `<server>` the saved server's name.
+
+For Slack, grant the one send action the person wants used, not the whole toolkit. A save that names a tool this
+server can't set up answers a `not_set_up_here` warning whose fix says what to do (on Cloud, the connect route of
+step 3).
 
 A run on a schedule has no one watching, so each tool it calls must be allowed. `web_search` and `web_fetch` are
 allowed by default. `email_send` and every MCP tool ask a person by default: set each to allow in `tool_settings`
-(`"mcp:<server>/<action slug>": {"permission": "allow"}`), or set `"approvals": "never"`, which lets every tool that
+(`"mcp:<server>/<action>": {"permission": "allow"}`), or set `"approvals": "never"`, which lets every tool that
 would ask run. Neither lifts `email_send`'s own checks in step 6.
 
 `agentrun agents get` answers the saved agent: check its `tools`, each with its permission, and its `output_schema`.
 
 ## 3. Connect the toolkit's account
 
-A toolkit that needs the person's account (`no_auth` false; Slack and Gmail do) is connected once, by the person, on
-Composio's page. On AgentRun Cloud the person connects it in the console. On a server of your own, the person adds the
-toolkit under Settings, MCP servers, Add from Composio, in the console; when the account is not connected yet the save
-gives them Composio's connect link, and they sign in there. You never handle that sign-in.
+A toolkit that needs the person's account (`no_auth` false; Slack and Gmail do) is connected once, by the person. You
+never handle that sign-in.
 
-Then check it: `agentrun mcp-servers refresh NAME` reads the server again, and `agentrun mcp-servers get NAME` answers
+On AgentRun Cloud, ask for a connect link with the toolkit's lowercase slug:
+
+```sh
+agentrun api POST /connections/slack/link
+agentrun api GET '/connections?toolkit=slack'
+```
+
+The link's answer is `{toolkit, state, console_url?, attempt_id?, expires_at?}`. `state` `connected` means there is
+nothing to do. Otherwise give the person `console_url`: they sign in once if they need to, then accept the provider's
+consent screen, and that is all. Read the connections again until the toolkit's `state` is `connected`; the read may
+take a bounded wait. A run that fails for want of a connection (`needs_connection`) carries a `next_action` of
+`{type: person, url}`: give the person that URL in the same way.
+
+On a server of your own, the person adds the toolkit under Settings, MCP servers, Add from Composio, in the console;
+when the account is not connected yet the save gives them Composio's connect link, and they sign in there. Then
+`agentrun mcp-servers refresh NAME` reads the server again, and `agentrun mcp-servers get NAME` answers
 `composio_account.state`, which must be `connected`. `pending` means the person has not finished the connect page;
 `expired` and `none` mean they connect again.
 
@@ -105,8 +140,11 @@ agentrun triggers fire "$TRIGGER" --idempotency-key dry-run-1
 ```
 
 A firing by hand works with the trigger off, and the same key again answers the same firing without a second run. The
-answer is the firing: `status` `started` with its `run_id`, or `skipped` or `failed` with `reason` or `error`. Then
-`agentrun runs wait RUN_ID`: exit 0 when it completed, 8 when it waits on a person (step 6), 1 when it failed. Then
+answer is the firing: `status` `started` with its `run_id`, or `skipped` or `failed` with `reason` or `error`. On a
+server with a launch hook, whose host starts the runs, it may answer `sent` with `run_id` null, or `due` while a
+start is retried: don't fire again. Read `agentrun triggers firings "$TRIGGER"` until that firing (its `key`) is
+`started` with a `run_id`, or `failed`. Then `agentrun runs wait RUN_ID`: exit 0 when it completed, 8 when it waits
+on a person (step 6), 1 when it failed. Then
 `agentrun runs get RUN_ID`: `result.output` must not be null. Null means the answer missed the schema, and
 `result.output_error` says why; fix the instructions or the schema and fire again with a new key, because a null
 output hands the next run nothing (step 7). Ask the person whether the report reached them, and whether it is what they
@@ -188,5 +226,5 @@ Tell the person the next time in their own zone.
 
 Don't set `max_cost_usd` on the agent, the trigger's target or a run unless the person asks for a spending cap. When
 neither the trigger's target nor the agent sets one, a scheduled run starts with no cap (a hosted server may apply its
-own default, shown in the run's `cost.cap_usd`). A cap too small for a morning's work parks the run at its cap, and the mornings after it
-are skipped until the person raises it.
+own default, shown in the run's `cost.cap_usd`). A cap too small for a morning's work parks the run at its cap, and
+the mornings after it are skipped until the person raises it.
