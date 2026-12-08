@@ -1,6 +1,8 @@
 /** Hosted CLI observation protocol. A connector's receipts, session views and counters commit in one CAS.
  * Observation never launches a run, imports credentials, creates a runnable definition or enables learning. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { SECRET_SHAPES, shapeKinds } from "../redact/match.js";
+import { SHAPE_ROWS } from "../redact/shapes.js";
 import type { Store } from "../store/store.js";
 import { NATIVE_OBSERVATION_HARNESSES, nativeObservationProtocol, type NativeObservationHarness } from "../native/runtimes.js";
 import { ObservationLearning, unboundLearning, type LearningAssociation, type LearningReport } from "./learning.js";
@@ -151,6 +153,27 @@ const uuid = (v: unknown): v is string =>
 const harness = (v: unknown): v is Harness => nativeObservationProtocol(v) !== undefined;
 const safeInt = (v: unknown, min = 0): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+const asciiWord = (v: string | undefined) => v !== undefined && /[A-Za-z0-9_]/.test(v);
+// Full formats use the redactor's matcher. These table-derived prefixes retain the earlier short-marker refusals.
+const legacyLabelSecret = (value: string) => SHAPE_ROWS.some((row) => {
+  if (row.kind !== "format") return false;
+  const text = value.toLowerCase();
+  return row.prefixes.some((raw) => {
+    const spellings = row.id === "sk-key" ? [raw, `${raw.slice(0, -1)}_`] : [raw];
+    return spellings.some((spelling) => {
+      const prefix = spelling.toLowerCase();
+      for (let at = text.indexOf(prefix); at >= 0; at = text.indexOf(prefix, at + 1)) {
+        if (row.id === "sk-key" && !asciiWord(text[at - 1])) return true;
+        if (row.id === "github-token" && raw === row.prefixes[0]) return true;
+        if (row.id === "slack-token" && raw.startsWith("xox") && "baprs".includes(raw[3]!)) return true;
+        if (row.id === "bearer-token" && !asciiWord(text[at - 1]) && /\s/u.test(value[at + raw.length] ?? "")) return true;
+        if (row.id === "aws-access-key" && raw === row.prefixes[0] && /^[A-Z0-9]{12}/i.test(value.slice(at + raw.length))) return true;
+      }
+      return false;
+    });
+  });
+});
+const nativeLabelSecret = (value: string) => legacyLabelSecret(value) || shapeKinds(value, SECRET_SHAPES).length > 0;
 /** Explicit native titles only: no conversation previews, paths, controls or obvious credentials. */
 const sessionLabel = (v: unknown, max: number, project = false): v is string =>
   typeof v === "string" && v.length > 0 && v.length <= max && v.trim() === v &&
@@ -158,7 +181,7 @@ const sessionLabel = (v: unknown, max: number, project = false): v is string =>
   !/\\/.test(v) && !(project && v.includes("/")) &&
   !/(?:^|[\s"'=(])(?:\/\S|~[/\\]|[A-Za-z]:[/\\]|\\\\)/.test(v) &&
   !/\b[a-z][a-z0-9+.-]*:\/\//i.test(v) &&
-  !/\bsk[-_]|ghp_|github_pat_|xox[baprs]-|\bBearer\s|AKIA[A-Z0-9]{12,}/i.test(v);
+  !nativeLabelSecret(v);
 const activities = new Set([
   "unknown",
   "working",

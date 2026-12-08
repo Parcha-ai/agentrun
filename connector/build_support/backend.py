@@ -66,7 +66,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     identity = project["name"].replace("-", "_") + "-" + project["version"]
     name = identity + "-py3-none-any.whl"
     Path(wheel_directory).mkdir(parents=True, exist_ok=True)
-    files = {str(path.relative_to(ROOT / "src")): path.read_bytes() for path in sorted((ROOT / "src").rglob("*.py"))}
+    files = {str(path.relative_to(ROOT / "src")): path.read_bytes() for path in sorted((ROOT / "src").rglob("*"))
+             if path.is_file() and (path.suffix == ".py" or path.name == "secret_shapes.json")}
     files.update({identity + ".dist-info/" + path: content.encode() for path, content in _metadata().items()})
     rows = [
         (path, "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("="), str(len(data)))
@@ -92,7 +93,7 @@ def build_sdist(sdist_directory, config_settings=None):
         for path in sorted(ROOT.rglob("*")):
             relative = path.relative_to(ROOT)
             root_file = str(relative) in {"pyproject.toml", "README.md", "LICENSE", "NOTICE", "PROVENANCE.md"}
-            source_file = relative.parts[0] in {"src", "build_support", "tests"} and relative.suffix == ".py" and not any(part.startswith(".") or part == "__pycache__" for part in relative.parts)
+            source_file = ((relative.parts[0] in {"src", "build_support", "tests"} and relative.suffix == ".py") or str(relative) == "src/agentrun_connector/secret_shapes.json") and not any(part.startswith(".") or part == "__pycache__" for part in relative.parts)
             if path.is_file() and not path.is_symlink() and (root_file or source_file):
                 archive.add(path, arcname=str(Path(identity) / relative), recursive=False)
         # An sdist carries its core metadata as PKG-INFO, which indexes read.

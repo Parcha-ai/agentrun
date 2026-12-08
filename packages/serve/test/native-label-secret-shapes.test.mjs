@@ -119,15 +119,16 @@ json.dump([name for name, value in json.load(sys.stdin) if label(value, project=
 `, source], { input: JSON.stringify(allSamples), encoding: "utf8" })));
 }
 
-function assertFormats(rejected, reader) {
+function assertFormats(rejected, reader, project = false) {
   const missed = formats.map(([id]) => id).filter((id) => !rejected.has(id));
   assert.deepEqual(missed, [], `${reader} protects every portable credential format; missed ${missed.join(", ")}`);
-  for (const id of contextual) assert.equal(rejected.has(id), false, `${reader} does not turn a contextual release rule into a label heuristic: ${id}`);
+  assert.equal(rejected.has("aws-secret-access-key"), project, `${reader} keeps the slash rule independent of contextual credential assignments`);
+  assert.equal(rejected.has("quoted-credential-assignment"), false, `${reader} does not turn a contextual release rule into a label heuristic`);
 }
 
 test("native label readers share the portable credential-format boundary", async () => {
   assertFormats(await serveResults("display_name"), "Serve display name");
-  assertFormats(await serveResults("project_name"), "Serve project name");
+  assertFormats(await serveResults("project_name"), "Serve project name", true);
   assertFormats(connectorResults(false), "connector title");
-  assertFormats(connectorResults(true), "connector project name");
+  assertFormats(connectorResults(true), "connector project name", true);
 });
