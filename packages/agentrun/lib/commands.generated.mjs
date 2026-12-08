@@ -1425,7 +1425,7 @@ export const COMMANDS = [
         "name": "to",
         "type": "string",
         "required": true,
-        "description": "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing."
+        "description": "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing. It is cleaned (`.` parts, repeated and trailing slashes dropped), so `/app`, `/app/` and `/app/.` are one folder, and the answer's `to` is the cleaned path; one that cleans to `/` is refused."
       },
       {
         "name": "ignore",

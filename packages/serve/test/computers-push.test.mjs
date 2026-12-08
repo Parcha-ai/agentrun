@@ -161,6 +161,42 @@ test("pushes into one folder of one computer go one at a time: another while one
   assert.deepEqual([again.unchanged, again.files_hash], [true, done.files_hash]);
 });
 
+test("`to` is cleaned once: /opt/app, /opt/app/ and /opt/app/. are one folder for the hash, the hold and the computer; one that cleans to / is refused", async () => {
+  const walks = memoryWalks();
+  const a = tarOf(TREE);
+  const b = tarOf([file("app/main.py", "b's")]);
+  const first = await pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to: "/opt/app" }));
+  assert.equal(first.to, "/opt/app");
+  const other = fakeComputer();
+  const second = await pushAnswer(other.client, walks, "run-1", b, query({ to: "/opt//app/./" }));
+  assert.deepEqual([second.to, second.unchanged], ["/opt/app", false], "answered by its cleaned folder");
+  const again = await pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to: "/opt/app" }));
+  assert.equal(again.unchanged, false, "b's files are in that folder now: a is sent again");
+
+  const slow = fakeComputer();
+  let finish;
+  slow.state.endWaits = new Promise((resolve) => (finish = resolve));
+  const inFlight = pushAnswer(slow.client, walks, "run-1", b, query({ to: "/opt/app" }));
+  while (!slow.calls.includes("tar.push.end")) await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to: "/opt/app/." })), (error) => error.code === "push_busy", "another spelling of the folder is held too");
+  finish();
+  await inFlight;
+
+  for (const to of ["//", "/.", "/./"]) await assert.rejects(pushAnswer(fakeComputer().client, walks, "run-1", a, query({ to })), (error) => error.code === "input_invalid", to);
+});
+
+test("entry names are cleaned (`.` parts and repeated slashes): two names that clean to one path are refused (400, naming it), and the hash is over the cleaned names", async () => {
+  const duplicate = [file("app/main.py", "one"), file("app/./main.py", "two")];
+  for (const entries of [duplicate, [...duplicate].reverse()]) {
+    assert.throws(() => pushOf(tarOf(entries), []), (error) => (assert.equal(error.code, "bad_request"), assert.match(error.message, /app\/main\.py/), true));
+  }
+  const plain = pushOf(tarOf([dir("app"), file("app/main.py", "x")]), []);
+  const spelled = pushOf(tarOf([dir("./app/"), file("./app//./main.py", "x")]), []);
+  assert.equal(spelled.filesHash, plain.filesHash);
+  assert.deepEqual(untar(spelled.tar).map((one) => one.name), ["app", "app/main.py"], "the archive sent names them cleaned");
+  assert.throws(() => pushOf(tarOf([file("app/../../x", "x")]), []), (error) => error.code === "bad_request");
+});
+
 test("a push in flight that never finished (its server gone) holds the folder for PUSH_HOLD_MS, then the next push takes it", async () => {
   const walks = memoryWalks();
   const to = query({ to: "/opt/app" });

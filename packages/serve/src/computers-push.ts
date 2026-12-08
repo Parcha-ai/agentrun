@@ -107,13 +107,14 @@ function archiveOf(body: Buffer): Buffer {
   }
 }
 
-/** A name as the push keeps it: `./` and trailing `/` dropped; undefined for the top folder itself. One that is absolute
- *  or has a `..` part is refused, as computerd would refuse it. */
+/** A name as the push keeps it, cleaned as the computer unpacks it: its `.` parts and empty ones (`./`, `//`, a trailing
+ *  `/`) dropped; undefined for the top folder itself. One that is absolute or has a `..` part is refused, as computerd
+ *  would refuse it. */
 function nameOf(entry: TarEntry): string | undefined {
-  const name = entry.name.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
-  if (name === "" || name === ".") return undefined;
-  if (name.startsWith("/") || name.split("/").some((part) => part === ".." || part === "")) throw new ApiError("bad_request", `the archive names ${JSON.stringify(entry.name)}: a push's names are relative, with no .. part`);
-  return name;
+  const parts = entry.name.split("/");
+  if (entry.name.startsWith("/") || parts.includes("..")) throw new ApiError("bad_request", `the archive names ${JSON.stringify(entry.name)}: a push's names are relative, with no .. part`);
+  const name = parts.filter((part) => part !== "" && part !== ".").join("/");
+  return name === "" ? undefined : name;
 }
 
 /** What a push sends: the body's entries (files, folders and links), those `ignore` matches left out, as one archive,
@@ -128,9 +129,14 @@ export function pushOf(body: Buffer, patterns: readonly Glob[]): { tar: Buffer; 
     throw new ApiError("bad_request", `the body is no tar archive this server reads: ${(error as Error).message}`);
   }
   const kept: Pushed[] = [];
+  const named = new Map<string, string>();
   for (const entry of entries) {
     const name = nameOf(entry);
     if (name === undefined || ignored(name, patterns)) continue;
+    // Two names that clean to one path unpack to one file, the later winning: its hash would not say which.
+    const before = named.get(name);
+    if (before !== undefined) throw new ApiError("bad_request", `the archive names ${name} twice (${JSON.stringify(before)} and ${JSON.stringify(entry.name)}): a push names each path once`);
+    named.set(name, entry.name);
     if (entry.type === "other") throw new ApiError("bad_request", `the archive holds ${JSON.stringify(entry.name)}, which is no file, folder or symbolic link: a push takes those alone`);
     kept.push({ name, type: entry.type, mode: entry.mode & 0o7777, ...(entry.type === "file" ? { body: entry.body ?? new Uint8Array() } : {}), ...(entry.type === "symlink" ? { link: entry.link ?? "" } : {}) });
   }
@@ -143,12 +149,18 @@ export function pushOf(body: Buffer, patterns: readonly Glob[]): { tar: Buffer; 
 export const PUSH_PREFIX = "computers.push.";
 const pushKey = (runId: string, to: string): string => `${PUSH_PREFIX}${runId}.${createHash("sha256").update(to).digest("hex").slice(0, 16)}`;
 
-/** What POST /computers/held/{id}/push asks, from its query: `to` (an absolute folder), `ignore` (each one), `force`. */
+/**
+ * What POST /computers/held/{id}/push asks, from its query: `to` (an absolute folder), `ignore` (each one), `force`.
+ * `to` is cleaned here, once (its `.` parts, repeated and trailing slashes dropped), and the cleaned path alone is used
+ * after: for the push's row, its hold and every call to the computer, so `/app`, `/app/` and `/app/.` are one folder.
+ * One with a `..` part, or that cleans to `/`, is refused.
+ */
 export function pushAsk(query: URLSearchParams): { to: string; patterns: Glob[]; force: boolean } {
-  const to = query.get("to");
+  const given = query.get("to");
   const force = query.get("force");
+  const to = given === null ? null : `/${given.split("/").filter((part) => part !== "" && part !== ".").join("/")}`;
   const issues = [
-    to === null ? { field: "to", reason: "missing", message: "to is the folder on the computer the archive unpacks into: an absolute path, made where missing" } : !to.startsWith("/") || to.includes("\0") || to.split("/").includes("..") ? { field: "to", reason: "invalid", message: "to is an absolute path with no .. part" } : undefined,
+    given === null ? { field: "to", reason: "missing", message: "to is the folder on the computer the archive unpacks into: an absolute path, made where missing" } : !given.startsWith("/") || given.includes("\0") || given.split("/").includes("..") || to === "/" ? { field: "to", reason: "invalid", message: "to is an absolute path with no .. part, under / (not / itself)" } : undefined,
     force === null || force === "true" || force === "false" ? undefined : { field: "force", reason: "wrong_type", message: "force is true (push even when files_hash is the last push's) or false" },
   ].filter((one) => one !== undefined);
   if (issues.length) throw invalid(issues);

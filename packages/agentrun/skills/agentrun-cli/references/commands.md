@@ -435,7 +435,7 @@ Push a folder of files onto a held computer.
 
 Route: `POST /computers/held/{id}/push`.
 
-- `--to STRING` (string, required): The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing.
+- `--to STRING` (string, required): The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing. It is cleaned (`.` parts, repeated and trailing slashes dropped), so `/app`, `/app/` and `/app/.` are one folder, and the answer's `to` is the cleaned path; one that cleans to `/` is refused.
 - `--ignore STRING` (string): Patterns of names to leave out, comma-separated (`node_modules,*.pyc`), up to 100; the parameter may be repeated too.
 - `--force true|false` (string, one of these): `true`: push even when files_hash is the last push's.
 - `--body JSON|@FILE|-` (application/x-tar, application/gzip, application/octet-stream, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
