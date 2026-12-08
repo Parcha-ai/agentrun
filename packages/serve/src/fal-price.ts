@@ -92,20 +92,21 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
  *  (read 2026-11-23): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  Stable Audio's `seconds_total`, and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
  *  these are read: on another endpoint a length its input names may be a field fal ignores, or none it has, while fal
  *  bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. A listed endpoint
  *  whose input names no length is not priced at the model's default either. */
-const NAMED_LENGTH: ReadonlyMap<string, "duration" | "seconds_total" | "music_length_ms"> = new Map([
+// Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
+// like any other audio model and a per-second price for it is refused, never held at seconds_total.
+const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
   ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
-  ["fal-ai/stable-audio-25/text-to-audio", "seconds_total"],
   ["fal-ai/elevenlabs/music", "music_length_ms"],
 ]);
 
-/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number, seconds_total,
+/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number,
  *  or music_length_ms; a music job with a composition plan is read by planSeconds. "bad" when it names one that is not
  *  above 0; `why`, in words, when what it names can't be the length fal bills. */
-function namedSeconds(input: Record<string, unknown>, field: "duration" | "seconds_total" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
+function namedSeconds(input: Record<string, unknown>, field: "duration" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
   if (field === "music_length_ms" && input.composition_plan !== undefined && input.composition_plan !== null) return planSeconds(input);
   const given = input[field];
   if (given === undefined) return undefined;
