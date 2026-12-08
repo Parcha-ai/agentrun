@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve
 kind: fix
 ---
-A Stable Audio 2.5 job (`fal-ai/stable-audio-25/text-to-audio`) on the direct fal route is held at fal's price for one audio, the unit fal's pricing API bills it in. serve used to read its `seconds_total` as the billed length, so a job for 30 seconds of audio was held at 30 times fal's $0.20 per-audio price, $6.00, and charged as such. It is now held at $0.20. Should fal's pricing API ever state it per second again, the job is refused as unpriceable rather than held at a length serve has no rule for.
+serve's fal price table no longer claims Stable Audio 2.5 (`fal-ai/stable-audio-25/text-to-audio`) is billed by the length its `seconds_total` names. fal's pricing API bills it per audio, and a job priced in that unit was already held at one audio, so no charge changes. What changes: the table states it per audio, which clears the weekly freshness check's price-shape finding for it, and the fal listing offers it as priced by count. If fal's pricing API ever states it per second or per minute, the job is refused as unpriceable rather than held at `seconds_total` times the per-second price.
