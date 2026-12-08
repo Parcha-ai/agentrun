@@ -458,7 +458,7 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   assert.deepEqual(plain.daytona.sizes.gpus, [{ type: "H100", max: 1, per_gpu: { cpus: 16, memory_gb: 100, disk_gb: 400 } }]);
   assert.deepEqual(plain.daytona.sizes.types.map((one) => [one.name, one.via, one.cpus, one.memory_gb]), [["daytona-small", "configuration", 1, 1], ["daytona-medium", "configuration", 2, 4], ["daytona-large", "configuration", 4, 8], ["default", "default", 1, 1]]);
   assert.deepEqual(plain.e2b.sizes, { range: null, types: [], gpus: [], unsized: "an E2B sandbox has the size its template was built with, and its create takes no other" });
-  assert.deepEqual([plain.modal.size, plain.e2b.size, plain.daytona.size], [null, null, { via: "default", name: "default", cpus: 1, memory_gb: 1 }], "none asked: the provider's own, where it is known");
+  assert.deepEqual([plain.modal.size, plain.e2b.size, plain.daytona.size], [{ via: "default", name: "default", cpus: 2, memory_gb: 4 }, null, { via: "default", name: "default", cpus: 1, memory_gb: 1 }], "none asked: the provider's own, where it is known");
 
   const big = await ask({ kind: "sandbox", cpus: "8", memory_gb: "16" });
   assert.deepEqual(big.picks.map((one) => [one.provider, one.size]), [["modal", { via: "range", cpus: 8, memory_gb: 16 }]]);
