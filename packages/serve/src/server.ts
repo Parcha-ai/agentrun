@@ -98,7 +98,7 @@ import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } fr
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
 import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
-import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "./runner/promotion.js";
+import { askReplay, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "./runner/promotion.js";
 import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
@@ -106,7 +106,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, sizedOf, sizeEnv } from "./computers-held.js";
-import { execRoute, valueOf } from "./computer-exec.js";
+import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -7237,10 +7237,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
-          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
+          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
+          // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
           const run = await heldRunOf(call, id);
           refusePastCap(run, Date.now());
-          return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+          return send(res, 200, await heldRoute("callRunComputer", run.run_id, sizedCall(await bodyOf(req), sizeEnv(sizedOf(run))), store, { context: ctx }), { "cache-control": "no-store" });
         }
         if (found.name === "execHeldComputer") {
           // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
@@ -8024,7 +8025,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const costStop = await costStopOverStore(store, id);
         const body = entry.revision?.body as AgenticBody | undefined;
         const modelEnv = !body || sdkOf(body) || nativeOf(body) ? env : envAtPlace(env, resolvePlace(body.place as Place | undefined, await fallbackPlace(entry.revision!.kind === "workflow" ? "workflow" : "agentic", body.tools ?? [])));
-        return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop)), learning_model: await learningModelOf(modelEnv, entry.revision) });
+        // A workflow whose check waits for more of the agent's runs says how many more (promotion.ts checkWaitsOf).
+        const waits = await checkWaitsOf({ store, agentId: id, shown: () => learningShown(id) }, records);
+        return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop), (workflow) => waits.get(workflow)), learning_model: await learningModelOf(modelEnv, entry.revision) });
       }
       case "getLearningCost": {
         await needAgent(id);

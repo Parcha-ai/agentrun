@@ -101,14 +101,30 @@ export type DroppedWork = {
   readonly detail: string;
 };
 
+/** The audit's shadow run a served run started (runner/audit.ts startAudit), as its view lists it from the moment it is
+ *  named, whether or not it ended: its id, `running` until its row reads final (then its status as its view reads it:
+ *  SHADOW_STATE_OF; its row gone, `lost`), whether its answer agreed with the served one (the audit ledger's row of the
+ *  served run: null until that row is written, or when it holds no verdict), and its cost (null until it ended, or
+ *  unknown). */
+export type ShadowWork = {
+  readonly run_id: string;
+  readonly state: "running" | "completed" | "failed" | "cancelled" | "lost";
+  readonly agreed: boolean | null;
+  readonly cost_usd: number | null;
+};
+
+/** A final row's state as its run's view reads it (store-view.ts STATUS_OF: a stopped run is a cancellation). */
+const SHADOW_STATE_OF: Partial<Record<RunRow["state"], ShadowWork["state"]>> = { ended: "completed", failed: "failed", stopped: "cancelled" };
+
 /** The `learning_work` field of a run's view. `dropped`: each piece that dropped before it started, oldest first; present
- *  only when one did. */
+ *  only when one did. `shadow`: the audit's shadow run it started; present only when it started one. */
 export type LearningWork = {
   readonly state: "none" | "running" | "ended";
   readonly runs: string[];
   readonly ended_at: string | null;
   readonly deadline_at: string | null;
   readonly dropped?: DroppedWork[];
+  readonly shadow?: ShadowWork;
 };
 
 /** Each piece of learning work in `children` that dropped before it started, in words. */
@@ -213,23 +229,31 @@ export type OwnLearning = {
  *  child run ids not ended), `ended` once every piece it started has finished or dropped (`ended_at`, the last one's end),
  *  else `none`. A child whose row is gone or was never created counts as ended at the time it was named: its own end, or
  *  its absence, settles it, so the state cannot stay `running` forever. `deadline_at` while running: the later of the
- *  row's deadline and the compile turn's bound (`own.compileBy`); null otherwise. */
-export async function learningWorkOf(store: Pick<Store, "runs" | "settings">, runId: string, own: OwnLearning): Promise<LearningWork> {
+ *  row's deadline and the compile turn's bound (`own.compileBy`); null otherwise. `shadow`: its audit's shadow run, from
+ *  the moment the run names it (ShadowWork), its verdict read by `agreedOf` (the audit ledger's row of this run; absent,
+ *  none is read: null). */
+export async function learningWorkOf(store: Pick<Store, "runs" | "settings">, runId: string, own: OwnLearning, agreedOf?: (shadowRun: string) => Promise<boolean | null>): Promise<LearningWork> {
   const saved = await store.settings.get(learningWorkKey(runId));
   const children = await learningChildrenOf({ get: async () => saved }, runId);
   const going: string[] = [];
   let last = own.compiled && own.endedAt !== null ? own.endedAt : Number.NEGATIVE_INFINITY;
+  let shadow: ShadowWork | undefined;
   for (const child of children) {
     const row: RunRow | undefined = child.run === null ? undefined : await store.runs.get(child.run);
+    if (child.kind === "shadow" && child.run !== null && !shadow) {
+      const done = !row || FINAL_STATES.includes(row.state);
+      shadow = { run_id: child.run, state: !row ? "lost" : done ? (SHADOW_STATE_OF[row.state] ?? "completed") : "running", agreed: done && agreedOf ? await agreedOf(child.run) : null, cost_usd: done && row && figure(row.costUsd) ? row.costUsd : null };
+    }
     if (row && !FINAL_STATES.includes(row.state)) {
       going.push(row.id);
       continue;
     }
     last = Math.max(last, row?.endedAt ?? child.at);
   }
-  // What dropped before it started is said in words beside the state, so a caller sees why less ran than asked.
+  // What dropped before it started is said in words beside the state, so a caller sees why less ran than asked; the
+  // shadow it started is listed from its start, its verdict and cost once they are known.
   const dropped = droppedWorkOf(children);
-  const told = dropped.length ? { dropped } : {};
+  const told = { ...(dropped.length ? { dropped } : {}), ...(shadow ? { shadow } : {}) };
   if (going.length || (own.learns && own.compiling)) {
     const deadline = later(deadlineIn(saved), own.learns && own.compiling && own.compileBy !== null ? own.compileBy : undefined);
     return { state: "running", runs: going, ended_at: null, deadline_at: deadline === undefined ? null : new Date(deadline).toISOString(), ...told };
