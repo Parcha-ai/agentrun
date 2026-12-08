@@ -374,7 +374,23 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   });
   const callId = callIdOf(response);
   const cost = costOf(response);
-  return { status: response.status, ...(await boundedText(response)), ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }) };
+  let read: { text: string; over?: true };
+  try {
+    read = await boundedText(response);
+  } catch (error) {
+    // The answer's head arrived (its status and any charge it states) and its body was cut: both are kept, so a submit
+    // the gateway took and charged is booked at that charge, never at a guess.
+    throw new AnswerCut(error, response.status, cost);
+  }
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }) };
+}
+
+/** An answer whose status and headers arrived and whose body was cut (a dropped connection, a timeout mid-body): its
+ *  `status` and the charge it states (`cost`, FAL_COST_HEADER). */
+class AnswerCut extends Error {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined) {
+    super(String((cause as Error)?.message ?? cause));
+  }
 }
 
 /** What a gateway's answer says it charged the key for the request (FAL_COST_HEADER), in USD: a plain decimal number, 0 or
@@ -500,14 +516,17 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input): nothing, as a refused submit
       // makes no job. A 408 or a 5xx, or an answer lost after it was sent: its hold, since the job may have been made.
-      (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
+      // An answer cut mid-body after its head said the gateway took and charged the job: that charge (FAL_COST_HEADER).
+      (outcome) => ("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
       ledger.pause,
       ledger.raises,
     );
     if ("refused" in stepped) return { ok: false, model, refused: stepped.refused };
     submitted = stepped.result;
   } catch (error) {
-    return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and is booked at its price; it is not sent again. Call fal again only to make a new job.`, key) };
+    const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
+    const booked = stated === undefined ? "is booked at its price" : `is charged ${money(stated)}, as the gateway's answer stated`;
+    return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
