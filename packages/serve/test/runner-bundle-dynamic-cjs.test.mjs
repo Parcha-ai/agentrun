@@ -14,8 +14,9 @@ import { bundleRunner } from "../scripts/bundle-runner.mjs";
 const PACKAGE = fileURLToPath(new URL("../", import.meta.url));
 
 test("a third-party CommonJS module the bundle loads by import() keeps its names: undici's Agent and fetch, and every other such chunk's", { timeout: 180_000 }, async (t) => {
-  // Inside the package, as the package's own bundle is: a chunk finds the packages it names from where it sits.
-  const out = mkdtempSync(join(PACKAGE, "dist", ".runner-bundle-dynamic-"));
+  // Under the package's node_modules, as pack-stage.test.mjs lays its bundle: a chunk finds the packages it names from
+  // where it sits, and dist/, which other tests copy and scan, is left alone.
+  const out = mkdtempSync(join(PACKAGE, "node_modules", ".runner-bundle-dynamic-"));
   t.after(() => rmSync(out, { recursive: true, force: true }));
   const meta = join(out, "meta.json");
   await bundleRunner(PACKAGE, { outDir: join(out, "bundle"), meta });
