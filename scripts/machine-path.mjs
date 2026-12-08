@@ -5,6 +5,9 @@
 // rule lives here once. No user name holds a colon (passwd's separator), so a passwd line's `home/<user>:` is no
 // folder of one.
 //
+// `.` and `..` are no user name: `home/../etc` (a path-traversal input a test refuses) names no one's home, and a home
+// folder past them (`home/../home/<name>/`) is still found where it stands.
+//
 // Three such paths are not a person's machine:
 // - one right after a route parameter (`{name}`, not `${...}`) is an API route template, as an agent's home files'
 //   route is;
@@ -12,4 +15,4 @@
 //   there (machine-path.test.mjs builds the path);
 // - `user` under `home` is the account inside OSWorld's VM and many VM images, whose tasks name its files. The cost: a
 //   real login named `user` goes unflagged. Only that exact name: `userx` or `users` is a name like any other.
-export const MACHINE_PATH = /(?:(?<!(?<!\$)\{[A-Za-z0-9_]+\})\/(?:home\/(?!user\/)|Users\/(?!Shared\/))[^/\s:]+\/|[A-Za-z]:\\Users\\(?!Shared\\)[^\\/\s:]+\\)/;
+export const MACHINE_PATH = /(?:(?<!(?<!\$)\{[A-Za-z0-9_]+\})\/(?:home\/(?!user\/)|Users\/(?!Shared\/))(?!\.\.?\/)[^/\s:]+\/|[A-Za-z]:\\Users\\(?!Shared\\)(?!\.\.?\\)[^\\/\s:]+\\)/;
