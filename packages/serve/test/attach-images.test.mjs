@@ -9,6 +9,7 @@ import { attachableImages, notAttached, unattachable } from "../dist/attach-imag
 import { redactedAnswer } from "../dist/key-refusal.js";
 import { sessionProvider } from "../dist/port-models.js";
 import { cutAnswer } from "../dist/tools.js";
+import { stranger } from "./fixtures/stranger.mjs";
 
 // A real 640x400 PNG and a real 640x313 JPEG headless Chrome captured of a page, each's base64 past the 8,192 characters
 // the run's cut reads as one piece.
@@ -60,6 +61,7 @@ test("through the session's provider, the request a model is sent holds the good
   const bodies = [];
   const strays = [];
   const server = createServer((req, res) => {
+    if (stranger(req, res, { own: (path, method) => method === "POST" && path === "/v1/responses", strays })) return;
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
