@@ -178,7 +178,17 @@ test("served: computers_exec answers a client without tasks the process's id and
   const busy = { id: "p8", running: true, startedAt: Date.now() - 1_000, stdout: "training\n", stderr: "", exitCode: null };
   const busySignals = fakeProcess(secondBox, busy);
   const job = await mcp.tool("computers_exec", { id: second.id, argv: ["sleep", "300"] });
+  // A read of the command between the release's KILL and its own read of the end (a task's tasks/get, say) finds it
+  // ended: the end it keeps is still the release's.
+  const kill = secondBox.overrides["process.signal"];
+  let raced;
+  secondBox.overrides["process.signal"] = async (params) => {
+    const answer = kill(params);
+    raced = await (await fetch(`${server.baseUrl}/computers/held/${second.id}/exec/p8`, { headers: { authorization: `Bearer ${server.token}` } })).json();
+    return answer;
+  };
   const letGo = (await mcp.tool("computers_release", { id: second.id })).structuredContent;
+  assert.deepEqual([raced?.running, raced?.ended_by], [false, "release"], `a read while the release kills it keeps the release's end: ${JSON.stringify(raced)}`);
   assert.deepEqual(busySignals, [{ id: "p8", signal: "KILL" }], "the release killed the command before it let the computer go");
   assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
   const killedAtRelease = await mcp.result("tasks/get", { taskId: job.taskId }, "GetTaskResult");
@@ -323,6 +333,14 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   assert.deepEqual(kept.result.structuredContent, { ok: true, value: { process: "p1", exitCode: null, signal: "KILL", ended_by: "release", stdout: "built\n", stderr: "", stdout_bytes: 6, stderr_bytes: 0, encoding: "utf8" } });
   assert.equal(kept.lastUpdatedAt, new Date(state.startedAt + 5_000).toISOString());
   assert.equal(kept.ttlMs, 6_000 + DAY, "to when the kept end goes, from the task's creation");
+
+  // The computer held, but no longer listing the process (its daemon drops the oldest ended ones once its table is
+  // full): the end kept is answered, not over, for as long as its ttlMs says.
+  server.setStatus(200);
+  assert.equal(state.listed, false);
+  const dropped = (await get()).result;
+  assert.equal(dropped?.status, "completed", JSON.stringify(dropped));
+  assert.deepEqual([dropped.result.structuredContent.value.signal, dropped.result.structuredContent.value.ended_by, dropped.ttlMs], ["KILL", "release", 6_000 + DAY]);
 });
 
 /** The completed exec task's result for a process that ended with `stdout` and `stderr`, checked whole: structured

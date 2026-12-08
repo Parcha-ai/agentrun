@@ -428,13 +428,14 @@ export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
     const [taskId, computerId, processId] = execParts(rest);
     // Running: read on the computer. Ended: its end as the route keeps it (read there, which keeps it for a day), so it
-    // says how it ended and how long it is kept. Its computer let go: the end its release kept, else over.
+    // says how it ended and how long it is kept. Its computer let go, or the process no longer on it (its daemon drops
+    // the oldest ended ones once its table is full): the end kept, else over, or not found.
     const end = await asTask(taskId, async () => {
       let live: ExecRead;
       try {
         live = await readExec(processCall(context, computerId), processId);
       } catch (error) {
-        if (error instanceof ExecError && error.kind === "gone") return keptRead(context, computerId, processId, error);
+        if (error instanceof ExecError && (error.kind === "gone" || error.kind === "not_found")) return keptRead(context, computerId, processId, error);
         throw error;
       }
       return live.running ? live : keptRead(context, computerId, processId, new ExecError("failed", `process ${processId} on ${computerId} ended, and its end could not be read`));
