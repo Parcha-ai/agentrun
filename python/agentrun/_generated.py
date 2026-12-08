@@ -10520,7 +10520,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -11540,7 +11540,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
     kind: Literal["tool", "model", "vault"]
     label: str
     unlocks: list[str]
