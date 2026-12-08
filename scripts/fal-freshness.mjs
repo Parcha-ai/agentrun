@@ -1,4 +1,4 @@
-// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every week
+// Says when serve's fal pricing falls behind fal's own model catalog, in one GitHub issue, every day
 // (.github/workflows/fal-freshness.yml). serve prices a fal job by the table in packages/serve/src/fal-price.ts (falTable):
 // the endpoints whose length or settings set what fal bills, each with the unit and rate it was decided in. Against that
 // table, the report lists:
@@ -31,7 +31,7 @@ import { isMain } from './is-main.mjs';
 export const ISSUE_TITLE = 'fal models: new, retired or repriced against serve\'s table';
 export const FAL_MODELS = 'https://api.fal.ai/v1/models';
 export const FAL_PRICING = 'https://api.fal.ai/v1/models/pricing';
-/** How far back a model fal dates counts as new: a week and a day, so a weekly run misses none. */
+/** How far back a model fal dates counts as new: a week and a day, so a model stays listed for a week of daily runs and a missed run misses none. */
 export const NEW_DAYS = 8;
 /** The longest the catalog read may take, waits for the rate limit included. */
 export const READ_DEADLINE_MS = 25 * 60_000;
@@ -271,7 +271,7 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
 /** What to do with the issue: `{ action: 'open' | 'update' | 'close' | 'none', number?, body? }`. Closed only when every
  *  configured check succeeded and nothing is listed; a failed check keeps it open, or opens it, with the failure in it. */
 export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
-  const head = `The weekly fal model check ([run](${runUrl}))`;
+  const head = `The daily fal model check ([run](${runUrl}))`;
   if (!behind && !failed) return open === undefined ? { action: 'none' } : { action: 'close', number: open, body: `${head} finds serve's fal table current with fal's catalog.` };
   const failure = 'Some of its checks failed; each failure is below.';
   const says = behind
