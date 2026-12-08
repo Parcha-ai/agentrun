@@ -331,8 +331,8 @@ export interface LoopDeps {
   releaseBy?: () => number | undefined;
 }
 
-/** A run's held state: what pi shows before it stores it. The live view (live/stream.ts) streams it beside the stored
- *  commits' events, in the door's vocabulary (a running tool's tool_execution_start, a partial's message_update). */
+/** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake
+ *  (live/timeline-wake.ts) can detect changes. */
 export interface HeldState {
   readonly tools: readonly { readonly callId: string; readonly name: string; readonly args?: unknown; readonly output?: string }[];
   readonly partial?: { readonly text: string };

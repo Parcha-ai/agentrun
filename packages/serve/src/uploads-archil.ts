@@ -34,6 +34,7 @@ import type { LaunchDisk, RunLaunch } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { serialBy } from "./files.js";
 import { createHash } from "node:crypto";
+import { type StepFields, stepMarks, stepNow } from "./step-marks.js";
 import { ID, type Json } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
@@ -403,6 +404,8 @@ export interface ArchilUploadsOptions {
    *  tried (default UPLOAD_WRITE_BUDGET_MS): a test's. */
   readonly backoff?: Backoff;
   readonly uploadWriteBudgetMs?: number;
+  /** Where a start's placing says its step marks (step-marks.ts): the server's log. None, and it says none. */
+  readonly log?: (line: string) => void;
 }
 
 /** What a start with files gets from placeRunFiles: its launch, saying its files are placed and naming its disk, and how
@@ -503,26 +506,68 @@ export function archilUploads(options: ArchilUploadsOptions) {
     /** The run's folder's parent on its disk, once the disk is resolved: what undo removes the run's folder from. */
     let runs: Workspace | undefined;
     let disk: { diskId: string; kind: "launch" | "agent" } | undefined;
+    /** The placing's step marks (step-marks.ts), said once it is done: a refused start says none. */
+    const steps: string[] = [];
+    const took = (step: string, startedAt: number, fields?: StepFields): void => stepMarks(runId, (line) => void steps.push(line))(step, startedAt, fields);
     // All of the placing (the records read, the run's disk, the marks, the copy) is one piece of work, raced against the
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
     const work = (async () => {
       const uploads = (await here(false))!;
-      const files = await uploads.readyFiles(ids);
-      try {
+      // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
+      // is told, the records' first, so nothing of a refused start is still being made.
+      const diskAt = stepNow();
+      const [records, resolved] = await Promise.allSettled([
+        uploads.readyFiles(ids),
         // The claim's resolver, without the run (its row is not written yet): the disk then rides the launch, so every
         // claim of the run mounts this one.
-        disk = await runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs });
-      } catch (error) {
+        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs }),
+      ]);
+      if (records.status === "rejected") throw records.reason;
+      if (resolved.status === "rejected") {
+        const error: unknown = resolved.reason;
         throw refused(error instanceof ArchilClaimRefused ? error.message : signal.aborted ? `its disk was not ready: ${late}` : String((error as Error)?.message ?? error));
       }
+      const files = records.value;
+      disk = resolved.value;
       signal.throwIfAborted();
+      took("run.files.disk", diskAt);
       const runDisk = diskOf(open.settings, open.key, disk.diskId);
-      runs = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
-      await uploads.mark(ids, runId);
+      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
+      runs = runFolders;
+      // Beside the marks and the copy's look at what inputs/ holds, the run's folders are made from the top down, so each
+      // file's put lands at once on an Archil that makes no parent for a put (workspace/archil.ts #put). A folder already
+      // there is left as it is. They are only a head start: whatever they meet, each file's own write decides.
+      const folders = (async () => {
+        for (const dir of [runId, `${runId}/work`, `${runId}/work/${INPUTS_DIR}`]) {
+          if (signal.aborted) return;
+          await runFolders.mkdir(dir);
+        }
+      })().catch(() => undefined);
+      const readyAt = stepNow();
+      const marked = uploads.mark(ids, runId);
+      // No file is written before its marks are: a mark that fails refuses the start, as the copy's own failure does.
+      const ready = Promise.allSettled([marked, folders]).then(() => marked).then(() => took("run.files.ready", readyAt));
+      ready.catch(() => undefined);
       // Archil's own words for a failed write go to the runner log under this run's id.
       const tell = { runId, log: stderrLog, secrets: [open.key] };
       const backoff = options.backoff ?? ARCHIL_BACKOFF;
-      await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn: copying, signal, again: { after: (error, tries) => againAfter(error, tries, backoff), deadlineAt } });
+      const copyAt = stepNow();
+      /** The longest a file of this start waited for a copy slot (PLACE_CONCURRENCY), in ms. */
+      let waited = 0;
+      const turn = (copy: () => Promise<void>): Promise<void> => {
+        const asked = stepNow();
+        return copying(() => {
+          waited = Math.max(waited, stepNow() - asked);
+          return copy();
+        });
+      };
+      try {
+        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: (error, tries) => againAfter(error, tries, backoff), deadlineAt }, ready });
+      } finally {
+        // Settled before the placing is, so no folder lands after an undo.
+        await ready.catch(() => undefined);
+      }
+      took("run.files.copy", copyAt, { count: files.length, waited: Math.round(waited) });
     })();
     /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. */
     const undo = async (): Promise<void> => {
@@ -546,6 +591,10 @@ export function archilUploads(options: ArchilUploadsOptions) {
       await undo();
       throw error instanceof ApiError ? error : refused(String((error as Error)?.message ?? error));
     }
+    // A log that throws is never the start's failure (step-marks.ts): the files are placed, and the caller needs the undo.
+    try {
+      for (const line of steps) options.log?.(line);
+    } catch {}
     const launchDisk: LaunchDisk = launch.archilDisk ?? { diskId: disk!.diskId, kind: disk!.kind };
     return { launch: { ...launch, archilDisk: launchDisk, filesPlaced: true }, undo };
   }

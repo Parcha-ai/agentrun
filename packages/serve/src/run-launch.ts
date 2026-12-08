@@ -130,8 +130,9 @@ export interface RunLaunch {
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
    *  the owner's to call, and its agent never starts, every start and message refused in these words. `agent: false`: a
    *  computer held with no agent, which only POST /v2/computers/held makes (runs-over-store.ts StartOptions.agentless),
-   *  never a create body: refused in NO_AGENT's words, its computer holding no run's folder (computer-held.ts). */
-  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly agent?: false };
+   *  never a create body: refused in NO_AGENT's words, its computer holding no run's folder (computer-held.ts). `cap`:
+   *  such a computer's lifetime cap (`limits.max_seconds`), let go by its runner at `at` (ms; runner/held-run.ts). */
+  readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal; readonly agent?: false; readonly cap?: { readonly at: number; readonly seconds: number } };
   /** The run's tool quotas as its start gave them (RunCreate `tool_quotas`, tool-quotas.ts), which its gate keeps at
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
@@ -284,7 +285,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
-    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}) } } : {}),
+    ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
   };
@@ -405,7 +406,12 @@ function readHold(value: unknown): RunLaunch["hold"] {
   if (value === undefined) return undefined;
   if (!isObject(value)) return { minutes: HOLD_MINUTES, refused: unreadable("hold") };
   const minutes = typeof value.minutes === "number" ? value.minutes : HOLD_MINUTES;
-  if (value.agent !== undefined) return { minutes, refused: NO_AGENT, agent: false };
+  if (value.agent !== undefined) {
+    // Its cap, kept only where both its time and its seconds read as numbers: any other is another version's or a
+    // corrupt row's, and the hold's idle minutes still bound the computer.
+    const cap = isObject(value.cap) && Number.isFinite(value.cap.at) && Number.isFinite(value.cap.seconds) ? { at: value.cap.at as number, seconds: value.cap.seconds as number } : undefined;
+    return { minutes, refused: NO_AGENT, agent: false, ...(cap ? { cap } : {}) };
+  }
   const refused = readRefusal(value.refused);
   return { minutes, ...(refused ? { refused } : {}) };
 }

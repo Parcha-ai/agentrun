@@ -196,6 +196,11 @@ test("a first bash whose sandbox does not read back the run's folder ends the ru
   assert.equal(row.state, "failed", said(rows));
   assert.match(String(row.summary), /could not start a sandbox computer: the computer c1 did not say what it mounts/, String(row.summary));
   assert.equal(served.error?.message, row.summary, JSON.stringify(served.error));
+  // The start's failure stops the run through the cap's refusal for good (paid-calls.ts stopRun), but its end is never
+  // the cap's: a caller that settles spend_cap_reached as a cap stop (Grep) must read a failure here.
+  assert.equal(served.error?.code, "run_failed", JSON.stringify(served.error));
+  assert.equal(served.error?.limit, undefined, "no cap limit named");
+  assert.equal(served.stopped_for ?? null, null, "not stopped for its budget");
   assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create: no second one");
   assert.deepEqual(run.docker.released, ["c1"], "the sandbox let go");
   const intervals = await run.server.computerIntervals.forRun(RUN);
@@ -272,6 +277,7 @@ test("a folder push that gets no answer on the new sandbox either ends the run i
   assert.deepEqual(run.events, ["create c1", "release c1", "create c2", "release c2"]);
   assert.match(run.row.summary, /^Daytona could not start a sandbox computer: /);
   assert.equal(run.view.error?.message, run.row.summary);
+  assert.equal(run.view.error?.code, "run_failed", "a computer that could not start is a failure, never the cap's stop");
 });
 
 test("a run its provider's refusal ended serves the provider's words", { timeout: 120_000 }, async (t) => {

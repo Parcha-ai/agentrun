@@ -201,7 +201,8 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
   assert.deepEqual(released, { id: got.id, released: true, run_status: "cancelled", processes: [] }, `the release answers its run ended, never the "queued" an unstarted hold reads: ${JSON.stringify(released)}`);
   const ended = (await server.api("GET", `/runs/${got.id}`)).body;
   assert.deepEqual([ended.status, ended.computer?.held?.state], ["cancelled", "released"], `the run itself ended, no run row left queued: ${JSON.stringify(ended)}`);
-  assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers, [], "a released computer is not listed");
+  const listedEnded = (await mcp.tool("computers_list", {})).structuredContent.computers;
+  assert.deepEqual(listedEnded.map((one) => [one.state, one.ended_by, one.name, one.gpu_seconds]), [["ended", "release", null, 0]], `a released computer is listed ended for a day: ${JSON.stringify(listedEnded)}`);
   const again = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.deepEqual(again, { id: got.id, released: true, run_status: "cancelled", processes: [] }, "a second release answers released too");
   assert.ok(await letGoSeen(seam, got.id), "the claim let the computer go");

@@ -17,7 +17,7 @@ import { learnsWorkflows } from "./adapter-run-spec.js";
 import { settleAudits } from "./audit.js";
 import { held } from "./held.js";
 import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
-import { claimPromotion, promotionGate, replayClaimed, replayLaid, replayRecordedFor, toolFlowsFor } from "./promotion.js";
+import { checkWritten, claimPromotion, promotionGate, replayClaimed, replayLaid, replayRecordedFor, toolFlowsFor } from "./promotion.js";
 import { type FirstChoice, type PastRuns, toolStopsOf, workflowFirstOf } from "./workflow-first.js";
 
 /** The claim, as the runner read it, for learnedFirst. */
@@ -68,6 +68,9 @@ export async function learnedFirst(deps: LearnedFirstDeps, laid: readonly Learne
   const laidFlows = replayLaid(launch, laid);
   if (launch.learning && !launch.replay && !launch.audit) await settleAudits({ store, agentId, revisionId, context, log, shown, ...own });
   const promotion = claimPromotion({ store, agentId, runId, revisionId, launch, context, log, shown, ...own, ...(deps.fastModel !== undefined ? { fastModel: deps.fastModel } : {}) });
+  // What this run's end writes (its compile turn's revision) is checked at that end, after what the gate queued there
+  // (promotion.ts checkWritten): never left for the agent's next run to start.
+  if (deps.kind === "agentic" && launch.learning && !launch.replay && !launch.audit) deps.atEnd?.later(() => checkWritten(promotion));
   const learns = learnsWorkflows(deps.kind, laidFlows);
   // The agent's past runs, read once for both sides of the money rule: the platform's first choice and the agent's tool.
   let read: Promise<PastRuns> | undefined;

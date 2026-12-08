@@ -1288,7 +1288,14 @@ export const COMMANDS = [
     "path": "/computers/held",
     "pathParams": [],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "Only the computers whose start gave this name."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -1296,7 +1303,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The computers held for you now"
+    "summary": "The computers held for you now, and those let go in the last day"
   },
   {
     "command": [
@@ -1536,6 +1543,12 @@ export const COMMANDS = [
         "type": "boolean",
         "required": false,
         "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character."
       }
     ],
     "hasBody": true,
@@ -2208,6 +2221,30 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "rm"
+    ],
+    "operationId": "deleteWorkspaceDiskFile",
+    "method": "DELETE",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete one file under desk/ or an agent's folder"
   },
   {
     "command": [

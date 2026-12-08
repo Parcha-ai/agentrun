@@ -981,6 +981,7 @@ export interface components {
     cost: components["Cost"];
     poll_after_ms: number;
     existing?: true;
+    pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1143,7 +1144,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -1232,6 +1233,12 @@ export interface components {
         at: string;
         detail: string;
       }[];
+      shadow?: {
+        run_id: string;
+        state: "running" | "completed" | "failed" | "cancelled" | "lost";
+        agreed: boolean | null;
+        cost_usd: number | null;
+      };
     };
     learning_receipt?: {
       text: string;
@@ -1249,6 +1256,7 @@ export interface components {
         workflow: string | null;
         kept: boolean;
         draft?: true;
+        check?: "started";
       } | {
         kind: "workflow_served";
         workflow: string;
@@ -1257,6 +1265,11 @@ export interface components {
       } | {
         kind: "workflow_handed_back";
         workflow: string;
+      } | {
+        kind: "workflow_audited";
+        workflow: string;
+        ended: boolean;
+        agreed: boolean | null;
       } | {
         kind: "workflow_called";
         workflow: string;
@@ -1444,7 +1457,7 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
     };
     limit?: "usd" | "requests";
   };
@@ -1521,7 +1534,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "timeout" | "lost";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -2848,6 +2861,10 @@ export interface operations {
       image?: string;
     };
   };
+  deleteWorkspaceDiskFile: {
+    body: never;
+    answer: never;
+  };
   discardSuggestion: {
     body: never;
     answer: {
@@ -3170,6 +3187,7 @@ export interface operations {
           by: "person" | "run";
           at: string;
         };
+        needs_runs?: number;
       }[];
       log: {
         items: {
@@ -3406,7 +3424,8 @@ export interface operations {
       id: components["Id"];
       provider: string | null;
       kind: string | null;
-      state: "starting" | "waiting" | "started" | "ended" | "released" | null;
+      state: "starting" | "waiting" | "ended" | null;
+      ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
       until: string | null;
       image: string | null;
       gpu: {
@@ -3421,6 +3440,12 @@ export interface operations {
         disk_gb?: number;
       } | null;
       size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       run_status: components["RunStatus"];
       tried?: {
         provider: string;
@@ -3430,11 +3455,23 @@ export interface operations {
         reason?: string;
         left?: string;
       }[];
+      processes?: {
+        process_id: string;
+        exit_code: number | null;
+        signal: string | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
+      }[];
     } | {
       id: components["Id"];
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];
@@ -3456,17 +3493,21 @@ export interface operations {
       ended_at: number | null;
       exit_code: number | null;
       signal: string | null;
-      ended_by: "itself" | "release" | null;
+      ended_by: "itself" | "release" | "cap" | "idle" | null;
+      kept_until: number | null;
       stdout: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
       stderr: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
+      unread?: true;
     };
   };
   getLearnedWorkflowReplay: {
@@ -5842,7 +5883,8 @@ export interface operations {
         id: components["Id"];
         provider: string | null;
         kind: string | null;
-        state: string;
+        state: "starting" | "waiting" | "ended";
+        ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
         until: string | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
@@ -5851,6 +5893,12 @@ export interface operations {
           memory_gb?: number;
           disk_gb?: number;
         } | null;
+        name: string | null;
+        limits: {
+          max_seconds: number;
+        } | null;
+        age_s: number | null;
+        gpu_seconds: number;
       }[];
     };
   };
@@ -7587,7 +7635,7 @@ export interface operations {
         process_id: string;
         exit_code: number | null;
         signal: string | null;
-        ended_by: "itself" | "release" | null;
+        ended_by: "itself" | "release" | "cap" | "idle" | null;
       }[];
     };
   };
@@ -8487,6 +8535,10 @@ export interface operations {
       region?: string;
       hold_minutes?: number;
       wait?: boolean;
+      name?: string;
+      limits?: {
+        max_seconds?: number;
+      };
     };
     answer: {
       id: components["Id"];
@@ -8506,6 +8558,12 @@ export interface operations {
         disk_gb?: number;
       } | null;
       size_file: string | null;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       why: {
         provider: string;
         unmeasured: boolean;
@@ -8580,6 +8638,12 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      name: string | null;
+      limits: {
+        max_seconds: number;
+      } | null;
+      age_s: number | null;
+      gpu_seconds: number;
       tried: {
         provider: string;
         run_id: components["Id"];
