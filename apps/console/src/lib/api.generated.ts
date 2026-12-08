@@ -980,6 +980,7 @@ export interface components {
     cost: components["Cost"];
     poll_after_ms: number;
     existing?: true;
+    pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -1230,6 +1231,12 @@ export interface components {
         at: string;
         detail: string;
       }[];
+      shadow?: {
+        run_id: string;
+        state: "running" | "completed" | "failed" | "cancelled" | "lost";
+        agreed: boolean | null;
+        cost_usd: number | null;
+      };
     };
     learning_receipt?: {
       text: string;
@@ -1247,6 +1254,7 @@ export interface components {
         workflow: string | null;
         kept: boolean;
         draft?: true;
+        check?: "started";
       } | {
         kind: "workflow_served";
         workflow: string;
@@ -1255,6 +1263,11 @@ export interface components {
       } | {
         kind: "workflow_handed_back";
         workflow: string;
+      } | {
+        kind: "workflow_audited";
+        workflow: string;
+        ended: boolean;
+        agreed: boolean | null;
       } | {
         kind: "workflow_called";
         workflow: string;
@@ -3159,6 +3172,7 @@ export interface operations {
           by: "person" | "run";
           at: string;
         };
+        needs_runs?: number;
       }[];
       log: {
         items: {
@@ -3446,15 +3460,18 @@ export interface operations {
       exit_code: number | null;
       signal: string | null;
       ended_by: "itself" | "release" | null;
+      kept_until: number | null;
       stdout: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
       stderr: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
     };
   };

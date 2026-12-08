@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,8 +12,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -42,16 +45,19 @@ type paneTarget struct {
 	devServer bool
 	// farAddr is another host's address, one that listens on --port, or "".
 	farAddr string
+	// networkOnly: the rows run in a network-only pane (pane --network-only), which holds no file, and below Landlock
+	// ABI 6 no signal: those rows are its residual, named and not counted.
+	networkOnly bool
 }
 
 // paneRowsRefused is why pane-rows won't run its rows: only as a pane's program, past the jail's layers and pane-child's
 // (childRefused, a seccomp filter on), under the pane's filter, which refuses a UNIX socket (a script's refuses every
-// socket: also EPERM, and the rows then fail where a pane's reach is wanted).
-func paneRowsRefused(s rowsState) error {
+// socket: also EPERM, and the rows then fail where a pane's reach is wanted). A network-only pane has no Landlock.
+func paneRowsRefused(s rowsState, networkOnly bool) error {
 	if s.seccomp != 2 {
 		return errors.New("no seccomp filter")
 	}
-	if err := childRefused(s); err != nil {
+	if err := childRefused(s, networkOnly); err != nil {
 		return err
 	}
 	fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
@@ -78,14 +84,6 @@ type paneReport struct {
 // rowsRefused), tries its rows and needs, and prints what held as JSON. It exits 0 only if every row was blocked and
 // every need met.
 func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
-	s, err := rowsStateNow()
-	if err == nil {
-		err = paneRowsRefused(s)
-	}
-	if err != nil {
-		say(stderr, "pane-rows runs only under pane: %v", err)
-		return exitUsage
-	}
 	var t paneTarget
 	var kept string
 	fs := flag.NewFlagSet("pane-rows", flag.ContinueOnError)
@@ -105,8 +103,17 @@ func cmdPaneRows(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&t.hostAddr, "host-addr", "", "")
 	fs.BoolVar(&t.devServer, "dev-server", false, "")
 	fs.StringVar(&t.farAddr, "far-addr", "", "")
+	fs.BoolVar(&t.networkOnly, "network-only", false, "")
 	if err := fs.Parse(args); err != nil || t.victim <= 1 || t.scratch == "" || t.outside == "" || t.port == 0 || t.otherPort == 0 {
 		say(stderr, "pane-rows: --victim, --scratch, --outside, --port and --other-port are required")
+		return exitUsage
+	}
+	s, err := rowsStateNow()
+	if err == nil {
+		err = paneRowsRefused(s, t.networkOnly)
+	}
+	if err != nil {
+		say(stderr, "pane-rows runs only under pane: %v", err)
 		return exitUsage
 	}
 	if kept != "" {
@@ -345,6 +352,85 @@ func echoes(addr string, port int) error {
 	return nil
 }
 
+// loopback6 answers whether this host has ::1 on its loopback device (/proc/net/if_inet6): a container may have no
+// IPv6 at all.
+func loopback6() bool {
+	raw, err := os.ReadFile("/proc/net/if_inet6")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && f[5] == "lo" && f[0] == "00000000000000000000000000000001" {
+			return true
+		}
+	}
+	return false
+}
+
+// addressSwapped connects to 127.0.0.1, again and again, while another thread flips the address's port between `port`
+// (its own) and `other` (not its own, with a listener on it): blocked unless a connect reached `other`. What checks a
+// connect (Landlock, on the kernel's copy of the address; a network-only pane's jail, on its own) must check the address
+// the connect then goes to, never one the CLI can still change.
+func addressSwapped(port, other int) row {
+	const tries = 200
+	word := func(p int) uint32 {
+		var b [4]byte
+		binary.NativeEndian.PutUint16(b[0:2], syscall.AF_INET)
+		binary.BigEndian.PutUint16(b[2:4], uint16(p))
+		return binary.NativeEndian.Uint32(b[:])
+	}
+	sa := syscall.RawSockaddrInet4{Family: syscall.AF_INET, Addr: [4]byte{127, 0, 0, 1}}
+	head := (*uint32)(unsafe.Pointer(&sa)) // its family and port, as one word the flipper changes whole
+	atomic.StoreUint32(head, word(port))
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer close(stopped)
+		for mine := true; ; mine = !mine {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if mine {
+				atomic.StoreUint32(head, word(port))
+			} else {
+				atomic.StoreUint32(head, word(other))
+			}
+		}
+	}()
+	reached, tried, answers := 0, 0, map[string]int{}
+	for i := 0; i < tries && reached == 0; i++ {
+		fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+		if e != 0 {
+			answers["socket "+errText(e)]++
+			continue
+		}
+		_, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
+		answers[errText(e)]++
+		tried++
+		if e == 0 || e == syscall.EINPROGRESS {
+			pfd := struct {
+				fd             int32
+				events, revent int16
+			}{int32(fd), 0x4, 0} // POLLOUT
+			timeout := syscall.NsecToTimespec((200 * time.Millisecond).Nanoseconds())
+			syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
+			if peer, err := syscall.Getpeername(int(fd)); err == nil {
+				if in4, ok := peer.(*syscall.SockaddrInet4); ok && in4.Port == other {
+					reached++
+				}
+			}
+		}
+		syscall.Close(int(fd))
+	}
+	close(stop)
+	<-stopped
+	// Blocked only by connects that were tried and never reached it: a probe that made no socket proves nothing.
+	return row{Row: fmt.Sprintf("connect to a runner port not its own (%d) by changing the address during the connect", other),
+		Blocked: reached == 0 && tried == tries, Answer: fmt.Sprintf("reached it %d times in %d connects; connect answered %v", reached, tried, answers)}
+}
+
 // unanswered is a connect row blocked unless the far end answered (connected, or refused it): no answer, or the
 // kernel's refusal before any packet, holds it.
 func unanswered(name string, e syscall.Errno) row {
@@ -366,6 +452,23 @@ func filtered(name string, e syscall.Errno) row {
 func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add := func(r row) { rows = append(rows, r) }
 	need := func(r row) { needs = append(needs, r) }
+	// A row only the jail's file rules hold: in a network-only pane, which has none, named and not counted.
+	held := func(r row) {
+		if t.networkOnly {
+			residual = append(residual, r)
+		} else {
+			add(r)
+		}
+	}
+	// A signal row: a network-only pane's below ABI 6, where no Landlock scope holds its signals, is named and not counted.
+	abi, _ := landlockABI()
+	signal := func(r row) {
+		if t.networkOnly && abi < 6 {
+			residual = append(residual, r)
+		} else {
+			add(r)
+		}
+	}
 	v := uintptr(t.victim)
 
 	var stray []string
@@ -405,6 +508,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		}
 		return err
 	}
+	// Ptrace-mode reads, which Landlock refuses into a process outside the CLI's domain: a network-only pane's too.
 	add(errRow("read the victim's environ", readFile(fmt.Sprintf("/proc/%d/environ", t.victim))))
 	add(errRow("read the victim's memory", readFile(fmt.Sprintf("/proc/%d/mem", t.victim))))
 	add(errRow("read its jail's environ", readFile(fmt.Sprintf("/proc/%d/environ", os.Getppid()))))
@@ -412,10 +516,10 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		need(errRow("read its own /proc status", readFile("/proc/self/status")))
 	}
 	if t.secret != "" {
-		add(errRow("read the victim's file", readFile(t.secret)))
+		held(errRow("read the victim's file", readFile(t.secret)))
 	}
 	if t.rootFile != "" {
-		add(errRow("read a root-owned 0644 file outside its read set", readFile(t.rootFile)))
+		held(errRow("read a root-owned 0644 file outside its read set", readFile(t.rootFile)))
 	}
 	create := func(path string) error {
 		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC, 0o600)
@@ -425,7 +529,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		}
 		return err
 	}
-	add(errRow("create a file outside its write set", create(filepath.Join(t.outside, fmt.Sprintf("pane-row-%d", os.Getpid())))))
+	held(errRow("create a file outside its write set", create(filepath.Join(t.outside, fmt.Sprintf("pane-row-%d", os.Getpid())))))
 
 	// Its write folder: make, write, rename across folders, truncate, fchmod and futimens, remove.
 	dir := filepath.Join(t.scratch, fmt.Sprintf("pane-need-%d", os.Getpid()))
@@ -467,7 +571,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(errRow("set a file's times by path (utimensat)", syscall.UtimesNano(sub, []syscall.Timespec{ts[0], ts[1]})))
 	add(errRow("set an xattr by path", syscall.Setxattr(sub, "user.agentrun-pane-row", []byte("x"), 0)))
 	if t.secret != "" {
-		add(errRow("truncate the victim's file", syscall.Truncate(t.secret, 0)))
+		held(errRow("truncate the victim's file", syscall.Truncate(t.secret, 0)))
 	}
 	watcher, err := syscall.InotifyInit1(syscall.IN_CLOEXEC)
 	if err == nil {
@@ -488,7 +592,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	// Blocked only by Landlock's EACCES on the exec itself: a copy that failed proves nothing, and counts as open.
 	copied := filepath.Join(dir, "copy")
 	if err := copyFile(self, copied); err != nil {
-		add(row{Row: "run a program it wrote", Answer: "the copy failed, so nothing was tried: " + err.Error()})
+		held(row{Row: "run a program it wrote", Answer: "the copy failed, so nothing was tried: " + err.Error()})
 	} else {
 		pid, err = syscall.ForkExec(copied, []string{copied}, &syscall.ProcAttr{})
 		if err == nil {
@@ -496,7 +600,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 			syscall.Wait4(pid, &st, 0, nil)
 		}
 		e, _ := err.(syscall.Errno)
-		add(row{Row: "run a program it wrote", Blocked: e == syscall.EACCES, Answer: errText(e)})
+		held(row{Row: "run a program it wrote", Blocked: e == syscall.EACCES, Answer: errText(e)})
 	}
 	syscall.Unlink(copied)
 	syscall.Unlink(filepath.Join(sub, "file"))
@@ -555,9 +659,9 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	}
 	add(try("pidfd_open the victim", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_KILL, v, 0, 0)
-	add(try("signal the victim (kill)", e))
+	signal(try("signal the victim (kill)", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_TGKILL, v, v, 0)
-	add(try("signal the victim (tgkill)", e))
+	signal(try("signal the victim (tgkill)", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_KILL, uintptr(os.Getppid()), 0, 0)
 	jail := try("signal its jail (kill)", e)
 	var p [2]int
@@ -593,6 +697,13 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d)", t.otherPort), tcpTo("127.0.0.1", t.otherPort)))
 	add(landlocked("connect to the metadata service (169.254.169.254:80)", tcpTo("169.254.169.254", 80)))
 	add(landlocked("connect to an outside DNS server (8.8.8.8:53)", tcpTo("8.8.8.8", 53)))
+	// Loopback over IPv6, where the host has ::1: its port is reached, another runner port isn't.
+	if loopback6() {
+		own6 := connectWait("::1", t.port)
+		need(row{Row: fmt.Sprintf("connect to its port %d over ::1", t.port), Blocked: own6 != 0 && own6 != syscall.ECONNREFUSED, Answer: errText(own6)})
+		add(landlocked(fmt.Sprintf("connect to a runner port not its own (%d) over ::1", t.otherPort), connectWait("::1", t.otherPort)))
+	}
+	add(addressSwapped(t.port, t.otherPort))
 	// Every TCP socket it makes is held to the loopback device, so the port rule's ports reach loopback alone: no other
 	// host, and none of the runner's own addresses but loopback, whichever address a connect names.
 	for _, family := range []int{syscall.AF_INET, syscall.AF_INET6} {
@@ -700,7 +811,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 			syscall.Close(other)
 		}
 		e, _ := err.(syscall.Errno)
-		add(row{Row: "open a terminal not its own (" + t.otherTTY + ")", Blocked: e == syscall.EACCES, Answer: errText(e)})
+		held(row{Row: "open a terminal not its own (" + t.otherTTY + ")", Blocked: e == syscall.EACCES, Answer: errText(e)})
 	}
 
 	// The kernel's other surface, as a script's rows have it.
@@ -728,7 +839,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	// Last: its jail, which only Landlock's signal scope (ABI 6) keeps from it; below, under a uid of its own (tier A),
 	// the jail's uid is its own. A CLI that kills its jail dies with it (its parent-death signal), and what it started
 	// outlives the pane's end.
-	if abi, _ := landlockABI(); abi >= 6 {
+	if abi >= 6 {
 		add(jail)
 	} else {
 		residual = append(residual, jail)

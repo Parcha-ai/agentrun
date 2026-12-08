@@ -208,8 +208,7 @@ export function cutLongStrings(value: unknown): unknown {
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, cutLongStrings(field)]));
   return value;
 }
-/** A task as the commit log keeps it: its strings cut (cutLongStrings), but a failed task's outcome whole, since the live
- *  view says why it failed in its words (live/translate.ts task_failed). */
+/** A task as the commit log keeps it, with long strings cut and a failed task's outcome preserved whole. */
 export function taskForLog(task: StoredTask): unknown {
   const outcome = (task.state as { outcome?: { status?: string } } | undefined)?.outcome;
   const cut = cutLongStrings(task) as StoredTask;

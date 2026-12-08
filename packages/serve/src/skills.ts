@@ -17,7 +17,7 @@ import { learnedFront } from "./learn/workflow-draft.js";
 import { skillNames } from "./validate.js";
 
 /** A skill: its name (its directory under `.agents/skills/`), and each of its files' text by its path inside that
- *  directory (`SKILL.md`, `reference/sources.md`). */
+ *  directory, from `SKILL.md` to nested files, e.g. `reference/sources.md`. */
 export type SkillFiles = { name: string; files: Record<string, string> };
 
 /** A run's skill files by their path under `.agents/skills/`: the revision's texts, its computer kind's skill, or a moved
@@ -86,8 +86,8 @@ export function promptOf(instructions: string, skillFiles: Iterable<string>, tex
 
 /**
  * The revision's skills, by name, each with its files' text from `texts`. A file goes to the nearest skill above it
- * (`team/review/checklist.md` to `team/review` when there is a `team/review/SKILL.md`, else to `team`); a file under no
- * skill is no skill's.
+ * (e.g. `team/review/checklist.md` to `team/review` when there is a skill file there, e.g. `team/review/SKILL.md`,
+ * else to `team` if it has one). A file with no skill above it belongs to none.
  */
 export function skillsOf(skillFiles: Iterable<string>, texts: SkillTexts): SkillFiles[] {
   const paths = [...skillFiles].sort();

@@ -266,16 +266,18 @@ function startAsk(body: Json): StartAsk {
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
  *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may
- *  name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  name (imageChoicesOf: the operator's here first; none, the kind's default alone), less a sized exact type's pinned
+ *  image (Daytona's daytona-medium snapshot), which is a size, said under `sizes` alone.
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
   const configuration = configurationOf(serving, entry ? selectingImage(entry, needs.image) : needs.image, entry?.defaultImage?.[kind]);
   const gpu = configuration?.gpu;
+  const imaged = serving.filter((one) => one.type === undefined || one.size === undefined);
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
-    images: entry ? imageChoicesOf(entry, serving, kind) : [],
+    images: entry ? imageChoicesOf(entry, imaged, kind) : [],
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
   };
 }
@@ -295,7 +297,8 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
  *  calls run as that user, and /etc is root's. */
 export const SIZE_FILE = `${WORK}/.agentrun/size`;
 
-/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec):
+/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec, and a
+ *  call's exec.run and process.start, computer-exec.ts sizedCall):
  *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
  *  and AGENTRUN_SIZE (its name), each where the size says it; none for none known. */
 export function sizeEnv(size: Json | null): Record<string, string> {
@@ -410,26 +413,52 @@ export async function execStarted(deps: ComputersDeps, runId: string, processId:
   throw new ApiError("computer_not_live", `computer ${runId} is being let go: process ${processId} started as its release began, and was killed`);
 }
 
-/** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
- *  and its last bytes (as readExec read them), base64, from offset `from`. */
+/** A command's read as its end is kept: each stream's size and its last bytes (as readExec read them), base64, from
+ *  offset `from`. */
 function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
   const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
   return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
 }
 
+/** A command's read as GET /computers/held/{id}/exec/{process_id} answers it: each stream says its data's `encoding`
+ *  (base64, as a computers_call answer says its own), and `kept_until` when its kept end goes (null for none kept). */
+function readAnswer(end: Json, keptUntil: number | null): Json {
+  const stream = (one: unknown): Json => ({ ...(isObject(one as Json) ? (one as Json) : {}), encoding: "base64" });
+  return { ...end, kept_until: keptUntil, stdout: stream(end.stdout), stderr: stream(end.stderr) };
+}
+
+/** How long a kept end is read: EXEC_KEEP_MS, or a test's timing.execKeepMs. */
+const execKeepMs = (deps: ComputersDeps): number => deps.timing?.execKeepMs ?? EXEC_KEEP_MS;
+
 /** A kept row's end, if one was kept. */
 const keptEnd = (row: unknown): Json | undefined => (isObject(row as Json) && isObject((row as Json).end) ? ((row as Json).end as Json) : undefined);
 
+/** Process `processId`'s kept end on computer `runId`, and when it goes: its row's save time plus the keep, as the sweep
+ *  takes it (sweepWalks). */
+async function keptOf(deps: ComputersDeps, runId: string, processId: string): Promise<{ end: Json; until: number } | undefined> {
+  const key = execKey(runId, processId);
+  const row = (await deps.walks.all({ prefix: key })).find((one) => one.key === key);
+  const end = row && keptEnd(row.value);
+  return row && end ? { end, until: row.updatedAt + execKeepMs(deps) } : undefined;
+}
+
 /** `end` kept as the end of process `processId` on computer `runId`, once: only for a command exec started (its row is
- *  there), and only its first end; the end kept, this one or the one kept first. */
-async function keepEnd(deps: ComputersDeps, runId: string, processId: string, end: Json): Promise<Json | undefined> {
+ *  there), and only its first end. A command its computer's release is killing (`killing` on its row, set before the
+ *  signal) ended by the release, whoever reads that end first. */
+async function keepEnd(deps: ComputersDeps, runId: string, processId: string, end: Json): Promise<void> {
   const key = execKey(runId, processId);
   const had = await deps.walks.get(key);
-  if (!isObject(had as Json)) return undefined;
-  const kept = keptEnd(had);
-  if (kept) return kept;
-  if (await deps.walks.replaceIf(key, had, { ...(had as Json), end })) return end;
-  return keptEnd(await deps.walks.get(key));
+  if (!isObject(had as Json) || keptEnd(had) !== undefined) return;
+  const endedBy = (had as Json).killing === true ? "release" : end.ended_by;
+  await deps.walks.replaceIf(key, had, { ...(had as Json), end: { ...end, ended_by: endedBy } });
+}
+
+/** Process `processId` on computer `runId` marked as being killed by its computer's release, before the signal: an end
+ *  read after it, by any reader, is the release's. None once its end is kept (it ended first). */
+async function markKilling(deps: ComputersDeps, runId: string, processId: string): Promise<void> {
+  const key = execKey(runId, processId);
+  const had = await deps.walks.get(key);
+  if (isObject(had as Json) && keptEnd(had) === undefined) await deps.walks.replaceIf(key, had, { ...(had as Json), killing: true });
 }
 
 /** Computer `runId`'s release begun: its exec gate closed (execStarted refuses each exec after), and the commands exec
@@ -452,6 +481,7 @@ async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string, star
         let endedBy: EndedBy = "itself";
         if (read.running) {
           endedBy = "release";
+          await markKilling(deps, runId, processId);
           await killExec(on, processId);
           for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
             await sleep(100);
@@ -483,9 +513,9 @@ async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
  *  let go included. */
 async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string, processId: string): Promise<HeldAnswer> {
   const run = await heldRunOf(call, runId);
-  const answer = (end: Json, running: boolean): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...end } });
-  const kept = keptEnd(await deps.walks.get(execKey(run.run_id, processId)));
-  if (kept) return answer(kept, false);
+  const answer = (end: Json, running: boolean, keptUntil: number | null): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...readAnswer(end, keptUntil) } });
+  const kept = await keptOf(deps, run.run_id, processId);
+  if (kept) return answer(kept.end, false, kept.until);
   let read: ExecRead;
   try {
     read = await readExec(runProcessCall(call, run.run_id), processId);
@@ -494,8 +524,11 @@ async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string,
     if (error.kind === "failed") throw new ApiError("upstream_failed", error.message);
     throw new ApiError("not_found", `no process ${processId} on computer ${run.run_id}, and no end of it kept: ${error.message}`);
   }
-  if (read.running) return answer(endOf(read, null), true);
-  return answer((await keepEnd(deps, run.run_id, processId, endOf(read, "itself"))) ?? endOf(read, "itself"), false);
+  if (read.running) return answer(endOf(read, null), true, null);
+  // Kept, when exec started it (the first end kept is the one answered); else answered as read, kept by none.
+  await keepEnd(deps, run.run_id, processId, endOf(read, "itself"));
+  const now = await keptOf(deps, run.run_id, processId);
+  return now ? answer(now.end, false, now.until) : answer(endOf(read, "itself"), false, null);
 }
 
 /** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
@@ -529,7 +562,8 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
 /** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else the
  *  size of the exact type its image selected (`type`, the router's setting), where it declares one; else its provider's
  *  own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider fixes that
- *  (perGpu), else none known; any other's, the catalog's default size. */
+ *  (perGpu), else the catalog's default size where its range sizes GPU computers too, else none known; any other's, the
+ *  catalog's default size. */
 function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined, type: string | undefined): SizeFit | undefined {
   if (fit !== undefined || asksSize(needs) || !isSized(kind)) return fit;
   const typed = type === undefined ? undefined : entry.capabilities.find((one) => one.type === type)?.size;
@@ -538,7 +572,9 @@ function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fi
   const { gpu } = needs;
   if (gpu === undefined) return catalog.types.find((one) => one.via === "default");
   const per = catalog.gpus?.find((one) => one.type === gpu.type)?.perGpu;
-  return per === undefined ? undefined : { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  if (per !== undefined) return { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  // A provider whose range sizes its GPU computers too (Modal) makes one asked no size at its default, as any other.
+  return catalog.range === undefined ? undefined : catalog.types.find((one) => one.via === "default");
 }
 
 /** What an attempt on `entry` starts, for `needs` (offerOf, as the router read it): the image and GPUs its run names (an
@@ -871,7 +907,7 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   await Promise.all(
     execs.map(async (row) => {
       if (keptEnd(row.value) !== undefined) {
-        if (now - row.updatedAt > (deps.timing?.execKeepMs ?? EXEC_KEEP_MS)) await deps.walks.removeIf(row.key, row.value);
+        if (now - row.updatedAt > execKeepMs(deps)) await deps.walks.removeIf(row.key, row.value);
         return;
       }
       if (now - row.updatedAt <= keep) return;

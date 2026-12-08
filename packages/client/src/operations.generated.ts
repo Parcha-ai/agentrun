@@ -759,6 +759,7 @@ export type Run = {
   cost: Cost;
   poll_after_ms: number;
   existing?: true;
+  pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -1009,6 +1010,12 @@ export type Run = {
       at: string;
       detail: string;
     }>;
+    shadow?: {
+      run_id: string;
+      state: "running" | "completed" | "failed" | "cancelled" | "lost";
+      agreed: boolean | null;
+      cost_usd: number | null;
+    };
   };
   learning_receipt?: {
     text: string;
@@ -1026,6 +1033,7 @@ export type Run = {
       workflow: string | null;
       kept: boolean;
       draft?: true;
+      check?: "started";
     } | {
       kind: "workflow_served";
       workflow: string;
@@ -1034,6 +1042,11 @@ export type Run = {
     } | {
       kind: "workflow_handed_back";
       workflow: string;
+    } | {
+      kind: "workflow_audited";
+      workflow: string;
+      ended: boolean;
+      agreed: boolean | null;
     } | {
       kind: "workflow_called";
       workflow: string;
@@ -3033,15 +3046,18 @@ export type GetHeldComputerExecResponse = {
   exit_code: number | null;
   signal: string | null;
   ended_by: "itself" | "release" | null;
+  kept_until: number | null;
   stdout: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
   stderr: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
 };
 
@@ -3885,6 +3901,7 @@ export type GetAgentLearningResponse = {
       by: "person" | "run";
       at: string;
     };
+    needs_runs?: number;
   }>;
   log: {
     items: Array<{
