@@ -109,10 +109,17 @@ const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
  *  for this endpoint and cannot be disabled", and the model reasons at its default. A model that lists `reasoning` among
  *  its supported parameters need not reason (Ling 3.2 Flash): only `mandatory` says so.
  *
+ *  Meta's Muse Ember 1.1, on Meta's own provider like 1.0: Meta's price, $0.07 input, $0.002 cached input, $0.35 output
+ *  a million tokens over its whole 1M context, with no long-context tier and no cache-write charge
+ *  (https://dev.meta.ai/products/meta-model-api/, read 2026-12-08). Its `cost` replaces 1.0's whole, so 1.0's tier above
+ *  200K is not carried over. Meta states no output ceiling for 1.1, so it takes 1.0's (524,288). A bare `muse-ember-1.1`
+ *  on the model gateway is priced at this row, the one entry the catalog lists under that id (model.ts catalogPrice).
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
+  { provider: "meta", id: "muse-ember-1.1", like: "muse-ember-1.0", name: "Muse Ember 1.1", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 524_288, cost: { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 }, mustReason: false },
 ];
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
