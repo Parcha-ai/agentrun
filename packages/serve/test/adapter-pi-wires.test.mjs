@@ -31,6 +31,11 @@ const SOURCES = {
   openai: { model: "openai/gpt-6.1-sol", env: () => ({ OPENAI_API_KEY: KEY }), wire: "openai-responses", path: "/v1/responses", calls: true },
   openrouter: { model: "openrouter/openai/gpt-6.1-sol", env: () => ({ OPENROUTER_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
   particle: { model: "particle/particle-1", env: () => ({ PARTICLE_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/chat/completions", calls: false, translated: true },
+  // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: none is a wire pi's session speaks to a
+  // vendor of its own, so each goes through the route's translation, pi-ai speaking the vendor's API.
+  google: { model: "google/gemini-4-neon", env: () => ({ GEMINI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", calls: false, translated: true },
+  xai: { model: "xai/grok-4.7", env: () => ({ XAI_API_KEY: KEY }), wire: "anthropic-messages", path: "/v1/responses", calls: true, translated: true },
+  deepseek: { model: "deepseek/deepseek-flash", env: () => ({ DEEPSEEK_API_KEY: KEY }), wire: "anthropic-messages", path: "/chat/completions", calls: false, translated: true },
 };
 
 /** A fetch that sends each request to the gateway at `url`, on its own path: a provider's origin (OpenAI's, OpenRouter's)
@@ -47,7 +52,7 @@ const countingGateway = (url, paths) => (target, init) => {
   return pathname === COUNT_PATH ? Promise.resolve(Response.json({ object: "response.input_tokens", input_tokens: COUNTED })) : toGateway(url)(target, init);
 };
 /** The tool names a request body offers, on its path's API. */
-const toolsOf = (request) => (request.body?.tools ?? []).map((tool) => tool.name ?? tool.function?.name).sort();
+const toolsOf = (request) => (request.body?.tools ?? []).flatMap((tool) => tool.functionDeclarations ?? [tool]).map((tool) => tool.name ?? tool.function?.name).sort();
 /** The session's tool, sorted: the session's tool and the host's codemode (no catalog tools: no search or call). */
 const OFFERED = ["codemode", "note"];
 /** What the run booked: each runner.turn record of its sessions, read under a reader's claim. */
@@ -112,8 +117,14 @@ test("every source main's pi takes opens on the runner on its wire, offers the s
       assert.equal(route.provider.api, source.wire, "its wire");
       assert.equal(typeof route.fetch === "function", Boolean(source.translated), "translated only where pi-ai speaks neither wire");
       const paths = [];
-      const { row, store, asked } = await capRun(t, { specOf: () => specOn(route, countingGateway(gateway.url, paths)), runCap: { capUsd: () => undefined, modelOf: () => undefined } });
+      const calls = [];
+      const { row, store, asked } = await capRun(t, { specOf: () => specOn(route, countingGateway(gateway.url, paths), calls), runCap: { capUsd: () => undefined, modelOf: () => undefined } });
       assert.equal(row.state, "ended", JSON.stringify(row));
+      // Where the gateway answers with a tool call, the call ran the session's tool and its result went back on the wire.
+      if (source.calls) {
+        assert.deepEqual(calls, ["note"], "the model's call ran the session's tool");
+        assert.ok(gateway.requests.length >= 2 && JSON.stringify(gateway.requests.at(-1).body).includes("noted"), "the tool's result went back to the model");
+      }
       assert.ok(gateway.requests.length >= 1 && gateway.requests.every((request) => request.path.endsWith(source.path)), JSON.stringify(gateway.requests.map((request) => request.path)));
       // No origin is asked for a count before an answer request, straight to OpenAI included: each request goes alone.
       assert.ok(!paths.includes(COUNT_PATH), JSON.stringify(paths));

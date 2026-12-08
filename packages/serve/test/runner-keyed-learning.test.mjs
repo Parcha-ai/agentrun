@@ -1,6 +1,7 @@
 // A run's learning work on its own model key (model_key), through the runner: a server that holds no gateway key of its
 // own runs a keyed run's learned-workflow check and its shadow audit on that run's key, each child on a copy sealed for
-// it alone and erased at its end, out of what the run's cap leaves at its end; and the run's view says where that work
+// it alone and erased at its end, out of what the run's learning bound (its cap and learning's runaway bound past it,
+// learning-work.ts learningCeilingOf) leaves at its end; and the run's view says where that work
 // stands (`learning_work`), what its caller revokes the key on. Proven here:
 //   - a keyed run whose learned workflow is new gets its check: one replay run per input, started at the run's end, every
 //     model request of each carrying the run's key (the gateway records it), never another;
@@ -11,8 +12,8 @@
 //     shadow's is;
 //   - a purge of the run while its replays run cancels them and erases their copies before it answers: no child left
 //     running, no copy in the store's bytes, nothing spent after it;
-//   - a cap that leaves too little drops the check (`no_budget`): no replay, nothing reserved, the run reads `ended`; and
-//     its shadow too, under a run's smallest cap: no shadow, the drop named `no_budget`, the run reads `ended`;
+//   - a cap that leaves too little still checks: its replays share learning's bound, the run reads `ended`; and its shadow
+//     too, where the cap leaves under a run's smallest cap: the shadow starts, the run reads `ended`;
 //   - `deadline_at` is set while the run reads running (each child's start + LEARNING_CHILD_MS, the latest) and null once
 //     it ended; a child still at work at its deadline is cancelled by its runner (on the runner's injected clock), as a
 //     person's cancel is: it ends, nothing more reaches the gateway, and the run reads ended;
@@ -123,11 +124,12 @@ async function holdingFront(t, origin, held) {
  *  gateway and holds no key of its own; its route reads the key the claim's model env holds. `hold`: requests whose body
  *  it matches wait until `front.release()`. `learningClock`: the runner's clock for its learning children's deadlines.
  *  `usage`: what the gateway says each request used. `pollMs`: the runner's poll, when not TIMING's. `lease`: the
- *  runner's lease timings, when not TIMING's. `call`: the gateway's tool call, when not the right submit. `wrap`: the
+ *  runner's lease timings, when not TIMING's. `call`: the gateway's tool call, when not the right submit. `priced`: what
+ *  each request books, when not its tokens at the route's price. `wrap`: the
  *  store the runner is handed, made of its own (a spy, a fault). `restart(clock)` kills the runner (a crash: it writes nothing more, its
  *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock; the killed runner's
  *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. */
-async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap } = {}) {
+async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap, priced } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-keyed-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -184,7 +186,7 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
     };
   };
   await server.agents.create({ id: "agent-1", name: "Keyed" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning } });
-  const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
+  const price = priced ?? ((_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6);
   // The route reads the gateway key the claim's model env holds at each request: the run's own (a getter over its sealed
   // key, claim-secrets.ts claimModelEnv) on a keyed claim, none on the server's path (the test's stand-in then).
   const routeOf = async (_model, env) => ({ model: MODEL, provider: { api: "anthropic-messages", origin, credential: () => env.AGENT_MODEL_API_KEY ?? PI }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch });
@@ -261,7 +263,8 @@ test("a keyed run's new workflow is checked at its end on the run's own key: eac
     assert.deepEqual(openRunLaunch(SEAL_KEY, id, sealed)?.model, { key: RUN_KEY, origin: new URL(w.front.url).origin }, "the run's key, bound to the gateway's origin, sealed for the replay");
     assert.equal(openRunLaunch(SEAL_KEY, "run-1", sealed), undefined, "and for no other run");
     const launch = readLaunchBody((await w.server.runs.launch(id)).body);
-    assert.ok(launch.maxCostUsd > 0 && launch.maxCostUsd <= 5 / 6, `each capped at its share of what the run's cap left: ${launch.maxCostUsd}`);
+    // Learning's bound: the $5 cap and $10 past it (learning-work.ts learningCeilingOf), less what the job spent.
+    assert.ok(launch.maxCostUsd > 0 && launch.maxCostUsd <= 15 / 6, `each capped at its share of what the run's learning bound left: ${launch.maxCostUsd}`);
   }
   // While its replays run, what they will cost the run is not known: the agent's cost read (the cost route's) says so as
   // the run's own read does, never a settled $0 check.
@@ -576,28 +579,58 @@ test("a keyed run its promoted workflow served gets its shadow audit on the run'
   const asked = w.gw.requests.slice(before);
   assert.ok(asked.some((request) => !offers(request.body, "submit")), "the shadow asked the agent");
   assert.deepEqual([...new Set(asked.map(keyOf))], [RUN_KEY], "the served run and its shadow both ran on the run's own key");
-  assert.deepEqual((await w.view("served-1")).learning_work, { state: "ended", runs: [], ended_at: new Date(ended.endedAt).toISOString(), deadline_at: null });
+  // Its shadow listed, ended, at its cost (its verdict once its audit row is written: not waited for here).
+  const { shadow: listed, ...work } = (await w.view("served-1")).learning_work;
+  assert.deepEqual(work, { state: "ended", runs: [], ended_at: new Date(ended.endedAt).toISOString(), deadline_at: null });
+  assert.deepEqual([listed?.run_id, listed?.state, listed?.cost_usd], [shadow.id, "completed", ended.costUsd], JSON.stringify(listed));
   await assertNowhere(w);
 });
 
-test("a keyed run whose cap leaves too little for its check drops it (no_budget): no replay, nothing reserved, the run reads ended", { timeout: 240_000 }, async (t) => {
+test("a keyed run whose cap leaves too little for its check still checks it on its own key: its replays share learning's bound past the cap, and the run reads ended", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { prior: 6 });
   await w.keyed("tight-1", "What is six times seven", 0.03);
   await w.ended("tight-1");
   const work = await until(async () => {
     const one = (await w.view("tight-1")).learning_work;
-    return one.state !== "running" && one;
+    return one.state === "ended" && one;
   }, "the run's learning work settles");
-  assert.equal(work.state, "ended", JSON.stringify(work));
   assert.deepEqual(work.runs, []);
   assert.ok(Date.parse(work.ended_at) > 0, JSON.stringify(work));
-  assert.ok(w.logs.some((line) => /answer at \w+ is not checked: what this run's cap leaves is too little for 6 replay runs on its own key, or not known \(no_budget\)/.test(line)), w.logs.join("\n"));
-  assert.deepEqual(await w.children("replay"), [], "no replay run made");
-  assert.deepEqual((await promotionsOf(w.server.learning, "agent-1")).filter((one) => one.digest === DIGEST), [], "nothing reserved: a later claim checks it");
+  assert.equal(w.logs.some((line) => /is not checked: /.test(line)), false, w.logs.join("\n"));
+  const replays = await w.children("replay");
+  assert.equal(replays.length, 6, "six replay runs, never dropped for the cap");
+  for (const row of replays) {
+    const launch = readLaunchBody((await w.server.runs.launch(row.id)).body);
+    // $0.03 and learning's $2 past it, less what the job spent, shared by six.
+    assert.ok(launch.maxCostUsd > 0.03 / 6 && launch.maxCostUsd <= 2.03 / 6, `each capped at its share of learning's bound: ${launch.maxCostUsd}`);
+  }
+  assert.deepEqual((await w.view("tight-1")).learning_work.dropped ?? [], [], "nothing dropped");
   await assertNowhere(w);
 });
 
-test("a keyed run its promoted workflow served, whose cap leaves under a run's smallest cap, starts no shadow: it drops it (no_budget), nothing reaches the gateway for it, and the run reads ended", { timeout: 240_000 }, async (t) => {
+test("a keyed run whose job spent past learning's runaway bound drops its check visibly: learning_bound on its learning_work, in words and on the log, no replay, its learning work reads ended",{ timeout: 240_000 }, async (t) => {
+  // The job's one request books $3 (a gateway's figure past what the cap held for it): past the $0.10 cap and its $2
+  // runaway bound together, so learning's bound leaves nothing for the check's replays.
+  const runs = new Set();
+  const w = await world(t, { prior: 6, call: () => undefined, priced: (_model, usage) => (runs.size === 0 ? ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6 : 3) });
+  runs.add("tight-1");
+  await w.keyed("tight-1", "What is six times seven", 0.1);
+  const served = await w.ended("tight-1");
+  assert.ok(served.costUsd > 2.1, `the job spent past its learning bound: ${served.costUsd}`);
+  assert.match(served.summary ?? "", /^spend_cap_reached/, "the job itself ended over its cap");
+  const work = await until(async () => {
+    const one = (await w.view("tight-1")).learning_work;
+    return one.state === "ended" && one;
+  }, "the run's learning work settles");
+  assert.deepEqual(await w.children("replay"), [], "no replay run made");
+  const dropped = (work.dropped ?? []).filter((one) => one.kind === "replay");
+  assert.deepEqual(dropped.map((one) => one.reason), ["learning_bound"], JSON.stringify(work));
+  assert.match(dropped[0].detail, /safety bound/, dropped[0].detail);
+  assert.ok(w.logs.some((line) => /is not checked: what this run's learning bound .* leaves is too little for 6 replay runs on its own key \(learning_bound\)/.test(line)), w.logs.join("\n"));
+  await assertNowhere(w);
+});
+
+test("a keyed run its promoted workflow served, whose cap leaves under a run's smallest cap, still starts its shadow on its own key, capped at what learning's bound leaves, and the run reads ended", { timeout: 240_000 }, async (t) => {
   // Each request $0.039 (8000 in at $3/M, 1000 out at $15/M): a served run's step needs $0.04 of room before it, so its
   // end can leave under RUN_CAP_MIN_USD only when what it spends is near what it held.
   const w = await world(t, { learning: { audit_every: 1 }, promoted: true, usage: { input: 8_000, output: 1_000 } });
@@ -618,18 +651,19 @@ test("a keyed run its promoted workflow served, whose cap leaves under a run's s
   assert.deepEqual([served.state, served.metrics?.path], ["ended", "workflow"], JSON.stringify([served.state, served.metrics]));
   const work = await until(async () => {
     const one = (await w.view("tight-1")).learning_work;
-    return one.state !== "running" && one;
+    return one.state === "ended" && one;
   }, "the run's learning work settles");
-  assert.equal(work.state, "ended", `a shadow dropped for want of budget ends the run's learning work: ${JSON.stringify(work)}`);
-  assert.deepEqual([work.runs, work.deadline_at], [[], null], JSON.stringify(work));
-  assert.ok(Date.parse(work.ended_at) > 0, JSON.stringify(work));
-  const [dropped, ...more] = await learningChildrenOf(w.server.settings, "tight-1");
-  assert.deepEqual([dropped?.run, dropped?.kind, dropped?.keyed, dropped?.dropped, more.length], [null, "shadow", true, "no_budget", 0], JSON.stringify([dropped, ...more]));
-  assert.deepEqual((await w.children("audit")).map((row) => row.id), ["audit.served-0"], "no shadow of the tight run was made");
-  assert.ok(w.logs.some((line) => /no shadow: its cap leaves \$[\d.]+, under a run's smallest cap \(no allowance\)/.test(line)), w.logs.join("\n"));
+  assert.deepEqual([work.runs, work.deadline_at, work.dropped ?? []], [[], null, []], JSON.stringify(work));
+  const [shadow, ...more] = await learningChildrenOf(w.server.settings, "tight-1");
+  assert.deepEqual([shadow?.run, shadow?.kind, shadow?.keyed, shadow?.dropped, more.length], ["audit.tight-1", "shadow", true, undefined, 0], JSON.stringify([shadow, ...more]));
+  assert.deepEqual((await w.children("audit")).map((row) => row.id).sort(), ["audit.served-0", "audit.tight-1"], "the tight run's shadow was made");
+  // Learning's bound: the cap and $2 past it, less what the job spent.
+  const shadowCap = readLaunchBody((await w.server.runs.launch("audit.tight-1")).body).maxCostUsd;
+  assert.ok(shadowCap > RUN_CAP_MIN_USD && shadowCap <= capUsd + 2 - served.costUsd + 1e-9, `${shadowCap}`);
+  assert.equal(w.logs.some((line) => /no shadow: /.test(line)), false, w.logs.join("\n"));
   const asked = w.gw.requests.slice(before);
-  assert.equal(asked.length, Math.round(served.costUsd / 0.039), `each request the gateway saw is one the served run paid for, none a shadow's: ${served.costUsd}`);
-  assert.deepEqual([...new Set(asked.map(keyOf))], [RUN_KEY], "only the run's own requests, on its own key");
+  assert.ok(asked.length > Math.round(served.costUsd / 0.039), `the gateway saw the shadow's requests beside the served run's: ${asked.length}`);
+  assert.deepEqual([...new Set(asked.map(keyOf))], [RUN_KEY], "the served run and its shadow, on its own key");
   await assertNowhere(w);
 });
 

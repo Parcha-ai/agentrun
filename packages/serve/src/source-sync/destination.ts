@@ -142,7 +142,7 @@ export function destinationPreparation(store: Store, agentId: string, options: {
     model: async snapshot => {
       const source = snapshot.configuration.model, harness = harnessForSourceProtocol(NATIVE_RUNTIME_FACTS[snapshot.source.runtime].protocol);
       if (!source) return refused("model_mapping", "Sync the source's effective model before Move.");
-      const env = options.env(), candidates = pickerCandidates(env, harness);
+      const env = options.env(), candidates = await pickerCandidates(env, harness);
       // Exact catalog IDs only; an alias such as `sonnet` cannot be guessed into a different model version.
       const matches = candidates.filter(id => id === source || id.slice(id.lastIndexOf("/") + 1) === source);
       // The picker is a short convenience list, not the model catalog. Preserve its configured

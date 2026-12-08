@@ -214,7 +214,10 @@ test("a package's model: its preferred one where this server runs it on the harn
   assert.deepEqual(await pick({ OPENROUTER_API_KEY: "fake-test-key" }, model), { model: model.prefer }, "a key for its provider runs it");
   assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key", AGENT_MODEL_FAST: "openai/gpt-6-luna" }, model), keyless, "no OpenRouter key: refused, though the fast tier has a model");
   assert.deepEqual(await pick({}, model), keyless, "no key at all");
-  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }, model, "claude-agent"), { refused: { why: "claude-agent does not run it", fix: "Apply with overrides.model." } }, "a harness that cannot run it: refused, never the tier's");
+  // claude-agent runs another vendor's OpenRouter model through the runner's model route (wires.ts TRANSLATED); a direct
+  // vendor's model not its own, it does not.
+  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }, model, "claude-agent"), { model: model.prefer }, "on the route");
+  assert.deepEqual(await pick({ ANTHROPIC_API_KEY: "fake-test-key", OPENAI_API_KEY: "fake-test-key" }, { tier: "fast", prefer: "openai/gpt-6-luna" }, "claude-agent"), { refused: { why: "claude-agent does not run it", fix: "Apply with overrides.model." } }, "a harness that cannot run it");
   const choices = [{ id: "luna", label: "Luna", model: "openai/gpt-6-luna", harness: "pi", secrets: [] }];
   assert.equal((await pick({}, { ...model, choices })).refused?.fix, "Save an OpenRouter key in Settings → Model keys, or apply with overrides.model or one of the package's model choices (overrides.choice).", "a package with choices names them in the fix");
   assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-terra" }, { tier: "balanced" }), { model: "openai/gpt-6.1-terra" }, "balanced is the server's default");
@@ -1165,22 +1168,26 @@ test("Docker stopped since the server's start is no shell: a [shell, none] packa
 });
 
 /** A package whose agent makes images on fal: its tools and its tool_policy lines as given. */
-function falPackage(dir, { tools = "[read, fal]", policy = '{ fal: { models: { "fal-ai/flux/schnell": 0.003 } } }' } = {}) {
+function falPackage(dir, { tools = "[read, fal]", policy = '{ fal: { models: ["fal-ai/flux/schnell"] } }' } = {}) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "agent.md"), `---\nname: fal-images\nversion: 1.0.0\ndescription: Makes an image on fal.\ntools: ${tools}\n${policy === undefined ? "" : `tool_policy: ${policy}\n`}---\nMake it.\n`);
   return dir;
 }
 
-test("a package names its fal models in tool_policy.fal: apply writes them as fal's models in the agent's tool settings, the only models its fal tool makes jobs on", async (t) => {
-  const dir = falPackage(join(await scratch(t), "fal-images"), { policy: '{ bash: read-only, fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } }', tools: "[read, bash, fal]" });
+test("a package names its fal models in tool_policy.fal: apply writes them as fal's models in the agent's tool settings, ids alone, the only models its fal tool makes jobs on", async (t) => {
+  const dir = falPackage(join(await scratch(t), "fal-images"), { policy: '{ bash: read-only, fal: { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] } }', tools: "[read, bash, fal]" });
   const p = readPackage(dir);
-  assert.deepEqual(p.toolPolicy, { bash: "read-only", fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } });
+  assert.deepEqual(p.toolPolicy, { bash: "read-only", fal: { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] } });
   const made = compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition;
-  assert.deepEqual(made.tool_settings.fal, { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } });
+  assert.deepEqual(made.tool_settings.fal, { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] });
   assert.equal(made.tool_settings.bash.policy, "read-only", "bash's policy beside it, as before");
+  // A package in the shape before ({id: price}), a $0 among it: applied as its ids, never a price.
+  const before = readPackage(falPackage(join(await scratch(t), "fal-images"), { policy: '{ fal: { models: { "fal-ai/flux/schnell": 0, "fal-ai/ideogram/v3": 0.03 } } }' }));
+  assert.deepEqual(before.toolPolicy, { fal: { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] } });
+  assert.deepEqual(compiled(before, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition.tool_settings.fal, { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] });
 });
 
-test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a price that is not one, or another key", async (t) => {
+test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a listing that is not one, or another key", async (t) => {
   const problems = async (options) => {
     try {
       readPackage(falPackage(join(await scratch(t), "fal-images"), options));
@@ -1191,10 +1198,11 @@ test("a package's fal models are refused where they could not hold: no fal in it
     return "";
   };
   assert.match(await problems({ tools: "[read]" }), /tool_policy\.fal: the package's tools grant no fal/);
-  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/../schnell": 0.003 } } }' }), /fal-ai\/flux\/\.\.\/schnell/);
-  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /the price of one fal-ai\/flux\/schnell job is a number/);
-  assert.match(await problems({ policy: "{ fal: { models: {} } }" }), /lists at least one model/);
-  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": 0.003 }, key: x } }' }), /tool_policy\.fal is \{models/);
+  assert.match(await problems({ policy: '{ fal: { models: ["fal-ai/flux/../schnell"] } }' }), /fal-ai\/flux\/\.\.\/schnell/);
+  assert.match(await problems({ policy: '{ fal: { models: ["fal-ai/flux/schnell", "fal-ai/flux/schnell"] } }' }), /is listed twice/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /tool_policy\.fal\.models is a list of fal model ids/);
+  assert.match(await problems({ policy: "{ fal: { models: [] } }" }), /lists at least one model/);
+  assert.match(await problems({ policy: '{ fal: { models: ["fal-ai/flux/schnell"], key: x } }' }), /tool_policy\.fal is \{models/);
   assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
   assert.equal(await problems({}), "", "a well-formed one reads");
 });

@@ -12,6 +12,8 @@ import { KINDS, PROVIDERS } from "./workspace-kinds-fixture.mjs";
 const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted services run none. A vendor sandbox (Modal, E2B, Agent37 or Archil) needs Archil turned on in Settings → Workspace.";
 /** Mode 2 (run folders on Archil): a vendor sandbox mounts them. */
 const NO_DOCKER_SANDBOX_ARCHIL = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Modal, E2B, Agent37 or Archil for a sandbox.";
+/** Either mode, a computer held with no agent (noFolder): it holds no run folder, so any vendor's sandbox serves, Mode 1 too. */
+const NO_DOCKER_HELD_SANDBOX = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Morph, Cloudflare, Fly Machines, Render, boxd, smol cloud, Groundbox, Vercel Sandbox, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle or Archil for a sandbox.";
 /** Either mode: a desktop holds no run folder, so any vendor's works. */
 const NO_DOCKER_DESKTOP = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd or Groundbox for a desktop.";
 
@@ -31,6 +33,19 @@ test("the words name only what works in the server's mode, of the vendors this s
   // A sandbox that can't mount Archil (Daytona's) is never named for one: it could not hold the run's folder in either mode.
   const unmounted = PROVIDERS.filter((one) => one.id === "docker" || one.id === "daytona");
   for (const mode of [1, 2]) assert.equal(noDockerWords("sandbox", unmounted, mode), "No Docker on this server: Render and most hosted services run none. Pick another kind of computer, or none.");
+});
+
+test("a computer held with no agent (noFolder) mounts no run folder: its words name every vendor sandbox that binds no folder of this machine, in either mode, and never say Archil must be on", () => {
+  for (const mode of [1, 2]) assert.equal(noDockerWords("sandbox", PROVIDERS, mode, { noFolder: true }), NO_DOCKER_HELD_SANDBOX, `Mode ${mode}`);
+  const unmounted = PROVIDERS.filter((one) => one.id === "docker" || one.id === "daytona");
+  assert.equal(noDockerWords("sandbox", unmounted, 1, { noFolder: true }), "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona for a sandbox.", "Daytona serves a held sandbox: it mounts nothing");
+  for (const mode of [1, 2]) assert.equal(noDockerWords("desktop", PROVIDERS, mode, { noFolder: true }), NO_DOCKER_DESKTOP, `a desktop's words are the same, Mode ${mode}`);
+});
+
+test("computers_providers' docker skip (computerReadiness with noFolder) uses the held words in Mode 1", async () => {
+  const keyOf = async () => undefined;
+  const absent = async () => ({ up: false, absent: true, reason: "exit 1" });
+  assert.deepEqual(await computerReadiness({ kind: "sandbox", provider: "docker" }, 1, KINDS, keyOf, absent, undefined, undefined, undefined, { noFolder: true }), { refused: NO_DOCKER_HELD_SANDBOX, box: "docker" });
 });
 
 test("a failing ask is not ready; a succeeding one is ready; the answer is kept within the TTL and asked again after it, so a daemon that comes up is seen", async () => {

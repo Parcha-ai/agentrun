@@ -43,6 +43,20 @@ export function execParams(args: Json): { params: Json } | { issue: ExecIssue } 
   return { params: { argv, ...(cwd === undefined ? {} : { cwd }), ...(env === undefined ? {} : { env }) } };
 }
 
+/** The methods whose params start a program, and so take an env (protocol.ts ExecRunParams, ProcessStartParams). */
+const STARTS = new Set(["exec.run", "process.start"]);
+
+/** POST /computers/held/{id}/call's body, on a computer sized `env` (computers-held.ts sizeEnv): an exec.run or a
+ *  process.start gets that env under its own params.env, which wins a name both set, as execRoute's command does. Any
+ *  other method, no size, params not an object, or an env not an object goes as sent, the computer refusing what it
+ *  refused before. */
+export function sizedCall(body: unknown, env: Readonly<Record<string, string>>): unknown {
+  if (!Object.keys(env).length || !isObject(body) || !STARTS.has(String(body.method)) || !isObject(body.params)) return body;
+  const own = body.params.env;
+  if (own !== undefined && !isObject(own)) return body;
+  return { ...body, params: { ...body.params, env: { ...env, ...(own ?? {}) } } };
+}
+
 /** A call route's answer (`{ok: true, value}` or `{ok: false, error}`, the computer's own) as a ProcessCall's: its
  *  value; the computer's refusal is 424 upstream_failed in its words, its error in details.computer_error. */
 export function valueOf(method: string, answered: unknown): Json {
@@ -54,17 +68,20 @@ export function valueOf(method: string, answered: unknown): Json {
 
 /** POST /computers/held/{id}/exec, once server.ts found computer `computerId` held (heldRunOf): the command in `body`
  *  started over `call` (the computer's call route, so its process.start is the owner's call and keeps the hold while it
- *  runs). Answers its process's id and pid. A field not right is 422 by field, nothing started; the computer's refusal
- *  424 upstream_failed (valueOf). */
-export async function execRoute(call: ProcessCall, computerId: string, body: unknown): Promise<Json> {
+ *  runs). `env`: what the command gets beside the body's own env, which wins a name both set (a sized computer's size,
+ *  computers-held.ts sizeEnv). Answers its process's id and pid. A field not right is 422 by field, nothing started;
+ *  the computer's refusal 424 upstream_failed (valueOf). */
+export async function execRoute(call: ProcessCall, computerId: string, body: unknown, env: Readonly<Record<string, string>> = {}): Promise<Json> {
   if (!isObject(body)) throw new ApiError("input_invalid", "the body is a JSON object: {argv, cwd?, env?}");
   const fields: readonly string[] = BODY_FIELDS.execHeldComputer;
   const extra = Object.keys(body).filter((key) => !fields.includes(key));
   if (extra.length) throw invalid(extra.map((field) => ({ field, reason: "not_allowed", message: `The body keeps no field ${field}: argv, cwd and env.` })));
   const checked = execParams(body);
   if ("issue" in checked) throw invalid([checked.issue]);
+  const own = body.env;
+  const params = Object.keys(env).length ? { ...checked.params, env: { ...env, ...(isObject(own) ? own : {}) } } : checked.params;
   try {
-    const started = await startExec(call, checked.params);
+    const started = await startExec(call, params);
     return { id: computerId, process_id: started.id, pid: started.pid };
   } catch (error) {
     if (error instanceof ExecError) throw new ApiError("upstream_failed", error.message);

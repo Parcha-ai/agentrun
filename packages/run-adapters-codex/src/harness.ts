@@ -36,6 +36,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
+import { threadInstructions } from './catalog.js';
 import { codeMode } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
@@ -159,7 +160,8 @@ export interface CodexHarnessOptions {
    */
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   model?: string;
-  /** Developer instructions for the thread (`developerInstructions`). */
+  /** Developer instructions for the thread (`developerInstructions`). With the built-ins off, the thread's end with
+   *  NO_APPLY_PATCH (catalog.ts). */
   instructions?: string;
   /** This launch's withdrawable digests (SessionSpec.withdrawable). Codex keeps a thread's first developer instructions
    *  on every resume, so a thread started with a digest missing here is not resumed: a new thread starts, and the run is
@@ -218,6 +220,27 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
+
+/** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
+const WEB_SEARCH_STREAM = 'codex.web_search';
+
+/** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
+export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
+
+/**
+ * A Codex `webSearch` item's call input, as the timeline labels a web_search call: a search's query (and its queries,
+ * when Codex lists them), a page it opened (`url`), or what it looked for on one (`url`, `pattern`).
+ */
+export function webSearchInput(item: { query?: unknown; action?: unknown }): Record<string, unknown> {
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
+  const action = (typeof item.action === 'object' && item.action !== null ? item.action : {}) as Record<string, unknown>;
+  const queries = Array.isArray(action.queries) ? action.queries.map(text).filter((q): q is string => q !== undefined) : [];
+  const url = text(action.url);
+  if (action.type === 'openPage' && url) return { url };
+  if (action.type === 'findInPage' && url) return { url, ...(text(action.pattern) ? { pattern: action.pattern } : {}) };
+  const query = text(action.query) ?? queries[0] ?? text(item.query);
+  return { ...(query ? { query } : {}), ...(queries.length ? { queries } : {}) };
+}
 
 /** A Codex item's replay policy: a command whose every action reads is `safe`; any other command, and every patch, `never`. */
 export function codexItemReplay(item: { type?: string; commandActions?: { type?: string }[] }): ReplayPolicy {
@@ -1008,12 +1031,49 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         driveFiles.changed({ tool: item.type === 'commandExecution' ? 'shell' : 'apply_patch', callId: item.id, ...(paths.length ? { paths } : {}) });
       };
 
+      /**
+       * A search the provider ran inside a model request (Codex's `webSearch` item, its web_search on), once Codex
+       * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
+       * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
+       * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
+       * model searched, and a resume repeats nothing.
+       *
+       * The search is kept first (WEB_SEARCH_STREAM, flushed), since Codex reports it once: a drive that stops before its
+       * call or its row is written writes them when the session opens again (below). Each write takes a call id once (the
+       * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
+       * nothing.
+       */
+      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        if (!kept) {
+          journal.append(WEB_SEARCH_STREAM, search);
+          await journal.flush();
+        }
+        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+        const own = options.ownCalls;
+        if (!own) return;
+        await own.opened(search.id, 'web_search', search.input);
+        await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
+      };
+
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
+      /** Records a search on its way into the log; a turn ends only once it is in. */
+      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        ending.add(done);
+        void done.finally(() => ending.delete(done));
+      };
+      // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      }
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
-        else if (n.method === 'item/completed' && p.item) {
+        else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
+          if (typeof p.item.id === 'string' && p.item.id) record({ id: p.item.id, input: webSearchInput(p.item) });
+        } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
           void done.finally(() => ending.delete(done));
@@ -1179,13 +1239,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
 
       const init = early ? early.init : await guard(rpc.initialize());
       const homes = [codexHome, ...(typeof init?.codexHome === 'string' ? [init.codexHome] : [])];
+      // With the built-ins off, the thread is told there is no apply_patch (catalog.ts NO_APPLY_PATCH): Codex's own
+      // instructions say to edit with it.
+      const developerInstructions = threadInstructions(options.instructions, builtinsOn);
       const threadParams = {
         model,
         cwd,
         approvalPolicy: 'untrusted',
         approvalsReviewer: 'user',
         sandbox: sandboxMode,
-        ...(options.instructions ? { developerInstructions: options.instructions } : {}),
+        ...(developerInstructions ? { developerInstructions } : {}),
         ...(options.baseInstructions ? { baseInstructions: options.baseInstructions } : {}),
       };
       if (resume) {

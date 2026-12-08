@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-kernel, @parcha/agentrun-serve
+kind: fix
+---
+In the image, the model proxy's peer check no longer counts the server and the subshell that started it as unknown processes that hide their files. docker/start.sh starts the server, then the runner beside it, and both are non-dumpable. The proxy runs in the runner, so the server was neither a parent of the proxy's process nor readable, and every agy pane's connection was logged as would-refuse (`unreadable-unknown-pid`). start.sh now names the server and its subshell to the runner in `AGENTRUN_HOST_PEERS`. The runner reads the variable once and takes it out of its environment. The kernel (`launcherPeers`) pins each named process by its start time and accepts it only if it started before the runner, in a branch the runner's launcher started. The check then clears each one only while its pid and start time still match (`trustHostPeers`). Any other process that hides its files is still unknown. The check stays in log mode unless enforce is set, as before.

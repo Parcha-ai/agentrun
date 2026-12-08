@@ -127,7 +127,7 @@ test("a CLI turn that fails in the output limit's very words, its answer never c
   assert.deepEqual(said, [{ role: "model", text: "The answer is" }], "the answer was not cut: no stop on its message");
   assert.equal(view.status, "failed");
   assert.deepEqual([row.summary, view.error?.code, view.error?.message], [cutAtLimit(7), "run_failed", cutAtLimit(7)], "the failure is served in exactly the cut's words");
-  assert.ok(!("details" in view.error), `no output_limit reason from the words alone: ${JSON.stringify(view.error)}`);
+  assert.deepEqual(view.error.details, { reason: "harness_error" }, `no output_limit reason from the words alone, only the failure's class: ${JSON.stringify(view.error)}`);
   assert.ok(!view.result?.cut, "and no cut: a turn that failed still fails");
 });
 
@@ -135,7 +135,7 @@ test("a CLI turn that fails in the cap cut's very words, its answer never cut, n
   const words = cutByCap({ capUsd: 0.5, raiseToUsd: 1.83 }, 7);
   const { row, view } = await runOnce(t, "The answer is", {}, { status: "failed", error: words });
   assert.deepEqual([row.state, row.summary, view.error?.code, view.error?.message], ["failed", words, "run_failed", words]);
-  assert.ok(!("details" in view.error), `no cap_cut reason from the words alone: ${JSON.stringify(view.error)}`);
+  assert.deepEqual(view.error.details, { reason: "harness_error" }, `no cap_cut reason from the words alone, only the failure's class: ${JSON.stringify(view.error)}`);
 });
 
 // A run looks back once its job has ended (its end-of-run step), and every reader serves the job's end meanwhile, kept on

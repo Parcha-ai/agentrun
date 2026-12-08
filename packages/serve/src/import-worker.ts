@@ -35,8 +35,8 @@ const options = { home, ...(temp ? { temp } : {}), env, signal: stop.signal };
 const answer = async (): Promise<ImportAnswer> => {
   if (task === "wrapped") {
     const failures: ReadFailure[] = [];
-    const { wrappedHome } = await import("@parcha/agentrun-import");
-    return { wrapped: await wrappedHome(home, year!, { failures, catalog: await catalogPrices(), ...wrappedReading() }), unread: failures.length };
+    const { wrappedHome, withRetired } = await import("@parcha/agentrun-import");
+    return { wrapped: await wrappedHome(home, year!, { failures, catalog: withRetired(await catalogPrices()), ...wrappedReading() }), unread: failures.length };
   }
   if (task === "plan") {
     // A count keeps no transcript: no key scan (a whole history read through secretlint at every start).
