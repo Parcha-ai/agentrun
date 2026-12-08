@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
 import { E2BProvider } from "../dist/e2b.js";
-import { builtImageName, callerImageKey, defineProvider, descriptorProblems, entryOf, imageChoice, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec, PROVIDERS } from "../dist/index.js";
+import { builtImageName, callerImageKey, defineProvider, descriptorProblems, entryOf, imageChoice, imageEnvStep, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec, PROVIDERS } from "../dist/index.js";
 import { ModalProvider } from "../dist/modal.js";
 import { routeComputer } from "../dist/route.js";
 
@@ -52,7 +52,12 @@ test("a spec's digest is its from, its steps in order and its env by name: the s
 test("a spec's Dockerfile: FROM its ref, its env as one ENV of double-quoted values before the steps (backslash and quote escaped, $NAME left to expand from the base image as Docker's ENV does), then each step as RUN", () => {
 	const spec = { from: "public.ecr.aws/org/halo:vllm-0.32.0", build: ["pip install requests", "echo \"$HALO_MODE\" > /etc/mode"], env: { Z: 'a "quoted" \\ line', PATH: "/x:$PATH", B: "${HOME}/b" } };
 	// One ENV: every value reads the base image's env (Modal live 12-08: PATH="/x:$PATH" gave /x:/usr/local/bin:...:/usr/bin:...).
-	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', "RUN pip install requests", 'RUN echo "$HALO_MODE" > /etc/mode']);
+	// Then the env as the image resolved it, declared for computerd (which hands its programs none of its own env but
+	// PATH): live 12-08, HALO_MODE set by ENV read empty in an exec until this file.
+	const declared = `mkdir -p /etc/agentrun && printf '%s\\n' "B=$B" "PATH=$PATH" "Z=$Z" > /etc/agentrun/image.env`;
+	assert.equal(imageEnvStep(spec), declared);
+	assert.equal(imageEnvStep({ from: "python:3.12-slim" }), undefined);
+	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', `RUN ${declared}`, "RUN pip install requests", 'RUN echo "$HALO_MODE" > /etc/mode']);
 	assert.equal(imageSpecDockerfile(spec), `FROM public.ecr.aws/org/halo:vllm-0.32.0\n${imageSpecLayers(spec).join("\n")}\n`);
 	assert.deepEqual(imageSpecLayers({ from: "python:3.12-slim" }), []);
 });
@@ -144,7 +149,7 @@ test("Modal builds a spec with its image builder: FROM the ref by fromRegistry, 
 	assert.deepEqual(calls.find(([name]) => name === "images.fromRegistry"), ["images.fromRegistry", "python:3.12-slim"]);
 	assert.deepEqual(calls.find(([name]) => name === "dockerfileCommands"), ["dockerfileCommands", imageSpecLayers(SPEC)]);
 	assert.deepEqual(calls.find(([name]) => name === "build").slice(0, 2), ["build", "python:3.12-slim"]);
-	assert.deepEqual(said, [`Modal builds ${builtImageName(SPEC)} FROM python:3.12-slim with 2 steps`]);
+	assert.deepEqual(said, [`Modal builds ${builtImageName(SPEC)} FROM python:3.12-slim with 3 steps`]);
 	// A bare ref: no layers, the registry image built as it is.
 	const bare = modalSdk();
 	value(await new ModalProvider({ sdk: bare.sdk, app: "computers", daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }).buildImage({ from: "python:3.12-slim" }));
@@ -246,7 +251,7 @@ test("E2B builds a spec as a template named by its digest: FROM the ref, its env
 	assert.equal(value(await provider.buildImage(SPEC, { onProgress: (words) => said.push(words) })), name);
 	assert.deepEqual(fresh.calls, [
 		["exists", name, true],
-		["build", [["fromImage", "python:3.12-slim"], ["setEnvs", { A_FIRST: "1", HALO_MODE: "eval" }], ["runCmd", ["pip install requests"], { user: "root" }]], name, { cpuCount: 2, memoryMB: 4096, key: true }],
+		["build", [["fromImage", "python:3.12-slim"], ["setEnvs", { A_FIRST: "1", HALO_MODE: "eval" }], ["runCmd", imageEnvStep(SPEC), { user: "root" }], ["runCmd", ["pip install requests"], { user: "root" }]], name, { cpuCount: 2, memoryMB: 4096, key: true }],
 	]);
 	assert.deepEqual(said, [`E2B builds ${name} FROM python:3.12-slim with 1 step`]);
 	const held = e2bSdk(true);

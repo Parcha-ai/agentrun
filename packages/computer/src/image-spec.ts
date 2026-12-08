@@ -87,8 +87,24 @@ const quoted = (value: string): string => `"${value.replace(/[\\"]/g, "\\$&")}"`
  */
 export const imageSpecLayers = (spec: ImageSpec): string[] => {
 	const { env, build } = canonicalSpec(spec);
-	return [...(env.length === 0 ? [] : [`ENV ${env.map(([name, value]) => `${name}=${quoted(value)}`).join(" ")}`]), ...build.map((step) => `RUN ${step}`)];
+	const declared = imageEnvStep(spec);
+	return [...(env.length === 0 ? [] : [`ENV ${env.map(([name, value]) => `${name}=${quoted(value)}`).join(" ")}`]), ...(declared === undefined ? [] : [`RUN ${declared}`]), ...build.map((step) => `RUN ${step}`)];
 };
+
+/** Where a built image declares its env for computerd, which gives every program it (daemon execrun imageEnvPath). */
+export const IMAGE_ENV_FILE = "/etc/agentrun/image.env";
+
+/**
+ * The build step that writes the spec's env, as the image resolved it ($PATH expanded), to IMAGE_ENV_FILE: one
+ * NAME=value a line. computerd hands its programs none of its own env but PATH, so a variable the image sets reaches
+ * them through this. The names alone are in the script (imageSpecIssues holds each to a shell name); each value is read
+ * from the step's env, quoted, so nothing in it is run. None for a spec with no env.
+ */
+export function imageEnvStep(spec: ImageSpec): string | undefined {
+	const { env } = canonicalSpec(spec);
+	if (env.length === 0) return undefined;
+	return `mkdir -p ${IMAGE_ENV_FILE.replace(/\/[^/]+$/, "")} && printf '%s\\n' ${env.map(([name]) => `"${name}=$${name}"`).join(" ")} > ${IMAGE_ENV_FILE}`;
+}
 
 /** The spec as a whole Dockerfile: FROM, then its layers. */
 export const imageSpecDockerfile = (spec: ImageSpec): string => [`FROM ${spec.from}`, ...imageSpecLayers(spec), ""].join("\n");

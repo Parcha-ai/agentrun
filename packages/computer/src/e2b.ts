@@ -6,7 +6,7 @@
 // dials the server: no upload, no bridge. The rest of the computer is the shared machine-host adapter's (./hosted/provider.ts). Every SDK fact
 // used here is cited in the README's E2B section, from e2b@2.63.0 (dist/index.mjs) and e2b-dev/infra@ff3922213 (envd).
 import type { Sandbox, SandboxInfo, SandboxOpts, Template } from "e2b";
-import { type ImageSpec, canonicalSpec } from "./image-spec.js";
+import { type ImageSpec, canonicalSpec, imageEnvStep } from "./image-spec.js";
 import { boxE2bTemplate } from "./box-image.js";
 import { E2B } from "./descriptors/e2b.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
@@ -422,7 +422,7 @@ class E2BHost implements MachineHost {
 		const api = this.#api(ctx.timeoutMs, ctx.signal);
 		if (await Templates.exists(name, api)) return name;
 		let template = Templates().fromImage(from);
-		if (env.length > 0) template = template.setEnvs(Object.fromEntries(env));
+		if (env.length > 0) template = template.setEnvs(Object.fromEntries(env)).runCmd(imageEnvStep(spec)!, { user: "root" });
 		if (build.length > 0) template = template.runCmd(build, { user: "root" });
 		say(`E2B builds ${name} FROM ${from}${build.length === 0 ? "" : ` with ${build.length} step${build.length === 1 ? "" : "s"}`}`);
 		let saidAt = Date.now();
