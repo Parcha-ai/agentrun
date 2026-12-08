@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assertNoCredential } from "../apps/console/credential-gate.mjs";
-import { CREDENTIAL_FAMILIES } from "./credential-shapes.mjs";
+import { CREDENTIAL_FAMILIES, credentialMatches } from "./credential-shapes.mjs";
 import { assertArchiveContent, scanSourceContent } from "./release-content-checks.mjs";
 
 const word = (length) => "a7P3k1wQ9gY8u6V0".repeat(Math.ceil(length / 16)).slice(0, length);
@@ -97,4 +97,38 @@ test("console minification does not turn an ordinary password label into a crede
     ? { ...family, pattern: family.sourcePattern, flags: family.sourceFlags }
     : family);
   assert.throws(() => assertNoCredential(text, "assets/example.js", broad), /quoted-credential-assignment/);
+});
+
+test("the source gate keeps its bearer coverage", () => {
+  for (const text of [
+    "Authorization: Bearer abcdefghijklmnopqrstuvwxyzABCDEF",
+    "Authorization: Bearer    abcdefghijklmnopqrstuvwxyzABCDEF",
+  ]) {
+    assert.equal(gates.source(text), true);
+  }
+});
+
+test("release gates keep URL passwords containing an apostrophe", () => {
+  const text = "https://user:pa'ssword@example.invalid/api";
+  assert.equal(gates.source(text), true);
+  assert.equal(gates.archive(text), true);
+});
+
+test("a failed JWT run is read once", () => {
+  const raw = "eyJ".repeat(4_000);
+  let sliced = 0;
+  const text = new Proxy({}, {
+    get(_target, key) {
+      if (key === "length") return raw.length;
+      if (key === "indexOf") return raw.indexOf.bind(raw);
+      if (key === "slice") return (from, to) => {
+        sliced += (to ?? raw.length) - from;
+        return raw.slice(from, to);
+      };
+      return raw[key];
+    },
+  });
+  const jwt = CREDENTIAL_FAMILIES.filter(({ id }) => id === "jwt");
+  assert.deepEqual(credentialMatches(text, jwt), []);
+  assert.ok(sliced <= raw.length * 2, `${sliced} characters sliced for ${raw.length} characters`);
 });
