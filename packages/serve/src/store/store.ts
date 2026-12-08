@@ -1439,6 +1439,12 @@ export interface Runs {
    *  stored figure is never overwritten, a run reopened or ended again since keeps what its end wrote, and a second heal
    *  writes nothing. True when it was written. */
   healCost(runId: string, at: { readonly epoch: number; readonly endedAt: number }, cost: { readonly costUsd: number; readonly costUpperBound: boolean }): Promise<boolean>;
+  /** Writes what ended run `runId`'s end of claim `epoch` wrote unknown for want of an answer (runner/end-repair.ts):
+   *  `cost`, by the end's own rule (metrics.ts endCostOf), only while its stored cost is still unknown (null, no bound);
+   *  `metrics` (not null), only while its stored metrics are still null. One transaction, with the run's ledger row and
+   *  spend rows written again (recordLedger), as an end writes them. Which part it wrote; undefined when the run is not
+   *  ended at `epoch` (reopened, claimed again, purged), and nothing is written. */
+  repairEnd(runId: string, epoch: number, patch: { readonly cost?: { readonly costUsd: number; readonly costUpperBound: boolean }; readonly metrics?: unknown }): Promise<{ readonly cost: boolean; readonly metrics: boolean } | undefined>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says

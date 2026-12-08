@@ -1401,9 +1401,11 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     endCost: async () => endCostOf(runCostOf((await journalEntries(deps.journal(claim), context)) as never)),
     // The end's metrics, from the run's journal, as the old per-run end path read them (metrics.ts runMetrics =
     // runs.ts storedMetrics). A pi run adds its effort, no model (metrics.ts).
-    endPatch: async () => {
+    endPatch: async (_end, after) => {
+      // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.
+      const journal = after ? (deps.store.readJournal(claim.runId) as unknown as Journal) : deps.journal(claim);
       // The root's entries and every conversation a task of the run owns (a subagent's): a child's requests are the run's.
-      const entries = await agentEntriesOf(deps.journal(claim), context);
+      const entries = await agentEntriesOf(journal, context);
       // The path it took, the learned revision it ran on, its learned workflow calls and why its first choice served or
       // did not, for a run that learns (workflow-first.ts pathMetrics), by the one writer every harness's end calls
       // (runPathMetricsOverStore).
@@ -1414,7 +1416,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       const catalog = await hashedMcpOf(deps.store, claim.runId);
       // Its model requests as every session of its journal booked them: how they were priced (costBasis, which the sums
       // over runs read), and, for a run its learned workflow served, its tokens.
-      const booked = bookedSpend((await journalEntries(deps.journal(claim), context)) as never, "model");
+      const booked = bookedSpend((await journalEntries(journal, context)) as never, "model");
       const { metrics } = servedOf(entries as never)
         ? { metrics: cliRunMetrics(piShaped(entries as never), booked, { ...(launch.effort !== undefined ? { effort: launch.effort } : {}), model: launch.model ? `${launch.model.provider}/${launch.model.modelId}` : route.model, catalog }) }
         : runMetrics(entries as never, { ...(launch.effort !== undefined ? { effort: launch.effort } : {}), catalog });

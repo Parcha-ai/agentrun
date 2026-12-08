@@ -340,6 +340,7 @@ export interface components {
       rates?: Record<string, number>;
     };
     unknown?: "booking_unread";
+    repair?: "pending" | "gave_up";
     tokens?: {
       input: number;
       output: number;

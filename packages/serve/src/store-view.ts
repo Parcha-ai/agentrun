@@ -100,6 +100,7 @@ import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
 import { ByteLru } from "./byte-lru.js";
+import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -364,6 +365,9 @@ interface StoreRun {
    *  null with no bound and its booking gives a figure, written by the end's own rule (endCostOf: a bound when a cut
    *  request's hold is counted in it). */
   readonly heal?: { readonly epoch: number; readonly endedAt: number; readonly costUsd: number; readonly costUpperBound: boolean };
+  /** Its runner's repair of what its end wrote unknown for want of an answer (runner/end-repair.ts endRepairStateOf):
+   *  `pending` while it reads them again, `gave_up` once it stopped with one still unknown; undefined otherwise. */
+  readonly repair?: "pending" | "gave_up";
   /** The run looks back after its job's end (`row` and `runRow` read as that end): nothing of it is settled until the
    *  look-back's own end is in (poll_after_ms 1000, the timeline not final). */
   readonly lookingBack?: true;
@@ -430,11 +434,25 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
-  if (run?.heal) await healStoredCost(store, runId, run.heal);
-  if (!run?.shownEnd || !holdsForOk(run.shownEnd as Learning) || !deps.statuses) return run && { ...run, learningEnd: run.shownEnd, since };
+  const healed = run?.heal ? await healStoredCost(store, runId, run.heal) : false;
+  // Its runner's repair of an end written with its cost or metrics unknown (runner/end-repair.ts), read outside the
+  // snapshot (a setting, not the run's moment), and only for an ended run whose stored cost or metrics is unknown.
+  const repair = run && (await repairOf(store, run.runRow, healed, deps.now ?? Date.now));
+  const repaired = run && repair ? { ...run, repair } : run;
+  if (!repaired?.shownEnd || !holdsForOk(repaired.shownEnd as Learning) || !deps.statuses) return repaired && { ...repaired, learningEnd: repaired.shownEnd, since };
   // What the learning end held for its owner's OK reads as it stands now at its agent's newest save (learning.ts
   // currentLearning); its record stays as the merge wrote it.
-  return { ...run, learningEnd: currentLearning(run.shownEnd, await deps.statuses(run.row.agent)), since };
+  return { ...repaired, learningEnd: currentLearning(repaired.shownEnd, await deps.statuses(repaired.row.agent)), since };
+}
+
+/** The state of run `runRow`'s end repair (runner/end-repair.ts endRepairStateOf), when it ended with its stored cost or
+ *  metrics unknown: `healed`, this read wrote its cost (healStoredCost). A mark that can't be read says nothing: the
+ *  stored cost still reads unknown, as on any null. */
+async function repairOf(store: Store, runRow: RunRow, healed: boolean, now: () => number): Promise<StoreRun["repair"]> {
+  if (!FINAL_STATES.includes(runRow.state) || runRow.endedAt === null) return undefined;
+  if (!(runRow.costUsd === null && runRow.costAtMostUsd === null) && runRow.metrics !== null) return undefined;
+  const mark = await store.settings.get(endRepairKey(runRow.id)).catch(() => undefined);
+  return endRepairStateOf(endRepairMarkOf(mark), runRow, now(), healed);
 }
 
 /** Heals run `runId`'s stored unknown cost to the figure its booking gives (Runs.healCost), at the end it was read at.
@@ -829,7 +847,11 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   const tokens = tokensOfView(run);
   // The budgets the cap is split into, as given (run-limits.ts): none on a run started without them.
   const limits = run.view.meta.limits;
-  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}),...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
+  // An end written with its cost or metrics unknown for want of an answer: whether its runner still reads them again
+  // (`pending`) or gave up (`gave_up`), so a reader of the stored figure (the list, usage, the learning bill, the money
+  // rule) knows a null there is not for good, or is.
+  const repair = run.repair ? { repair: run.repair } : undefined;
+  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}), ...(repair ?? {}), ...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
 }
 
 /** What run `runId`'s paid tool calls cost, the run read's `cost.tools_usd` (server.ts allInViewOf): the charges its
@@ -1245,7 +1267,11 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   const run = await storeRunOf(store, runId, { ...deps, factory: "kept" });
   if (!run) return undefined;
   const read = { withheld: false };
-  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, run, read));
+  // A listing is kept on the row and built again only when the row moves (list_mark): an end repair's state is a setting
+  // that moves no row (its pending, its giving up), so the list leaves it out, never showing one it no longer is. The
+  // repaired cost and path themselves move the row, and the list shows them.
+  const { repair: _repair, ...listed } = run;
+  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read));
   const status = String(summary.status);
   const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));

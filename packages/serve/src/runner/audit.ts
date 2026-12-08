@@ -57,6 +57,7 @@ import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
 import { held, heldEndOfRun } from "./held.js";
+import { endRepairPending } from "./end-repair.js";
 
 /** What the audit reads and writes at a claim (or the server's grade): the agent, the run claimed (none for a grade),
  *  its revision (whose definition holds the numbers) and launch, the host's secrets as a
@@ -331,6 +332,9 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
       const [servedRow, shadow] = [await store.runs.get(open.run), await store.runs.get(open.shadow_run)];
       // Its shadow is created after its line, at the served run's claim: one missing once the served run ended never ran.
       if ((servedRow && !ended(servedRow)) || (shadow && !ended(shadow))) continue;
+      // One whose end's cost or metrics its runner still reads again (end-repair.ts): its row waits for them, as for a run
+      // still at work, so it never keeps a cost or a verdict an unknown the repair is about to fill.
+      if ((servedRow && (await endRepairPending(store.settings, servedRow, now))) || (shadow && (await endRepairPending(store.settings, shadow, now)))) continue;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);
