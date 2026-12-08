@@ -60,6 +60,7 @@ import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
 import { held, heldEndOfRun } from "./held.js";
 import { endRepairPending } from "./end-repair.js";
+import { endRepairMs } from "./loop.js";
 
 /** What the audit reads and writes at a claim (or the server's grade): the agent, the run claimed (none for a grade),
  *  its revision (whose definition holds the numbers) and launch, the host's secrets as a
@@ -316,17 +317,22 @@ const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
  *  the served run's learning_work reads the shadow's verdict once it is known. A follow-up that reopened the served run
  *  since holds nothing back: the row is of the turn the audit drew. Runs beside the claim in the runner's process until
  *  then or the shadow's deadline passed (LEARNING_CHILD_MS, its runner cancels it there); a read that fails ends it, and
- *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). */
+ *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). A settle that left the
+ *  row unwritten (an end repair of either run still pending, or an older audit that holds it back in served order) is
+ *  tried again on the same waits, until the row is written or an end repair's deadline past the shadow's
+ *  (end-repair.ts endRepairMs) passed. */
 export function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
   const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
   const now = deps.now ?? Date.now;
-  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)!;
+  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)! + endRepairMs();
   void (async () => {
     for (let i = 0; now() <= until; i++) {
       await new Promise((resolve) => setTimeout(resolve, SHADOW_WAITS_MS[Math.min(i, SHADOW_WAITS_MS.length - 1)]).unref());
       const [served, audit] = await Promise.all([ports.store.runs.get(runId), ports.store.runs.get(shadow)]);
       if (!served || !audit) return;
-      if (ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch))) return settleAudits(ports);
+      if (!(ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch)))) continue;
+      await settleAudits(ports);
+      if (!openAudits(await readLedger(ports)).some((line) => line.run === runId && line.shadow_run === shadow)) return;
     }
   })().catch((error: unknown) => deps.log(`workflow-first: the audit of this run is written at a later claim (${(error as Error)?.message ?? error})`));
 }

@@ -339,6 +339,9 @@ export interface RunnerOptions {
   endRepairDelaysMs?: readonly number[];
   /** For tests: the timer the end repairs' pauses and read bounds are armed on. Default: the real one (REAL_TIMER). */
   endRepairTimer?: BoundTimer;
+  /** For tests: how often the runner sweeps again for a gone runner's pending end repairs (end-repair.ts). Default
+   *  RUNNER_STALE_MS. */
+  endRepairSweepMs?: number;
   /** The runner's clock (epoch ms) for what it writes itself: a withdrawn answer's time in an end it writes, and every
    *  backoff it releases a run with (the store reads them on its own clock, the same one). Default Date.now. */
   now?: () => number;
@@ -600,8 +603,8 @@ export function startRunner(options: RunnerOptions): Runner {
   // (redact.ts holdClaimed): a stored key is cut wherever a key of the runner's environment is.
   const redact = heldRedactor(given);
   // What an end wrote unknown for want of an answer, read again after it (end-repair.ts); this runner's own left pending
-  // by its last process are taken up again now.
-  const repairs = endRepairs({ store, runner: name, redact, ...(options.endRepairDelaysMs ? { delaysMs: options.endRepairDelaysMs } : {}), ...(options.endRepairTimer ? { timer: options.endRepairTimer } : {}) });
+  // by its last process, and a gone runner's (a restart runs under a new name), are taken up now and at each sweep.
+  const repairs = endRepairs({ store, runner: name, redact, ...(options.endRepairDelaysMs ? { delaysMs: options.endRepairDelaysMs } : {}), ...(options.endRepairTimer ? { timer: options.endRepairTimer } : {}), ...(options.endRepairSweepMs ? { sweepMs: options.endRepairSweepMs } : {}) });
   void repairs.resume();
   // The process's tracing, made at its runner's start rather than at its first claim: on, it says so then, and where its
   // spans go (otel/tracer.ts); off (no OTLP endpoint), nothing of OpenTelemetry loads and nothing is said.
