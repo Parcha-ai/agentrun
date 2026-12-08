@@ -30,7 +30,7 @@ const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.j
 const { keptChord } = await import("../dist/timeline/computer.js");
 const { callRecordOf, MAX_KEPT_NAME, MAX_RECORDED_CALLS, MAX_TARGET_NAME, recordedClient, recordingCalls, shownName, unrecorded } = await import("../dist/computer-calls.js");
 const { entriesOf } = await import("../dist/computer-commands.js");
-const { journalHeld } = await import("../dist/runner/held-run.js");
+const { CapSpent, journalHeld, startWithinCap } = await import("../dist/runner/held-run.js");
 const { runChannelCall } = await import("../dist/runner/computer-channel.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -572,7 +572,7 @@ test("a hold that lapses keeps the end of each process its owner started, taken 
   let clock = 1_000;
   const minutes = 0.01; // 600 ms
   const taken = [];
-  const ends = async (ids, by) => (taken.push([[...ids], by]), Object.fromEntries(ids.map((id) => [id, { exit_code: 0, signal: null, ended_by: "itself" }])));
+  const ends = async (ids, by, into) => (taken.push([[...ids], by]), Object.assign(into, Object.fromEntries(ids.map((id) => [id, { exit_code: 0, signal: null, ended_by: "itself" }]))));
   const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, async () => [], ends);
   assert.equal(await held.up([]), "held");
   held.ownerStarted("p1");
@@ -601,7 +601,7 @@ test("a capped hold lets its computer go at its cap whatever runs on it: calls a
   const written = [];
   let clock = 1_000;
   const taken = [];
-  const ends = async (ids, by) => (taken.push([[...ids], by]), Object.fromEntries(ids.map((id) => [id, { exit_code: null, signal: "KILL", ended_by: by }])));
+  const ends = async (ids, by, into) => (taken.push([[...ids], by]), Object.assign(into, Object.fromEntries(ids.map((id) => [id, { exit_code: null, signal: "KILL", ended_by: by }]))));
   // Its idle minutes far off, and its processes still running: only the cap lets it go.
   const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends);
   assert.equal(await held.up([]), "held");
@@ -631,6 +631,51 @@ test("a capped hold lets its computer go at its cap whatever runs on it: calls a
   assert.equal(await late.up([]), "held");
   assert.equal(await late.untilStarted(new Promise(() => {})), "moved");
   assert.equal(late.lapse(), "cap");
+});
+
+test("ends the hold takes past its bound are kept as they came: each read in time as it was, each still unread said unread as the hold's (killed with the computer), never all dropped for the slow one", async () => {
+  const written = [];
+  let clock = 1_000;
+  // p1 reads at once; p2's read never comes back.
+  const ends = (ids, by, into) => {
+    into.p1 = { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself" };
+    return new Promise(() => {});
+  };
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends, 200);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1", ["true"]);
+  held.ownerStarted("p2", ["sleep", "600"]);
+  const waiting = held.untilStarted(new Promise(() => {}));
+  clock = 3_000;
+  assert.equal(await waiting, "moved");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual(Object.keys(released.ends).sort(), ["p1", "p2"], JSON.stringify(released.ends));
+  assert.deepEqual([released.ends.p1.exit_code, released.ends.p1.ended_by], [0, "itself"], "the end read in time is kept as read");
+  assert.deepEqual([released.ends.p2.unread, released.ends.p2.ended_by, released.ends.p2.argv, released.ends.p2.exit_code], [true, "cap", ["sleep", "600"], null], "the unread one is said unread, ended by the cap");
+});
+
+test("a held computer's start under its cap: none begun once the cap passed (CapSpent, nothing started), one still coming up at the cap cut and refused as the cap's, one up in time never cut after", async () => {
+  let began = 0;
+  assert.throws(() => startWithinCap({ at: 1_000, seconds: 1 }, undefined, async () => ++began, () => 1_000), (error) => error instanceof CapSpent && /limit of 1 seconds/.test(error.message));
+  assert.equal(began, 0, "no start once the cap passed");
+  // Coming up at the cap: its signal aborts there, its start's own cleanup goes, and the start is refused as the cap's.
+  let seen;
+  const slow = startWithinCap({ at: Date.now() + 100, seconds: 5 }, undefined, (signal) => new Promise((resolve, reject) => {
+    seen = signal;
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  }));
+  await assert.rejects(slow, (error) => error instanceof CapSpent);
+  assert.equal(seen.aborted, true);
+  // Up in time: its signal is the claim's and never aborts at the cap after.
+  const claim = new AbortController();
+  let kept;
+  assert.equal(await startWithinCap({ at: Date.now() + 100, seconds: 5 }, claim.signal, async (signal) => ((kept = signal), "up")), "up");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(kept.aborted, false, "never cut once up");
+  claim.abort();
+  assert.equal(kept.aborted, true, "the claim's own abort still reaches it");
+  // No cap: the start as it is.
+  assert.equal(await startWithinCap(undefined, undefined, async (signal) => signal), undefined);
 });
 
 test("the hold's read says a release by its owner's row as `release`", () => {

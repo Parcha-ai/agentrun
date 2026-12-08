@@ -355,6 +355,21 @@ test("the walk: a provider whose computer is not up in time has its run cancelle
   assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [{}, {}], "every attempt is made with no agent, and with no cap when its start gave none");
 });
 
+test("the walk: a start whose limits.max_seconds pass before its computer is up is over there: the attempt on its way is let go, no next provider is made, and the refusal says ended_by cap", async () => {
+  // The first provider's computer never comes up, well within the start's own startMs: only the cap ends the walk.
+  const routes = fakeRoutes({ script: { "faux-dial": [STARTING], "faux-desktop": [UP] } });
+  const started = Date.now();
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop", limits: { max_seconds: 1 } } }, { pollMs: 20, startMs: 60_000 }), (error) => {
+    assert.equal(error.code, "computer_unavailable", error.message);
+    assert.equal(error.extra.details.ended_by, "cap", JSON.stringify(error.extra.details));
+    assert.match(error.message, /limits\.max_seconds of 1 s passed before it came up/);
+    return true;
+  });
+  assert.ok(Date.now() - started < 10_000, "over at the cap, not at the walk's deadline");
+  assert.equal(routes.bodies.length, 1, "no next provider made past the cap");
+  assert.ok(routes.calls.includes(`POST /runs/${routes.bodies[0].run_id}/cancel`), "the attempt on its way let go");
+});
+
 test("the walk: a start that fails for any reason before the computer is up tries the next; when every pick failed, computer_unavailable names each", async () => {
   const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [FAILED] } });
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop" } }), (error) => {
