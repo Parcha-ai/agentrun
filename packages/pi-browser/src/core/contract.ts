@@ -67,7 +67,7 @@ const actionsRunDescription = (signIns: boolean): string =>
   `Browse and automate websites in the persistent browser. ${signIns ? BROWSER_KEEPS.signIns : BROWSER_KEEPS.cookies} ` +
   'Open a page with a goto action: {"actions":[{"op":"goto","url":"https://example.com"}]}; there is no separate navigate or start tool. ' +
   "A call is a list of actions, run in order. " +
-  'click, hover, fill, type, press and select act on an element: each takes "id", the bracketed ID copied from the latest snapshot as a string. ' +
+  `click, hover, fill, type, press and select act on an element: each takes "id", the latest snapshot's bracketed ID, copied as a string. ` +
   "goto, wait, back and a scroll with no \"id\" need no snapshot. " +
   'scroll moves "to" down or up (about one screen), top, or bottom (the bottom as it is now), and says where it ended and whether the page grew; add an "id" to scroll the panel that holds that element. ' +
   "browser_read already reads the whole loaded page, so scroll only for content that loads late or for a screenshot. " +
