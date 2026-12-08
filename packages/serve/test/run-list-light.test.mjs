@@ -43,8 +43,8 @@ async function lightServer(t, options = {}) {
 }
 
 /** Run `id`, claimed by a runner, its journal begun with the person's message and one tool call: it reads working. */
-async function working(store, id, startedAt, agentId = "mine") {
-  await store.runs.create({ id, agentId, revisionId: `rev-${agentId}`, startedAt }, { body: { input: { content: "Research widgets." }, place: { mode: "runner" } } });
+async function working(store, id, startedAt, agentId = "mine", title = "Research widgets.") {
+  await store.runs.create({ id, agentId, revisionId: `rev-${agentId}`, startedAt }, { body: { input: { content: "Research widgets." }, title, place: { mode: "runner" } } });
   const claim = await store.claim(id, "test-runner", LEASE);
   assert.ok(claim);
   const journal = store.journal(claim);
@@ -118,6 +118,16 @@ test("the light list says which runs no runner holds", { timeout: 120_000 }, asy
   await listingSettled();
   const { body } = await api("GET", LIGHT);
   assert.deepEqual(body.working.map((run) => [run.run_id, run.behind, run.held]), [["lost", false, false], ["held", false, true]]);
+});
+
+test("a NUL in a run's title, which its listing keeps, does not fail the light list", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await lightServer(t);
+  await working(store, "plain", 1);
+  await working(store, "nul", 2, "mine", "Check\0widgets");
+  await listingSettled();
+  const answer = await api("GET", LIGHT);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(ids(answer), ["nul", "plain"]);
 });
 
 test("the light list pages by its cursor and takes no other filter", { timeout: 120_000 }, async (t) => {

@@ -2016,15 +2016,16 @@ class SqliteStore implements Store {
       lastWorking: async ({ limit, offset = 0, workspace }) => {
         const n = clock();
         const behind = listingBehind(n.sql);
+        const listing = readableJson(d, "runs.listing"); // its title is a run's own text
         const item = (...path: string[]) => ["item", ...path];
         const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
-          `SELECT runs.id, runs.agent_id, ${d.jsonText("runs.listing", item("state"))} AS state, ${d.jsonNumber("runs.listing", item("cost", "usd"))} AS cost_usd,
-                  ${d.jsonNumber("runs.listing", item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
+          `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
+                  ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
                   CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
              FROM runs JOIN agents ON agents.id = runs.agent_id
             WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
               AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
-              AND ${d.jsonText("runs.listing", item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+              AND ${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
           ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
         );
