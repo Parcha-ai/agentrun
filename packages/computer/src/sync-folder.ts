@@ -119,6 +119,11 @@ export function folderPathProblem(path: string): string | undefined {
 const depthOf = (path: string) => path.split("/").length;
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const under = (path: string, dir: string) => path.startsWith(`${dir}/`);
+/** Whether `path` is one of `dirs` or under one: its ancestors read against the set, so the cost is its depth. */
+const atOrUnder = (path: string, dirs: ReadonlySet<string>): boolean => {
+	for (let at = path; at !== ""; at = parentOf(at)) if (dirs.has(at)) return true;
+	return false;
+};
 const deepestFirst = (a: string, b: string) => depthOf(b) - depthOf(a) || (a < b ? -1 : 1);
 
 /** At most n at once: acquire() answers once a slot is free, with its release. */
@@ -311,8 +316,12 @@ export class FolderSync {
 		}
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
+		// Each test below walks a path's ancestors against a set, never a list of directories against every path: a sync runs
+		// on the runner's event loop, and one that scanned each new directory against each changed file held it for seconds
+		// on a folder of many new directories (its renewals with it).
 		const retyped = [...listing].filter(([path, entry]) => manifest.has(path) && manifest.get(path)?.type !== entry.type).map(([path]) => path);
-		const early = new Set([...manifest.keys()].filter((path) => retyped.some((changed) => path === changed || under(path, changed))));
+		const retypedSet = new Set(retyped);
+		const early = new Set(retypedSet.size === 0 ? [] : [...manifest.keys()].filter((path) => atOrUnder(path, retypedSet)));
 		const removed = [...manifest.keys()].filter((path) => !listing.has(path) && !early.has(path)).sort(deepestFirst);
 		for (const path of [...early].sort(deepestFirst)) {
 			const known = manifest.get(path) as Known;
@@ -321,8 +330,8 @@ export class FolderSync {
 		}
 		// A path whose old entry is still there keeps it in the manifest, and nothing is written there or under it, so the
 		// next sync removes it again first.
-		const stuck = retyped.filter((path) => manifest.has(path));
-		const open = (path: string) => !stuck.some((dir) => path === dir || under(path, dir));
+		const stuck = new Set(retyped.filter((path) => manifest.has(path)));
+		const open = (path: string) => stuck.size === 0 || !atOrUnder(path, stuck);
 
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
 		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
@@ -331,9 +340,23 @@ export class FolderSync {
 			const known = manifest.get(path);
 			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs || due(path);
 		});
-		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file.
-		const trees = [...newDirs].filter((dir) => !newDirs.has(parentOf(dir)) && files.some(([path]) => under(path, dir)));
-		const inTree = (path: string) => trees.some((dir) => under(path, dir));
+		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
+		// under every such directory above it, in the files' order.
+		const roots = new Set([...newDirs].filter((dir) => !newDirs.has(parentOf(dir))));
+		const wantedIn = new Map<string, Map<string, FileEntry>>();
+		const treed = new Set<string>();
+		if (roots.size > 0) {
+			for (const [path, entry] of files) {
+				for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
+					if (!roots.has(dir)) continue;
+					let wanted = wantedIn.get(dir);
+					if (wanted === undefined) wantedIn.set(dir, (wanted = new Map()));
+					wanted.set(path, entry);
+					treed.add(path);
+				}
+			}
+		}
+		const trees = [...roots].filter((dir) => wantedIn.has(dir));
 
 		// The bytes this sync may still read: each body takes its size before it is held, so a file grown since the listing
 		// never makes a sync hold more than SYNC_MAX_BYTES.
@@ -417,11 +440,11 @@ export class FolderSync {
 					};
 		const tasks: Promise<void>[] = [];
 		for (const dir of trees) {
-			const wanted = new Map(files.filter(([path]) => under(path, dir)));
+			const wanted = wantedIn.get(dir) as Map<string, FileEntry>;
 			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal)));
 		}
 		for (const [path, entry] of files) {
-			if (inTree(path)) continue;
+			if (treed.has(path)) continue;
 			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal)));
 		}
 		await Promise.all(tasks);
