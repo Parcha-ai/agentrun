@@ -161,4 +161,11 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
     assert.ok([400, 403].includes(answer.status), `${path}: ${answer.status} ${answer.text}`);
   }
   assert.deepEqual(new Set(disk.files.keys()), before, "nothing removed");
+
+  // A disk that fails (gone at Archil, here) is 424 upstream_failed in words, never a 500: its listing as much as its remove.
+  disk.gone = { region: "aws-us-east-1", words: "disk not found" };
+  const failed = await env.raw("DELETE", "/workspace/disk/files/desk/notes/keep.md");
+  assert.equal(failed.status, 424, failed.text);
+  assert.equal(failed.json.error.code, "upstream_failed");
+  assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });

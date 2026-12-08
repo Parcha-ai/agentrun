@@ -7353,7 +7353,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
           throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
         });
-        const written = await entryAt(disk, rel.slice(cut + 1));
+        const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
+          throw new ApiError("upstream_failed", `The workspace's disk took ${rel} but could not be read back: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        });
         if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
         return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
       }
@@ -7364,7 +7366,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const rel = diskFilePath(first!, true, { verb: "removed" });
         const cut = rel.indexOf("/");
         const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        const entry = await entryAt(disk, rel.slice(cut + 1));
+        // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
+        const entry = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
+          throw new ApiError("upstream_failed", `The workspace's disk could not be read at ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        });
         if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
         if (entry === undefined) throw new ApiError("not_found", "no such file");
         await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
