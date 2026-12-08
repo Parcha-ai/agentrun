@@ -1228,6 +1228,7 @@ __all__ = [
     "RunLearningReceiptItemsItem15",
     "RunLearningReceiptItemsItem16",
     "RunLearningReceiptItemsItem17",
+    "RunLearningReceiptItemsItem18",
     "RunLearningReceiptItemsItem2",
     "RunLearningReceiptItemsItem3",
     "RunLearningReceiptItemsItem4",
@@ -1238,6 +1239,7 @@ __all__ = [
     "RunLearningReceiptItemsItem9",
     "RunLearningWork",
     "RunLearningWorkDroppedItem",
+    "RunLearningWorkShadow",
     "RunLearningWorkflowsItem",
     "RunList",
     "RunListWorkingItem",
@@ -5855,6 +5857,7 @@ class _GetAgentLearningResponseWorkflowsItemRequired(TypedDict):
 class GetAgentLearningResponseWorkflowsItem(_GetAgentLearningResponseWorkflowsItemRequired, total=False):
     retired: GetAgentLearningResponseWorkflowsItemRetired
     last_change: GetAgentLearningResponseWorkflowsItemLastChange
+    needs_runs: int
 
 
 _GetAgentLearningResponseWorkflowsItemRetiredRequired = TypedDict("_GetAgentLearningResponseWorkflowsItemRetiredRequired", {"at": "str", "by": "Literal[\"person\", \"run\", \"host\"]"})
@@ -7404,6 +7407,7 @@ class _RunLearningWorkRequired(TypedDict):
 
 class RunLearningWork(_RunLearningWorkRequired, total=False):
     dropped: list[RunLearningWorkDroppedItem]
+    shadow: RunLearningWorkShadow
 
 
 class RunLearningWorkDroppedItem(TypedDict):
@@ -7413,9 +7417,16 @@ class RunLearningWorkDroppedItem(TypedDict):
     detail: str
 
 
+class RunLearningWorkShadow(TypedDict):
+    run_id: str
+    state: Literal["running", "completed", "failed", "cancelled", "lost"]
+    agreed: bool | None
+    cost_usd: float | None
+
+
 class RunLearningReceipt(TypedDict):
     text: str
-    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17]
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17 | RunLearningReceiptItemsItem18]
 
 
 class RunLearningReceiptItemsItem1(TypedDict):
@@ -7441,6 +7452,7 @@ class _RunLearningReceiptItemsItem4Required(TypedDict):
 
 class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
     draft: Literal[True]
+    check: Literal["started"]
 
 
 class RunLearningReceiptItemsItem5(TypedDict):
@@ -7456,24 +7468,31 @@ class RunLearningReceiptItemsItem6(TypedDict):
 
 
 class RunLearningReceiptItemsItem7(TypedDict):
+    kind: Literal["workflow_audited"]
+    workflow: str
+    ended: bool
+    agreed: bool | None
+
+
+class RunLearningReceiptItemsItem8(TypedDict):
     kind: Literal["workflow_called"]
     workflow: str
     checked: bool
 
 
-class RunLearningReceiptItemsItem8(TypedDict):
+class RunLearningReceiptItemsItem9(TypedDict):
     kind: Literal["workflow_checking"]
     workflow: str
 
 
-class _RunLearningReceiptItemsItem9Required(TypedDict):
+class _RunLearningReceiptItemsItem10Required(TypedDict):
     kind: Literal["workflow_held"]
     workflow: str
     reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
     recompiling: bool
 
 
-class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=False):
+class RunLearningReceiptItemsItem10(_RunLearningReceiptItemsItem10Required, total=False):
     agreed: int
     disagreed: int
     of: int
@@ -7481,53 +7500,53 @@ class RunLearningReceiptItemsItem9(_RunLearningReceiptItemsItem9Required, total=
     by_hand_usd: float
 
 
-class RunLearningReceiptItemsItem10(TypedDict):
+class RunLearningReceiptItemsItem11(TypedDict):
     kind: Literal["runs_until"]
     what: Literal["compile", "draft", "check"]
     n: int
 
 
-class RunLearningReceiptItemsItem11(TypedDict):
+class RunLearningReceiptItemsItem12(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["kept"]
     workflow: str
     digest: str | None
 
 
-class RunLearningReceiptItemsItem12(TypedDict):
+class RunLearningReceiptItemsItem13(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["kept_nothing"]
     drafts: int
 
 
-class RunLearningReceiptItemsItem13(TypedDict):
+class RunLearningReceiptItemsItem14(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["refused"]
     reason: Literal["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
 
 
-class RunLearningReceiptItemsItem14(TypedDict):
+class RunLearningReceiptItemsItem15(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["errored"]
 
 
-class _RunLearningReceiptItemsItem15Required(TypedDict):
+class _RunLearningReceiptItemsItem16Required(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["not_due"]
 
 
-class RunLearningReceiptItemsItem15(_RunLearningReceiptItemsItem15Required, total=False):
+class RunLearningReceiptItemsItem16(_RunLearningReceiptItemsItem16Required, total=False):
     reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
     runs: int
     compile_after: int
 
 
-class RunLearningReceiptItemsItem16(TypedDict):
+class RunLearningReceiptItemsItem17(TypedDict):
     kind: Literal["learning_cost_usd"]
     usd: float | None
 
 
-class RunLearningReceiptItemsItem17(TypedDict):
+class RunLearningReceiptItemsItem18(TypedDict):
     kind: Literal["answer_step_down"]
     workflow: str
     state: Literal["served", "checking", "fell_back"]

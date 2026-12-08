@@ -62,14 +62,17 @@ const retiredOf = (history: ItemHistory, from: "active" | "pending" | undefined,
  *  status, the run whose text it is, its size in bytes, and the ETag of its README.md (the file that says whether it
  *  waits, which an approval names); cut of the host's secrets (a name or a file holding one reads [redacted]).
  *  `status` is one word: its README.md's `pending` or `retired`, else where it stands as the promotions read says it
- *  (`stateOf`, learn/promote.ts servingStateOf): `serving`, `checking`, `held` or `stopped`. */
-type WorkflowView = { name: string; file: string; readme: string; description: string; status: "pending" | "retired" | ServingState; run: string | null; bytes: number; etag: string; retired?: Retired; last_change?: ItemHistory["last"] };
-function workflowView(item: LearnedItem, shown: Shown, stateOf: (workflow: string) => ServingState, unread = false): WorkflowView {
+ *  (`stateOf`, learn/promote.ts servingStateOf): `serving`, `checking`, `held` or `stopped`. `needs_runs`: an active one
+ *  whose check waits for more of the agent's completed runs, how many more (`waitsOf`, runner/promotion.ts checkWaitsOf). */
+type WorkflowView = { name: string; file: string; readme: string; description: string; status: "pending" | "retired" | ServingState; run: string | null; bytes: number; etag: string; retired?: Retired; last_change?: ItemHistory["last"]; needs_runs?: number };
+function workflowView(item: LearnedItem, shown: Shown, stateOf: (workflow: string) => ServingState, unread = false, waitsOf?: (workflow: string) => number | undefined): WorkflowView {
   const file = `${WORKFLOWS_DIR}/${item.name}/workflow.json`;
   const bytes = item.files.find(({ path }) => path === file)?.bytes ?? item.bytes;
   const status = item.status === "active" ? stateOf(item.name) : item.status;
+  const needs = item.status === "active" ? waitsOf?.(item.name) : undefined;
   return {
     name: shown.name(item.name), file: shown.name(file), readme: shown.name(item.file), description: shown.text(item.description), status, run: item.run, bytes, etag: etagOf(item.oid),
+    ...(needs ? { needs_runs: needs } : {}),
     ...(item.history.last ? { last_change: item.history.last } : {}),
     ...(item.status === "retired" ? { retired: retiredOf(item.history, item.retired_from, unread) } : {}),
   };
@@ -140,16 +143,17 @@ export async function pendingCount(rows: Parameters<typeof statusesOf>[0], agent
 /** GET /agents/{id}/learning: its newest save, its corrections.md, its workflow drafts and the first page of its log, and
  *  how the agent's runs fared and what learning changed for them (`counts`, `impact`); an agent with no save (its learning
  *  never on) has an empty one. `stateOf`: where each workflow neither pending nor retired stands, by its folder name (the
- *  promotions read's own word: learn/promote.ts servingStateOf over the agent's records). */
+ *  promotions read's own word: learn/promote.ts servingStateOf over the agent's records); `waitsOf`: how many more of the
+ *  agent's runs each one's check waits for, when it does (runner/promotion.ts checkWaitsOf). */
 type AgentView = { agent: string; main: string | null; corrections: string; workflows: WorkflowView[]; log: Page<Change>; counts: Counts; impact: Impact };
-export async function agentLearning(rows: Rows, agentId: string, shown: Shown, counts: Counts, impact: Impact, stateOf: (workflow: string) => ServingState): Promise<AgentView> {
+export async function agentLearning(rows: Rows, agentId: string, shown: Shown, counts: Counts, impact: Impact, stateOf: (workflow: string) => ServingState, waitsOf?: (workflow: string) => number | undefined): Promise<AgentView> {
   return readLearning(learningOf(rows, agentId), async (read) => {
     const { view } = read;
     if (!view) return { agent: agentId, main: null, corrections: "", workflows: [], log: EMPTY, counts, impact };
     const corrections = readCorrections(read).text;
     // A retired draft whose README.md can't be read is said so (unclearFront), read from its file as its status was.
     const unread = (item: LearnedItem) => item.status === "retired" && unclearFront(read.text(item.file) ?? "");
-    return { agent: agentId, main: view.main, corrections: shown.text(corrections), workflows: view.workflows.map((item) => workflowView(item, shown, stateOf, unread(item))), log: await logPage(rows, agentId, view.main, { limit: LOG_PAGE }, shown), counts, impact };
+    return { agent: agentId, main: view.main, corrections: shown.text(corrections), workflows: view.workflows.map((item) => workflowView(item, shown, stateOf, unread(item), waitsOf)), log: await logPage(rows, agentId, view.main, { limit: LOG_PAGE }, shown), counts, impact };
   });
 }
 
