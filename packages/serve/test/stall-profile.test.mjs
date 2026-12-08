@@ -44,3 +44,12 @@ test("a profile's busiest functions: idle time left out, each with its share and
   assert.deepEqual(busiest(profile), { busy: 4, top: [{ percent: 75, path: "walk b.js:10 < serve a.js:10" }, { percent: 25, path: "(anonymous) c.js:10 < serve a.js:10" }] });
   assert.equal(stallProfileLine({ ...profile, samples: [2, 2] }, 500), undefined, "no work seen, no line");
 });
+
+test("a watch whose worker fails says so once, and the process goes on", { timeout: 30_000 }, async (t) => {
+  const lines = [];
+  const watch = startStallProfile({ write: (line) => lines.push(line), workerUrl: new URL("./no-such-worker.mjs", import.meta.url) });
+  t.after(() => watch.stop());
+  assert.match((await lineWithin(lines, 10_000)) ?? "no line", /event=server_stall_profile_off why=(?:ERR_)?MODULE_NOT_FOUND level=warn$/);
+  await sleep(200);
+  assert.equal(lines.length, 1);
+});

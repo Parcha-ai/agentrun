@@ -934,7 +934,7 @@ A server whose event loop is held says what held it, in two log lines. `server_l
 loop is held for 500 ms a worker thread profiles the server's thread for 10 s, at most once in 10 minutes, and the line
 gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
 value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
-`AGENTRUN_STALL_PROFILE=0` turns it off.
+`AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at

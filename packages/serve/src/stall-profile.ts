@@ -84,27 +84,35 @@ export function stallProfileLine(profile: StallProfile, heldMs: number): string 
 }
 
 /** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
- *  the worker nor the timer holds the process up, and a worker that fails ends the watch alone. */
-export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number }): { stop: () => Promise<void> } {
+ *  the worker nor the timer holds the process up. A worker that fails or can't start ends the watch alone, and says so in
+ *  one `server_stall_profile_off` line. `workerUrl` is a test's to set. */
+export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js") }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL }): { stop: () => Promise<void> } {
   const beat = new Int32Array(new SharedArrayBuffer(4));
   const timer = setInterval(() => void Atomics.add(beat, 0, 1), BEAT_MS);
   timer.unref();
+  /** The watch over, its reason named by its code or its name, never its message. */
+  const off = (error: unknown) => {
+    clearInterval(timer);
+    const { code, name } = error as { code?: unknown; name?: unknown };
+    said(logLine("server_stall_profile_off", { why: String(code ?? name ?? "unknown"), level: "warn" }));
+  };
+  const said = (line: string) => {
+    try {
+      write(line);
+    } catch {
+      // A line it could not write never stops the server.
+    }
+  };
   let worker: Worker | undefined;
   try {
     // No process flags and none of its environment: it needs neither, and the environment holds keys.
-    worker = new Worker(serveFile("dist/stall-profile-worker.js"), { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
-    worker.on("message", (line: string) => {
-      try {
-        write(line);
-      } catch {
-        // A line it could not write never stops the server.
-      }
-    });
-    worker.on("error", () => clearInterval(timer));
+    worker = new Worker(workerUrl, { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
+    worker.on("message", said);
+    worker.on("error", off);
     worker.unref();
-  } catch {
+  } catch (error) {
     // No thread to start: the server goes on without its profile.
-    clearInterval(timer);
+    off(error);
   }
   return {
     stop: async () => {
