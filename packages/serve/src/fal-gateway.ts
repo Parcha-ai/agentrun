@@ -191,10 +191,11 @@ function callIdOf(response: Response): string | undefined {
  *  403 or 404, that the model is not served on this route; whether a job may have been made and is charged (a 408 or a
  *  5xx: it may, and is held at its price) or not (any other 4xx); the gateway's id for the request; and, where the model is
  *  not served, the agent's other models that run. */
-function notTaken(deps: FalJobDeps, model: string, submitted: { status: number; text: string; over?: true; callId?: string }): string {
+function notTaken(deps: FalJobDeps, key: string, model: string, submitted: { status: number; text: string; over?: true; callId?: string }): string {
   const { status } = submitted;
-  // The answer's own words are clipped on their own, so what follows them (the charge, the call id) always fits.
-  const said = submitted.over ? `an answer ${overWords}` : clip(detailOf(submitted.text).trim().replace(/\.+$/, ""), DETAIL_MAX_CHARS);
+  // The answer's own words are clipped on their own, so what follows them (the charge, the call id) always fits; the key
+  // is cut out first, as a key the clip split would leave a fragment no later scrub finds.
+  const said = submitted.over ? `an answer ${overWords}` : clip(withoutKey(detailOf(submitted.text), key).trim().replace(/\.+$/, ""), DETAIL_MAX_CHARS);
   const unserved = status === 403 || status === 404;
   const served = !unserved
     ? ""
@@ -214,8 +215,11 @@ function operatorPrice(prices: FalJobDeps["prices"], model: string): number | { 
   return usd === undefined ? { refused: `refused: this server's operator lists no price for ${model} (${FAL_PRICES_ENV}), so it sends no job on it. Nothing was sent.` } : usd;
 }
 
+/** `words` with the run's key cut out wherever an answer echoed it. */
+const withoutKey = (words: string, key: string): string => (key ? words.split(key).join("[the run's key]") : words);
+
 /** `words` with the run's key cut out wherever an answer echoed it, and clipped. */
-const scrub = (words: string, key: string): string => clip(key ? words.split(key).join("[the run's key]") : words, WORDS_MAX_CHARS);
+const scrub = (words: string, key: string): string => clip(withoutKey(words, key), WORDS_MAX_CHARS);
 
 /** fal's words in an answer `text` (its `detail`, a gateway's `error.message`), else the text itself. */
 function detailOf(text: string): string {
@@ -420,7 +424,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and is booked at its price; it is not sent again. Call fal again only to make a new job.`, key) };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
-  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, model, submitted), key) };
+  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   let id: unknown;
   try {

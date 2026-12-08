@@ -100,3 +100,10 @@ test("a long answer is clipped on its own: the charge words and the call id alwa
   assert.match(out.error, new RegExp(`The gateway's call id: ${CALL_ID}\\.$`));
   assert.deepEqual(book.settles, [null]);
 });
+
+test("a key the answer echoes across the clip is cut out before the clip: no fragment of it reaches the answer", async () => {
+  for (const at of [585, 590, 595, 598]) {
+    const { out } = await gatewayJob(() => answer(400, { detail: `${"x".repeat(at)}${KEY} was refused` }));
+    assert.ok(!out.error.includes(KEY.slice(0, 4)), `key echoed at ${at}: ${out.error.slice(560, 640)}`);
+  }
+});
