@@ -1378,6 +1378,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // An audit's shadow run waits on no one: where it would park (an approval, a raise of its cap, a person's answer) it
     // ends at once, its row `parked` (runner/audit.ts).
     ...(launch.audit ? { neverWaits: AUDIT_PARKED } : {}),
+    // A replay or a shadow is learning's own child: its cap is already its share of its run's learning bound.
+    ...(launch.replay || launch.audit ? { learningChild: true as const } : {}),
     // The run's computer as the claim made it, with the person's hold on a desktop or phone: the loop shows the hold up,
     // applies a take-over and a hand-back to it, and answers the computer call channel's rows on it.
     ...(loopComputer ? { computer: loopComputer } : {}),
