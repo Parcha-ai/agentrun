@@ -34,8 +34,9 @@ export type ComputerSurface = (typeof COMPUTER_SURFACES)[number];
  *  desktop or a phone may say its surface, and `exec: false`: the agent gets no shell and starts no program on it. */
 export type ComputerSetting =
   | { readonly kind: "none" }
-  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: string; readonly gpu?: GpuSetting; readonly persistent?: boolean; readonly needs?: readonly string[] }
-  | { readonly kind: "desktop" | "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
+  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: string; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[] }
+  | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
+  | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean };
 
 /** A GPU type's name as a setting keeps it: the vendor's own ("T4", "A100-80GB", "RTX-PRO-6000"); store/agent-body.ts
@@ -89,6 +90,17 @@ const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind
       if (!Number.isSafeInteger(gpu.count) || (gpu.count as number) < 1) return [{ field: `${field}.count`, reason: "wrong_type", message: `gpu.count ${JSON.stringify(gpu.count)} is not a whole number from 1` }];
       return [];
     },
+  },
+  // A sandbox's or a desktop's size, as its provider's create takes it (its catalog: the computer package's
+  // providerSizes): its CPUs and its memory in MiB. Whether its provider gives that size is the claim's check
+  // (resolve-computer.ts) and the provider's own (its check()).
+  cpus: {
+    kinds: ["sandbox", "desktop"],
+    check: (value, field) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? [] : [{ field, reason: "wrong_type", message: `${field} is a number of CPUs above 0, one the provider's sizes give (GET /v2/computers/providers lists them)` }]),
+  },
+  memory_mb: {
+    kinds: ["sandbox", "desktop"],
+    check: (value, field) => (Number.isSafeInteger(value) && (value as number) > 0 ? [] : [{ field, reason: "wrong_type", message: `${field} is a whole number of MiB above 0, one the provider's sizes give (GET /v2/computers/providers lists them)` }]),
   },
   // The programs the sandbox must have on its PATH (computer-needs.ts): checked in the box at each claim, before the
   // run's first model request; a box that lacks one ends the run in words. It says what the box holds, never its image.

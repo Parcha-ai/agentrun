@@ -52,7 +52,7 @@
 // and the janitor, which ends any computer past its deadline or whose run is over.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerRefusal, type ProviderEntry, type RoutePick, type RouteRequest, type RouteRow, routeComputer, selectingImage, servingRefusals } from "@parcha/agentrun-computer";
+import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -112,8 +112,10 @@ const walkMsOf = (deps: ComputersDeps): number => deps.timing?.walkMs ?? (deps.t
 /** The label every held computer's run carries, which the list finds them by. */
 export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as const;
 /** The labels every attempt of a walk carries: the walk's first run, its providers in turn, how they were ranked (fast,
- *  cheap, or named), and the needs a run's own read does not say (the region asked, the least isolation). */
-export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation" } as const;
+ *  cheap, or named), and the needs a run's own read does not say (the region asked, the least isolation, the image asked,
+ *  which an exact type's pinned image takes the place of on its run, and the size asked, as sizeAskOf writes it). Each
+ *  attempt carries one more of its own, `sized`: the size its provider gives it (sizeJson), where one is known. */
+export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation", image: "agentrun.computer.image", size: "agentrun.computer.size", sized: "agentrun.computer.sized" } as const;
 /** The held agent's instructions, and its run's input: no model reads them, since its agent is never started. */
 export const HELD_INSTRUCTIONS = "A computer held for its caller, who calls it through the held computers' routes; no agent runs on it.";
 /** The inline agent's version in its source: one more when its definition (below) changes, so a new revision is made. */
@@ -123,8 +125,14 @@ type Prefer = (typeof PREFERS)[number];
 /** A hold's states while its computer is up for its owner. */
 const UP = new Set(["waiting", "started", "ended"]);
 
-/** What a caller needs of a computer (gpu, image, isolation), as the router reads it. */
-export type Needs = Pick<RouteRequest, "gpu" | "image" | "isolation">;
+/** What a caller needs of a computer (gpu, image, isolation, and a sandbox's or a desktop's size: one of its provider's sizes by name,
+ *  or CPUs and memory at least), as the router reads it. */
+export type Needs = Pick<RouteRequest, "gpu" | "image" | "isolation" | "size" | "cpus" | "memoryGb">;
+/** The most characters of a size's name a caller may ask for: a provider's names are short (`cpu-4x8`, `standard-2`). */
+const MAX_SIZE_NAME = 64;
+/** The most CPUs and GB of memory a caller may ask for: past every provider's catalog, so the router's words say why. */
+const MAX_CPUS = 1024;
+const MAX_MEMORY_GB = 8192;
 
 /** A run's read as these routes use it (GET /runs/{id}). */
 type RunRead = {
@@ -134,7 +142,7 @@ type RunRead = {
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
   labels?: Record<string, string>;
   cost?: { cap_usd?: number | null };
-  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
+  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
 };
 
 /** A route's answer passed on as these routes' own (its refusal's envelope as it is), thrown out of the steps below and
@@ -163,12 +171,36 @@ const gpuIssue = (field: string, gpu: unknown): InputIssue | undefined =>
   gpu === undefined || (isObject(gpu) && Object.keys(gpu).every((key) => key === "type" || key === "count") && typeof gpu.type === "string" && gpu.type !== "" && Number.isSafeInteger(gpu.count) && (gpu.count as number) >= 1)
     ? undefined
     : issue(field, "wrong_type", `${field} is {type, count}: a GPU type a provider declares (GET /v2/computers/providers lists them) and how many, 1 or more`);
+/** A sandbox's or a desktop's size asked: `size`, a name one of its provider's sizes has, or `cpus` and `memory_gb`
+ *  (either or both), at least that many; never both ways. `at` is where they are (`needs.` in a body, none in a query);
+ *  `kind`, where known, is one that takes a size (SIZED_KINDS). */
+function sizeIssues(at: string, size: unknown, cpus: unknown, memoryGb: unknown, kind: unknown): InputIssue[] {
+  const amount = (field: string, value: unknown, most: number, unit: string): InputIssue | undefined =>
+    value === undefined || (typeof value === "number" && Number.isFinite(value) && value > 0 && value <= most) ? undefined : issue(`${at}${field}`, "wrong_type", `${at}${field} is a number of ${unit} above 0, at most ${most}: the least the computer has`);
+  const asked = [size, cpus, memoryGb].some((one) => one !== undefined);
+  return [
+    size === undefined || (typeof size === "string" && size !== "" && [...size].length <= MAX_SIZE_NAME) ? undefined : issue(`${at}size`, "wrong_type", `${at}size is the name of one of a provider's sizes (a pick's \`sizes\`), 1 to ${MAX_SIZE_NAME} characters`),
+    amount("cpus", cpus, MAX_CPUS, "CPUs"),
+    amount("memory_gb", memoryGb, MAX_MEMORY_GB, "GB"),
+    size !== undefined && (cpus !== undefined || memoryGb !== undefined) ? issue(`${at}size`, "not_allowed", `${at}size names a size, so ${at}cpus and ${at}memory_gb go without it: ask by name or by CPUs and memory, not both`) : undefined,
+    asked && kind !== undefined && !isSized(kind) ? issue(`${at}${size !== undefined ? "size" : cpus !== undefined ? "cpus" : "memory_gb"}`, "not_allowed", `only a ${SIZED_KINDS.join(" or a ")} takes a size, not a ${String(kind)}`) : undefined,
+  ].filter((one): one is InputIssue => one !== undefined);
+}
+/** Whether a computer of `kind` takes a size. */
+const isSized = (kind: unknown): boolean => (SIZED_KINDS as readonly unknown[]).includes(kind);
+/** A query parameter's number: a decimal one, else NaN (which sizeIssues refuses). */
+const numberParam = (value: string | undefined): number | undefined => (value === undefined ? undefined : /^[0-9]+(\.[0-9]+)?$/.test(value) ? Number(value) : Number.NaN);
+/** A size asked, as needs keep it: the name, or the CPUs and memory. */
+const sizeNeeds = (size: unknown, cpus: unknown, memoryGb: unknown): Pick<Needs, "size" | "cpus" | "memoryGb"> => ({
+  ...(size === undefined ? {} : { size: size as string }), ...(cpus === undefined ? {} : { cpus: cpus as number }), ...(memoryGb === undefined ? {} : { memoryGb: memoryGb as number }),
+});
 
 /** What GET /computers/providers asks: its query, checked (422 by parameter). No kind: each held kind. */
 export function providersAsk(query: URLSearchParams): { kinds: readonly string[]; single: boolean; prefer: Prefer; region?: string; needs: Needs } {
   const get = (name: string): string | undefined => query.get(name) ?? undefined;
-  const [kind, prefer, region, image, isolation, gpuType, gpuCount] = ["kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count"].map(get);
+  const [kind, prefer, region, image, isolation, gpuType, gpuCount, size, cpusParam, memoryParam] = ["kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"].map(get);
   const count = gpuCount === undefined ? undefined : /^[1-9][0-9]{0,5}$/.test(gpuCount) ? Number(gpuCount) : Number.NaN;
+  const [cpus, memoryGb] = [numberParam(cpusParam), numberParam(memoryParam)];
   const issues = [
     kind === undefined ? undefined : kindIssue("kind", kind),
     choiceIssue("prefer", prefer, PREFERS),
@@ -177,14 +209,16 @@ export function providersAsk(query: URLSearchParams): { kinds: readonly string[]
     choiceIssue("isolation", isolation, ISOLATION_NEEDS),
     (gpuType === undefined) !== (gpuCount === undefined) ? issue(gpuType === undefined ? "gpu_type" : "gpu_count", "missing", "gpu_type and gpu_count go together: a GPU type a provider declares and how many") : textIssue("gpu_type", gpuType),
     Number.isNaN(count) ? issue("gpu_count", "wrong_type", "gpu_count is a whole number, 1 or more") : undefined,
+    ...sizeIssues("", size, cpus, memoryGb, kind),
   ].filter((one): one is InputIssue => one !== undefined);
   if (issues.length) throw invalid(issues);
-  const needs: Needs = { ...(gpuType !== undefined && count !== undefined ? { gpu: { type: gpuType, count } } : {}), ...(image === undefined ? {} : { image }), ...(isolation === undefined ? {} : { isolation: isolation as Needs["isolation"] }) };
+  const needs: Needs = { ...(gpuType !== undefined && count !== undefined ? { gpu: { type: gpuType, count } } : {}), ...(image === undefined ? {} : { image }), ...(isolation === undefined ? {} : { isolation: isolation as Needs["isolation"] }), ...sizeNeeds(size, cpus, memoryGb) };
   return { kinds: kind ? [kind] : HELD_KINDS, single: kind !== undefined, prefer: (prefer ?? "fast") as Prefer, ...(region === undefined ? {} : { region }), needs };
 }
 
-/** The fields POST /computers/held takes. */
+/** The fields POST /computers/held takes, and its `needs` takes. */
 const START_FIELDS: readonly string[] = BODY_FIELDS.startHeldComputer;
+const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "cpus", "memory_gb"];
 
 /** What POST /computers/held asks: its body, checked (422 by field). `max_cost_usd` is the run's to check, as its create
  *  checks every run's. */
@@ -201,12 +235,13 @@ function startAsk(body: Json): StartAsk {
     body.hold_minutes === undefined || (Number.isSafeInteger(body.hold_minutes) && (body.hold_minutes as number) >= 1 && (body.hold_minutes as number) <= HOLD_MAX_MINUTES) ? undefined : issue("hold_minutes", "not_an_option", `hold_minutes is a whole number from 1 to ${HOLD_MAX_MINUTES}`),
     ...(isObject(needs)
       ? [
-          ...Object.keys(needs).filter((key) => !["gpu", "image", "isolation"].includes(key)).map((key) => issue(`needs.${key}`, "not_allowed", `needs keeps no field ${key}: gpu, image or isolation`)),
+          ...Object.keys(needs).filter((key) => !NEEDS_FIELDS.includes(key)).map((key) => issue(`needs.${key}`, "not_allowed", `needs keeps no field ${key}: ${NEEDS_FIELDS.join(", ")}`)),
           gpuIssue("needs.gpu", needs.gpu),
           textIssue("needs.image", needs.image),
           choiceIssue("needs.isolation", needs.isolation, ISOLATION_NEEDS),
+          ...sizeIssues("needs.", needs.size, needs.cpus, needs.memory_gb, typeof body.kind === "string" ? body.kind : undefined),
         ]
-      : [issue("needs", "wrong_type", "needs is an object: {gpu?, image?, isolation?}")]),
+      : [issue("needs", "wrong_type", `needs is an object: {${NEEDS_FIELDS.map((one) => `${one}?`).join(", ")}}`)]),
   ].filter((one): one is InputIssue => one !== undefined);
   if (issues.length) throw invalid(issues);
   const given = needs as Json;
@@ -214,7 +249,7 @@ function startAsk(body: Json): StartAsk {
   return {
     kind: body.kind as string,
     named: (body.provider as string | undefined) ?? "auto",
-    needs: { ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(given.image === undefined ? {} : { image: given.image as string }), ...(given.isolation === undefined ? {} : { isolation: given.isolation as Needs["isolation"] }) },
+    needs: { ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(given.image === undefined ? {} : { image: given.image as string }), ...(given.isolation === undefined ? {} : { isolation: given.isolation as Needs["isolation"] }), ...sizeNeeds(given.size, given.cpus, given.memory_gb) },
     prefer: (body.prefer as Prefer | undefined) ?? "fast",
     ...(body.region === undefined ? {} : { region: body.region as string }),
     ...(body.hold_minutes === undefined ? {} : { minutes: body.hold_minutes as number }),
@@ -238,6 +273,32 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
+    sizes: entry ? sizesOf(entry, kind, needs.image) : null,
+  };
+}
+
+/** A size as these routes answer it (snake case): how the provider gives it (`range`, sized as asked; `type`, a named
+ *  size its create picks; `configuration`, an exact type with its pinned image; `default`, its own with none asked), its
+ *  name where it has one, and its CPUs, memory and disk where known. Null for none known. */
+function sizeJson(fit: SizeFit | undefined): Json | null {
+  if (fit === undefined || (fit.name === undefined && fit.cpus === undefined && fit.memoryGb === undefined)) return null;
+  return { via: fit.via, ...(fit.name === undefined ? {} : { name: fit.name }), ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memory_gb: fit.memoryGb }), ...(fit.diskGb === undefined ? {} : { disk_gb: fit.diskGb }) };
+}
+
+/** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
+ *  computer in, its named sizes (`via` as sizeJson's), its GPUs with what comes with one, and, with neither range nor
+ *  names, why it takes none (`unsized`). Null for a kind that takes no size (a phone, a browser). */
+function sizesOf(entry: ProviderEntry, kind: ComputerSettingKind, image: string | undefined): Json | null {
+  if (!isSized(kind)) return null;
+  const catalog = providerSizes(entry, kind, selectingImage(entry, image));
+  const bounds = (one: { least: number; most: number; whole?: boolean }): Json => ({ least: one.least, most: one.most, whole: one.whole === true });
+  const range = catalog.range;
+  return {
+    range: range === undefined ? null : { cpus: bounds(range.cpus), memory_gb: bounds(range.memoryGb), ...(range.memoryGbPerCpu === undefined ? {} : { memory_gb_per_cpu: range.memoryGbPerCpu }) },
+    types: catalog.types.map((one) => ({ name: one.name, via: one.via, cpus: one.cpus, memory_gb: one.memoryGb, ...(one.diskGb === undefined ? {} : { disk_gb: one.diskGb }) })),
+    // Each GPU type with what comes with one GPU where the provider fixes it; null per_gpu: the range sizes it, asked beside.
+    gpus: (catalog.gpus ?? []).map((one) => ({ type: one.type, max: one.max, per_gpu: one.perGpu === undefined ? null : { cpus: one.perGpu.cpus, memory_gb: one.perGpu.memoryGb, disk_gb: one.perGpu.diskGb } })),
+    unsized: range === undefined && catalog.types.length === 0 ? (entry.unsized ?? "it declares no sizes to pick among") : null,
   };
 }
 
@@ -250,6 +311,38 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
   const measured = Date.parse(row.measuredAt);
   const ageDays = Number.isFinite(measured) ? Math.max(0, Math.floor((now.getTime() - measured) / DAY_MS)) : null;
   return { provider: pick.provider, unmeasured: false, in_region: pick.inRegion, boot_ms: row.bootMs, rtt_ms: row.rttMs ?? null, usd_per_hour: row.usdPerHour ?? null, measured_from: row.measuredFrom, measured_at: row.measuredAt, age_days: ageDays, conformance_passed_at: row.conformancePassedAt ?? null, demoted: pick.demoted ?? null, ...offers };
+}
+
+/** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else the
+ *  size of the exact type its image selected (`type`, the router's setting), where it declares one; else its provider's
+ *  own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider fixes that
+ *  (perGpu), else none known; any other's, the catalog's default size. */
+function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined, type: string | undefined): SizeFit | undefined {
+  if (fit !== undefined || asksSize(needs) || !isSized(kind)) return fit;
+  const typed = type === undefined ? undefined : entry.capabilities.find((one) => one.type === type)?.size;
+  if (typed !== undefined) return { via: "configuration", name: type, ...typed };
+  const catalog = providerSizes(entry, kind, selectingImage(entry, needs.image));
+  const { gpu } = needs;
+  if (gpu === undefined) return catalog.types.find((one) => one.via === "default");
+  const per = catalog.gpus?.find((one) => one.type === gpu.type)?.perGpu;
+  return per === undefined ? undefined : { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+}
+
+/** What an attempt on `entry` starts, for `needs` (offerOf, as the router read it): the image and GPUs its run names (an
+ *  exact type's pinned image in place of the one asked, with the type), the CPUs and memory its create is asked for
+ *  (where its provider sizes per call: a range, or named sizes its create picks by them), and the size it gets; or why
+ *  it gives none. */
+function attemptOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs): { setting: HeldSetting; got?: SizeFit } | { reason: string } {
+  const offered = offerOf({ kind, ...needs }, entry);
+  if ("reason" in offered) return offered;
+  const { setting, size } = offered;
+  const sent = size?.via === "range" || size?.via === "type" ? { ...(size.cpus === undefined ? {} : { cpus: size.cpus }), ...(size.memoryGb === undefined ? {} : { memoryMb: Math.ceil(size.memoryGb * 1024) }) } : {};
+  const image = setting?.image ?? needs.image;
+  const got = gotOf(entry, kind, needs, size, setting?.type);
+  return {
+    setting: { ...(image === undefined ? {} : { image }), ...(needs.gpu === undefined ? {} : { gpu: needs.gpu }), ...(setting === undefined ? {} : { type: setting.type }), ...sent } as HeldSetting,
+    ...(got === undefined ? {} : { got }),
+  };
 }
 
 type Routed = { kind: string; picks: Json[]; skipped: { provider: string; reason: string }[] };
@@ -279,7 +372,10 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     })));
     const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
-    const offers = (pick: RoutePick) => offersOf(providers.find((one) => one.id === pick.provider), kind as ComputerSettingKind, needs);
+    const offers = (pick: RoutePick): Json => {
+      const entry = providers.find((one) => one.id === pick.provider);
+      return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
+    };
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   }));
 }
@@ -293,12 +389,20 @@ async function providersAnswer(call: Dispatch, deps: ComputersDeps, query: URLSe
 
 // ---- The walk ----
 
-/** The inline run that is attempt `runId` of a walk: a computer of `kind` on `provider` with `needs`' image and GPUs,
- *  its agent one line long, never started (hold: true), the walk in its labels. A version's definition never changes
- *  (an inline agent's), so each computer setting is an agent of its own: the needs' digest is in its external id. */
-function attemptBody(kind: string, provider: string, needs: Needs, minutes: number | undefined, maxCost: unknown, runId: string, labels: Record<string, string>): Json {
-  const pinned = { ...(needs.image === undefined ? {} : { image: needs.image }), ...(needs.gpu === undefined ? {} : { gpu: { type: needs.gpu.type, count: needs.gpu.count } }) };
-  const digest = Object.keys(pinned).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(pinned)).digest("hex").slice(0, 12)}`;
+/** What an attempt's run starts: its image and GPUs, an exact type where one is picked (its pinned image the image),
+ *  and the CPUs and memory (MiB) its create is asked for, where its provider sizes per call (attemptOf). */
+type HeldSetting = Pick<Needs, "image" | "gpu"> & ({ readonly type?: never } | RouteSetting) & { readonly cpus?: number; readonly memoryMb?: number };
+
+/** A held attempt's inline run. Its external id identifies the immutable setting. An exact type contributes to that
+ *  id alongside its pinned image, and a size asked of the create with its CPUs and memory. The run's existing computer
+ *  setting starts the pinned image, at that size (`cpus`, `memory_mb`). */
+export function attemptBody(kind: string, provider: string, setting: HeldSetting, minutes: number | undefined, maxCost: unknown, runId: string, labels: Record<string, string>): Json {
+  const pinned = {
+    ...(setting.image === undefined ? {} : { image: setting.image }), ...(setting.gpu === undefined ? {} : { gpu: { type: setting.gpu.type, count: setting.gpu.count } }),
+    ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memoryMb === undefined ? {} : { memory_mb: setting.memoryMb }),
+  };
+  const identity = setting.type === undefined ? pinned : { ...pinned, type: setting.type };
+  const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
   return {
     external: { source: "computers", kind: "held", id: `${kind}-${provider}${digest}`, version: DEFINITION_VERSION },
     definition: { name: `Held ${kind} on ${provider}`, instructions: HELD_INSTRUCTIONS, tools: [], computer: { kind, provider, ...pinned } },
@@ -309,6 +413,13 @@ function attemptBody(kind: string, provider: string, needs: Needs, minutes: numb
     ...(maxCost === undefined ? {} : { max_cost_usd: maxCost }),
     labels,
   };
+}
+
+/** An attempt's labels: its walk's (`walk`), and the size it gets (WALK.sized) where one is known. */
+function attemptLabels(walk: Record<string, string>, got: SizeFit | undefined): Record<string, string> {
+  const { [WALK.sized]: _, ...labels } = walk;
+  const sized = sizeJson(got);
+  return sized === null ? labels : { ...labels, [WALK.sized]: JSON.stringify(sized) };
 }
 
 /** The run id of attempt `k` of the walk whose first attempt is run `first`: the first's own; each next one a UUIDv7 of
@@ -412,19 +523,52 @@ async function letGo(call: Dispatch, runId: string, pollMs: number, endMs = END_
   return "nothing";
 }
 
-/** Needs as words, after a computer's: " with 1 H100, image cuda, isolated by microvm or more". */
-const needsWords = (needs: Needs): string =>
-  `${needs.gpu ? ` with ${needs.gpu.count} ${needs.gpu.type}` : ""}${needs.image ? `, image ${needs.image}` : ""}${needs.isolation ? `, isolated by ${needs.isolation} or more` : ""}`;
+/** Needs as words, after a computer's: " with 1 H100, image cuda, isolated by microvm or more, at least 8 CPUs and 16 GB". */
+const needsWords = (needs: Needs): string => {
+  const least = [needs.cpus === undefined ? "" : `${needs.cpus} CPUs`, needs.memoryGb === undefined ? "" : `${needs.memoryGb} GB`].filter(Boolean).join(" and ");
+  return `${needs.gpu ? ` with ${needs.gpu.count} ${needs.gpu.type}` : ""}${needs.image ? `, image ${needs.image}` : ""}${needs.isolation ? `, isolated by ${needs.isolation} or more` : ""}${needs.size ? `, size ${needs.size}` : ""}${least ? `, at least ${least}` : ""}`;
+};
 /** A computer as words: "a sandbox on modal with 1 H100". */
 const computerWords = (kind: string, provider: string, needs: Needs): string => `a ${kind} on ${provider}${needsWords(needs)}`;
 
+/** A size asked, as its walk's label keeps it (WALK.size): {size} or {cpus, memory_gb}, in that order; none asked,
+ *  undefined. Two asks of one size write one text. */
+const sizeAskOf = (needs: Needs): string | undefined =>
+  asksSize(needs) ? JSON.stringify({ ...(needs.size === undefined ? {} : { size: needs.size }), ...(needs.cpus === undefined ? {} : { cpus: needs.cpus }), ...(needs.memoryGb === undefined ? {} : { memory_gb: needs.memoryGb }) }) : undefined;
+
+/** A label's JSON object, or none where it holds no object. */
+const labelObject = (text: string | undefined): Json | undefined => {
+  if (text === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** What a walk was started for, from its run: the GPUs its run names, and its labels' image, isolation and size asked
+ *  (an attempt on an exact type names that type's pinned image, so its run's image is no ask). */
+function needsOf(run: RunRead): Needs {
+  const labels = run.labels ?? {};
+  const size = labelObject(labels[WALK.size]) ?? {};
+  const gpu = run.computer?.gpu;
+  return {
+    ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(labels[WALK.image] === undefined ? {} : { image: labels[WALK.image] }), ...(labels[WALK.isolation] === undefined ? {} : { isolation: labels[WALK.isolation] as Needs["isolation"] }),
+    ...sizeNeeds(typeof size.size === "string" ? size.size : undefined, typeof size.cpus === "number" ? size.cpus : undefined, typeof size.memory_gb === "number" ? size.memory_gb : undefined),
+  };
+}
+
+/** The size attempt `run` got, as its label (WALK.sized) says it: null where none is known. */
+const sizedOf = (run: RunRead): Json | null => labelObject(run.labels?.[WALK.sized]) ?? null;
+
 /** How a walk's first run differs from what a retry under its key asks (`kind`, `named` unless auto, `needs`), in words;
- *  undefined when it does not. Its image and GPUs are read off the run, its isolation off its walk's label. */
+ *  undefined when it does not. Its GPUs are read off the run, the rest off its walk's labels (needsOf). */
 function differs(run: RunRead, ask: StartAsk): string | undefined {
   const had: NonNullable<RunRead["computer"]> = run.computer ?? {};
-  const isolation = run.labels?.[WALK.isolation];
-  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && had.image === ask.needs.image && had.gpu?.type === ask.needs.gpu?.type && had.gpu?.count === ask.needs.gpu?.count && isolation === ask.needs.isolation;
-  return same ? undefined : computerWords(String(had.kind), String(had.provider), { ...(had.gpu ? { gpu: had.gpu } : {}), ...(had.image ? { image: had.image } : {}), ...(isolation ? { isolation: isolation as Needs["isolation"] } : {}) });
+  const needs = needsOf(run);
+  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && needs.image === ask.needs.image && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs);
+  return same ? undefined : computerWords(String(had.kind), String(had.provider), needs);
 }
 
 /** What came of a walk's attempt that is not its last: the next was made, so it failed (its run's error) or was let go
@@ -578,8 +722,14 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
   const next = walk.plan[n]!;
   const had = walk.first.computer ?? {};
-  const needs: Needs = { ...(had.gpu ? { gpu: had.gpu } : {}), ...(had.image ? { image: had.image } : {}) };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, needs, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), walk.first.labels ?? {}), agentless: true });
+  // The next provider's own setting for what the walk was started for: its exact type and pinned image, its size.
+  const entry = (await deps.providers()).find((one) => one.id === next);
+  const attempt = entry ? attemptOf(entry, walk.kind as ComputerSettingKind, needsOf(walk.first)) : { reason: `this server has no provider ${next} now` };
+  if ("reason" in attempt) {
+    await recordDrop(deps, first, record);
+    return words.unavailable([...all, { provider: next, outcome: `not tried: ${attempt.reason}`, left: "nothing" }]);
+  }
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: true });
   // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
   // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
   if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
@@ -617,7 +767,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
  *  run reads it (image, gpu: null for the kind's default image, for no GPU), why it was picked, and what was tried. */
 const upAnswer = (at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Json => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: had?.image ?? null, gpu: had?.gpu ?? null, why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: had?.image ?? null, gpu: had?.gpu ?? null, size: sizedOf(at.run), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}). */
 const startingAnswer = (first: string, kind: string, at: Extract<Step, { state: "starting" }>): Json => ({ id: first, kind, state: "starting", provider: at.provider, tried: at.tried });
@@ -669,17 +819,25 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   } else {
     // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words.
     const entry = (await deps.providers()).find((one) => one.id === ask.named);
-    const why = entry && offerRefusal({ kind: ask.kind as ComputerSettingKind, ...ask.needs }, entry);
-    if (why !== undefined) throw new ApiError("computer_unavailable", `${ask.named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${why}`, { details: { provider: ask.named, reason: why } });
+    const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
+    if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${ask.named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: ask.named, reason: offered.reason } });
     candidates = [{ provider: ask.named, why: "named" }];
   }
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
+  const sizeAsk = sizeAskOf(ask.needs);
   const labels: Record<string, string> = {
     [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: ask.named === "auto" ? ask.prefer : "named",
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
+    ...(ask.needs.image === undefined ? {} : { [WALK.image]: ask.needs.image }), ...(sizeAsk === undefined ? {} : { [WALK.size]: sizeAsk }),
   };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, ask.needs, ask.minutes, ask.maxCost, first, labels), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
+  // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
+  // A named provider this server has none of starts what was asked, and its run refuses it in its words.
+  const entry = (await deps.providers()).find((one) => one.id === plan[0]);
+  const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs) : undefined;
+  if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
+  const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, ask.maxCost, first, attemptLabels(labels, attempt?.got)), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   if (created.status >= 400) {
     // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
     // start answers that walk, as a retry does, once its create has landed. A run under the key no start made is
@@ -697,7 +855,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
 /** A held computer as GET /computers/held/{id} answers it. */
 const readOf = (run: RunRead): Json => ({
   id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null,
-  until: run.computer?.held?.until ?? null, image: run.computer?.image ?? null, gpu: run.computer?.gpu ?? null, run_status: run.status,
+  until: run.computer?.held?.until ?? null, image: run.computer?.image ?? null, gpu: run.computer?.gpu ?? null, size: sizedOf(run), run_status: run.status,
 });
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
@@ -732,7 +890,7 @@ async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
       if (!run || isTerminalStatus(run.status) || !heldStart(run) || state === undefined || state === "released") continue;
-      held.push({ id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, until: run.computer?.held?.until ?? null });
+      held.push({ id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, until: run.computer?.held?.until ?? null, size: sizedOf(run) });
     }
     cursor = page.next_cursor ?? undefined;
   } while (cursor);

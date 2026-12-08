@@ -12,6 +12,8 @@ export const FREESTYLE = defineProvider({
 	label: "Freestyle",
 	keys: [{ name: "FREESTYLE_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Its create starts the prepared snapshot, whose size it keeps (size catalog 12-07: not honored by the adapter).
+	unsized: "a Freestyle computer has the size of the snapshot it starts from, and its create takes no other",
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// Its machines dial the server: Freestyle's exec takes its stdin whole and answers once the command ends.

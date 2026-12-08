@@ -189,6 +189,7 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
-export { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSkip } from "./route.js";
+export { ISOLATION_NEEDS, ISOLATION_RANK, offerOf, offerRefusal, providerSizes, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, type RouteSkip } from "./route.js";
+export { asksSize, type ComputerSizes, type ProviderSizes, SIZED_KINDS, type SizedKind, type SizeAsk, type SizeBounds, type SizeCatalog, type SizeFit, type SizeGpu, type SizeType, sizeCatalog, sizeFit, sizeWords } from "./sizes.js";
 export { ROUTE_TABLE } from "./route-table.js";
 export * from "./conformance/index.js";
