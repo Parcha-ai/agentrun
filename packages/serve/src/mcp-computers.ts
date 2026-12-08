@@ -519,7 +519,7 @@ export function computerTools(): Tool[] {
         },
       },
       run: async (args, context) => resultOf(await context.call({ method: "POST", path: `/computers/held/${id(text(args, "id"))}/ports`, body: pick(args, ["port"]) })),
-      late: (args) => `The port may be open: ask computers_port again for ${JSON.stringify(String(args.id ?? ""))}; it answers the same port again.`,
+      late: (args) => `The port may be open: read computers_list to see ${JSON.stringify(String(args.id ?? ""))} is still held; a port opened twice answers its URL again.`,
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
