@@ -1,16 +1,14 @@
 // Says when serve's model list falls behind, in one GitHub issue, every day (.github/workflows/model-freshness.yml):
-// - OpenRouter's public model list (no key), the first source: for the vendors serve's catalog covers
-//   (OPENROUTER_VENDORS), the chat models it listed in the last NEW_DAYS days under an id the pinned catalog lacks, and
-//   the catalog's OpenRouter models it prices otherwise than the catalog does;
 // - pi-ai: the catalog serve pins against npm's latest, per provider, the chat models a newer release adds and drops (the
 //   picker reads that catalog, packages/serve/src/model-form.ts, so a release it lacks is models it does not offer);
-// - each vendor in VENDORS (those serve takes a key for, MODEL_KEYS, and the hosts the gateway routes to), with its key
-//   in the job's environment, a cross-check of OpenRouter: the chat ids its own models list serves that the pinned
-//   catalog does not list, and those the catalog lists that the vendor no longer serves. A vendor the catalog has no
-//   provider for is compared with the gateway's routes to it, else only counted;
+// - each vendor serve takes a key for (MODEL_KEYS), with that key in the job's environment: the chat ids its own models
+//   list serves that the pinned catalog does not list, and those the catalog lists that the vendor no longer serves;
 // - a model gateway (MODEL_GATEWAY_URL and MODEL_GATEWAY_KEY, LiteLLM's /model/info, else /v1/models): its chat models
 //   that serve's own price lookup (packages/serve's catalogPrice) finds no metered price for, which a run behind it is
-//   held and booked unpriced on.
+//   held and booked unpriced on;
+// - OpenRouter's public model list (no key): for the vendors serve's catalog covers (OPENROUTER_VENDORS), the chat models
+//   it listed in the last NEW_DAYS days under an id the pinned catalog lacks, and the catalog's OpenRouter models it
+//   prices otherwise than the catalog does.
 // A source with no key or URL is not checked, and the issue says so. A check that fails (a 401, a 5xx, a timeout) keeps
 // the issue open with the failure in it: only a run whose every configured check succeeds and finds nothing behind
 // closes it.
@@ -75,13 +73,12 @@ export function diffCatalogs(pinned, later) {
 /** A vendor's models that are not chat models (an embedding, speech, transcription, image, video or moderation model):
  *  a vendor's own list names them beside its chat models (OpenAI's /v1/models has no field that says which is which), and
  *  so does a gateway's /v1/models, each id after its provider's prefix (`openai/whisper-1`). */
-const NOT_CHAT = /(?:^|[-_./])(?:embed|embedding|tts|whisper|transcribe|dall-e|image|imagen|veo|sora|moderation|realtime|audio|search|davinci|babbage|aqa|flux|rerank|voice|guard)(?:[-_.]|$)/;
+const NOT_CHAT = /(?:^|[-_./])(?:embed|embedding|tts|whisper|transcribe|dall-e|image|imagen|veo|sora|moderation|realtime|audio|search|davinci|babbage|aqa)(?:[-_.]|$)/;
 /** A dated snapshot (`-20251001`, `-2024-08-06`, `-0731`), as the picker reads it: an alias's pin, which the picker never offers. */
 const DATED = /-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{4})$/;
 
-/** A vendor's own list against the catalog's ids for it (or the gateway's routes to it): the current chat models the
- *  vendor serves that those lack (`unlisted`; none dated or NOT_CHAT), and what those list that the vendor no longer
- *  serves (`gone`). */
+/** A vendor's own list against the catalog's ids for it: the current chat models the vendor serves that the catalog
+ *  lacks (`unlisted`; none dated or NOT_CHAT), and what the catalog lists that the vendor no longer serves (`gone`). */
 export function diffVendor(catalog, served) {
   const listed = new Set(catalog), serving = new Set(served);
   return {
@@ -213,7 +210,30 @@ const listed = ids => `${ids.slice(0, SHOWN).map(id => `\`${id}\``).join(', ')}$
 export function report({ pinned, latest, release = {}, catalogFailed, vendors = {}, gateway, openrouter }) {
   const lines = [];
   let behind = false, failed = false;
-  lines.push('## OpenRouter');
+  lines.push('## pi-ai');
+  if (catalogFailed) { failed = true; lines.push(`serve pins ${PI_AI} ${pinned}. npm's latest could not be read: ${catalogFailed}.`); }
+  else if (!latest || latest === pinned) lines.push(`serve pins ${PI_AI} ${pinned}, npm's latest.`);
+  else {
+    behind = true;
+    lines.push(`serve pins ${PI_AI} ${pinned}; npm's latest is ${latest}. Its catalog, per provider:`);
+    for (const [provider, { added, removed }] of Object.entries(release)) {
+      lines.push(`- **${provider}**: ${[added.length ? `adds ${listed(added)}` : '', removed.length ? `drops ${listed(removed)}` : ''].filter(Boolean).join('; ')}`);
+    }
+  }
+  lines.push('', '## Vendors');
+  for (const [vendor, result] of Object.entries(vendors)) {
+    if (result.skipped) { lines.push(`- **${vendor}**: not checked (${result.skipped}).`); continue; }
+    if (result.failed) { failed = true; lines.push(`- **${vendor}**: the check failed (${result.failed}).`); continue; }
+    if (!result.unlisted.length && !result.gone.length) { lines.push(`- **${vendor}**: the catalog matches its list.`); continue; }
+    behind = true;
+    lines.push(`- **${vendor}**:${result.unlisted.length ? ` serves ${listed(result.unlisted)}, which the catalog doesn't list.` : ''}${result.gone.length ? ` No longer serves ${listed(result.gone)}, which the catalog lists.` : ''}`);
+  }
+  lines.push('', '## Model gateway');
+  if (!gateway) lines.push('Not checked (no MODEL_GATEWAY_URL).');
+  else if (gateway.failed) { failed = true; lines.push(`The check failed (${gateway.failed}).`); }
+  else if (!gateway.unpriced.length) lines.push(`serve's catalog prices each of its ${gateway.count} chat models.`);
+  else { behind = true; lines.push(`Of its ${gateway.count} chat models, serve's catalog has no metered price for ${gateway.unpriced.length}, so a run on one is unpriced unless the server sets one (AGENT_MODEL_PRICE): ${listed(gateway.unpriced)}.`); }
+  lines.push('', '## OpenRouter');
   if (!openrouter) lines.push('Not checked.');
   else if (openrouter.failed) { failed = true; lines.push(`The check failed (${openrouter.failed}).`); }
   else if (!openrouter.added.length && !openrouter.repriced.length) lines.push(`No new model in the last ${NEW_DAYS} days that serve's catalog lacks, and every catalog model it prices is at the catalog's price.`);
@@ -230,31 +250,6 @@ export function report({ pinned, latest, release = {}, catalogFailed, vendors = 
       if (openrouter.repriced.length > SHOWN) lines.push(`- and ${openrouter.repriced.length - SHOWN} more.`);
     }
   }
-  lines.push('', '## pi-ai');
-  if (catalogFailed) { failed = true; lines.push(`serve pins ${PI_AI} ${pinned}. npm's latest could not be read: ${catalogFailed}.`); }
-  else if (!latest || latest === pinned) lines.push(`serve pins ${PI_AI} ${pinned}, npm's latest.`);
-  else {
-    behind = true;
-    lines.push(`serve pins ${PI_AI} ${pinned}; npm's latest is ${latest}. Its catalog, per provider:`);
-    for (const [provider, { added, removed }] of Object.entries(release)) {
-      lines.push(`- **${provider}**: ${[added.length ? `adds ${listed(added)}` : '', removed.length ? `drops ${listed(removed)}` : ''].filter(Boolean).join('; ')}`);
-    }
-  }
-  lines.push('', '## Vendors');
-  for (const [vendor, result] of Object.entries(vendors)) {
-    if (result.skipped) { lines.push(`- **${vendor}**: not checked (${result.skipped}).`); continue; }
-    if (result.failed) { failed = true; lines.push(`- **${vendor}**: the check failed (${result.failed}).`); continue; }
-    if (result.listed !== undefined) { lines.push(`- **${vendor}**: lists ${result.listed} models; nothing to compare (pi-ai has no provider for it, and ${result.routesUnknown ? "the gateway's /model/info, which names its routes, could not be read" : 'no gateway is configured'}).`); continue; }
-    const [other, has, lacks] = result.against === 'gateway' ? ['the gateway', 'routes', "doesn't route"] : ['the catalog', 'lists', "doesn't list"];
-    if (!result.unlisted.length && !result.gone.length) { lines.push(`- **${vendor}**: ${other} matches its list.`); continue; }
-    behind = true;
-    lines.push(`- **${vendor}**:${result.unlisted.length ? ` serves ${listed(result.unlisted)}, which ${other} ${lacks}.` : ''}${result.gone.length ? ` No longer serves ${listed(result.gone)}, which ${other} ${has}.` : ''}`);
-  }
-  lines.push('', '## Model gateway');
-  if (!gateway) lines.push('Not checked (no MODEL_GATEWAY_URL).');
-  else if (gateway.failed) { failed = true; lines.push(`The check failed (${gateway.failed}).`); }
-  else if (!gateway.unpriced.length) lines.push(`serve's catalog prices each of its ${gateway.count} chat models.`);
-  else { behind = true; lines.push(`Of its ${gateway.count} chat models, serve's catalog has no metered price for ${gateway.unpriced.length}, so a run on one is unpriced unless the server sets one (AGENT_MODEL_PRICE): ${listed(gateway.unpriced)}.`); }
   return { behind, failed, text: lines.join('\n') };
 }
 
@@ -271,92 +266,32 @@ export function issuePlan({ behind, failed = false, text, open, runUrl = '' }) {
   return open === undefined ? { action: 'open', body } : { action: 'update', number: open, body };
 }
 
-/** An OpenAI-shaped list's ids (`{ data: [{ id }] }`), read with `key` as a Bearer token. */
-const openAiList = url => key => fetchIds(url, { authorization: `Bearer ${key}` }, body => body.data.map(m => m.id));
-
-/** The vendors checked against their own lists: serve's key vendors (MODEL_KEYS) and the hosts a gateway routes to. Each
- *  has the environment variable its key is in (the workflow's MODEL_FRESHNESS_<that name> secret), the catalog provider
- *  its ids are compared with (`catalog`), how a gateway route reaches it (its API's `host`, or LiteLLM's provider prefix
- *  `litellm` with no API base), and how to list its models (ids, as its API names them). */
+/** The vendors serve takes a key for, each with its key's name and how to list its models (ids, as its API names them). */
 export const VENDORS = {
-  anthropic: { key: 'ANTHROPIC_API_KEY', catalog: 'anthropic', host: 'api.anthropic.com', litellm: 'anthropic', list: key => fetchIds('https://api.anthropic.com/v1/models?limit=1000', { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, body => body.data.map(m => m.id)) },
-  openai: { key: 'OPENAI_API_KEY', catalog: 'openai', host: 'api.openai.com', litellm: 'openai', list: openAiList('https://api.openai.com/v1/models') },
-  google: { key: 'GEMINI_API_KEY', catalog: 'google', host: 'generativelanguage.googleapis.com', litellm: 'gemini', list: key => fetchIds('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { 'x-goog-api-key': key }, body => body.models.filter(m => (m.supportedGenerationMethods ?? []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''))) },
-  xai: { key: 'XAI_API_KEY', catalog: 'xai', host: 'api.x.ai', litellm: 'xai', list: openAiList('https://api.x.ai/v1/models') },
-  deepseek: { key: 'DEEPSEEK_API_KEY', catalog: 'deepseek', host: 'api.deepseek.com', litellm: 'deepseek', list: openAiList('https://api.deepseek.com/models') },
-  meta: { key: 'META_API_KEY', catalog: 'meta', host: 'api.meta.ai', litellm: 'meta', list: openAiList('https://api.meta.ai/v1/models') },
-  groq: { key: 'GROQ_API_KEY', catalog: 'groq', host: 'api.groq.com', litellm: 'groq', list: openAiList('https://api.groq.com/openai/v1/models') },
-  cerebras: { key: 'CEREBRAS_API_KEY', catalog: 'cerebras', host: 'api.cerebras.ai', litellm: 'cerebras', list: openAiList('https://api.cerebras.ai/v1/models') },
-  fireworks: { key: 'FIREWORKS_API_KEY', catalog: 'fireworks', host: 'api.fireworks.ai', litellm: 'fireworks_ai', list: openAiList('https://api.fireworks.ai/inference/v1/models') },
-  baseten: { key: 'BASETEN_API_KEY', catalog: 'baseten', host: 'inference.baseten.co', litellm: 'baseten', list: openAiList('https://inference.baseten.co/v1/models') },
+  anthropic: { key: 'ANTHROPIC_API_KEY', list: key => fetchIds('https://api.anthropic.com/v1/models?limit=1000', { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, body => body.data.map(m => m.id)) },
+  openai: { key: 'OPENAI_API_KEY', list: key => fetchIds('https://api.openai.com/v1/models', { authorization: `Bearer ${key}` }, body => body.data.map(m => m.id)) },
+  google: { key: 'GEMINI_API_KEY', list: key => fetchIds('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', { 'x-goog-api-key': key }, body => body.models.filter(m => (m.supportedGenerationMethods ?? []).includes('generateContent')).map(m => m.name.replace(/^models\//, ''))) },
+  xai: { key: 'XAI_API_KEY', list: key => fetchIds('https://api.x.ai/v1/models', { authorization: `Bearer ${key}` }, body => body.data.map(m => m.id)) },
+  deepseek: { key: 'DEEPSEEK_API_KEY', list: key => fetchIds('https://api.deepseek.com/models', { authorization: `Bearer ${key}` }, body => body.data.map(m => m.id)) },
 };
 
-/** A model id as a vendor or gateway may name one; any other is refused, never put in the issue. */
-const SAFE_ID = /^[\w.:/@+-]{1,200}$/;
-
 async function fetchIds(url, headers, pick) {
-  const host = new URL(url).host;
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
-  if (!response.ok) throw new Error(`${host} answered ${response.status}`);
-  let ids;
-  try { ids = pick(await response.json()); } catch { throw new Error(`${host} answered no list of models`); }
-  if (!Array.isArray(ids) || ids.length > 20_000) throw new Error(`${host} answered no list of models`);
-  if (!ids.every(id => typeof id === 'string' && SAFE_ID.test(id))) throw new Error(`${host} answered an id that is not a model id`);
-  return ids;
+  if (!response.ok) throw new Error(`${new URL(url).host} answered ${response.status}`);
+  return pick(await response.json());
 }
 
-/** Each vendor's check (`env` holding its key): against the catalog's provider for it, else the gateway's `routes` to it
- *  (when a gateway is configured and its /model/info names them), else only how many models it lists. A gateway that
- *  is configured but could not be read (`gatewayFailed`) fails the check of a vendor that would be compared with it. */
-export async function checkVendors({ env, catalog, routes, gatewayFailed = false, vendors = VENDORS }) {
-  const out = {};
-  for (const [vendor, { key, list, ...where }] of Object.entries(vendors)) {
-    if (!env[key]) { out[vendor] = { skipped: `no ${key}` }; continue; }
-    let served;
-    try { served = await list(env[key]); } catch (error) { out[vendor] = { failed: error.message }; continue; }
-    if (catalog[where.catalog]) out[vendor] = { against: 'catalog', ...diffVendor(catalog[where.catalog], served) };
-    else if (gatewayFailed) out[vendor] = { failed: 'pi-ai has no provider for it, and the gateway it is compared with could not be read' };
-    else if (routes === null) out[vendor] = { listed: served.length, routesUnknown: true };
-    else if (routes) out[vendor] = { against: 'gateway', ...diffVendor(routedIds(routes, where), served) };
-    else out[vendor] = { listed: served.length };
-  }
-  return out;
-}
-
-/** The vendor's ids the gateway routes to: a route to its API's host, or with its LiteLLM prefix and no API base, the
- *  model past that prefix. */
-function routedIds(routes, { host, litellm }) {
-  const ids = new Set();
-  for (const { model, apiBase } of routes) {
-    const [prefix, ...rest] = model.split('/');
-    let at;
-    try { at = apiBase ? new URL(apiBase).host : undefined; } catch { continue; }
-    if (rest.length && (at ? at === host : prefix === litellm)) ids.add(rest.join('/'));
-  }
-  return [...ids].sort();
-}
-
-/** The gateway's chat models: `ids`, from LiteLLM's /model/info (mode chat, or none), with each one's `routes` (its
- *  provider-prefixed model and API base); else /v1/models less what is NOT_CHAT, since that list names no mode, and
- *  `routes` null: not known. */
-export async function gatewayModels(base, key) {
+/** The gateway's chat model ids: LiteLLM's /model/info (mode chat, or none), else /v1/models less what is NOT_CHAT,
+ *  since that list names no mode. */
+export async function gatewayIds(base, key) {
   const root = base.replace(/\/+$/, '').replace(/\/v1$/, '');
   const headers = { authorization: `Bearer ${key}` };
-  let routes;
   try {
-    const ids = await fetchIds(`${root}/model/info`, headers, body => {
-      const chat = body.data.filter(m => (m.model_info?.mode ?? 'chat') === 'chat');
-      routes = chat.filter(m => typeof m.litellm_params?.model === 'string' && SAFE_ID.test(m.litellm_params.model)).map(m => ({ model: m.litellm_params.model, apiBase: typeof m.litellm_params.api_base === 'string' ? m.litellm_params.api_base : undefined }));
-      return chat.map(m => m.model_name);
-    });
-    return { ids, routes };
+    return await fetchIds(`${root}/model/info`, headers, body => body.data.filter(m => (m.model_info?.mode ?? 'chat') === 'chat').map(m => m.model_name));
   } catch {
-    return { ids: await fetchIds(`${root}/v1/models`, headers, body => body.data.map(m => m.id).filter(id => !NOT_CHAT.test(id))), routes: null };
+    return fetchIds(`${root}/v1/models`, headers, body => body.data.map(m => m.id).filter(id => !NOT_CHAT.test(id)));
   }
 }
-
-/** The gateway's chat model ids (gatewayModels). */
-export const gatewayIds = async (base, key) => (await gatewayModels(base, key)).ids;
 
 const modelsAt = async dir => (await import(pathToFileURL(join(dir, 'node_modules', PI_AI, 'dist/providers/all.js')).href)).builtinModels().getModels();
 const catalogAt = async dir => catalogIds(await modelsAt(dir));
@@ -417,12 +352,6 @@ if (isMain(import.meta)) {
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
   };
-  let openrouter;
-  try {
-    openrouter = diffOpenRouter(readUntrusted(argOf(args, '--openrouter'), '--openrouter-out', readOpenRouter), current, openRouterCosts(models));
-  } catch (error) {
-    openrouter = { failed: error.message };
-  }
   let latest, release = {}, catalogFailed;
   try {
     const read = readUntrusted(argOf(args, '--catalog'), '--catalog-out', readCatalog, against ? ['--against', against] : []);
@@ -431,17 +360,26 @@ if (isMain(import.meta)) {
   } catch (error) {
     catalogFailed = error.message;
   }
-  let gateway, routes;
+  let openrouter;
+  try {
+    openrouter = diffOpenRouter(readUntrusted(argOf(args, '--openrouter'), '--openrouter-out', readOpenRouter), current, openRouterCosts(models));
+  } catch (error) {
+    openrouter = { failed: error.message };
+  }
+  const vendors = {};
+  for (const [vendor, { key, list }] of Object.entries(VENDORS)) {
+    if (!process.env[key]) { vendors[vendor] = { skipped: `no ${key}` }; continue; }
+    try { vendors[vendor] = diffVendor(current[vendor] ?? [], await list(process.env[key])); } catch (error) { vendors[vendor] = { failed: error.message }; }
+  }
+  let gateway;
   if (process.env.MODEL_GATEWAY_URL) {
     try {
       const { catalogPrice, catalogPrices } = await import(pathToFileURL(join(root, 'packages', 'serve', 'dist', 'model.js')).href);
       const prices = await catalogPrices();
-      const read = await gatewayModels(process.env.MODEL_GATEWAY_URL, process.env.MODEL_GATEWAY_KEY ?? '');
-      routes = read.routes;
-      gateway = { count: read.ids.length, unpriced: unpricedOnGateway(read.ids, id => catalogPrice(prices, id, undefined)) };
+      const ids = await gatewayIds(process.env.MODEL_GATEWAY_URL, process.env.MODEL_GATEWAY_KEY ?? '');
+      gateway = { count: ids.length, unpriced: unpricedOnGateway(ids, id => catalogPrice(prices, id, undefined)) };
     } catch (error) { gateway = { failed: error.message }; }
   }
-  const vendors = await checkVendors({ env: process.env, catalog: current, routes, gatewayFailed: Boolean(gateway?.failed) });
   const { behind, failed, text } = report({ pinned, latest, release, catalogFailed, vendors, gateway, openrouter });
   console.log(text);
   if (args.includes('--issue')) {
