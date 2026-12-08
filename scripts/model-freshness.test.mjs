@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { catalogPrice, catalogPrices } from '../packages/serve/dist/model.js';
-import { catalogIds, diffCatalogs, diffOpenRouter, diffVendor, fetchOpenRouter, issuePlan, modelKey, OPENROUTER_VENDORS, readCatalog, readOpenRouter, report, unpricedOnGateway, gatewayIds } from './model-freshness.mjs';
+import { catalogIds, checkVendors, diffCatalogs, diffOpenRouter, diffVendor, fetchOpenRouter, gatewayIds, gatewayModels, issuePlan, modelKey, OPENROUTER_VENDORS, readCatalog, readOpenRouter, report, unpricedOnGateway, VENDORS } from './model-freshness.mjs';
 
 test('a catalog is each provider\'s chat ids, sorted; an image or classifier model is no chat model', () => {
   assert.deepEqual(catalogIds([
@@ -191,7 +191,7 @@ test('the report lists OpenRouter\'s new and repriced models, one line each, wit
   const openrouter = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
   const { behind, failed, text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter });
   assert.deepEqual([behind, failed], [true, false]);
-  assert.match(text, /\n## OpenRouter\n/);
+  assert.match(text, /^## OpenRouter\n/);
   assert.match(text, /^- `meta\/muse-ember-1\.1`: \$0\.1 in, \$0\.5 out per 1M tokens, listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.1$/m);
   assert.match(text, /^- `openai\/gpt-5\.6-sol`: OpenRouter \$5\.5 in, \$33 out per 1M tokens; the catalog \$5 in, \$30 out\. https:\/\/openrouter\.ai\/openai\/gpt-5\.6-sol$/m);
   const current = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], repriced: [] } });
@@ -239,4 +239,94 @@ test('the workflow runs daily; OpenRouter and npm are read in a job with no secr
     assert.doesNotMatch(JSON.stringify(job), /--openrouter-out|--catalog-out/);
     assert.match(job.steps.at(-1).run, /--openrouter "\$RUNNER_TEMP\/[^"]+\.json"/);
   }
+});
+
+const FRESHNESS_SECRETS = ['ANTHROPIC', 'OPENAI', 'GEMINI', 'XAI', 'DEEPSEEK', 'META', 'GROQ', 'CEREBRAS', 'FIREWORKS', 'BASETEN'].map(v => `MODEL_FRESHNESS_${v}_API_KEY`);
+
+test('each vendor reads its own model list with its key as a Bearer token, at the base its API serves', async () => {
+  const expected = {
+    meta: 'https://api.meta.ai/v1/models', groq: 'https://api.groq.com/openai/v1/models', cerebras: 'https://api.cerebras.ai/v1/models',
+    fireworks: 'https://api.fireworks.ai/inference/v1/models', baseten: 'https://inference.baseten.co/v1/models',
+  };
+  const real = globalThis.fetch;
+  try {
+    for (const [vendor, url] of Object.entries(expected)) {
+      assert.equal(VENDORS[vendor].key, `${vendor.toUpperCase()}_API_KEY`);
+      let asked;
+      globalThis.fetch = async (u, init) => { asked = { url: String(u), init }; return new Response(JSON.stringify({ object: 'list', data: [{ id: 'm-1' }, { id: 'org/m-2' }] }), { status: 200 }); };
+      assert.deepEqual(await VENDORS[vendor].list('sk-test'), ['m-1', 'org/m-2']);
+      assert.equal(asked.url, url);
+      assert.deepEqual(asked.init.headers, { authorization: 'Bearer sk-test' });
+      assert.ok(asked.init.signal);
+    }
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('a vendor with no key is not checked, a 401 is a failed check, and an id that is not one fails it too', async () => {
+  const real = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => (String(url).includes('groq') ? new Response('{"error":"Invalid API Key"}', { status: 401 }) : new Response(JSON.stringify({ data: [{ id: 'gpt-oss-120b' }, { id: 'qwen-3.9-32b' }] }), { status: 200 }));
+    const vendors = await checkVendors({ env: { GROQ_API_KEY: 'bad', CEREBRAS_API_KEY: 'k' }, catalog: { groq: ['openai/gpt-oss-120b'], cerebras: ['gpt-oss-120b', 'qwen-3.8-27b'] } });
+    assert.deepEqual(vendors.meta, { skipped: 'no META_API_KEY' });
+    assert.deepEqual(vendors.groq, { failed: 'api.groq.com answered 401' });
+    assert.deepEqual(vendors.cerebras, { against: 'catalog', unlisted: ['qwen-3.9-32b'], gone: ['qwen-3.8-27b'] });
+    const text = report({ pinned: '1.8.0', latest: '1.8.0', vendors }).text;
+    assert.match(text, /\*\*groq\*\*: the check failed \(api\.groq\.com answered 401\)/);
+    assert.match(text, /\*\*meta\*\*: not checked \(no META_API_KEY\)/);
+    globalThis.fetch = async () => new Response(JSON.stringify({ data: [{ id: 'fine' }, { id: 'evil](https://x.test) @someone' }] }), { status: 200 });
+    const odd = await checkVendors({ env: { BASETEN_API_KEY: 'k' }, catalog: {} });
+    assert.ok(odd.baseten.failed && !/evil|someone/.test(odd.baseten.failed), odd.baseten.failed);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('a vendor pi-ai has no provider for is compared with the gateway\'s routes to it, else counted with nothing to compare', async () => {
+  const real = globalThis.fetch;
+  const vendors = { hostco: { key: 'HOSTCO_API_KEY', catalog: 'hostco', host: 'api.hostco.test', litellm: 'hostco', list: async () => ['alpha-1', 'beta-2', 'gamma-3'] } };
+  try {
+    const routes = [
+      { model: 'hostco/alpha-1' }, { model: 'openai/beta-2', apiBase: 'https://api.hostco.test/v1' }, { model: 'hostco/retired-0' },
+      { model: 'openai/gpt-6.1-sol' }, { model: 'openai/beta-2', apiBase: 'https://other.test/v1' },
+    ];
+    const viaGateway = await checkVendors({ env: { HOSTCO_API_KEY: 'k' }, catalog: {}, routes, vendors });
+    assert.deepEqual(viaGateway.hostco, { against: 'gateway', unlisted: ['gamma-3'], gone: ['retired-0'] });
+    const none = await checkVendors({ env: { HOSTCO_API_KEY: 'k' }, catalog: {}, vendors });
+    assert.deepEqual(none.hostco, { listed: 3 });
+    const text = report({ pinned: '1.8.0', latest: '1.8.0', vendors: { ...viaGateway, other: none.hostco } }).text;
+    assert.match(text, /\*\*hostco\*\*: serves `gamma-3`, which the gateway doesn't route\. No longer serves `retired-0`, which the gateway routes\./);
+    assert.match(text, /\*\*other\*\*: lists 3 models; nothing to compare \(pi-ai has no provider for it, and no gateway is configured\)\./);
+    assert.equal(report({ pinned: '1.8.0', latest: '1.8.0', vendors: { other: none.hostco } }).behind, false);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('the gateway\'s /model/info gives each chat model\'s route: its provider prefix and API base', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: [
+    { model_name: 'muse', model_info: { mode: 'chat' }, litellm_params: { model: 'openai/muse-spark-1.3', api_base: 'https://api.meta.ai/v1' } },
+    { model_name: 'fast', litellm_params: { model: 'groq/qwen/qwen3.8-27b' } },
+    { model_name: 'emb', model_info: { mode: 'embedding' }, litellm_params: { model: 'openai/text-embedding-3-small' } },
+  ] }), { status: 200 });
+  try {
+    assert.deepEqual(await gatewayModels('https://gw.example', 'k'), { ids: ['muse', 'fast'], routes: [{ model: 'openai/muse-spark-1.3', apiBase: 'https://api.meta.ai/v1' }, { model: 'groq/qwen/qwen3.8-27b', apiBase: undefined }] });
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('OpenRouter is the first check in the issue; the vendors\' keys cross-check it', () => {
+  const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added: [], repriced: [] } });
+  assert.ok(text.startsWith('## OpenRouter\n'), text.slice(0, 40));
+});
+
+test('the workflow maps exactly the model freshness secrets, each to the key the script reads', () => {
+  const workflow = parse(readFileSync(new URL('../.github/workflows/model-freshness.yml', import.meta.url), 'utf8'));
+  const env = workflow.jobs['model-freshness'].steps.at(-1).env;
+  const secrets = Object.values(env).flatMap(v => [...String(v).matchAll(/secrets\.(\w+)/g)].map(m => m[1])).sort();
+  assert.deepEqual(secrets, [...FRESHNESS_SECRETS, 'MODEL_FRESHNESS_GATEWAY_KEY', 'MODEL_FRESHNESS_GATEWAY_URL'].sort());
+  for (const { key } of Object.values(VENDORS)) assert.match(env[key], new RegExp(`secrets\\.MODEL_FRESHNESS_${key}`), key);
 });
