@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## 0.1.0-beta.430 (2026-12-07)
+
+**Breaking:**
+
+- The pi packages move from 1.5.2 to 1.8.0: pi-coding-agent, pi-agent-core, pi-ai, pi-codemode, pi-tui and pi-mcp as dependencies, and pi-durable and chord as exact peers. pi 1.8.0 pins cross-spawn 7.1.2 and minimatch 11.0.9, and chord 1.8.0 takes ws at `^8.21.0`, so the package gate no longer accepts cross-spawn's three Windows advisories (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f), minimatch 11.0.3's or ws 8.21.0's: a consumer installs none of those copies. <!-- changes/pi-1-8-0.md -->
+  Back up your Postgres store before upgrading: this release applies 0043_effect_key_separator.sql.
+  - Who breaks: a host that gives `@parcha/agentrun-serve` or `@parcha/pi-browser` its own pi-durable and chord now gives 1.8.0 of both. Tasks a run writes under pi 1.8.0 (`pi.tool` 4, `pi.generation` 3) block under an older pi-durable, so a server rolled back to pi 1.5.2 does not resume a run started on 1.8.0.
+  - pi-durable 1.8.0 refuses NUL in a document key, which serve's workflow journal joined a journal key and an effect id with. They are joined by U+0001 now, and the server rewrites the keys a workflow run already wrote at its first start on this release: Postgres migration 0043 (breaking for runners: the runner floor rises to 43) and the SQLite store's version 19. A runner of an earlier release waits for, or is refused by, a store this release's server has started on; a document such a runner still writes during a rolling upgrade, before it sees the floor, is rewritten by the next claim of its run, which fences that runner. A journal key or effect id may no longer hold U+0001; a store holding one refuses the upgrade, naming the run.
+  - A run on a model whose price serve does not set itself is held and booked at pi-ai 1.8.0's catalog price (177 prices move, mostly OpenRouter's, Hugging Face's, Bedrock's and Vercel's). That catalog lists GPT-6.2 Sol and Astra and Gemini 4 Neon, Carbon and Hydrogen itself, so serve's own copies of them are gone (Vertex's Gemini 4 keep Vertex's non-global price). It no longer lists 206 models 1.5.2 did, among them `anthropic/claude-sonnet-4-5`, OpenAI's and Azure's o1, o1-pro, o3-mini and o4-mini, and Vertex's Gemini 2.5 models: an agent on one of those stops resolving its model.
+  - An imported session that ran on one of those models is still priced, at its last list price (`@parcha/agentrun-import`'s `withRetired`, in `builtinCatalog` and the CLI; `scripts/retired-prices.mjs` keeps the list on each pi-ai bump).
+  - pi-ai 1.8.0 reads four more Qwen Token Plan keys (`QWEN_TOKEN_PLAN_TEAM_API_KEY`, `QWEN_TOKEN_PLAN_TEAM_CN_API_KEY`, `QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY`, `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY`), ahead of the two it read before. The launcher holds them as secrets, and a run on a Qwen Token Plan model is handed them.
+  - pi 1.8.0 closes a person's `!command` output file before it answers. A pi pane still waits for the file to be closed before it keeps it.
+
+## 0.1.0-beta.290 (2026-12-05)
+
+- A fal job priced by its input media's length now copies a file over 64 KB to fal's storage through a signed PUT: the meter asks fal's `upload_file` to prepare the upload (`prepare_upload` with the file's name and size), PUTs the bytes it measured to the `upload_url` fal signed, and sends the job naming the `file_url`. Before, every copy went as base64 `data`, which fal takes only up to 64 KB, so on a fal server under your own key such a job was refused under a spend cap. A file up to 64 KB still goes as `data`. <!-- changes/fal-copy-signed-put.md -->
+  - `@parcha/pi-browser` adds `publicUpload(url, bytes, options)`, the public-host guard's write: one PUT, https only, no redirect followed, dialled at the address it checked.
+
+## 0.1.0-beta.273 (2026-12-05)
+
+- `isPrivateAddress` (and so `publicFetch` and `web_fetch` without a fetch service) refuses Teredo, 2001::/32: a relay delivers a Teredo address to the IPv4 address its last 32 bits hide, which may be a private one. <!-- changes/pi-browser-teredo-refused.md -->
+
+## 0.1.0-beta.118 (2026-12-02)
+
+- `web_fetch` has a budget of new pages per destination host: 600 a minute and 6,000 an hour for one run, and 1,200 a minute and 12,000 an hour for one workspace's runs together. A read past it is refused before anything is sent, to a provider or to the host. The tool answers a failed page whose `refused` names the limit, the host and when it lifts, and the run goes on. A part of a page the run already holds is never counted, and other hosts are fetched as before. A model reading pages one call at a time never comes near the budget. What reaches it is a script or a wide map fetching one host as fast as it can, or a crawl of thousands of one site's pages. <!-- changes/web-fetch-host-budget.md -->
+  - A run in a process of its own asks its runner, which counts the claim's run and the workspace it reads from the store. A run cannot name another run's workspace. A run in no workspace is held to its own budget alone.
+  - Counts are kept in memory by each runner process. A host is its whole hostname, so a site's subdomains are counted apart.
+  - Each refusal is logged once as `web_fetch_budget`, with the run, the scope, the window, the limit and when it lifts. The line never carries the host or the URL.
+  - A redirect to another host is counted against that host before it is followed, once a read. A redirect to a host whose budget is spent is refused in the same words, and that host is never dialled.
+  - Where a run's tools run in the server's own process, a refusal's log line names the run's id, and a run's counts carry across its claims.
+  - `@parcha/agentrun-web`: `WebConfig.admit(host)` is asked before a fetch sends a read. Words refuse the read; a throw refuses it too, and so does no answer within `bounds.admitMs` (`ADMIT_MS`, 10 seconds). A URL no read sends (another port, a user name or password, an href past `URL_MAX`) is never asked about, so it spends no host's budget. `hostOf(url)` gives the host it is asked with. It is asked again before the direct fetch follows a redirect to a host the read was not admitted for.
+  - `@parcha/pi-browser`: `publicFetch` and `publicDownload` take `beforeRedirect(url)`, asked with each redirect's target once its checks pass and before it is dialled. What it throws ends the fetch there.
+
+## 0.1.0-beta.106 (2026-12-02)
+
+- web_fetch's direct fetch, web_save and a media tool's read of its input now send `User-Agent: AgentRun/<serve's version> (+https://github.com/Parcha-ai/agentrun)` on every hop, a redirect's included, where they sent `pi-browser`. A site's operator sees who fetched and where to read about it, and a robots.txt can name the `AgentRun` token. `publicFetch` and `publicDownload` take a `userAgent` option; without one they still send `pi-browser`. <!-- changes/fetch-user-agent.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `readPage` now bounds the links it resolves, and a read whose worker runs out of memory is refused instead of being read again on the caller's thread. A page's links stop at `READ_LINKS_MAX` (20,000) or once `READ_LINKS_MAX_CHARS` (4,000,000) characters of hrefs and their base have been resolved, duplicates included; the read then carries `links_truncated: true` and its first links, and its title and text are unchanged. Before, a page under the 1,000,000-character read cap with a long `<base href>` and many short relative anchors resolved to billions of characters: the worker ran out of its heap, and the plain-text fallback then resolved them again on the event loop, holding it for minutes and filling the process's heap. A worker that runs out of memory now rejects the read with `PageReadOutOfMemory` (`code` `PAGE_READ_OUT_OF_MEMORY`), which `web_fetch` answers as a failed fetch; a worker that times out or fails any other way still falls back to the plain-text read, which the same link caps now bound. `web_fetch`'s first part of a page whose links were cut says `links_truncated: true`, so a model knows its `links` and `links_omitted` cover only the page's first links. `ReadPageOptions.heapMb` sets the worker's heap (default `READ_WORKER_HEAP_MB`, 1024, at least 16). Pages within the caps read exactly as before. <!-- changes/read-page-link-caps.md -->
