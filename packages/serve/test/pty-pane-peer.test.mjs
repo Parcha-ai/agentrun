@@ -119,13 +119,15 @@ test("the jail's CLI is its first child: found as it starts, and none once the j
   // A fork of the jail that runs the jail's own command line (the jail's count of its uid's tasks, before the CLI's
   // fork) is never the CLI, even while it is the only child, and the earliest.
   // The delay is the shell's own loop, so no other child runs meanwhile.
-  const counting = spawn("/bin/sh", ["-c", "(while :; do :; done) & P=$!; i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; kill $P; /bin/sleep 30 & wait"], { stdio: "ignore" });
+  // In a process group of its own, killed whole at the end: a failure before the shell's own kill would otherwise leave
+  // its fork spinning. The fork's loop is bounded too, so even an orphan ends on its own.
+  const counting = spawn("/bin/sh", ["-c", "(j=0; while [ $j -lt 20000000 ]; do j=$((j+1)); done) & P=$!; i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; kill $P; /bin/sleep 30 & wait"], { stdio: "ignore", detached: true });
   try {
     const found = await jailedProcessOf(counting.pid);
     assert.ok(found, "a child was found");
     assert.equal(readFileSync(`/proc/${found}/cmdline`, "latin1"), "/bin/sleep\u000030\u0000", "the child that ran a program of its own");
   } finally {
-    counting.kill("SIGKILL");
+    process.kill(-counting.pid, "SIGKILL");
   }
   const childless = spawn("/bin/sh", ["-c", "exit 0"], { stdio: "ignore" });
   await once(childless, "exit");
