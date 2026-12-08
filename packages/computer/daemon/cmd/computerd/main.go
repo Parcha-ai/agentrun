@@ -92,6 +92,19 @@
 //	                    gateway's lane for its original port with a PROXY v2 header naming the original destination
 //	                    (internal/archilrelay). Exits 0 once it serves (or root's relay serves already), 2 for other
 //	                    arguments, 4 when it cannot listen. It holds no token.
+//	computerd port-in --port <port> --socket <path>
+//	                    as the computer's user, in its network, through process.start: listen on the socket (0600) and
+//	                    carry each connection to the port on the programs' own loopback, until it is ended
+//	                    (internal/portrelay). Exits 0 at once where a relay serves the socket already, 2 for other
+//	                    arguments, 4 when it cannot listen
+//	computerd port-out --port <port> --socket <path> --uid <uid>
+//	                    as root, in the machine's network, from the vendor's exec, so the vendor's tunnel reaches a port
+//	                    of the computer's programs: take the port's lock (/run/agentrun-ports), wait up to 10 s for
+//	                    port-in to serve the socket as uid, listen on the port on every address and leave a server there,
+//	                    in a session of its own, that carries each connection to the socket once its listener is uid's
+//	                    (internal/portrelay). Exits 0 once it serves (or one served the port already), 2 for other
+//	                    arguments, 3 when port-in does not serve the socket as uid, 4 when it cannot lock or listen
+//	                    (something else, a vendor's own service, listens on the port). It holds no token.
 //
 // Each exec.run and process.start starts itself again as `computerd guard`, with no other caller (see execrun.Guard).
 package main
@@ -124,6 +137,7 @@ import (
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/isolate"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/lifetime"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/methods"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/portrelay"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/probe"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/rpc"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/windowmanager"
@@ -133,10 +147,16 @@ var version = "0.0.0-dev"
 
 func main() {
 	logger := log.New(os.Stderr, "computerd: ", log.LstdFlags)
-	if len(os.Args) < 2 || (os.Args[1] != "init" && os.Args[1] != daemon.UserNamespaceInitArg && os.Args[1] != "probe" && os.Args[1] != "pair" && os.Args[1] != "sync-serve" && os.Args[1] != syncServeRun && os.Args[1] != "archil-relay" && os.Args[1] != archilRelayRun && os.Args[1] != egress.ProxyRun && len(os.Args) != 2) {
+	if len(os.Args) < 2 || (os.Args[1] != "init" && os.Args[1] != daemon.UserNamespaceInitArg && os.Args[1] != "probe" && os.Args[1] != "pair" && os.Args[1] != "sync-serve" && os.Args[1] != syncServeRun && os.Args[1] != "archil-relay" && os.Args[1] != archilRelayRun && os.Args[1] != "port-in" && os.Args[1] != "port-out" && os.Args[1] != portOutRun && os.Args[1] != egress.ProxyRun && len(os.Args) != 2) {
 		usage()
 	}
 	switch os.Args[1] {
+	case "port-in":
+		os.Exit(portIn(logger, os.Args[2:]))
+	case "port-out":
+		os.Exit(portOut(logger, os.Args[2:]))
+	case portOutRun:
+		os.Exit(portOutRunning(logger, os.Args[2:]))
 	case egress.ProxyRun:
 		os.Exit(egressProxy(logger, os.Args[2:]))
 	case "sync-serve":
@@ -559,8 +579,163 @@ func unpair(logger *log.Logger) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | version")
+	fmt.Fprintln(os.Stderr, "usage: computerd init --deadline <RFC 3339 time> [--max-deadline <RFC 3339 time>] [--user <uid:gid>] [--own-network [--network open|allow:<list> [--public-egress <IPv4>:<port>]]] [--egress <socket>] [--window-manager] | stdio | pair <server URL> [--name <name>] | unpair | attach | probe [--sockets] [--connect <host:port>[/udp]]... | probe --diagnose | sync-serve --socket <path> --mountpoint <path> --mounts <path> --archil <path> --gid <gid> | archil-relay --gateway <IPv4 address> --mount-lane <port> --data-lane <port> | port-in --port <port> --socket <path> | port-out --port <port> --socket <path> --uid <uid> | version")
 	os.Exit(2)
+}
+
+// portRelayArgs reads port-in's arguments (--port, --socket) or port-out's (and --uid), each once and nothing else.
+func portRelayArgs(args []string, out bool) (port uint16, socket string, uid int, err error) {
+	words := "port-in takes --port <port> --socket <path>, each once"
+	want := 4
+	if out {
+		words = "port-out takes --port <port> --socket <path> --uid <uid>, each once"
+		want = 6
+	}
+	if len(args) != want {
+		return 0, "", 0, errors.New(words)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i += 2 {
+		name, value := args[i], args[i+1]
+		if seen[name] {
+			return 0, "", 0, errors.New(words)
+		}
+		seen[name] = true
+		switch {
+		case name == "--port":
+			if port, err = portrelay.PortOf(value); err != nil {
+				return 0, "", 0, err
+			}
+		case name == "--socket" && filepath.IsAbs(value):
+			socket = value
+		case name == "--uid" && out:
+			n, convErr := strconv.Atoi(value)
+			if convErr != nil || n < 0 || strconv.Itoa(n) != value {
+				return 0, "", 0, fmt.Errorf("--uid %q is not a uid", value)
+			}
+			uid = n
+		default:
+			return 0, "", 0, errors.New(words)
+		}
+	}
+	return port, socket, uid, nil
+}
+
+// portIn is the in side of a port: the socket's listener, serving in the foreground until it is ended (process.start's
+// process, which the computer's init holds).
+func portIn(logger *log.Logger, args []string) int {
+	port, socket, _, err := portRelayArgs(args, false)
+	if err != nil {
+		logger.Printf("%v", err)
+		return 2
+	}
+	l, err := portrelay.ListenIn(socket)
+	switch {
+	case errors.Is(err, portrelay.ErrServing):
+		logger.Printf("port-in: a relay serves %s already", socket)
+		return 0
+	case err != nil:
+		logger.Printf("port-in: %v", err)
+		return 4
+	}
+	if err := portrelay.ServeIn(l, port, logger); err != nil {
+		logger.Printf("port-in: %v", err)
+		return 1
+	}
+	return 0
+}
+
+// portOutRun is the server port-out leaves behind: itself again, given the listener as fd 3 and the port's lock as fd 4.
+const portOutRun = "port-out-run"
+
+// portOutCheck is how long port-out waits for port-in to serve its socket.
+const portOutCheck = 10 * time.Second
+
+// portOut takes the port's lock, checks port-in serves the socket as uid, listens on the port, then starts the relay in
+// a session of its own with the listener and the lock, and returns once it is started: the vendor's exec ends, and the
+// relay stays until the computer ends.
+func portOut(logger *log.Logger, args []string) int {
+	port, socket, uid, err := portRelayArgs(args, true)
+	if err != nil {
+		logger.Printf("%v", err)
+		return 2
+	}
+	lock, err := portrelay.Lock(portrelay.LockDir, port)
+	switch {
+	case errors.Is(err, portrelay.ErrServing):
+		logger.Printf("port-out: a relay serves port %d already", port)
+		return 0
+	case err != nil:
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	defer lock.Close()
+	if err := portrelay.CheckIn(socket, uid, portOutCheck); err != nil {
+		logger.Printf("port-out: %v", err)
+		return 3
+	}
+	l, err := portrelay.ListenOut(port)
+	if err != nil {
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	file, err := l.(*net.TCPListener).File()
+	_ = l.Close()
+	if err != nil {
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	defer file.Close()
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	defer null.Close()
+	// The relay's log: root's alone, appended to, beside its lock.
+	relayLog, err := os.OpenFile(filepath.Join(portrelay.LockDir, strconv.Itoa(int(port))+".log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		logger.Printf("port-out: the relay's log: %v", err)
+		return 4
+	}
+	defer relayLog.Close()
+	self, err := os.Executable()
+	if err != nil {
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	process, err := os.StartProcess(self, append([]string{"computerd", portOutRun}, args...), &os.ProcAttr{
+		Env:   []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
+		Files: []*os.File{null, null, relayLog, file, lock},
+		Sys:   &syscall.SysProcAttr{Setsid: true},
+	})
+	if err != nil {
+		logger.Printf("port-out: starting the relay: %v", err)
+		return 4
+	}
+	_ = process.Release()
+	return 0
+}
+
+// portOutRunning is the relay: the listener on fd 3, the port's lock held on fd 4, until the computer ends.
+func portOutRunning(logger *log.Logger, args []string) int {
+	_, socket, uid, err := portRelayArgs(args, true)
+	if err != nil {
+		logger.Printf("%v", err)
+		return 2
+	}
+	lock := os.NewFile(4, "lock")
+	defer lock.Close()
+	l, err := net.FileListener(os.NewFile(3, "port"))
+	if err != nil {
+		logger.Printf("port-out: %v", err)
+		return 4
+	}
+	if err := portrelay.ServeOut(l, socket, uid, logger); err != nil {
+		logger.Printf("port-out: %v", err)
+		return 1
+	}
+	return 0
 }
 
 type account struct{ uid, gid int }

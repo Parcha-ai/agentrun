@@ -846,3 +846,40 @@ func argAfter(args []string, flag string) *string {
 	}
 	return nil
 }
+
+// port-in and port-out take their flags each once and nothing else (2); a port is a whole number from 1 to 65535, a
+// socket one absolute path, a uid a number. port-in where a relay serves the socket already exits 0 at once, the first
+// left serving; port-out where port-in does not serve the socket exits 3 (it takes the lock first, so it runs as root
+// alone: as any other user, the lock directory under /run is refused, 4).
+func TestPortRelaysTakeTheirArguments(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "p.sock")
+	for _, args := range [][]string{
+		{"port-in"},
+		{"port-in", "--port", "8000"},
+		{"port-in", "--port", "0", "--socket", socket},
+		{"port-in", "--port", "8000", "--socket", "relative.sock"},
+		{"port-in", "--port", "8000", "--port", "8001"},
+		{"port-in", "--port", "8000", "--socket", socket, "--uid", "1"},
+		{"port-out", "--port", "8000", "--socket", socket},
+		{"port-out", "--port", "8000", "--socket", socket, "--uid", "x"},
+		{"port-out", "--port", "70000", "--socket", socket, "--uid", "1"},
+	} {
+		if code, stderr := computerd(t, 30*time.Second, args...); code != 2 {
+			t.Fatalf("computerd %q: exit %d, want 2; stderr: %s", args, code, stderr)
+		}
+	}
+	held, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if code, stderr := computerd(t, 30*time.Second, "port-in", "--port", "8000", "--socket", socket); code != 0 || !strings.Contains(stderr, "serves") {
+		t.Fatalf("port-in on a served socket: exit %d; stderr: %s", code, stderr)
+	}
+	if os.Getuid() == 0 {
+		t.Skip("as root, port-out's lock directory is made: its refusals are the portrelay package's tests")
+	}
+	if code, stderr := computerd(t, 30*time.Second, "port-out", "--port", "8000", "--socket", socket, "--uid", strconv.Itoa(os.Getuid())); code != 4 {
+		t.Fatalf("port-out as a user: exit %d, want 4; stderr: %s", code, stderr)
+	}
+}
