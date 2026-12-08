@@ -115,6 +115,7 @@ const SCROLLER_JS = `function(byId){
     const r = box.getBoundingClientRect(), w = box.ownerDocument.defaultView;
     return Math.max(0, Math.min(r.right, w.innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, w.innerHeight) - Math.max(r.top, 0));
   };
+  const within = (root) => [...root.querySelectorAll('*')].flatMap((e) => (e.shadowRoot ? [e, ...within(e.shadowRoot)] : [e]));
   const largest = (list) => list.reduce((best, e) => (best && seen(best) >= seen(e) ? best : e), null);
   let x = innerWidth / 2, y = innerHeight / 2, hit = document.elementFromPoint(x, y);
   for (let depth = 0; hit && depth < 50; depth++) {
@@ -128,7 +129,7 @@ const SCROLLER_JS = `function(byId){
     if (!inner || inner === hit) break;
     hit = inner;
   }
-  return largest(hit ? holders(hit) : []) || largest([...document.querySelectorAll('*')].filter((e) => panel(e) && seen(e) > 0 && e.checkVisibility({ checkVisibilityCSS: true })));
+  return largest(hit ? holders(hit) : []) || largest(within(document).filter((e) => panel(e) && seen(e) > 0 && e.checkVisibility({ checkVisibilityCSS: true })));
 }`;
 
 /** Where a scroller is: how far from its top, its content's height, and how much of it shows. A column-reverse panel (a

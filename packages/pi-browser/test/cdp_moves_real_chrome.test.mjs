@@ -30,6 +30,8 @@ const PAGES = {
   "/app": doc("App", `<div style="display:flex;height:100%"><div id="side" style="width:200px;overflow:auto"><button>Item</button><div style="height:4000px"></div></div><div id="main" aria-label="Results" style="flex:1;overflow:auto"><button>Result</button><div style="height:6000px"></div></div></div>`, SHELL),
   // A chat kept at its newest message: its scrollTop counts down from 0 at its bottom.
   "/chat": doc("Chat", `<div id="chat" style="display:flex;flex-direction:column-reverse;height:100%;overflow:auto"><div style="flex:none;height:4000px"></div></div>`, SHELL),
+  // A web component's list, in an open shadow root beside the middle of the screen.
+  "/shadow": doc("Shadow", `<div id="host" style="width:200px;height:100%"></div><script>host.attachShadow({mode:"open"}).innerHTML='<div id="list" style="height:100%;overflow:auto"><div style="height:4000px"></div></div>'</script>`, SHELL),
   "/framed": doc("Framed", `<iframe src="/long" style="border:0;width:100%;height:100%"></iframe>`, SHELL),
   "/spa": doc("Spa", `<h1 id="view">List</h1><button onclick="history.pushState({},'','/spa/item');view.textContent='Item'">Open</button><script>addEventListener("popstate",()=>{view.textContent=location.pathname==="/spa"?"List":"Item"})</script>`),
   "/form": doc("Form", `<form method="post" action="/sent"><button>Send</button></form>`),
@@ -118,6 +120,8 @@ test("a real Chrome: an id scrolls the panel that holds it; with none, a documen
   assert.match(await run({ op: "scroll", to: "up" }), /the panel \(div "chat"\) is now \d+ px down, \d+ px more below/);
   assert.match(await run({ op: "scroll", to: "top" }), /is now at the top/);
   assert.match(await run({ op: "scroll", to: "bottom" }), /is now at the bottom/);
+  await goto("/shadow");
+  assert.match(await run({ op: "scroll", to: "bottom" }), /the panel \(div "list"\) is now at the bottom/);
   await goto("/framed");
   assert.match(await run({ op: "scroll", to: "down" }), /the panel \(frame\) is now \d+ px down/);
   const top = idIn(await driver.snapshot(), "button", "Top");
