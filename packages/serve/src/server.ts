@@ -106,7 +106,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
-import { execRoute, valueOf } from "./computer-exec.js";
+import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -7236,9 +7236,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
-          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler.
+          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
+          // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
           const run = await heldRunOf(call, id);
-          return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+          return send(res, 200, await heldRoute("callRunComputer", run.run_id, sizedCall(await bodyOf(req), sizeEnv(sizedOf(run))), store, { context: ctx }), { "cache-control": "no-store" });
         }
         if (found.name === "execHeldComputer") {
           // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
