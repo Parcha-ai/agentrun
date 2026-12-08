@@ -84,6 +84,12 @@ export const FAL_KEY_ENV = "FAL_KEY";
 export const FAL_DEADLINE_MS = 600_000;
 /** How long one request to the gateway may take. */
 export const FAL_REQUEST_MS = 60_000;
+/** How long a submit may take: past the model gateway's own 180 s on a queue submission, so this server never gives up
+ *  on a submit the gateway is still waiting on fal for (a submit given up on is booked at its hold, its job unknown). */
+export const FAL_SUBMIT_MS = 190_000;
+/** The error type a model gateway answers a submit with (202) when it sent the job to fal and fal's answer was lost: the
+ *  job may have run, and the key is charged for it. */
+export const FAL_ANSWER_LOST = "fal_answer_lost";
 /** The waits between status polls, the last repeated. */
 const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
 /** The most output files one job saves. */
@@ -271,6 +277,17 @@ function budgetSpent(status: number, text: string): boolean {
   }
 }
 
+/** Whether a submit's answer is the gateway's 202 fal_answer_lost (FAL_ANSWER_LOST): its error's type, or its own. */
+function answerLost(submitted: { status: number; text: string; over?: true }): boolean {
+  if (submitted.status !== 202 || submitted.over) return false;
+  try {
+    const body = JSON.parse(submitted.text) as { type?: unknown; error?: { type?: unknown } };
+    return body?.error?.type === FAL_ANSWER_LOST || body?.type === FAL_ANSWER_LOST;
+  } catch {
+    return false;
+  }
+}
+
 /** fal's app for `model`: its first two segments, under which fal's queue serves a request's status and result. */
 const appOf = (model: string): string => model.split("/").slice(0, 2).join("/");
 
@@ -346,8 +363,8 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number }> {
-  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number }> {
+  const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
     headers: { authorization: deps.route === "direct" ? `Key ${key}` : `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -476,9 +493,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
-        const sent = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, input);
+        const sent = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, input, FAL_SUBMIT_MS);
         if (deps.route === "direct" || sent.status !== 404) return { ...sent, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input)), routes: "legacy" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input): nothing, as a refused submit
@@ -494,6 +511,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
+  // The gateway sent the job and fal's answer was lost: settled above as taken (the gateway's stated charge, else the
+  // hold), and never sent again. No request id came back, so there is nothing to collect.
+  if (deps.route !== "direct" && answerLost(submitted)) return { ok: false, model, error: `the model gateway sent this job to fal, but fal's answer was lost: the job may have run, and it is charged ${money(takenAt(submitted))}. Its result was lost and no request id came back to collect it by, so it is not sent again. Call fal again only to make a new job.` };
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   let id: unknown;
   try {

@@ -2756,7 +2756,10 @@ is used in its place.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
   and refuses it unsent in the cap's words when it does not fit. It settles, when the gateway takes the job, at what the
   gateway's answer says it charged the key (`x-litellm-response-cost`), else at the hold; at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
-  words), and at its hold when its answer is lost, in which case it is never sent again. Its usage line is fal's
+  words), and at its hold when its answer is lost, in which case it is never sent again. A submit waits up to 190 s,
+  past the gateway's own wait on fal. A gateway that sent the job but lost fal's answer says so (202, error type
+  `fal_answer_lost`): the job may have run, so it is charged (at the gateway's stated cost, else the hold), never sent
+  again, and the call says its result was lost. Its usage line is fal's
   `tools` line marked `on_model_key`, and `cost.tools_usd` leaves it out: the gateway has billed the key for it, so a
   caller that bills the key's spend has billed it already.
 - **Crashes.** A call a crash cut off is answered interrupted and never sent again.
