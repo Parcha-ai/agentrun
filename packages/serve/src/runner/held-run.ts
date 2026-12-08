@@ -95,7 +95,7 @@ export function runningOn(client: Pick<ComputerClient, "call">): RunningProbe {
 }
 
 /** How long the ends a hold takes before it lets its computer go may take in all: past it, it lets it go with those read
- *  by then, each other one kept unread (computer-exec.ts unreadEnd). */
+ *  by then, each other one kept unread (computer-exec.ts unreadEnd), as is one whose own read timed out or failed. */
 export const ENDS_MS = 30_000;
 
 /** The ends probe over the computer's client (endsBefore), each call bounded by PROBE_MS: a refusal of the computer's is
@@ -167,11 +167,12 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
     const taken: Record<string, Json> = {};
     if (ends && startedAll.size > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const read = ends([...startedAll.keys()], by, taken).then(() => true, () => false);
-      const done = await Promise.race([read, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), endsMs)))]);
+      const read = ends([...startedAll.keys()], by, taken).catch(() => undefined);
+      await Promise.race([read, new Promise<void>((resolve) => (timer = setTimeout(resolve, endsMs)))]);
       clearTimeout(timer);
-      // Past the bound (or a read that failed): each end not read yet is kept unread, as the cap's or the idle hold's.
-      if (!done) for (const [id, one] of startedAll) taken[id] ??= unreadEnd(one.argv, one.at, by);
+      // Each end not read by now is kept unread, as the cap's or the idle hold's: past the bound, a probe that failed, or
+      // one that finished with no end of it (its read timed out or the computer refused it: endsBefore skips those).
+      for (const [id, one] of startedAll) taken[id] ??= unreadEnd(one.argv, one.at, by);
     }
     const kept = Object.keys(taken).length > 0 ? { ends: { ...taken } } : {};
     // Every row was refused meanwhile (letting): the hold is where it was. A row the journal refuses (a lost claim's fence) is the cut's to answer, not this wait's.
