@@ -10,8 +10,8 @@
 // named module-level constant (RULE_PATTERNS) and every run it reads is bounded, so each rule reads a text in time linear
 // in its length (secret-scrub.test.mjs walks them).
 import { heldNeedles, MIN_SECRET } from "./learn/secrets.js";
-import { cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
-import { DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
+import { credentialSpans, cutSpans, FORMAT_SHAPES, type Shape, shapeSpans, type Span } from "./redact/match.js";
+import { CREDENTIAL_FORMATS, DISPLAY_PREFIXES, SHARE_FORMATS } from "./redact/shapes.js";
 import { argWords, commandLimit, lex, lexCount, type Misses, type Word, wordFrom, wordText } from "./shell-lex.js";
 
 export type CutKind =
@@ -1304,6 +1304,19 @@ const VENDOR_RULES: readonly ScrubRule[] = SHARE_FORMATS.map(({ id, pattern }) =
     return [...read.matchAll(pattern)].flatMap((m) => (opensKey(read, m.index, URL_SAFE_RUN) ? [{ start: m.index, end: keyEnd(read, m.index, m.index + m[0].length, URL_SAFE_RUN) }] : []));
   }),
 );
+
+// Each view searches the credential prefixes once, then lets each rule read its own spans.
+const credentialsByView = new WeakMap<ScrubContext, ReturnType<typeof credentialSpans>>();
+const CREDENTIAL_RULES = CREDENTIAL_FORMATS
+  .filter((row) => !row.sharePatternName)
+  .map(({ id }) => rule(id, "format", (text, ctx) => {
+    let spans = credentialsByView.get(ctx);
+    if (!spans) {
+      spans = credentialSpans(nestedBlanked(text, ctx.source));
+      credentialsByView.set(ctx, spans);
+    }
+    return (spans.get(id) ?? []).map(([start, end]) => ({ start, end }));
+  }));
 
 /** A PEM block stored base64'd (rulings LXII a, LXXIV): a k8s Secret's `tls.key`, a kubeconfig's `client-key-data`,
  *  `base64 key.pem`'s output. The anchor is `-----BEGIN ` as base64 writes it at any byte offset of the encoded text
@@ -2949,6 +2962,7 @@ export const SCRUB_RULES: readonly ScrubRule[] = Object.freeze([
   ...VENDOR_RULES,
   rule("base64-pem", "format", (text, ctx) => base64Pems(nestedBlanked(text, ctx?.source), linesOfContext(text, ctx))),
   SECRETLINT,
+  ...CREDENTIAL_RULES,
   HELD,
   rule("env-dump", "dump", (text, ctx) => [...envDumps(text), ...commandDumps(text, ctx.facts), ...(ctx.flattened ? flatDumps(text) : [])]),
   rule("env-file", "dump", (text, ctx) => [...wholeText(text, ctx, envFilePath), ...fileReads(text, envFilePath, (body) => ENV_FILE_LINE.test(body))]),

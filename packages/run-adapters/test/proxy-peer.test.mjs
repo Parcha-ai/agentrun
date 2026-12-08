@@ -632,6 +632,32 @@ test("a process that hides its open files and calls with the session's key is re
   noKeyIn(logs);
 });
 
+test("the line places each process that hides its files by its parent and its name, and names the host the check let hide: nothing else of them", { skip: skipPy }, async (t) => {
+  // Other processes of the user may hide their files on this host too: the line is read for the outsider's entry only.
+  const { p, port, logs, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  assert.equal(await harness.run('nodump'), 'OK');
+  const outsider = proc(t);
+  assert.equal(await outsider.run('nodump'), 'OK');
+  await outsider.run(`connect ${port}`);
+  assert.equal(await status(outsider), '403');
+  const [, detail] = peerLines()[0];
+  assert.equal(detail.reason, 'unreadable-unknown-pid');
+  const named = detail.unknown.find((u) => u.pid === outsider.pid);
+  assert.deepEqual(Object.keys(named).sort(), ['comm', 'pid', 'ppid', 'start']);
+  assert.deepEqual([named.ppid, named.comm], [process.pid, 'python3']);
+  // This process, then each parent to the first.
+  assert.equal(detail.host[0].pid, process.pid);
+  assert.equal(detail.host.at(-1).ppid, 0);
+  for (const [at, each] of detail.host.entries()) {
+    assert.deepEqual(Object.keys(each).sort(), ['comm', 'pid', 'ppid', 'start']);
+    if (at > 0) assert.equal(each.pid, detail.host[at - 1].ppid);
+  }
+  assert.ok(!detail.unknown.some((u) => detail.host.some((h) => h.pid === u.pid && h.start === u.start)), 'the host is never unknown');
+  noKeyIn(logs);
+});
+
 test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is refused, and the line names it", { skip: skipHidden }, async (t) => {
   const a = await proxyFor(t, { session: 'session-a' });
   const b = await proxyFor(t, { key: OTHER_KEY, session: 'session-b' });
