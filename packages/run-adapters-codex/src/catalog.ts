@@ -47,6 +47,22 @@ const read = new Map<string, Uint8Array>();
 /** How long `codex debug models --bundled` may take (it takes milliseconds). */
 const DUMP_MS = 20_000;
 
+/**
+ * What every thread of a built-ins-off session is told, after the agent's own instructions. Codex's own instructions
+ * still tell the model to edit with `apply_patch`: its fallback ones, for a model its catalog lacks, as a shell command,
+ * and the gpt-5.x ones by name. Here it is neither a tool nor a command, so a model that followed them spent a call
+ * and a turn on "apply_patch: command not found" before it wrote the file with the host's tools.
+ */
+export const NO_APPLY_PATCH =
+  "There is no `apply_patch` here: no such tool, and no such command in the shell. Create and edit files with the tools you are given.";
+
+/** A thread's developer instructions: the agent's `instructions`, then NO_APPLY_PATCH unless the built-ins are on (with
+ *  them on, apply_patch runs through the shell). */
+export function threadInstructions(instructions: string | undefined, builtinsOn: boolean): string | undefined {
+  if (builtinsOn) return instructions;
+  return instructions ? `${instructions}\n\n${NO_APPLY_PATCH}` : NO_APPLY_PATCH;
+}
+
 /** Why the session runs on Codex's own catalog, in words for the run (the machine's notes): `cause`, what went wrong. */
 const stillListed = (cause: string) =>
   `Codex's own apply_patch stays listed: its bundled model catalog could not be read (${cause}). It has no environment to run in here, so a call to it fails: edit files with the host's edit and write tools.`;
