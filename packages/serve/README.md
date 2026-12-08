@@ -1326,20 +1326,31 @@ the CLI runs without it, as the server's own user (a server running as root, or 
 `pane_isolation: none` with the jail's words, and `pane_isolation: A` or `B` where the jail holds. Any other failure of
 the jail fails the pane. What holds without the jail: the CLI's environment is still only the names its driver gives
 it, with none of the server's keys in it, its stdio is three pipes, and every method a client sends is screened before
-the CLI sees it. Its file reads and connects are not confined then. As the server's user, the CLI can read the
-server's keys (the server process's environment under /proc, the server's files), so on such a host a pane is for a
-server whose users all trust each other.
+the CLI sees it. Its file reads are not confined then. As the server's user, the CLI can read the server's keys (the
+server's files, and the server process's environment under /proc unless the network-only jail below holds it), so on
+such a host a pane is for a server whose users all trust each other.
+
+Its network is held anyway wherever the host allows: a CLI that runs without the jail, for any reason, runs in the
+network-only jail (`agentrun-jail pane --network-only`).
+- Its TCP sockets are held to loopback, and Landlock's TCP rule allows connects only to its own ports. So it reaches its
+  model proxy, bridge and MCP server, and nothing else: no metadata service, no other host, no other server port.
+- It reads no other process's `/proc/<pid>/environ` (Landlock's process rule).
+- Its files stay unconfined.
+
+That needs Linux 6.7 (Landlock ABI 4) and a seccomp listener. The log line says which held, after the why:
+`pane_isolation: none (<why>; network: TCP to its own ports on loopback alone)`, or `network: open: <why>`. A failure
+of the network-only jail other than the host's facts fails the pane, as the jail's does.
 
 A Claude Code pane (`pane: "claude"`) is for a single-user server, or one whose users trust each other, wherever the
 jail does not hold it. Claude Code reads its own `/proc/self` at its start, and a pane is given `/proc` only with a uid
 of its own, so the jail holds Claude Code only where the host gives tier A. Under tier B alone, the server's log says
-`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, but an `@path` in a
-prompt reads that file on the server.
+`pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
+by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
 
 An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
 unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
 jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
-otherwise hold. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+otherwise hold, and `network: open`: the network-only jail takes no listening socket either. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
 are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
 picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
