@@ -201,7 +201,7 @@ test("computers_start takes the first pick, and when it is at capacity lets its 
 
 test("a refusal is answered at once, with no provider tried and no run made: a cap asked (no cap ends a held computer, so computers_start offers none and refuses one sent anyway in its words), a minutes not right", async (t) => {
   const { server, mcp } = await onServer(t);
-  const start = computerTools.find((one) => one.name === "computers_start");
+  const start = tool("computers_start");
   assert.equal(start.inputSchema.properties.max_cost_usd, undefined, "no cap is offered");
   assert.doesNotMatch(start.description, /its cap/, "nor named as what a refusal may be");
   const refused = await mcp.tool("computers_start", { kind: "desktop", max_cost_usd: 2 }, { ok: false });
