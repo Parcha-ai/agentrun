@@ -20,7 +20,7 @@ writeFileSync(DAEMON_PATH, Buffer.from("a stand-in for computerd, linux/amd64\n"
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, retryMs: 1 };
 
-const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { HALO_MODE: "eval", A_FIRST: "1" } };
+const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval", A_FIRST: "1" } };
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
 const DESKTOP = { kind: "desktop", groups: ["screen", "input.pointer", "input.keys"], isolation: "vm" };
 const everyone = (providers) => ({ providers, ready: () => undefined });
@@ -32,7 +32,7 @@ const value = (result) => {
 };
 
 test("a spec's digest is its from, its steps in order and its env by name: the same however its env is ordered, another for any other change; its built name is the prefix and 16 hex of it", () => {
-	const reordered = { env: { A_FIRST: "1", HALO_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" };
+	const reordered = { env: { A_FIRST: "1", APP_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" };
 	assert.match(imageSpecDigest(SPEC), /^[0-9a-f]{64}$/);
 	assert.equal(imageSpecDigest(reordered), imageSpecDigest(SPEC));
 	for (const other of [{ ...SPEC, from: "python:3.13-slim" }, { ...SPEC, build: ["pip install requests", "true"] }, { ...SPEC, build: ["true", "pip install requests"] }, { ...SPEC, env: { ...SPEC.env, A_FIRST: "2" } }, { from: SPEC.from }]) {
@@ -50,15 +50,15 @@ test("a spec's digest is its from, its steps in order and its env by name: the s
 });
 
 test("a spec's Dockerfile: FROM its ref, its env as one ENV of double-quoted values before the steps (backslash and quote escaped, $NAME left to expand from the base image as Docker's ENV does), then each step as RUN", () => {
-	const spec = { from: "public.ecr.aws/org/halo:vllm-0.32.0", build: ["pip install requests", "echo \"$HALO_MODE\" > /etc/mode"], env: { Z: 'a "quoted" \\ line', PATH: "/x:$PATH", B: "${HOME}/b" } };
+	const spec = { from: "public.ecr.aws/org/app:vllm-0.32.0", build: ["pip install requests", "echo \"$APP_MODE\" > /etc/mode"], env: { Z: 'a "quoted" \\ line', PATH: "/x:$PATH", B: "${HOME}/b" } };
 	// One ENV: every value reads the base image's env (Modal live 12-08: PATH="/x:$PATH" gave /x:/usr/local/bin:...:/usr/bin:...).
 	// Then the env as the image resolved it, declared for computerd (which hands its programs none of its own env but
-	// PATH): live 12-08, HALO_MODE set by ENV read empty in an exec until this file.
+	// PATH): live 12-08, APP_MODE set by ENV read empty in an exec until this file.
 	const declared = `mkdir -p /etc/agentrun && printf '%s\\n' "B=$B" "PATH=$PATH" "Z=$Z" > /etc/agentrun/image.env`;
 	assert.equal(imageEnvStep(spec), declared);
 	assert.equal(imageEnvStep({ from: "python:3.12-slim" }), undefined);
-	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', `RUN ${declared}`, "RUN pip install requests", 'RUN echo "$HALO_MODE" > /etc/mode']);
-	assert.equal(imageSpecDockerfile(spec), `FROM public.ecr.aws/org/halo:vllm-0.32.0\n${imageSpecLayers(spec).join("\n")}\n`);
+	assert.deepEqual(imageSpecLayers(spec), ['ENV B="${HOME}/b" PATH="/x:$PATH" Z="a \\"quoted\\" \\\\ line"', `RUN ${declared}`, "RUN pip install requests", 'RUN echo "$APP_MODE" > /etc/mode']);
+	assert.equal(imageSpecDockerfile(spec), `FROM public.ecr.aws/org/app:vllm-0.32.0\n${imageSpecLayers(spec).join("\n")}\n`);
 	assert.deepEqual(imageSpecLayers({ from: "python:3.12-slim" }), []);
 });
 
@@ -251,7 +251,7 @@ test("E2B builds a spec as a template named by its digest: FROM the ref, its env
 	assert.equal(value(await provider.buildImage(SPEC, { onProgress: (words) => said.push(words) })), name);
 	assert.deepEqual(fresh.calls, [
 		["exists", name, true],
-		["build", [["fromImage", "python:3.12-slim"], ["setEnvs", { A_FIRST: "1", HALO_MODE: "eval" }], ["runCmd", imageEnvStep(SPEC), { user: "root" }], ["runCmd", ["pip install requests"], { user: "root" }]], name, { cpuCount: 2, memoryMB: 4096, key: true }],
+		["build", [["fromImage", "python:3.12-slim"], ["setEnvs", { A_FIRST: "1", APP_MODE: "eval" }], ["runCmd", imageEnvStep(SPEC), { user: "root" }], ["runCmd", ["pip install requests"], { user: "root" }]], name, { cpuCount: 2, memoryMB: 4096, key: true }],
 	]);
 	assert.deepEqual(said, [`E2B builds ${name} FROM python:3.12-slim with 1 step`]);
 	const held = e2bSdk(true);

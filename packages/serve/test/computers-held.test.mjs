@@ -943,7 +943,7 @@ test("GET /computers/providers on a server whose clock is past the shipped table
 });
 
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {
-  const spec = { from: "python:3.12-slim", build: ["pip install requests"], env: { HALO_MODE: "eval" } };
+  const spec = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
   const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   const started = await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false, needs: { image: spec } } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -963,7 +963,7 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   // another definition, never one that "already ran with a different definition" (live 12-08, Daytona by id: 409).
   const external = (image) => attemptBody("sandbox", "daytona", { image }, undefined, "run-x", {}).external.id;
   assert.notEqual(external(spec), external(builtImageName(spec)));
-  assert.equal(external(spec), external({ env: { HALO_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" }), "the env's order makes no other definition");
+  assert.equal(external(spec), external({ env: { APP_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" }), "the env's order makes no other definition");
 
   const made = routes.bodies.length;
   for (const [body, field] of [

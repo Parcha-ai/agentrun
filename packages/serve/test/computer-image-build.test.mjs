@@ -22,7 +22,7 @@ import { memoryWalks } from "./computers-held-fixture.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
-const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { HALO_MODE: "eval" } };
+const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
 const DIR = mkdtempSync(join(tmpdir(), "serve-image-build-"));
 const DAEMON_PATH = join(DIR, "computerd-linux-amd64");
 writeFileSync(DAEMON_PATH, "a stand-in for computerd\n");
@@ -96,7 +96,7 @@ test("a sandbox's spec image: built by the provider at its run's first computer 
 
 test("image pins: one per provider and spec digest (env order aside); the first put for an account is kept; another account's is replaced only while it holds; the account is a hash of the provider and its keys, never a key", async () => {
   const settings = memoryWalks();
-  const reordered = { env: { HALO_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" };
+  const reordered = { env: { APP_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" };
   assert.equal(imageKey("modal", SPEC), imageKey("modal", reordered));
   assert.notEqual(imageKey("modal", SPEC), imageKey("daytona", SPEC));
   const a = accountOf("modal", { MODAL_TOKEN_ID: "fake-test-key", MODAL_TOKEN_SECRET: "not-a-secret" });
