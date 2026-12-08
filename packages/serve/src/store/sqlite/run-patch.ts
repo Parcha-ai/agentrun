@@ -11,6 +11,7 @@ import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
+import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
 /** A WHERE condition on `runs`: the run is no built-in learning run (one a kept learning names, queued with it), which no
  *  list of runs names. */
@@ -132,6 +133,13 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // every round its learning kept, this patch's included: an end, a later end after a follow-up and a patch of an ended
   // run's metrics each write them whole again.
   if (isFinalRunState(run.state)) await recordLedger(tx, run, now);
+  // An end written with its cost or metrics unknown for want of an answer: its repair's mark, pending, in this same commit
+  // (RunPatch.endRepair), at the ended row's epoch. A mark an earlier end of the run left is replaced.
+  if (ending && patch.endRepair) {
+    const { runner, cost, metrics, forMs } = patch.endRepair;
+    const mark = JSON.stringify(pendingEndRepairMark(run.epoch, runner, cost, metrics, now, now + forMs));
+    await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, NULL, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", endRepairKey(claim.runId), mark, now);
+  }
   return run;
 }
 

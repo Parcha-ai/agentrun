@@ -57,9 +57,11 @@ export const END_PATCH_UNKNOWN = { costUsd: null, metrics: null } as const;
  *  a store that stalled past END_PATCH_MS answers again within seconds or minutes. Each read is bounded by END_PATCH_MS.
  *  After the last, the repair gives up and says so (the run read's `cost.repair` `gave_up`, and a server log line). */
 export const END_REPAIR_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000, 120_000, 300_000, 600_000];
-/** How long an end's repair runs at most: its pauses and a bounded read after each. A repair still `pending` past this
- *  (its runner gone without a restart) reads `gave_up` (store-view.ts). */
-export const endRepairMs = (delays: readonly number[] = END_REPAIR_DELAYS_MS): number => delays.reduce((sum, ms) => sum + ms + END_PATCH_MS, 0);
+/** How long an end's repair runs at most: its pauses, and after each a try of two bounded steps (its reads, made side by
+ *  side under one bound, then its write and its mark). One deadline for the whole repair (end-repair.ts): no read or
+ *  write of it is waited for past this, however its steps went. A repair still `pending` past it (its runner gone without
+ *  a restart) reads `gave_up` (store-view.ts). */
+export const endRepairMs = (delays: readonly number[] = END_REPAIR_DELAYS_MS): number => delays.reduce((sum, ms) => sum + ms + 2 * END_PATCH_MS, 0);
 /** What a loop's bound is armed on: the timer half of the runner's clock (RunnerOptions.clock). Every runner arms the real
  *  one (REAL_TIMER); a test's fires when its case says, so a stalled read is let go on an event, never after a real wait. */
 export interface BoundTimer {

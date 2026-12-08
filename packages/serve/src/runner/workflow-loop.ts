@@ -30,7 +30,7 @@ import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } 
 import { type Claim, type Command, type CommandOutcome, type EndRepair, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
-import { END_PATCH_MS, END_PATCH_UNKNOWN, readAgain } from "./loop.js";
+import { END_PATCH_MS, END_PATCH_UNKNOWN, endRepairMs, readAgain } from "./loop.js";
 import { type CodeNodeEndCode, codeNodeEnd } from "./code-nodes-off.js";
 import { type SpecTrace, tracedAgent } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
@@ -611,7 +611,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const carry: Carry = stopReason?.kind === "command" && ended.state !== "stopped" ? stopEnd(stopReason.cancel) : ended;
     const { state, outcome, base } = endOf(carry);
     const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
+    // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts), its repair's
+    // mark pending in the end's own commit (RunPatch.endRepair).
+    const repair = patch.repair && data.costUsd === null ? patch.repair : undefined;
     const runPatch: RunPatch = {
+      ...(repair && claimNow ? { endRepair: { runner: claimNow.runner, cost: repair.cost, metrics: repair.metrics, forMs: endRepairMs() } } : {}),
       state, summary: carry.summary,
       ...(outcome !== undefined ? { outcome } : {}),
       ...(data.costUsd !== undefined ? { costUsd: data.costUsd, costUpperBound: data.costUpperBound === true } : {}),
@@ -621,8 +625,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const take = [...(stopReason?.kind === "command" ? [stopReason.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
     await append(journal, context, KINDS.end, data, { run: runPatch, ...(take.length > 0 ? { take } : {}) });
     await spec?.ended?.().catch(() => undefined);
-    // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts).
-    const endRepair = patch.repair && data.costUsd === null ? { endRepair: patch.repair } : {};
+    const endRepair = repair ? { endRepair: repair } : {};
     return state === "failed" ? { state: "failed", error: { code: "workflow-failed", message: carry.summary }, ...endRepair } : { state, ...endRepair };
   }
 

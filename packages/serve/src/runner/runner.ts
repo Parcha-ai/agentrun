@@ -2472,9 +2472,11 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of live) if (!held.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
       for (const held of runs.values()) held.fence.lost = true;
       stopTimers();
-      // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume).
+      // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume):
+      // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them
+      // no later than the end of its window (stopBy).
       repairs.stop();
-      await repairs.idle();
+      await until(stopBy, repairs.idle());
       // The live view's last tick, once every loop has ended or been given up: a draining run kept its live view to the
       // end of its loop.
       await ticker?.close();
