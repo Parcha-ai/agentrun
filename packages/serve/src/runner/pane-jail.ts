@@ -152,6 +152,51 @@ export function paneIsolation(jail: string, probe: Pick<PaneJailed, "program" | 
   });
 }
 
+/** How long the jail's workspace probe may take before it is said as unanswered. */
+const WORKSPACE_PROBE_MS = 10_000;
+/** The workspace probe's answer for each jail, asked once per runner process. */
+const workspaceAnswers = new Map<string, Promise<string>>();
+
+/** Whether this host could give a pane's CLI a root of its own with its folder at /workspace (the jail's
+ *  `probe-workspace`: a user and mount namespace, a tmpfs root, the folder bound at /workspace, pivot_root), as the line
+ *  the runner logs beside pane_isolation: `pane_workspace: namespace yes`, or `no (...)` with the step the host refused
+ *  and its errno, or why it was not asked. It changes nothing a pane runs with, and never fails one. Asked once per
+ *  runner process and jail, from `dir` (the first pane's own folder). */
+export function paneWorkspaceLine(jail: string, dir: string): Promise<string> {
+  let answer = workspaceAnswers.get(jail);
+  if (!answer) {
+    answer = new Promise<string>((resolve) => {
+      let said = "";
+      let child: ChildProcess;
+      try {
+        child = spawn(jail, ["probe-workspace", dir], { env: {}, stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        return resolve(`no (the jail could not be run: ${(error as Error).message.slice(0, 200)})`);
+      }
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve(`no (no answer in ${WORKSPACE_PROBE_MS / 1000} s)`);
+      }, WORKSPACE_PROBE_MS);
+      timer.unref();
+      child.stdout?.on("data", (d: Buffer) => (said = (said + d.toString()).slice(-2000)));
+      child.stderr?.resume();
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        clearTimeout(timer);
+        resolve(error.code === "ENOENT" ? `no (no jail at ${jail} (ENOENT))` : `no (the jail could not be run: ${error.message.slice(0, 200)})`);
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        const line = said.split("\n").find((one) => one.startsWith("agentrun-jail: workspace namespace: "));
+        if (line) return resolve(line.slice("agentrun-jail: workspace namespace: ".length).slice(0, 300));
+        // A jail from before the probe answers its usage (exit 2): said as such, never as the host's refusal.
+        resolve(`no (the jail has no workspace probe: ${code !== null ? `exit ${code}` : signal})`);
+      });
+    }).then((answer) => `pane_workspace: namespace ${answer}`);
+    workspaceAnswers.set(jail, answer);
+  }
+  return answer;
+}
+
 /** Starts `cli` as `isolation` says: in its jail, or, with none, on its own, with the same environment (the driver's
  *  names alone) and the same three pipes. */
 export function spawnPane(cli: PaneJailed, isolation: PaneIsolation, jail = PANE_JAIL): ChildProcess {

@@ -75,7 +75,7 @@ const (
 const usageLine = "usage: agentrun-jail exec --parent PID [--read PATH]... [--cpu SECONDS] [--memory BYTES] [--data BYTES] [--files N] [--threads N]" +
 	" -- <program> [args...] | probe [--victim PID] [--secret PATH] [--scratch DIR]" +
 	" | pane --parent PID [--read PATH]... [--write PATH]... [--connect PORT]... [--keep-env NAME]... [--keep-fd FD]..." +
-	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...]"
+	" [--cpu SECONDS] [--memory BYTES] [--files N] [--threads N] [--fsize BYTES] -- <program> [args...] | probe-workspace DIR"
 
 // Every layer is per thread until the exec: everything runs on the main thread.
 func init() { runtime.LockOSThread() }
@@ -108,6 +108,10 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return cmdPaneRows(args[1:], stdout, stderr)
 	case "pane-tty":
 		return cmdPaneTty(args[1:], stdout, stderr)
+	case "probe-workspace":
+		return cmdProbeWorkspace(args[1:], stdout, stderr)
+	case "probe-workspace-child":
+		return cmdProbeWorkspaceChild(args[1:], stdout, stderr)
 	}
 	return usage(stderr)
 }

@@ -35,7 +35,7 @@ import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
 import { streamMask } from "../onepassword/screen-mask.js";
-import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, paneWorkspaceLine, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
 import { proxyLogLine } from "./proxy-log.js";
 
@@ -171,6 +171,9 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const jail = opts.jail ?? PANE_JAIL;
     const isolation = ptyIsolation(await paneIsolation(jail, { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] }), opts.jailed);
     say?.(paneIsolationLine(isolation));
+    // Whether this host could give the CLI its folder as /workspace (the jail's probe-workspace): said once per runner,
+    // never waited on.
+    if (say) void paneWorkspaceLine(jail, opts.dir).then(say);
 
     // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
     // provider lost is let go (only while it is still the current one), so the next tool makes a new one.
