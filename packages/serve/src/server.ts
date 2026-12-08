@@ -73,6 +73,7 @@ import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_EN
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
+import { falModelOptions } from "./fal-catalog.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -81,6 +82,7 @@ import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
+import { readsRemedies, withoutRemedies } from "./capability-words.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
@@ -220,7 +222,7 @@ import { signInsOverStore } from "./sign-ins-store.js";
 import { boundTool, MCP_AUTH_TYPES, marked, mcpAuthOf, type McpTool, nameOf as mcpNameOf } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, isComposioKeyEnv, composioEnvKey, composioMadeKey, composioPerRun } from "./composio-made.js";
 import { ownersComposioUsers, ownersUser } from "./composio-owners.js";
-import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
+import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioServerId, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
 import { ComposioTriggers, composioNoPublicUrl } from "./composio-triggers.js";
 import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
@@ -956,6 +958,8 @@ export const ROUTES: readonly Route[] = [
   // The prices this server meters computer and browser time at, as its meters read them (prices.ts).
   { method: "GET", pattern: /^\/settings\/prices$/, name: "getPrices" },
   { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
+  // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
+  { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -992,6 +996,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/settings\/local-model\/pull$/, name: "pullLocalModel" },
   { method: "GET", pattern: /^\/settings\/mcp-servers$/, name: "listMcpServers" },
   { method: "GET", pattern: /^\/settings\/mcp-server-names$/, name: "listMcpServerNames" },
+  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio-id$/, name: "getMcpServerComposioId" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/preview$/, name: "previewMcpServer" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/tools$/, name: "listComposioTools" },
   { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/toolkits$/, name: "listComposioToolkits" },
@@ -1438,9 +1443,9 @@ function cursorOf(value: string | null): number {
   if (!Number.isSafeInteger(offset) || offset < 0) throw new ApiError("bad_request", "cursor is not one this server gave");
   return offset;
 }
-/** How many runs still going whose listing is behind a status-filtered list reads at once before it builds them all and
- *  reads its page (runsPage). */
-const UNLISTED_AT_ONCE = 50;
+/** The most rows a status-filtered list reads at once (runsPage): each read is the rows up to its page's end and the one
+ *  match past it, at most this many. */
+const STATUS_READ_MOST = 1_000;
 /** Most builds of one run's listing a list makes when writes keep moving its mark (runsPage listNow). */
 const LIST_TRIES = 3;
 const nextCursor = (offset: number, total: number) => (offset < total ? Buffer.from(String(offset)).toString("base64url") : null);
@@ -5769,50 +5774,46 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if ((mark = await store.runs.listMark(runId)) === undefined) return listing;
       }
     };
-    // Use the last row as the cursor. Building a listing removes it from the stale set and would shift an offset.
-    async function* candidates(going: boolean) {
+    const secrets = serverSecrets();
+    const runs: Record<string, unknown>[] = [];
+    // A status filter: only a run still going whose listing is behind can show another status than its row says (a
+    // settled run's list_status is set by the write that settled it, and a current listing's by its build), so the rows
+    // the status names are read together with those runs (orStale), in the list's order, and only those are built, once
+    // each, as far as the page reaches. A build whose write a newer write beat still shows the run as it read it. What a
+    // page costs is its matches and the runs still going ahead of its end, never the scope's whole history, and never a
+    // pass over every run still going: the lister's passes write the rest back.
+    if (status !== null) {
+      // The offset counts matches as their fresh builds say, so it is applied here, not in the read. Each read is the rows
+      // after the last one read (ListedFilter.after), never an offset: a build in between moves a row out of the set. With
+      // nothing behind, one read of the page's rows answers it, as the plain page does.
+      let skipped = 0;
+      const batch = Math.min(offset + limit, STATUS_READ_MOST);
       for (let after: { startedAt: number; id: string } | undefined; ; ) {
-        const read = await store.runs.listed({ ...where, going, limit: UNLISTED_AT_ONCE, ...(after ? { after } : {}) });
-        yield* read.rows;
+        const read = await store.runs.listed({ ...where, status, orStale: true, limit: batch, ...(after ? { after } : {}) });
+        // A full page with a row past it has a next page. That row may be a run whose fresh build says another status, so
+        // the next page can come back short, never one that leaves out a match.
+        const full = () => ({ runs, next_cursor: nextCursor(offset + limit, Infinity) });
+        for (const { row, agentArchivedAt, listing, listMark, listStatus, behind } of read.rows) {
+          if (runs.length === limit) return full();
+          // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
+          if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
+          const kept = listing === null || behind || !builtOfNow(listing, secrets) ? (await lister.build(row.id, listMark, vd)).listing : listing;
+          if (!kept || kept.item.status !== status) continue;
+          if (skipped < offset) { skipped++; continue; }
+          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
+        }
         const last = read.rows.at(-1)?.row;
-        if (!read.more || !last) return;
+        if (!read.more || !last) return { runs, next_cursor: null };
+        if (runs.length === limit) return full();
         after = { startedAt: last.startedAt, id: last.id };
       }
     }
-    const readPage = () => store.runs.listed({ ...where, ...(status !== null ? { status } : {}), limit, offset });
-    const refreshStale = async () => {
-      for await (const { row, listMark } of candidates(true)) await lister.build(row.id, listMark, vd);
-    };
-    if (status !== null) await refreshStale();
-    let page = await readPage();
-    // The page's snapshot says whether a stale listing could have been missed by the status filter. Repair those
-    // listings and read again. A write that beats a build moves its mark, so the next page can still see it as stale.
-    for (let attempt = 1; page.stale && attempt < LIST_TRIES; attempt++) {
-      await refreshStale();
-      page = await readPage();
-    }
-    const secrets = serverSecrets();
-    const runs: Record<string, unknown>[] = [];
-    if (page.stale) {
-      log?.(logLine("run_listing_status_fallback", { status: status ?? "", attempts: LIST_TRIES }));
-      const { listingOverStore } = await import("./store-view.js");
-      // Keep the same scope and order. Count the statuses from fresh views before applying the offset and page size.
-      let skipped = 0;
-      for await (const { row, agentArchivedAt } of candidates(false)) {
-        const listing = await listingOverStore(store, row.id, vd);
-        if (!listing || listing.status !== status) continue;
-        if (skipped < offset) { skipped++; continue; }
-        if (runs.length === limit) return { runs, next_cursor: nextCursor(offset + limit, Infinity) };
-        runs.push(listedItem(listing, origin, row.archivedAt ?? agentArchivedAt, secrets));
-      }
-      return { runs, next_cursor: null };
-    }
+    const page = await store.runs.listed({ ...where, limit, offset });
     for (const { row, agentArchivedAt, listing, listMark, behind } of page.rows) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
       const kept = listing === null || behind || !builtOfNow(listing, secrets) ? await listNow(row.id, listMark) : listing;
-      // A run whose status moved between the two reads is left off this page, never shown under a status it has left.
-      if (kept && (status === null || kept.item.status === status)) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
+      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
     }
     return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
   }
@@ -6258,7 +6259,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // first (learning-judge.ts learningKeptOf).
       // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
-      return send(res, 200, { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } });
+      // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
+      // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
+      const doc = { ...answer, harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined } };
+      // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
+      return send(res, 200, readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) }) ? doc : withoutRemedies(doc));
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -7577,6 +7582,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getPrices":
         // Read at each request from this process's settings, where the runner beside it reads them too.
         return send(res, 200, pricesInForce(process.env));
+      case "listFalModels": {
+        // The priced models alone (fal-catalog.ts), read at each request from this process's settings: the operator's
+        // price list on the gateway, or fal's public catalog (no key read or sent) on the server's own fal key. Stores nothing.
+        const controller = new AbortController();
+        req.once("close", () => controller.abort());
+        return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
+      }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
         // With what runs last heard each model key's provider say of it (key-refusals.ts), from its one store row.
@@ -7708,6 +7720,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const names = new Set((await outsideWorkspace(() => listMcpServers(mcpStore))).map((row) => row.name));
         if (workspaceNow() !== undefined) for (const row of await listMcpServers(mcpStore)) names.add(row.name);
         return send(res, 200, { names: [...names].sort() });
+      }
+      case "getMcpServerComposioId": {
+        // A workspace's own server takes precedence over a shared server of the same name, as it does for runs.
+        const own = await getMcpServer(mcpStore, id);
+        const found = own
+          ? { saved: own, source: (await mcpServers.sourceOf(own)).source }
+          : await outsideWorkspace(async () => {
+              const saved = await getMcpServer(mcpStore, id);
+              return saved ? { saved, source: (await mcpServers.sourceOf(saved)).source } : null;
+            });
+        if (!found) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
+        const { saved, source } = found;
+        return send(res, 200, {
+          name: saved.name,
+          composio_server_id: source === "composio" ? composioServerId(saved.url) ?? null : null,
+        }, { "cache-control": "no-store" });
       }
       case "getMcpServer":
         return send(res, 200, await mcpServers.get(id));

@@ -230,6 +230,9 @@ export interface ListedFilter {
   readonly status?: string;
   /** Only runs still going (no settled status on the row) whose listing is behind. */
   readonly going?: boolean;
+  /** With `status`: the rows whose list_status is `status`, and every run still going whose listing is behind, whatever its
+   *  list_status says (the only rows whose status the row may not tell). No `stale` is read. */
+  readonly orStale?: boolean;
   /** Only rows after this one in the list's order (started earlier, or at the same time with a smaller id): a scan's
    *  place, which rows that leave the set between its reads (a listing built meanwhile) never shift, as they shift an
    *  offset. */
@@ -739,7 +742,18 @@ export interface Journal extends Storage {
 export type JournalReads = Pick<
   Journal,
   "runId" | "conversation" | "scanConversations" | "entry" | "findLatestHeadMarker" | "scanEntries" | "task" | "scanTasks" | "submission" | "scanSubmissions" | "submissionByRequest" | "findDocument" | "document" | "scanDocuments" | "commitsAfter" | "close"
->;
+> & {
+  /** What its scans of entries and tasks keep of each end of a call's long input string, in bytes as stored
+   *  (readJournal's `keep`); undefined when it reads whole. */
+  readonly keep?: number;
+};
+
+/** How Store.readJournal reads a run's journal light (journal/light-record.ts): each string of a call's input longer than
+ *  four times `keep` bytes as stored read as its first and last `keep` bytes. A reader that cuts held values from what it
+ *  shows sizes `keep` from the longest of them (lightKeepOf); one that cuts none, by the longest key taken
+ *  (LIGHT_STRING_KEEP). Its two fields are a read-ahead's key (read-ahead.ts): a read with one `keep` never serves one
+ *  with another. */
+export type JournalReadOptions = { readonly light: true; readonly keep: number };
 
 export interface ChannelPost {
   readonly id: string;
@@ -1389,10 +1403,9 @@ export interface Runs {
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
    *  neither); `status` on the row's status (`list_status`: a settled run's from its row, in the write that settled it;
-   *  another's from its listing); `going` keeps only runs still going whose listing is behind. With `status`, `stale`
-   *  tells whether any run still going in the filter's scope has a behind listing in the same read, even outside the
-   *  page. A built-in learning run and an audit's shadow run are never listed. */
-  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean; readonly stale: boolean }>;
+   *  another's from its listing); `going` keeps only runs still going whose listing is behind; `orStale` adds them to a
+   *  `status` filter. A built-in learning run and an audit's shadow run are never listed. */
+  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean }>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
@@ -2400,8 +2413,11 @@ export interface Store {
    *  network or disk. Its deadline is the transaction's (StoreDeadline). */
   snapshot<T>(read: (store: Store) => Promise<T>): Promise<T>;
   /** A run's journal opened for reading only (JournalReads): the server's reads of a run, which hold no claim. Its reads
-   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. */
-  readJournal(runId: string): JournalReads;
+   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. `options`:
+   *  its scans of entries and tasks read each long string of a call's input as its two ends (JournalReadOptions), for a
+   *  view that never shows an input whole (a run's GET), so its read follows the run's calls, not the bytes its tools
+   *  wrote; a `keep` that is not a positive whole number reads whole. */
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
   /** The run started under origin `key` (runs.create's origin), with the fingerprint recorded then; undefined when no run
    *  was started under it. The one read a retry under a key makes to find the run its first request started. */
   runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined>;

@@ -31,9 +31,10 @@ const DRAFT = { name: "answer", files: [{ path: "workflows/answer/workflow.json"
 
 /** A hook over fake deps. `answers`: what each compile ask resolves with, in turn (a further ask fails the test). */
 function hookWith({ facts = {}, answers = [{ ended: true, answer: BLOCK }], words = [], refused = [], compile, checks, commit, nothingNew, refuse, round } = {}) {
-  const calls = { asked: [], checked: [], committed: [], failed: [], refusedAsked: [] };
+  const calls = { asked: [], checked: [], committed: [], failed: [], refusedAsked: [], logged: [] };
   const checkQueue = [...(checks ?? [])];
   const deps = {
+    log: (line) => void calls.logged.push(line),
     facts: async () => ({ learns: true, costUsd: 0.01, ...facts }),
     feedback: async () => words,
     correctionRefused: async (input) => (calls.refusedAsked.push(input), refused),
@@ -300,4 +301,89 @@ test("a later round's rows carry its round", async () => {
   const rows = await hook(input());
   assert.equal(rows.also[0].row.round, 2);
   assert.equal(rows.also[0].row.proposal.state, "merged");
+});
+
+// What became of the compile (learning.ts LearningCompile) is kept on the row the step closes with, once its end could ask
+// one: a run whose learning_usd is $0 still says whether a compile was asked, refused, failed its checks or errored.
+test("what became of the compile: kept (the revision), kept nothing (how many drafts, the first error), refused before or by the cap", async () => {
+  const keptOne = hookWith({ compile: NEW });
+  assert.deepEqual(kept(await keptOne.hook(keptOne.input())).compile, { outcome: "kept", workflow: "answer", digest: "d1" });
+
+  const errors = ["workflows/answer/workflow.json: its dry run failed"];
+  const answers = Array.from({ length: 4 }, () => ({ ended: true, answer: BLOCK }));
+  const refusedAll = hookWith({ compile: NEW, answers, checks: Array.from({ length: 4 }, () => ({ errors })) });
+  assert.deepEqual(kept(await refusedAll.hook(refusedAll.input())).compile, { outcome: "kept_nothing", drafts: 4, first_error: errors[0] });
+  // One draft refused, then a turn that never answered: one draft, not two.
+  const oneThenGone = hookWith({ compile: NEW, answers: [{ ended: true, answer: BLOCK }, { timedOut: true }], checks: [{ errors }] });
+  assert.deepEqual(kept(await oneThenGone.hook(oneThenGone.input())).compile, { outcome: "kept_nothing", drafts: 1, first_error: errors[0] });
+
+  for (const [facts, reason] of [[{ capReached: true }, "no_budget"], [{ capUsd: 1, costUsd: null, spentUsd: null }, "unknown_cost"]]) {
+    const { hook, input } = hookWith({ facts, compile: NEW });
+    assert.deepEqual(kept(await hook(input())).compile, { outcome: "refused", reason }, reason);
+  }
+  const capped = hookWith({ compile: NEW, answers: [{ failed: { code: "run-failed", message: "spend_cap_reached ($1.00): the cap is reached" } }] });
+  assert.deepEqual(kept(await capped.hook(capped.input())).compile, { outcome: "refused", reason: "no_budget" });
+  // The cap's refusal beside a correction that still merges.
+  const cappedBeside = hookWith({ compile: NEW, words: ["Keep it short."], answers: [{ failed: { code: "run-failed", message: "spend_cap_reached ($1.00): the cap is reached" } }] });
+  const beside = kept(await cappedBeside.hook(cappedBeside.input()));
+  assert.deepEqual([beside.state, beside.compile], ["merged", { outcome: "refused", reason: "no_budget" }]);
+});
+
+test("what became of the compile when its facts asked none: their reason (not due, refused), or not_due with none; a run with no compile facts keeps none", async () => {
+  for (const why of [{ outcome: "not_due", reason: "runs", runs: 3, compile_after: 20 }, { outcome: "not_due", reason: "no_caller" }, { outcome: "refused", reason: "secret_in_prompt" }, { outcome: "refused", reason: "hook_withheld" }, { outcome: "refused", reason: "safety_bound" }]) {
+    const { hook, input, calls } = hookWith({ compile: ({ skipped }) => (skipped(why), undefined) });
+    const end = kept(await hook(input()));
+    assert.deepEqual([end.state, end.reason, end.compile], ["dropped", "empty", why], JSON.stringify(why));
+    assert.deepEqual(calls.asked, [], "no turn asked");
+  }
+  const silent = hookWith({ compile: () => undefined });
+  assert.deepEqual(kept(await silent.hook(silent.input())).compile, { outcome: "not_due" });
+  const none = hookWith();
+  assert.equal(kept(await none.hook(none.input())).compile, undefined, "no compile facts: nothing said of a compile");
+});
+
+test("a compile's facts that throw are kept as errored with their words and logged, never swallowed; the run's learning ends as before, and nothing is thrown into the run", async () => {
+  const { hook, input, calls } = hookWith({ compile: () => { throw new Error("the folder is gone"); }, words: ["Keep it short."] });
+  const end = kept(await hook(input()));
+  assert.deepEqual(end.compile, { outcome: "errored", reason: "its facts could not be read: the folder is gone" });
+  assert.deepEqual([end.state, end.corrections], ["merged", 1], "the correction beside it still merges");
+  assert.deepEqual(calls.asked, [], "no turn asked");
+  assert.ok(calls.logged.some((line) => line.includes("run-1") && line.includes("the folder is gone")), JSON.stringify(calls.logged));
+  // Alone: the same drop as before, the error kept beside it.
+  const alone = hookWith({ compile: () => { throw new Error("the folder is gone"); } });
+  const dropped = kept(await alone.hook(alone.input()));
+  assert.deepEqual([dropped.state, dropped.reason, dropped.compile.outcome], ["dropped", "empty", "errored"]);
+  // A skip that says errored is logged too.
+  const skipped = hookWith({ compile: ({ skipped: say }) => (say({ outcome: "errored", reason: "the agent's kept learning could not be read" }), undefined) });
+  assert.deepEqual(kept(await skipped.hook(skipped.input())).compile, { outcome: "errored", reason: "the agent's kept learning could not be read" });
+  assert.equal(skipped.calls.logged.length, 1);
+  // Its words are cut of what the run must never learn, on the row and in the log.
+  const value = "hold-this-value-0123456789";
+  const secret = hookWith({ refuse: async () => [value], compile: () => { throw new Error(`no read of ${value}`); } });
+  const rows = await secret.hook(secret.input());
+  assert.ok(!JSON.stringify(rows).includes(value) && !secret.calls.logged.join("\n").includes(value), JSON.stringify([rows, secret.calls.logged]));
+});
+
+test("a compile turn that never answered is errored with the ask's failure; a passing draft whose merge was not written is errored, never kept", async () => {
+  for (const [answer, reason] of [[{ timedOut: true }, "the turn ended before it answered: it timed out"], [{ failed: { code: "run-failed", message: "the model refused" } }, "the turn ended before it answered: the model refused"]]) {
+    const { hook, input, calls } = hookWith({ compile: NEW, answers: [answer] });
+    assert.deepEqual(kept(await hook(input())).compile, { outcome: "errored", reason }, JSON.stringify(answer));
+    assert.equal(calls.logged.length, 1);
+  }
+  const problems = [{ rule: "conflict", path: "workflows/answer/workflow.json", detail: "main changed it since the run's seed" }];
+  for (const commit of [() => ({ ok: false, reason: "conflict", problems }), () => ({ ok: false, reason: "unavailable", problems: [] })]) {
+    const { hook, input } = hookWith({ compile: NEW, commit });
+    const end = kept(await hook(input()));
+    assert.equal(end.compile.outcome, "errored", JSON.stringify(end));
+    assert.match(end.compile.reason, /its merge was not written/);
+  }
+});
+
+test("the compile's outcome changes no figure the ledger reads: the same series figures with it as without it", async () => {
+  const { hook, input } = hookWith({ compile: NEW, words: ["Keep it short."] });
+  const end = kept(await hook(input()));
+  assert.ok(end.compile);
+  const { compile: _, ...without } = end;
+  assert.deepEqual(runCostOf(0.02, end), runCostOf(0.02, without));
+  assert.deepEqual(record({ id: "run-1", agentId: "a", startedAt: 0, costUsd: 0.02, costAtMostUsd: null, metrics: { path: "agent" }, rounds: [{ round: 1, proposal: end }] }), record({ id: "run-1", agentId: "a", startedAt: 0, costUsd: 0.02, costAtMostUsd: null, metrics: { path: "agent" }, rounds: [{ round: 1, proposal: without }] }));
 });

@@ -106,7 +106,10 @@ test("a choice runs only where its harness is available, its model in that harne
   const port = closed.address().port;
   await new Promise((done) => closed.close(done));
   assert.match(await choiceUnrunnable({ ...env, AGENT_MODEL_BASE_URL: `http://127.0.0.1:${port}/v1`, AGENT_MODEL_API_KEY: "fake-test-key" }, free, up), /through a gateway, and the gateway's list of models could not be read/, "a gateway that can't be asked what it serves runs no choice (template-gateway-models.test.mjs: one that lists the model runs it)");
-  assert.match(await choiceUnrunnable(env, { ...free, harness: "claude-agent" }, up), /claude-agent does not run that model here/);
+  // claude-agent runs an OpenRouter model of another vendor through the runner's model route; a direct vendor's not its
+  // own, it does not.
+  assert.equal(await choiceUnrunnable(env, { ...free, harness: "claude-agent" }, up), undefined);
+  assert.match(await choiceUnrunnable({ ...env, OPENAI_API_KEY: "fake-test-key" }, { ...free, model: "openai/gpt-6-luna", harness: "claude-agent" }, up) ?? "", /claude-agent does not run that model here/);
   // Checked on the harness's own route, as a save and a run are: codex reaches an OpenAI model through OpenRouter's key
   // alone, and claude-agent an Anthropic one, with no OpenAI or Anthropic key here.
   assert.equal(await choiceUnrunnable(env, { ...free, model: "openai/gpt-6.1-sol", harness: "codex" }, up), undefined);

@@ -248,8 +248,15 @@ stdout gets one line per event, `at=<time> event=<name> key=value ...` (a value 
 at=2026-10-25T21:04:05.120Z event=request method=POST path=/v2/agents/calc/runs status=202 ms=41
 at=2026-10-25T21:04:05.121Z event=run_started run=01a1... agent=calc kind=agentic
 at=2026-10-25T21:04:06.802Z event=run_ended run=01a1... agent=calc status=completed cost_usd=0.0012
+at=2026-10-25T21:04:07.315Z event=run_ended run=01a2... agent=calc status=failed cost_usd=0 cause=model_error
 at=2026-10-25T21:04:09.010Z event=auth_failed route=/v2/runs reason=wrong_token
 ```
+
+A failed run's `run_ended` says why: `cause`, which part of the run failed (`model_error`, `harness_error`,
+`harness_install`, `harness_signin`, `child_exit`, `refused`, `setup`, `protocol`, `platform`, `limit`,
+`workflow_failed` or `internal`). The line never carries the failure's words: they are the run's, and can quote what it
+was handed, so they stay on the run's `error.message`, served under the run's own redaction. A `run_failed` error with no
+more specific `details.reason` carries the same class there.
 
 A request's path has no query. `auth_failed` names the route and why (`no_credential`, `wrong_token`,
 `wrong_launch_code`, `wrong_password`, `sign_in_table_full`), never the token given nor any part of it. `AGENTRUN_LOG=quiet` leaves out the request lines; the
@@ -1609,10 +1616,12 @@ tried again at the next tool call, under the same request, and does not count. I
 credential, and the lost one's credential is removed. The run's folder is kept; what was on the lost sandbox outside it
 (its processes, `/tmp`) is gone. The timeline says `Its computer was lost; started a new one (<name>).` A claim starts
 at most 2 new sandboxes. The loss after that fails the run at once, whichever call finds it with error code `computer_unavailable`, in serve's
-words. A provider's failure reaches a person only as one of six sentences (its key refused, its account out of quota
-or credit, the provider not reached, the machine refused or gone, this server's computerd build missing, anything
-else), each saying what to do, and each but the build's naming the provider (the build is this server's: the provider's
-code `no_daemon` says so, and its log line says how to build or reinstall it); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
+words. A provider's failure reaches a person only as one of seven sentences (its key refused, its account out of quota
+or credit, the provider not reached, the machine refused or gone, this server's computerd build missing, this server's
+parts on different releases, anything else), each saying what to do, and each but the build's and the releases' naming
+the provider (the build is this server's: the provider's code `no_daemon` says so, and its log line says how to build
+or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mismatch`, said as no retry helps until
+the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
@@ -2022,9 +2031,10 @@ connection is tested, and no run's process gets them, in its environment or on i
 An agentic revision names its model as `provider/model-id` (`"model"` in its definition), or names none and runs on
 this host's default, `AGENT_MODEL`. With no `AGENT_MODEL`, a model provider's key, the server's own or saved as a
 [tool key](#tool-keys), gives the default, the first of: `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`,
-`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, then
+`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, `google/gemini-4-neon`
+with `GEMINI_API_KEY`, `xai/grok-4.7` with `XAI_API_KEY`, `deepseek/deepseek-flash` with `DEEPSEEK_API_KEY`, then
 `openrouter/openai/gpt-6.1-terra` with `OPENROUTER_API_KEY`. With none of those, pi's default is the first model of this
-machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle runs on Pi;
+machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle, Gemini, xAI and DeepSeek run on pi;
 claude-agent takes the Anthropic one and codex the OpenAI one. A workflow revision names no model: each model node names a tier (`fast`, `default`
 or `strong`), and the host maps it, `fast` to `AGENT_MODEL_FAST` and `strong` to `AGENT_MODEL_STRONG`, each falling back
 to `AGENT_MODEL`. Capabilities show the mapping in `models` (`{source, route_prefix, fast, default, strong}`):
@@ -2722,6 +2732,14 @@ is used in its place.
 - **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
   stored is migrated. A save also warns of a listed model the operator prices no job of.
+- **The models to pick from.** `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists priced models
+  alone, read-only, and takes no price. On the gateway it is the operator's `AGENT_FAL_PRICES` and nothing else, each id
+  with the price of one job, searched with `q`; fal is not asked. With no prices that read, it lists none and says why.
+  On a server's own `FAL_KEY` it is a short featured order, then fal's public catalog of image, video and audio models
+  (read with no key, searched with `q`, narrowed by `category`, paged by `cursor`), of models serve can price: each
+  marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
+  it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
+  is priced at fal's list price for its input when it is made. With neither, it lists none.
 - **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
   (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
@@ -4701,6 +4719,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `POST /workflows/validate` | `{workflow, tools?}`: every issue a save would refuse (`[{path, code, message}]`, the DSL's validation with code not run) and what this host lacks as `warnings`. Writes nothing. A refused save's `422` carries each issue as a field under `definition.workflow`, with its `code`. |
 | `GET /settings/tool-keys`, `PUT` and `DELETE /settings/tool-keys/{id}` | [Tool keys](#tool-keys), this server's own routes (`x-agentrun-serve: "toolkeys/1"`): each key's fields by name and where each is set, never a value; save one sealed, or forget it. |
 | `GET /settings/mcp-server-names` | The saved MCP servers' names alone (`mcpservernames/1`), sorted, with the token, also [API-only](#api-only): no URL, auth type, header or tool. |
+| `GET /settings/mcp-servers/{name}/composio-id` | One saved server's Composio server ID (`mcpservercomposioid/1`), or null for another source, with the token, also [API-only](#api-only): no URL, account or credential. |
 | `GET /settings/mcp-servers`, `POST /settings/mcp-servers/preview`, `GET`, `PUT` and `DELETE /settings/mcp-servers/{name}`, `POST .../{name}/refresh`, `POST .../{name}/oauth/start`, `GET /settings/mcp-servers/oauth/callback` and `GET .../oauth/client.json` | [MCP servers](#mcp-servers), this server's own routes (`x-agentrun-serve: "mcpservers/1"`): preview a remote MCP server's tools, save it with its credential sealed, read it back without the credential, refresh its tools, forget it, or [sign in to it with OAuth](#signing-in-with-oauth) (the callback and the client document take no token). |
 | `GET /settings/tools`, `PUT /settings/tools` | This server's own: the providers of `web_search`, `web_fetch` and `browser` ([search and fetch](#search-and-fetch)). |
 | `GET /runs/{id}/browser` | This server's own (`x-agentrun-serve: "liveview/1"`): the run's live browser view for the owner, `{state: "off", reason}`, `{state: "none"}` or `{state: "live", viewer}` ([the live view](#the-browsers-live-view)). |
@@ -4850,6 +4869,8 @@ serves these routes alone:
 - `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
   a backend that builds runs from saved servers holds back a job whose server isn't saved, before its launch is refused;
+- a saved server's Composio ID (`GET /settings/mcp-servers/{name}/composio-id`), never its URL or credential:
+  a backend can check the saved server's auth configuration before it binds a connected account to a run;
 - the prices this server meters computer and browser time at (`GET /settings/prices`), each a decimal string with
   its source, never a key: a backend bounds a run's budget in this server's figures before its launch;
 - a deploy, for a backend that deploys agents here: a template's apply (`POST /templates/{id}/apply`, a redeploy with
@@ -5635,7 +5656,10 @@ back.
 `GET /v2/capabilities` lists each in `harnesses`, with `available` and, when not, the `reason`, and `default_model`: the
 model the harness runs when a definition names none (`provider/model-id`, as a save and a run resolve it), or null where
 it runs none (the harness does not run here, or no default model here runs on it: claude-agent never takes a gateway's
-model). Its `models` are those a save takes; `ready_models`, those of them a run takes now, their provider connected here
+model). Its `models` are those a save takes, each vendor's featured models first (Claude Sonnet, Opus, Haiku and Fable,
+GPT-6.2 Sol and Astra, Gemini 4, Grok, DeepSeek, Particle-1), then the rest of the vendor's current models in pi-ai's
+catalog: neither dated (`-20251001`), a preview, nor an earlier version of one the catalog carries later
+(`claude-opus-5` beside `claude-opus-5-5`); `ready_models`, those of them a run takes now, their provider connected here
 (its key set, or the ChatGPT sign-in where that is how the harness runs them). One that lacks only its key is in `models`
 and not in `ready_models`: a save of it warns, and the console's Model picker lists it only when asked. A definition naming a
 harness this server does not run yet saves with a warning on `definition.harness`, and a run of it is
@@ -5684,7 +5708,15 @@ claude-agent on its Messages endpoint, with Anthropic's own id on the wire (Open
 says its "Anthropic Skin … handles model mapping") and the run priced by OpenRouter's catalog entry; codex and opencode on its Responses API, with the model's whole id (`openai/gpt-6.1-terra`). On that key alone the defaults are
 `openrouter/openai/gpt-6.1-terra` for pi (pi-ai's OpenRouter provider, on the bearer route), `anthropic/claude-sonnet-5.5` for
 claude-agent and `openai/gpt-6.1-terra` for codex and opencode; a direct provider's key gives the default for its harnesses where it is
-set. A model named `openrouter/<vendor>/<model>` (pi's name for it) goes through OpenRouter on every harness. An endpoint
+set. A model named `openrouter/<vendor>/<model>` (pi's name for it) goes through OpenRouter on every harness. On a harness
+of Anthropic's Messages or OpenAI's Responses whose proxy forwards AgentRun's model route (claude-agent, codex, opencode,
+goose), with no gateway, a model of another vendor than the wire's (`openrouter/moonshotai/kimi-k2.5` or
+`openrouter/openai/gpt-6.1-sol` on claude-agent, `openrouter/anthropic/claude-sonnet-5.5` on codex) runs through that
+route, as an Ollama model does: its requests are translated from the harness's wire onto OpenRouter's chat completions,
+on the server's OpenRouter key (the harness's proxy holds none), and the run is priced by OpenRouter's catalog entry for
+the model. The harness's own web search does not run on it. The wire's own vendor's model stays on OpenRouter's endpoint
+for that wire, untranslated, as above. The picker still offers each harness its own vendor's models: such a model runs
+where a definition names it. An endpoint
 the host names never gets OpenRouter's key: `ANTHROPIC_BASE_URL` without `ANTHROPIC_API_KEY` is refused. A model with more
 than one segment after its provider (`anthropic/anthropic/claude-sonnet-5.5`) is refused, naming the form to use. A provider
 that refuses the run's key (401) fails the run naming the key and where to set it ("OpenRouter refused

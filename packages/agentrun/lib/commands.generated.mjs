@@ -2746,6 +2746,28 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-mcp-server-composio-id"
+    ],
+    "operationId": "getMcpServerComposioId",
+    "method": "GET",
+    "path": "/settings/mcp-servers/{name}/composio-id",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The Composio identity of one saved MCP server"
+  },
+  {
+    "command": [
+      "local",
       "get-model-gateway"
     ],
     "operationId": "getModelGateway",
@@ -3006,6 +3028,61 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved"
+  },
+  {
+    "command": [
+      "local",
+      "list-fal-models"
+    ],
+    "operationId": "listFalModels",
+    "method": "GET",
+    "path": "/settings/fal/models",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "q",
+        "type": "string",
+        "required": false,
+        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "enum": [
+          "text-to-image",
+          "image-to-image",
+          "text-to-video",
+          "image-to-video",
+          "video-to-video",
+          "audio-to-video",
+          "text-to-audio",
+          "audio-to-audio",
+          "video-to-audio",
+          "text-to-speech",
+          "speech-to-speech",
+          "speech-to-text",
+          "audio-to-text",
+          "video-to-text"
+        ],
+        "required": false,
+        "description": "One category of fal's catalog (a server's own fal key alone)."
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The fal models an agent can pick: priced models alone, read-only; stores nothing"
   },
   {
     "command": [

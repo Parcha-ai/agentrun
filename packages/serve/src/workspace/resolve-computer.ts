@@ -33,6 +33,7 @@ import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUs
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
+import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
 import { recordedClient, TripwireRefused } from "../computer-calls.js";
@@ -378,7 +379,7 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
   if (entry && entry.mounts.includes("bind") && answers) {
     const said = await answers(entry.id);
     // It names the box whose probe said no (a refusal's details.box), as the box check did.
-    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode), box: entry.id };
+    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode, { noFolder }), box: entry.id };
     if (!said.up) return { refused: `This agent's computer is ${aLabel(entry.label)} ${resolved.kind}, and this server cannot run it: ${said.reason.replace(/[.!?]+$/, "")}.`, box: entry.id };
   }
   const host = entry ? hostWhy?.(entry.id) : undefined;
@@ -545,7 +546,7 @@ async function defaultSetting(mode: 1 | 2, registry: KindRegistry, side: ClaimSi
  *  workflow runs with no computer: its caller gives kind none. `noFolder`: a computer held with no agent (run-launch.ts
  *  hold.agent false), which holds no run's folder in either mode on any provider, so no sandbox is refused for the
  *  folder and its GPUs are checked for themselves alone. */
-export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { noFolder = false }: { readonly noFolder?: boolean } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
+export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { noFolder = false, servesOwner }: { readonly noFolder?: boolean; readonly servesOwner?: () => Promise<boolean> } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
   const setting = given ?? (await defaultSetting(mode, registry, side));
   const kind = setting.kind as ComputerSettingKind;
   if (!Object.hasOwn(registry.SETTING_KINDS, kind)) {
@@ -711,11 +712,17 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
         // to the server's log where it was thrown).
         if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // A computer this server can't offer (its machines' dial it can't take): the fact, and its fix only where every
+        // reader is the server's owner (computer-unoffered.ts); the fix went to the runner's log either way.
+        if (error instanceof ServerCantDial) {
+          const owner = (await servesOwner?.().catch(() => false)) === true;
+          return unavailable(unofferedEnd(entry.label, kind, owner ? error.fix : undefined));
+        }
         // Its tripwire's failure (network none's) under the start: the tripwire's words as they are, the run's end already.
         if (error instanceof TripwireRefused) return error;
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
-        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode));
+        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
         return failure(error, `${entry.label} could not start a ${kind} computer`, "claim");
       };
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose

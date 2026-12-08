@@ -183,6 +183,7 @@ const TABLE = {
   listMcpServerNames: { mcp: true },
   listMcpServers: { mcp: true },
   getMcpServer: { mcp: true },
+  getMcpServerComposioId: { mcp: true },
   previewMcpServer: { mcp: true },
   saveMcpServer: { mcp: true },
   saveComposioServer: { mcp: true },
