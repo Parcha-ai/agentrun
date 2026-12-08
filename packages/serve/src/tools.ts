@@ -226,6 +226,9 @@ export type AskContext = { readonly host: ToolHost; ran(tool: string): Promise<n
 export type ToolEntry = {
   /** One line, for capabilities. */
   summary: string;
+  /** The same line for a caller who can't change this server's keys (capability-words.ts), where `summary` names a
+   *  variable or an address: what the tool does, with no word of how the server is set up. */
+  callerSummary?: string;
   /** The environment variables it needs, by name. */
   needs: readonly string[];
   /** Variables of which it needs any one, by name: all missing, each is named, and the words say "or". */
@@ -884,6 +887,9 @@ const browserTool: ToolEntry = {
   },
 };
 
+/** fal's call and its answers, the same for every reader of its summary. */
+const FAL_CALL = "{ model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }";
+
 export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   read: fileTool("Read a file in the run's work/; in a sandbox, an image anywhere in the run's box too (a render in /tmp)."),
   write: fileTool("Write a file in the run's work/."),
@@ -924,11 +930,13 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   },
   // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
   // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
-  // the server's own FAL_KEY; at the agent's own price for the model (its tool settings' fal.models), its outputs saved as
+  // the server's own FAL_KEY; on one of the agent's models (its tool settings' fal.models, ids alone), held at the
+  // operator's price for it on the gateway (AGENT_FAL_PRICES) or fal's list price direct, its outputs saved as
   // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
   // the gateway alone. No node or call node names it.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, at the agent's price for the model (its tool settings' fal.models): { model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, on one of the agent's models (its tool settings' fal.models), at the operator's price for it on the gateway (AGENT_FAL_PRICES; a model with none is refused unsent) or fal's list price for its input direct: ${FAL_CALL}. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    callerSummary: `Make one fal job (image, video, audio) on one of the agent's models (its tool settings' fal.models), at the operator's price for it (a model with none is refused unsent) or fal's list price for its input: ${FAL_CALL}.`,
     needs: [],
     needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,
@@ -1052,6 +1060,8 @@ export async function grantedTools(revision: { kind: string; tools?: readonly st
 
 /** The table's entry for `name`, or undefined for a name it does not hold. */
 export const toolOf = (name: string): ToolEntry | undefined => (Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined);
+/** A tool's summary for a caller who can't change this server's keys, where it has one of its own (ToolEntry.callerSummary). */
+export const callerSummaryOf = (name: string): string | undefined => toolOf(name)?.callerSummary;
 
 /** The sandbox-only tools a run whose shell is `shell` has (resolve-computer.ts shellPlaceOf): every one in a computer
  *  that mounts its folder, bash alone on Mode 2's Archil exec ("local"), none with no shell. The kernel registry's

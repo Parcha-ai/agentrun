@@ -139,8 +139,10 @@ export type CompileAttempt = { readonly ok: boolean; readonly errors: readonly s
  *  kept draft's digest (workflowDigest of its workflow.json: what a run serving it records). `held`: a revise's, the digest
  *  of the held revision it was asked to revise (runner/learning-end.ts compileAskOf counts it as that hold's one revise; a
  *  new compile, whatever it drafted, is none). `promoted` is read from the agent's promotion records when the run's
- *  learning is read (promotedOf), never kept. */
-export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean };
+ *  learning is read (promotedOf), never kept. `stopped`: `learning_bound`, a request of the turn was refused at learning's
+ *  runaway bound (runner/reflect-hook.ts; its last attempt's error says it in the refusal's words), never at the run's
+ *  cap, which bounds its agent's work and not its learning. */
+export type CompiledRecord = { readonly workflow: string; readonly attempts: readonly CompileAttempt[]; readonly digest?: string; readonly held?: string; readonly promoted?: boolean; readonly stopped?: "learning_bound" };
 
 /** Whether the draft a compile kept at `digest` serves (learn/promote.ts records, newest wins): true once promoted, false
  *  while held; undefined while its check runs, or before its first claim decides it. */
@@ -154,11 +156,12 @@ export function promotedOf(records: readonly PromotionRecord[], workflow: string
  *  that revision is held) is held: each one's compile turn is asked for a revision (once per hold). A champion's own
  *  hold counts: with it held there is no champion. Not one a check stopped (its recompile's check held it too): nothing
  *  compiles it again until new evidence restarts it (stopsOf, runner/learning-end.ts compileAskOf). A purged run's records are gone with it (Store.learning purgeRun): no purged run's revision is the
- *  champion or the hold a compile revises. */
+ *  champion or the hold a compile revises. A step-down's records (PromotionRecord.step_down) are none of these: its hold
+ *  hands back to the revision it stepped down from and asks no compile (learn/step-down.ts). */
 export function heldNamesOf(records: readonly PromotionRecord[]): Set<string> {
   return new Set([...new Set(records.map(({ workflow }) => workflow))].filter((name) => {
     const champion = championOf(records, name)?.digest;
-    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion);
+    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
     return newest?.decided === "hold" && !newest.check?.stopped && !newest.audit?.stopped;
   }));
 }
@@ -175,12 +178,12 @@ export const STOP_RESTARTS = "nothing compiles again until a correction or compi
 export const stoppedRecord = (record: PromotionRecord | undefined): boolean => record?.decided === "hold" && (record.check?.stopped === true || record.audit?.stopped === true);
 
 /** Each workflow whose newest revision other than its champion stopped (stoppedRecord), with that stop: a restart reads
- *  what came after it (runner/learning-end.ts compileAskOf). */
+ *  what came after it (runner/learning-end.ts compileAskOf). A step-down's records are not read (heldNamesOf). */
 export function stopsOf(records: readonly PromotionRecord[]): Map<string, PromotionRecord> {
   const stops = new Map<string, PromotionRecord>();
   for (const name of new Set(records.map(({ workflow }) => workflow))) {
     const champion = championOf(records, name)?.digest;
-    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion);
+    const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
     if (newest && stoppedRecord(newest)) stops.set(name, newest);
   }
   return stops;
@@ -668,6 +671,8 @@ const keptProblems = (problems: readonly Problem[]): Problem[] => problems.slice
 
 /** The record's workflow when no attempt named one. */
 export const UNNAMED = "(unnamed)";
+/** An attempt's error when its turn timed out or failed before it answered: no draft. */
+export const UNANSWERED = "the turn ended before it answered";
 
 /** The compile turn, start to end: ask, read, check (`check` over the one draft the answer gives), and on a refusal ask
  *  again with the errors (never after a `final` one), at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
@@ -701,7 +706,7 @@ export async function compileTurn<K>(input: {
     // A turn that timed out or failed ends the step with what it has: every attempt so far and this one, never a guess,
     // and never silent.
     if (!said) {
-      attempts.push({ ok: false, errors: ["the turn ended before it answered"] });
+      attempts.push({ ok: false, errors: [UNANSWERED] });
       break;
     }
     answered = true;

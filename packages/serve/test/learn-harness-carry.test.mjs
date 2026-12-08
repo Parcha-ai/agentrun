@@ -127,21 +127,20 @@ const learnedTool = (tools) => tools.find((tool) => tool.name === "learned_workf
 test("an agent moved from claude-agent to codex to pi keeps its correction and its promoted workflow, every run counted as its own; a correction made on codex is followed on claude-agent", { timeout: 300_000 }, async (t) => {
   const { api, store, move, byHand } = await world(t, "claude-agent", { compile_after: 2, audit_every: 1 });
 
-  // On claude-agent: run 1 corrected, run 2 compiles, run 3's claim starts the check, which promotes the workflow.
+  // On claude-agent: run 1 corrected, run 2 compiles and its end starts the check (on run 2 and run 1), which promotes
+  // the workflow once its replays end: run 3 is served by it.
   const one = await ran(api, "Compare the two invoices.");
-  assert.deepEqual(one.learning_receipt?.items, [{ kind: "runs_until", what: "compile", n: 1 }], JSON.stringify(one.learning_receipt));
+  assert.deepEqual(one.learning_receipt?.items, [{ kind: "compile", outcome: "not_due", reason: "runs", runs: 1, compile_after: 2 }, { kind: "runs_until", what: "compile", n: 1 }], JSON.stringify(one.learning_receipt));
   await corrected(api, one.run_id, FIRST);
   assert.equal((await learningAt(store, ID)).text("corrections.md"), `- ${FIRST}\n`);
   const two = await ran(api, "Compare the two quotes.");
-  assert.deepEqual(two.learning_receipt?.items, [{ kind: "workflow_compiled", workflow: "answer", kept: true }], JSON.stringify(two.learning_receipt));
-  const three = await ran(api, "Compare the two bills.");
-  assert.equal(three.path, "agent");
-  assert.deepEqual([three.path, three.first_choice], ["agent", "not_promoted"]);
-  // Its check's replays end; the next claim settles it, promotes the workflow and is served by it.
+  // The revision it kept: the workflow at its digest, its check started.
+  assert.deepEqual(two.learning_receipt?.items.map(({ digest: _, ...item }) => item), [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }, { kind: "compile", outcome: "kept", workflow: "answer" }], JSON.stringify(two.learning_receipt));
+  assert.match(two.learning_receipt.items[1].digest, /^[0-9a-f]{16}$/);
   const [check] = (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions;
-  assert.deepEqual([check.decided, check.inputs.length], ["replaying", 2], JSON.stringify(check));
-  for (const replay of check.runs) await until(async () => (await api("GET", `/runs/${replay}`)).body.status, (status) => status === "completed", "a replay ends");
-  const servedA = await ran(api, "Compare the two contracts.");
+  assert.deepEqual([check.decided, [...check.inputs].sort()], ["replaying", [one.run_id, two.run_id].sort()], JSON.stringify(check));
+  await until(async () => (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions.map((record) => record.decided), (decided) => decided.includes("promote"), "its check promotes it with no further run");
+  const servedA = await ran(api, "Compare the two bills.");
   assert.deepEqual([servedA.path, servedA.first_choice, servedA.workflow?.name], ["workflow", "served", "answer"], JSON.stringify(servedA).slice(0, 800));
   const digest = servedA.workflow.digest;
   assert.equal((await serving(api)).digest, digest);
@@ -163,25 +162,25 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
   const servedC = await ran(api, "Compare the two payslips.");
   assert.deepEqual([servedC.path, servedC.first_choice, servedC.workflow?.digest], ["workflow", "served", digest], JSON.stringify(servedC).slice(0, 800));
 
-  // Back on codex, a run by hand: its claim settles the pi run's audit (an audit's row is written at the agent's next
-  // claim, runner/learned-first.ts settleAudits, which skips one whose shadow has not ended: each is waited for first).
+  // Each served run's audit row is written once its shadow ends (runner/audit.ts), whatever harness served it; back on
+  // codex, a run by hand.
   const served = [servedA, servedB, servedC].map((run) => run.run_id);
   for (const run of served) await until(async () => (await api("GET", `/runs/audit.${run}`)).body.status, (status) => status === "completed", `the audit shadow of ${run} ends`);
+  const rows = await until(() => audits(api), (all) => all.length >= 3, "each served run, on each harness, is audited");
   await move("codex");
   const { view: later } = await byHand("Compare the two tickets.", "codex, by hand again");
-  const rows = await until(() => audits(api), (all) => all.length >= 3, "each served run, on each harness, is audited");
   assert.deepEqual(rows.map((row) => [row.run, row.shadow_run, row.digest, row.source, row.agreed]), served.map((run) => [run, `audit.${run}`, digest, "shadow", true]), "one ledger for the workflow, whichever harness served");
   assert.equal((await serving(api)).audit.rows, 3, "the hold rule reads every harness's audits");
 
   // The money rule's two sides and the cost series read every harness's runs as the agent's own: the three served runs
-  // on one side, the six by hand (claude-agent's three, codex's two, pi's one) on the other.
+  // on one side, the five by hand (claude-agent's two, codex's two, pi's one) on the other.
   const cost = (await api("GET", `/agents/${ID}/learning/cost`)).body;
   const byPath = (path) => cost.runs.filter((run) => run.path === path).map((run) => run.run_id);
   assert.deepEqual(byPath("workflow"), served);
-  assert.deepEqual(byPath("agent"), [one, two, three, own, ownC, later].map((run) => run.run_id));
+  assert.deepEqual(byPath("agent"), [one, two, own, ownC, later].map((run) => run.run_id));
   const [line] = cost.workflows;
-  assert.deepEqual([line.workflow, line.digest, line.state, line.served.runs, line.by_hand.runs], ["answer", digest, "serving", 3, 6], JSON.stringify(line));
-  const byHandMean = cost.runs.filter((run) => run.path === "agent").reduce((sum, run) => sum + run.cost_usd, 0) / 6;
+  assert.deepEqual([line.workflow, line.digest, line.state, line.served.runs, line.by_hand.runs], ["answer", digest, "serving", 3, 5], JSON.stringify(line));
+  const byHandMean = cost.runs.filter((run) => run.path === "agent").reduce((sum, run) => sum + run.cost_usd, 0) / 5;
   assert.ok(Math.abs(line.by_hand.mean_usd - byHandMean) < 1e-6, `${line.by_hand.mean_usd} vs ${byHandMean}`);
   assert.deepEqual(cost.bill.revisions.map((one) => [one.digest, one.served, one.state]), [[digest, 3, "serving"]]);
 
@@ -192,17 +191,22 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
   assert.ok(revision.spend_usd > 0 && Math.abs(revision.attributed_usd - revision.spend_usd) < 1e-9, JSON.stringify(revision));
   assert.deepEqual([servedA, servedB, servedC].map((run) => figuresOf(run).share_usd), [revision.spend_usd / 2, revision.spend_usd / 2, 0].map((usd) => Math.round(usd * 1e6) / 1e6));
   // Each served run's receipt reads as on the harness it learned on: served by the workflow, at its own cost against
-  // the agent's by hand, and learning's cost for it: its audit's shadow and its share of the revision.
+  // the agent's by hand, its audit's verdict, and learning's cost for it: its audit's shadow and its share of the revision.
+  // Its learning work lists that shadow, ended, with the same verdict and the shadow's cost.
   for (const run of [servedA, servedB, servedC]) {
-    const { learning_receipt: receipt } = (await api("GET", `/runs/${run.run_id}`)).body;
+    const { learning_receipt: receipt, learning_work: work } = (await api("GET", `/runs/${run.run_id}`)).body;
     const figures = figuresOf(run);
     assert.ok(figures.audited && figures.shadow_usd > 0, JSON.stringify(figures));
-    const [first, second] = receipt.items;
+    // Its compile was not due: the agent has its workflow (unsaid in the text).
+    const [compile, first, second, third] = receipt.items;
+    assert.deepEqual(compile, { kind: "compile", outcome: "not_due", reason: "has_workflow" }, JSON.stringify(receipt));
     assert.deepEqual(first, { kind: "workflow_served", workflow: "answer", served_usd: figures.cost_usd, by_hand_usd: line.by_hand.mean_usd }, JSON.stringify(receipt));
-    assert.equal(second.kind, "learning_cost_usd");
-    assert.ok(Math.abs(second.usd - (figures.learning_usd + figures.share_usd)) < 1e-9, `${JSON.stringify(receipt)} against ${JSON.stringify(figures)}`);
-    assert.equal(receipt.items.length, 2);
-    assert.match(receipt.text, /^Served by my workflow `answer`: .* by hand\. Learning cost /);
+    assert.deepEqual(second, { kind: "workflow_audited", workflow: "answer", ended: true, agreed: true }, JSON.stringify(receipt));
+    assert.equal(third.kind, "learning_cost_usd");
+    assert.ok(Math.abs(third.usd - (figures.learning_usd + figures.share_usd)) < 1e-9, `${JSON.stringify(receipt)} against ${JSON.stringify(figures)}`);
+    assert.equal(receipt.items.length, 4);
+    assert.match(receipt.text, /^Served by my workflow `answer`: .* by hand\. An audit reran this job and agreed with the answer\. Learning cost /);
+    assert.deepEqual(work.shadow, { run_id: `audit.${run.run_id}`, state: "completed", agreed: true, cost_usd: figures.shadow_usd }, JSON.stringify(work));
   }
 
   // The owner corrects that codex run; moved back to claude-agent, the correction made on codex is followed: under
@@ -225,17 +229,16 @@ test("compile_after counts across a move: two runs on claude-agent and one on co
   assert.equal(two.learning_receipt.text, "1 more run until I write my workflow.");
   await move("codex");
   const three = await ran(api, "Compare the two bills.");
-  assert.deepEqual(three.learning_receipt.items, [{ kind: "workflow_compiled", workflow: "answer", kept: true }], JSON.stringify(three.learning_receipt));
+  assert.deepEqual(three.learning_receipt.items.map(({ digest: _, ...item }) => item), [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }, { kind: "compile", outcome: "kept", workflow: "answer" }], JSON.stringify(three.learning_receipt));
   const loop = (await api("GET", `/agents/${ID}/learning/loop`)).body;
   assert.deepEqual([loop.completed_runs, loop.compiles.map((one) => one.run_id)], [3, [three.run_id]], JSON.stringify(loop));
-
-  await move("pi");
-  const four = await ran(api, "Compare the two contracts.");
-  assert.deepEqual([four.path, four.first_choice], ["agent", "not_promoted"]);
+  // Its check started at the compiling run's end, on that run and the two before it, claude-agent's and codex's.
   const [check] = (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions;
   assert.equal(check.decided, "replaying", JSON.stringify(check));
   assert.deepEqual([...check.inputs].sort(), [one, two, three].map((run) => run.run_id).sort(), "the check's inputs are the agent's last three runs, claude-agent's and codex's");
-  for (const replay of check.runs) await until(async () => (await api("GET", `/runs/${replay}`)).body.status, (status) => status === "completed", "a replay ends");
+  await until(async () => (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions.map((record) => record.decided), (decided) => decided.includes("promote"), "its check promotes it with no further run");
+
+  await move("pi");
   const served = await ran(api, "Compare the two orders.");
   assert.deepEqual([served.path, served.first_choice, served.workflow?.name], ["workflow", "served", "answer"], JSON.stringify(served).slice(0, 800));
   const promoted = (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions.find((record) => record.decided === "promote");

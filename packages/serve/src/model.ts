@@ -18,7 +18,7 @@ import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
-import { modelWire, WIRES, wireOf } from "./wires.js";
+import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
 import { authContextOf } from "./secrets.js";
 import { EXPIRED, PLAN_DEFAULT_MODEL, PLAN_ORIGIN, PLAN_PROVIDER, planOf, signedIn, SIGNED_OUT } from "./chatgpt-plan.js";
 import { LOGIN_DEFAULT_MODEL, onClaudeLogin } from "./claude-login.js";
@@ -83,6 +83,11 @@ export const MODEL_KEYS: readonly { id: string; label: string; field: string; mo
   { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-terra", harnesses: onVendor("openai") },
   // Particle's direct API is Chat Completions; the adapter harnesses need Messages or HTTP Responses.
   { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS] },
+  // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: pi alone runs them on their own keys (no
+  // adapter harness's wire is theirs).
+  { id: "google", label: "Google Gemini", field: "GEMINI_API_KEY", model: "google/gemini-4-neon", harnesses: onVendor("google") },
+  { id: "xai", label: "xAI", field: "XAI_API_KEY", model: "xai/grok-4.7", harnesses: onVendor("xai") },
+  { id: "deepseek", label: "DeepSeek", field: "DEEPSEEK_API_KEY", model: "deepseek/deepseek-flash", harnesses: onVendor("deepseek") },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
   { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
 ]);
@@ -157,9 +162,20 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
  *  wire's vendor's model (or that vendor's on OpenRouter), or behind serve's gateway, on the wire it serves, any id. */
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
+/** Whether `harness` runs `id` only as the route's translation of another vendor's OpenRouter model onto Anthropic's
+ *  Messages or OpenAI's Responses (wires.ts routedId): never a default the host shares with pi (AGENT_MODEL, a tier's),
+ *  which would move a harness off its own vendor's default; a run names it, or the harness's own variable. */
+const sharedDefaultOff = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => {
+  // Behind serve's gateway no model is translated (provider.ts): its defaults are the gateway's, as before.
+  if (env.AGENT_MODEL_BASE_URL || !id.startsWith("openrouter/")) return false;
+  const wire = factsOf(env, harness)?.wire;
+  return (wire === "anthropic-messages" || wire === "openai-responses") && routedId(wire, id);
+};
+
 /** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
  *  own (harnessModelOf: AGENT_MODEL_CODEX, AGENT_MODEL_PI), else AGENT_MODEL,
- *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
+ *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error; the tier's and AGENT_MODEL
+ *  never as another vendor's OpenRouter model the route translates: sharedDefaultOff), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
  *  runs it (pi, a harness on a wire the route translates it onto), the first model of the Ollama here that calls tools
@@ -175,7 +191,7 @@ function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, named: string | undef
   // pi runs, but no harness's own variable applies to it, pi's included.
   const harness = named ?? DEFAULT_HARNESS;
   const own = named === undefined ? undefined : harnessModelOf(env, named);
-  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness) && (id === own || !sharedDefaultOff(env, id, harness))) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
@@ -406,10 +422,10 @@ export const PROVIDER_KEYS: Readonly<Record<string, readonly string[]>> = {
   "opencode-go": ["OPENCODE_API_KEY"],
   openrouter: ["OPENROUTER_API_KEY"],
   particle: ["PARTICLE_API_KEY"],
-  "qwen-token-plan": ["QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_CN_API_KEY"],
-  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_API_KEY"],
-  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "qwen-token-plan": ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-cn": ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+  "qwen-token-plan-individual": ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+  "qwen-token-plan-individual-cn": ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
   radius: ["RADIUS_API_KEY"],
   together: ["TOGETHER_API_KEY"],
   typesafe: ["TYPESAFE_API_KEY"],

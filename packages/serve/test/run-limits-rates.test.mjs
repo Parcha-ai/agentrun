@@ -180,7 +180,9 @@ test("what a rated run reports spent is its providers' dollars: the same run wit
   assert.equal(rated, plain, "the rate counts against the cap only");
 });
 
-test("a rated run's learning work is given what its cap leaves in the host's dollars: a $10 cap at 2 that spent $4 of openai's leaves its shadow $1 at the highest rate, not $6", async (t) => {
+// A run's learning is bounded by its cap and learning's runaway bound past it (learning-work.ts learningCeilingOf: $10 and
+// $20 past it here), never by the cap alone.
+test("a rated run's learning work is given what its learning bound leaves in the host's dollars: a $10 cap (bound $30) at 2 that spent $4 of openai's leaves its shadow $11 at the highest rate, not $26", async (t) => {
   const [{ storeOn }, { auditRoomOf, capSpendOf }, { rateOfLimits }] = await Promise.all([import("./store-helpers.mjs"), import("../dist/runner/learning-end.js"), import("../dist/run-limits.js")]);
   const { store } = await storeOn(t);
   // One model session's request, charged by openai, answered at $4.
@@ -188,12 +190,12 @@ test("a rated run's learning work is given what its cap leaves in the host's dol
     { kind: "runner.request", conversationId: 1, data: { turn: 1, heldUsd: 5, charged_by: "openai" } },
     { kind: "runner.turn", conversationId: 1, data: { turn: 1, usd: 4 } },
   ];
-  assert.equal(await auditRoomOf(store, "run-plain", 10, entries), 6, "without rates: $10 less $4");
+  assert.equal(await auditRoomOf(store, "run-plain", 10, entries), 26, "without rates: $30 less $4");
   const rateOf = rateOfLimits({ timeUsd: 0, otherUsd: 10, allowances: [], rates: { openai: 2 } });
   assert.equal(await capSpendOf(store, "run-rated", entries, rateOf), 8, "$4 of openai's at 2");
-  // $10 less $8 leaves $2 of the host's; the shadow's own cap is its providers' dollars, at the highest rate (2), as the
+  // $30 less $8 leaves $22 of the host's; the shadow's own cap is its providers' dollars, at the highest rate (2), as the
   // run's cap counts what its learning work spends beside it.
-  assert.equal(await auditRoomOf(store, "run-rated", 10, entries, rateOf), 1);
+  assert.equal(await auditRoomOf(store, "run-rated", 10, entries, rateOf), 11);
   const mixed = rateOfLimits({ timeUsd: 0, otherUsd: 10, allowances: [], rates: { openai: 2, daytona: 8 } });
-  assert.equal(await auditRoomOf(store, "run-mixed", 10, entries, mixed), 0.25, "$2 left at the highest rate, 8");
+  assert.equal(await auditRoomOf(store, "run-mixed", 10, entries, mixed), 2.75, "$22 left at the highest rate, 8");
 });

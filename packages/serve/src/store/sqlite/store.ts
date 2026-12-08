@@ -15,11 +15,11 @@ import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { AGENT_ATTACHES, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
+import { AGENT_ATTACHES, EFFECT_KEY_KINDS, effectKeyUpgrade, rekeyedText, AGENT_PANES, COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUN_ATTEMPTS_DIED, RUN_ATTEMPTS_FAULT, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_CONVERSATIONS_OPENER, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, RUNS_FETCH_GROUP, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ConversationMoved, ExternalBodyConflict, Fenced, FiringMoved, PaneLive, PaneStopping, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents, type ConversationClaim,
   type AttemptDeath, type AttemptFault, type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReadOptions, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type AgentAttachRow, type AgentAttaches, type AttachCli, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
@@ -27,7 +27,7 @@ import {
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
-  type RenewResult,
+  type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 
@@ -136,6 +136,9 @@ const NOT_A_SHADOW_RUN = "substr(runs.id, 1, 6) <> 'audit.'";
  *  folding). A run with no metrics yet sent none. */
 const runUsedModel = (d: Dialect): string => d.jsonObjectHasKey("runs.metrics", ["models"]);
 /** A runner holds the run's claim at `now` (SQL), and the run is not over. */
+/** A listing that may be behind is in one of these (listingBehind's three ways), each with its partial index (schema.ts
+ *  RUN_LISTING_DDL). */
+const STALE_CANDIDATES = ["runs.listing_mark < runs.list_mark", "runs.listing_live = 1", "runs.listing_until IS NOT NULL"];
 const heldAt = (now: string) => `(runs.runner IS NOT NULL AND runs.claimed_until >= ${now} AND runs.state NOT IN (${FINAL_SQL}))`;
 /** The run's listing is behind at `now` (SQL; its parameters twice, `params`): built before the latest write that moved
  *  what its view shows, or while a runner held it and that claim has run out, or past the time an ask it waits on expires. */
@@ -295,6 +298,7 @@ const triggerOf = (r: TriggerRecord): TriggerRow => ({
   createdAt: r.created_at, updatedAt: r.updated_at, templateId: r.template_id ?? null,
 });
 const json = (value: unknown): string => JSON.stringify(value ?? null);
+const PUT_SETTING = "INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at";
 
 /** A firing's kept cap after a hand that tells its target's cap `now` (Triggers.hooked): the first hand's, else the lower
  *  of the kept one and `now`, so it is the lowest any hand has told the host. A cap told after a kept null stays under
@@ -816,7 +820,14 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         if (found <= 15) await connection.write(ledgerUpgrade(await named("learning_ledger")).map((sql) => ({ sql })), { full: true });
         // ledgerUpgrade writes 16, the rows step 17 after it, and the split's step 18, last.
         if (found <= 16) await connection.write(learningRowsUpgrade().map((sql) => ({ sql })), { full: true });
-        await connection.write(splitUpgrade(await named("runners")).map((sql) => ({ sql })), { full: true });
+        if (found <= 17) await connection.write(splitUpgrade(await named("runners")).map((sql) => ({ sql })), { full: true });
+        // splitUpgrade writes 18; the workflow journals' keys, 19, last. Any NUL key (an escaped \u0000 in key_value)
+        // is read here; effectKeyUpgrade keeps the one that joins the journal key and the id.
+        const nulKeyed = await connection.all<{ run_id: string; id: number; key_value: string; record: string }>(
+          `SELECT run_id, id, key_value, record FROM ${PI_TABLE.documents} WHERE kind IN (${EFFECT_KEY_KINDS.map(() => "?").join(", ")}) AND family = 1 AND instr(key_value, '\\u0000') > 0`,
+          ...EFFECT_KEY_KINDS,
+        );
+        await connection.write(effectKeyUpgrade(nulKeyed), { full: true });
       }
       // Every run an earlier build ended gets its ledger row once, here, on the schema this build reads, and every run a
       // follow-up opened again has its row recorded again under this build's split: marked done only when no runner of 17
@@ -1985,7 +1996,7 @@ class SqliteStore implements Store {
       },
       // A list's page from the rows alone: filtered, ordered and cut to the page in the query, one read whatever the number
       // of runs, each row with its listing (schema.ts RUN_LISTING_COLUMNS) and its agent's archive time.
-      listed: async ({ agentId, revisionId, labels, source, startedFrom, startedBefore, model, archived, status, going, after, limit, offset = 0, workspace }) => {
+      listed: async ({ agentId, revisionId, labels, source, startedFrom, startedBefore, model, archived, status, going, orStale, after, limit, offset = 0, workspace }) => {
         const n = clock();
         const behind = listingBehind(n.sql);
         // Neither a built-in learning run nor an audit's shadow run (learn/audit.ts SHADOW_PREFIX, matched as it is, case and all).
@@ -2006,32 +2017,53 @@ class SqliteStore implements Store {
         if (after) (where.push("(runs.started_at < ? OR (runs.started_at = ? AND runs.id < ?))"), params.push(after.startedAt, after.startedAt, after.id));
         const scope = `FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")}`;
         const stale = `(${SETTLED_LIST_STATUS}) IS NULL AND ${behind.sql}`;
-        const page = `SELECT ${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
-                  ${behind.sql} AS behind
-             ${scope}${going ? ` AND ${stale}` : ""}${status === undefined ? "" : " AND runs.list_status = ?"}
-             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`;
-        const pageParams = [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
-        // The status page and the check for stale nonterminal listings share a snapshot. Keep the marker even if
-        // the status or offset leaves the page empty. Check the three partial indexes before applying the stale
-        // predicate, so a settled store does not pay for a second scan of its runs.
-        const staleCandidates = ["runs.listing_mark < runs.list_mark", "runs.listing_live = 1", "runs.listing_until IS NOT NULL"];
-        const probe = staleCandidates.map((candidate) => `SELECT 1 ${scope} AND ${candidate} AND ${stale}`).join(" UNION ALL ");
-        const sql = status === undefined ? page
-          : `SELECT page.*, freshness.stale
-               FROM (SELECT CASE WHEN EXISTS (${probe}) THEN 1 ELSE 0 END AS stale) AS freshness
-               LEFT JOIN (${page}) AS page ON TRUE ORDER BY page.started_at DESC, page.id DESC`;
-        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number; stale?: number };
-        const result = await db.all<PageRow | { id: null; stale: number }>(
-          sql, ...(status === undefined ? [] : staleCandidates.flatMap(() => [...params, ...behind.params(n.params)])), ...pageParams,
-        );
-        const rows = result.filter((row) => row.id !== null);
+        const order = "ORDER BY runs.started_at DESC, runs.id DESC";
+        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
+                  ${behind.sql} AS behind`;
+        // orStale: the status's rows (runs_by_list_status) and the stale ones (each by its partial index), each read in
+        // list order to the page's end, so neither part scans the history the other skips.
+        const reach = offset + limit + 1;
+        const parts = status !== undefined && orStale ? ["runs.list_status = ?", ...STALE_CANDIDATES.map((candidate) => `${candidate} AND ${stale}`)] : [];
+        const hits = parts.map((part, i) => `SELECT hit${i}.id FROM (SELECT runs.id ${scope} AND ${part} ${order} LIMIT ?) AS hit${i}`).join(" UNION ");
+        const page = parts.length > 0
+          ? `SELECT ${columns} FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id IN (${hits}) ${order} LIMIT ? OFFSET ?`
+          : `SELECT ${columns} ${scope}${going ? ` AND ${stale}` : ""}${status === undefined ? "" : " AND runs.list_status = ?"} ${order} LIMIT ? OFFSET ?`;
+        const pageParams = parts.length > 0
+          ? [...behind.params(n.params), ...params, ...(status === undefined ? [] : [status]), reach, ...STALE_CANDIDATES.flatMap(() => [...params, ...behind.params(n.params), reach]), limit + 1, offset]
+          : [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
+        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number };
+        const rows = await db.all<PageRow>(page, ...pageParams);
         return {
           rows: rows.slice(0, limit).map((row) => ({
             row: runOf(row), agentArchivedAt: row.agent_archived_at, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
             listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
           })),
           more: rows.length > limit,
-          stale: result[0]?.stale === 1,
+        };
+      },
+      // The runs still going by their rows (runs_claimable), each as its kept listing says it: only those few rows' listings
+      // are read, and only the fields served leave the database.
+      lastWorking: async ({ limit, offset = 0, workspace }) => {
+        const n = clock();
+        const behind = listingBehind(n.sql);
+        const listing = readableJson(d, "runs.listing"); // its title is a run's own text
+        const item = (...path: string[]) => ["item", ...path];
+        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
+          `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
+                  ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
+                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
+             FROM runs JOIN agents ON agents.id = runs.agent_id
+            WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
+              AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
+              AND ${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+            ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
+          ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
+        );
+        // Postgres answers a JSON number as numeric, which its driver reads as text.
+        const usd = (value: number | string | null) => (value === null ? null : Number(value));
+        return {
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)) })),
+          more: rows.length > limit,
         };
       },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run
@@ -2741,8 +2773,17 @@ class SqliteStore implements Store {
       },
       put: async (key, value) => {
         const encoded=json(value);
-        await db.write([{ sql: "INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, connector_id = excluded.connector_id, updated_at = excluded.updated_at", params: [key, encoded, nativeCommandOwner(key,encoded), now()] }]);
+        await db.write([{ sql: PUT_SETTING, params: [key, encoded, nativeCommandOwner(key, encoded), now()] }]);
       },
+      moveAgentComputerRecord: async (agentId, expectedHold, value) => db.transaction(async (tx) => {
+        // The locked read and the record write share a transaction. The hold can change as soon as this commits.
+        const held = await tx.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${d.claimOneLock}`, agentComputerHoldKey(agentId));
+        if (held?.value !== expectedHold) return false;
+        const key = agentComputerRecordKey(agentId);
+        const encoded = json(value);
+        await tx.run(PUT_SETTING, key, encoded, nativeCommandOwner(key, encoded), now());
+        return true;
+      }),
       putIfAbsent: async (key, value, capacity, claim) => {
         const encoded=json(value);
         if (capacity !== undefined) {
@@ -3427,6 +3468,19 @@ class SqliteStore implements Store {
         `DELETE FROM agent_attaches WHERE run_id IN (${rows.map(() => "?").join(", ")}) AND epoch < (SELECT epoch FROM runs WHERE runs.id = agent_attaches.run_id)`,
         ...rows.map((row) => row.id),
       );
+      // A workflow document a runner of an earlier build keyed by NUL after the server's rewrite (schema.ts effectKeyUpgrade,
+      // Postgres 0043): that runner held its claim until this epoch moved, so its last write is in. Rewritten here, in the
+      // claim that fences it, before any journal of the new epoch reads a key. A store with none reads no row.
+      if (rows.length > 0) {
+        const left = await tx.all<{ run_id: string; id: number; key_value: string; record: string }>(
+          `SELECT run_id, id, key_value, record FROM ${PI_TABLE.documents} WHERE run_id IN (${rows.map(() => "?").join(", ")}) AND family = 1 AND kind IN (${EFFECT_KEY_KINDS.map(() => "?").join(", ")}) AND key_value LIKE ? ESCAPE '!'`,
+          ...rows.map((row) => row.id), ...EFFECT_KEY_KINDS, "%\\u0000%",
+        );
+        for (const row of left) {
+          const key = rekeyedText(row.key_value);
+          if (key !== row.key_value) await tx.run(`UPDATE ${PI_TABLE.documents} SET key_value = ?, record = ? WHERE run_id = ? AND id = ?`, key, rekeyedText(row.record), row.run_id, row.id);
+        }
+      }
       // A newer claim of a run supersedes its release here: journal() refuses by epoch, and the newer epoch passes.
       for (const { id } of picked) this.#released.delete(id);
       // A running run that still names its runner was taken from it: that runner's lease ran out mid-run (CLAIMABLE).
@@ -3435,7 +3489,7 @@ class SqliteStore implements Store {
       return picked.map(({ id, state, runner: held }) => {
         const lost = lostOf(state, held);
         const at = attempts.get(id);
-        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults } : {}) };
+        return { runId: id, runner, epoch: epochs.get(id)!, until: untils.get(id)!, from: state, ...(lost !== undefined ? { lost: { runner: lost } } : {}), ...(at ? { turn: at.turn, attempt: at.attempt, deaths: at.deaths, storeFaults: at.storeFaults, selfCloses: at.selfCloses } : {}) };
       });
     });
   }
@@ -3450,8 +3504,8 @@ class SqliteStore implements Store {
    *  epoch - 1 (its lease ran out) or epoch - 2 (released). A row further back belongs to an earlier claim, past one that
    *  wrote none (a runner of an earlier build, beside this server): that unrecorded claim's turn is not that row's, so this
    *  claim starts a new turn, and nothing that row's claim did is read as redone. */
-  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number }>> {
-    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number }>();
+  async #attemptsAt(tx: Tx, runner: string, stamp: StoreNow, claims: readonly { runId: string; epoch: number; from: RunState; lost: boolean }[]): Promise<Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>> {
+    const out = new Map<string, { turn: number; attempt: number; deaths: number; storeFaults: number; selfCloses: number }>();
     if (claims.length === 0) return out;
     const ids = claims.map((claim) => claim.runId);
     const marks = ids.map(() => "?").join(", ");
@@ -3462,10 +3516,12 @@ class SqliteStore implements Store {
     // read under this claim's hold of the run's row, so no death's hand-back lands between the count and the claim.
     // Counted per turn: a claim that works that turn again carries them; one that starts the next turn starts at none.
     // In the same statement, the claims of that turn that let it go because the store failed its step with a fault a
-    // retry can mend (run_attempts.fault): a separate cause with its own budget, counted the same way.
-    const counts = new Map((await tx.all<{ run_id: string; deaths: number | string; faults: number | string }>(
-      `SELECT run_id, count(*) FILTER (WHERE died IS NOT NULL) AS deaths, count(*) FILTER (WHERE fault IS NOT NULL) AS faults FROM run_attempts a WHERE run_id IN (${marks}) AND (died IS NOT NULL OR fault IS NOT NULL) AND turn = (SELECT max(turn) FROM run_attempts b WHERE b.run_id = a.run_id) GROUP BY run_id`, ...ids,
-    )).map((row) => [row.run_id, { deaths: Number(row.deaths), faults: Number(row.faults) }]));
+    // retry can mend (run_attempts.fault): a separate cause with its own budget, counted the same way. And those that let
+    // it go because its harness Session closed itself (Claim.selfCloses): cut retry with neither of those, the one
+    // hand-back a runner cuts so (runner.ts finish), its own budget too.
+    const counts = new Map((await tx.all<{ run_id: string; deaths: number | string; faults: number | string; closes: number | string }>(
+      `SELECT run_id, count(*) FILTER (WHERE died IS NOT NULL) AS deaths, count(*) FILTER (WHERE fault IS NOT NULL) AS faults, count(*) FILTER (WHERE cut = 'retry' AND died IS NULL AND fault IS NULL) AS closes FROM run_attempts a WHERE run_id IN (${marks}) AND (died IS NOT NULL OR fault IS NOT NULL OR cut = 'retry') AND turn = (SELECT max(turn) FROM run_attempts b WHERE b.run_id = a.run_id) GROUP BY run_id`, ...ids,
+    )).map((row) => [row.run_id, { deaths: Number(row.deaths), faults: Number(row.faults), closes: Number(row.closes) }]));
     const next = new Map((await tx.all<{ run_id: string; next_id: string }>(`SELECT run_id, next_id FROM pi_metadata WHERE run_id IN (${marks})`, ...ids)).map((row) => [row.run_id, Number(row.next_id)]));
     const rows: SqliteValue[][] = [];
     for (const claim of claims) {
@@ -3477,7 +3533,7 @@ class SqliteStore implements Store {
       const attempt = redone ? Number(redone.attempt) + 1 : 1;
       const cause: AttemptCause | null = redone ? ((redone.cut as AttemptCause | null) ?? (claim.lost ? "crash" : "retry")) : null;
       const counted = redone ? counts.get(claim.runId) : undefined;
-      out.set(claim.runId, { turn, attempt, deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0 });
+      out.set(claim.runId, { turn, attempt, deaths: counted?.deaths ?? 0, storeFaults: counted?.faults ?? 0, selfCloses: counted?.closes ?? 0 });
       rows.push([claim.runId, claim.epoch, turn, attempt, cause, runner, claim.from, next.get(claim.runId) ?? JOURNAL_FIRST_ID]);
     }
     await tx.run(
@@ -3643,8 +3699,8 @@ class SqliteStore implements Store {
    *  read never checks the epoch (only a commit's fence does), so the view carries epoch 0 and never writes; its type
    *  (JournalReads) hands out no commit, stage or mintId. The store keeps no reference to it — it holds no claim and two
    *  readers of one run never share ids, since neither mints any. A run with no journal yet reads as empty. */
-  readJournal(runId: string): JournalReads {
-    return new RunStorage(this.#db, { runId, epoch: 0 }, this.#now);
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads {
+    return new RunStorage(this.#db, { runId, epoch: 0 }, this.#now, undefined, undefined, undefined, options?.light === true ? { keep: options.keep } : {});
   }
 
   async snapshot<T>(read: (store: Store) => Promise<T>): Promise<T> {

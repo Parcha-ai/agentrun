@@ -12,6 +12,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -24,7 +26,10 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { ARCHIL_API_KEY_ROW, computerForClaim, runKey } = await import("../dist/workspace/index.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
@@ -195,6 +200,86 @@ test("a first bash whose sandbox does not read back the run's folder ends the ru
   assert.deepEqual(run.docker.released, ["c1"], "the sandbox let go");
   const intervals = await run.server.computerIntervals.forRun(RUN);
   assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]), [["c1", true]], "its time ended");
+});
+
+const ARCHIL = { diskId: "dsk-0000000000000005", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+/** What a machine's client answers once its stream failed: gone, as the computer package's
+ *  DaemonClient ends every pending call when its stream fails. */
+const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's stream failed: the connection closed" } };
+
+/** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
+ *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
+ *  each create, release and command, in order, by sandbox. */
+async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
+  const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
+  await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
+  await saveArchilSettings(run.server, ARCHIL);
+  await storeAgentDisk(run.server, "agent-1", { diskId: ARCHIL.diskId });
+  await run.server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
+  const disk = new FakeArchilDisk();
+  disk.id = ARCHIL.diskId;
+  disk.files.set(`${runKey("agent-1", RUN)}/held.txt`, Buffer.from("held"));
+  const control = archilControlFetch();
+  const [events, requestIds, held] = [[], [], new Map()];
+  const provider = {
+    ...run.docker.provider,
+    async create(spec, context) {
+      const id = `c${requestIds.push(context.requestId)}`;
+      events.push(`create ${id}`);
+      const root = mkdtempSync(join(run.dir, "box-"));
+      held.set(id, fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } }));
+      return { ok: true, value: { id, name: id } };
+    },
+    async connect({ id }) {
+      const call = async (method, params, options) => {
+        if (method === "tar.push.write" && Number(id.slice(1)) <= failing) return UNANSWERED;
+        if (method === "process.start") events.push(`command ${id}`);
+        return held.get(id).client.call(method, params, options);
+      };
+      return { ok: true, value: { client: { call, close() {} }, hello: HELLO, close: async () => {} } };
+    },
+    async attach(ref) {
+      const read = await held.get(ref.id).readBack();
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", mount: read.value } } };
+    },
+    async release({ id }) {
+      events.push(`release ${id}`);
+      return { ok: true, value: undefined };
+    },
+  };
+  const fetch = fetchOf(scriptedOrigin([{ call: "bash", args: { command: "echo once" } }, { say: "done" }]));
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
+  const computerDeps = { ...run.computerDeps, providers: { daytona: () => provider }, log: () => {} };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  const row = await run.settled();
+  return { ...run, row, rows: await run.timeline(), view: await run.served(), events, requestIds };
+}
+
+test("a first sandbox whose folder push gets no answer is let go, and the call goes on on a new one, made once under a request of its own: the command runs once and the run completes", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: 1 });
+  assert.equal(run.row.state, "ended", `${run.row.summary} ${said(run.rows)}`);
+  assert.deepEqual(run.events, ["create c1", "release c1", "create c2", "command c2", "release c2"]);
+  assert.deepEqual(run.requestIds, [`${RUN}#1`, `${RUN}#1#push-2`]);
+  assert.equal(run.view.error, null);
+  const intervals = await run.server.computerIntervals.forRun(RUN);
+  assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]).sort(), [["c1", true], ["c2", true]], "each one's time ended");
+});
+
+test("a folder push that gets no answer on the new sandbox either ends the run in the computer's words: two creates, both let go, no command run", { timeout: 120_000 }, async (t) => {
+  const run = await syncedRun(t, { failing: Infinity });
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.deepEqual(run.events, ["create c1", "release c1", "create c2", "release c2"]);
+  assert.match(run.row.summary, /^Daytona could not start a sandbox computer: /);
+  assert.equal(run.view.error?.message, run.row.summary);
+});
+
+test("a run its provider's refusal ended serves the provider's words", { timeout: 120_000 }, async (t) => {
+  const refusal = { type: "error", error: { type: "invalid_request_error", message: "this model takes no tools" } };
+  const run = await syncedRun(t, { failing: 0, fetchOf: () => async () => new Response(JSON.stringify(refusal), { status: 400, headers: { "content-type": "application/json" } }) });
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.deepEqual(run.events, []);
+  assert.match(run.view.error?.message ?? "", /this model takes no tools/, JSON.stringify([run.row.summary, run.view.error]));
 });
 
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */

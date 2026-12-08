@@ -147,7 +147,7 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
           const { OLLAMA_PROVIDER, ollamaToolsModels } = await import("./ollama-provider.js");
           const { serverKeyMissing } = await import("./run-model-key.js");
           const toolsModels = ollamaToolsModels(env);
-          for (const id of new Set([...pickerCandidates(env, offer.id), ...free.map((m) => m.id)])) {
+          for (const id of new Set([...(await pickerCandidates(env, offer.id)), ...free.map((m) => m.id)])) {
             if (!MODEL_REF.test(id)) continue;
             const chosen = await entry.model(env, id, true);
             if (!chosen || !("model" in chosen || chosen.needs === "key")) continue;

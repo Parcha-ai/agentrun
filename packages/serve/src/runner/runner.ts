@@ -34,10 +34,12 @@ import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
-import { RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
+import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
+import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
+import { failureOf } from "./failure-of.js";
 import { cutCarriedWrites, headCut, heldRedactor, mustSeed, processSecretRedactor, type Redact, SHOWN_HEAD_CHARS } from "./redact.js";
 import { carriedCutAlready, carriedUse, cutOffLoop } from "./run-cut-pool.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
@@ -157,7 +159,10 @@ const PROCESS_DIED = "process-died";
 /** A failed end's code when the store failed the run's step with a fault no retry mends, or with one a retry can mend once
  *  more than its runner resumes it (store/fault.ts, run-death.ts RUN_STORE_FAULT_RESUMES): it ends in the store's words. */
 const STORE_FAULT = "store-fault";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT]);
+/** A failed end's code when the run's harness Session closed itself once more than its runner resumes it (selfClosed,
+ *  run-death.ts RUN_SELF_CLOSE_RESUMES): resumed after each close before, it ends here rather than start again. */
+const SESSION_CLOSED = "session-closed";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT, SESSION_CLOSED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -210,8 +215,9 @@ const LOST_READ_BACKOFF_MS = 200;
 /** The release of a claim given back before its loop started (a closing runner's batch, a claim gate that closed, a
  *  give-back): cut `drain` when its turn has deaths (Claim.deaths), so the next claim works the same turn again and carries
  *  them. Released with nothing cut, the next claim would start a new turn at none, and a run whose process keeps dying
- *  would get the turn's resumes again from each give-back. So too when its turn has store faults (Claim.storeFaults). */
-const keepsDeaths = (claim: Claim): { cut?: "drain" } => ((claim.deaths ?? 0) > 0 || (claim.storeFaults ?? 0) > 0 ? { cut: "drain" } : {});
+ *  would get the turn's resumes again from each give-back. So too when its turn has store faults (Claim.storeFaults) or
+ *  self-closes (Claim.selfCloses). */
+const keepsDeaths = (claim: Claim): { cut?: "drain" } => ((claim.deaths ?? 0) > 0 || (claim.storeFaults ?? 0) > 0 || (claim.selfCloses ?? 0) > 0 ? { cut: "drain" } : {});
 
 /** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
  *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
@@ -381,7 +387,9 @@ export type RunnerEvent =
   | { type: "started"; runId: string; agent: string; kind: string }
   /** A run's end, once it is final (ended, stopped, failed): its state and the cost its row holds, exact (null when
    *  unknown or only a bound), and `costAtMostUsd` when what it holds is the most the run can have cost. */
-  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number }
+  /** `cause` on a failed run's: the failure's class (failure-cause.ts). Never the run's words: the runner's cut is not
+   *  the run's own (run-cut.ts), which its error is served under. */
+  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause }
   /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). */
   | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number }
   /** A claim whose loss deadline fired `lateMs` late (this process was held), kept by the one renew that followed. */
@@ -483,6 +491,10 @@ interface Held {
   faults: FaultSeen;
   /** Its loop's end was a store fault's, handed back to resume (storeFaulted): its release says so (run_attempts.fault). */
   faultedBack?: boolean;
+  /** Its claim is handed back for this runner's own cause, with no stop asked of its loop: a read with no room for its
+   *  answer (ReadsBusy, under READS_BUSY_TRIES), or a run its loop handed back before its harness started (LoopEnd
+   *  `unstarted`: no free slot). Cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
+  givenBack?: boolean;
   abort: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
@@ -633,14 +645,17 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** A run's end, said once its row is final: read after the run's release, so a stop that only released it (a shutdown,
    *  a lost claim: the run still running) says nothing. What its earlier claims left goes first (runEnded). */
-  const announceEnd = async (claim: Claim): Promise<void> => {
+  const announceEnd = async (claim: Claim, cause?: FailureCause): Promise<void> => {
     if (!store.runs.get) return;
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
       if (!run || !isFinalRunState(run.state)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
-      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}) });
+      // A failed run's class, as its loop or this runner knew it (internal when neither did, or one a run's process told
+      // that is no class).
+      const failed = run.state === "failed" ? { cause: isFailureCause(cause) ? cause : ("internal" as const) } : {};
+      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}), ...failed });
     } catch {
       // A line that could not be read is not said; the run's end stands.
     }
@@ -660,6 +675,8 @@ export function startRunner(options: RunnerOptions): Runner {
   /** Each run's store faults on this runner, its resumes' budget only on a store that keeps no attempts (no
    *  Claim.storeFaults), as run-child-host.ts counts deaths there: where the store counts, its per-turn count alone decides. */
   const storeFaults = new RunDeaths(RUN_STORE_FAULT_RESUMES);
+  /** Each run's self-closed Sessions on this runner (selfClosed), the same way: only on a store that keeps no attempts. */
+  const selfCloses = new RunDeaths(RUN_SELF_CLOSE_RESUMES);
   /** Each run's claims in a row, on this runner, that ended on a read with no room for its answer (ReadsBusy). */
   const busyInARow = new Map<string, number>();
   let closed = false;
@@ -1187,7 +1204,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled" }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS) };
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
@@ -1221,7 +1238,7 @@ export function startRunner(options: RunnerOptions): Runner {
       writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: data as unknown as JsonValue } } as StorageWrite);
       journal.stage({ run: { state: data.state, summary: data.summary, ...(data.outcome ? { outcome: data.outcome } : {}), ...(cost ?? (neverSent ? { costUsd: 0 } : {})), ...counted }, effect: id as unknown as number, ...(take.length ? { take: take.map((command) => ({ command, effect: id as unknown as number })) } : {}) });
       const result = await journal.commit([writes], () => {}, BACKGROUND_CONTEXT);
-      if (result.stored !== 1) throw result.refused ?? new Error("the run's end was not stored");
+      if (result.stored !== 1) throw (result.kind === "refused" ? result.refused : undefined) ?? new Error("the run's end was not stored");
       landed();
     } catch (error) {
       if (isFenced(error)) throw error;
@@ -1411,10 +1428,13 @@ export function startRunner(options: RunnerOptions): Runner {
     try {
       // What its earlier claims spent, as their journal booked it (bookedOf): the failed row keeps it as the run's cost.
       const cost = await bookedOf(claim);
-      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...cost, ...(await censusFor(claim.runId)) });
-      only.landed = true;
+      // Its end in its journal with its class (endRun: an agentrun.end entry and the failed row in one commit), so its
+      // served error names it (details.reason platform), as a loop's end does. A final row ends the claim (its epoch
+      // moves on), so the end can't be appended after the row: it goes in the row's own commit. A journal that refuses
+      // that commit costs it the class only: endRun writes the row alone then. A lost claim (Fenced) writes neither.
+      await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform" }, [], "withdrawn", () => void (only.landed = true), cost);
       await store.flush();
-      await announceEnd(claim);
+      await announceEnd(claim, "platform");
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "lost runners (fenced)" : "lost runners", message: message(error) });
     } finally {
@@ -1443,7 +1463,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const words = message(seen.error);
     if (seen.kind === "fatal") {
       emit({ type: "error", runId: claim.runId, step: "store fault", message: `the store failed the run's step with a fault no retry mends, so the run ends: ${words}` });
-      return { end: { state: "failed", error: { code: STORE_FAULT, message: storeRefused(words) } }, threw: true };
+      return { end: { state: "failed", error: { code: STORE_FAULT, message: storeRefused(words), cause: "platform" } }, threw: true };
     }
     if (loopThrew && claim.from === "parked") return { end, threw };
     const count = turnCount(claim.storeFaults, storeFaults.died(claim.runId));
@@ -1453,7 +1473,28 @@ export function startRunner(options: RunnerOptions): Runner {
       return { end: { state: "interrupted" }, threw: false };
     }
     emit({ type: "error", runId: claim.runId, step: "store fault", message: `the turn's store fault ${count}, past its ${RUN_STORE_FAULT_RESUMES} resumes, so the run ends: ${words}` });
-    return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES) } }, threw: true };
+    return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES), cause: "platform" } }, threw: true };
+  };
+
+  /** A loop's end, after storeFaulted, as a Session that closed itself makes it: interrupted on its own, with no stop asked
+   *  of it, no death of its process (LoopEnd `died`, run-child-host.ts's budget), no store fault seen (storeFaulted's
+   *  budget) and no give-back of this runner's own (Held.givenBack). Handed back cut retry with the interrupted backoff, as before,
+   *  RUN_SELF_CLOSE_RESUMES times a turn across every runner (Claim.selfCloses: the turn's hand-backs cut retry with
+   *  neither a death nor a store fault, counted in the statement that counts those); the next ends the run failed in
+   *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. */
+  const selfClosed = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
+    const { claim } = held;
+    if (threw || end.state !== "interrupted" || end.died !== undefined || held.faultedBack || held.givenBack || killed || held.fence.lost || held.stopping) {
+      if (end.state !== "interrupted") selfCloses.lived(claim.runId);
+      return { end, threw };
+    }
+    const count = turnCount(claim.selfCloses, selfCloses.died(claim.runId));
+    if (count <= RUN_SELF_CLOSE_RESUMES) {
+      emit({ type: "error", runId: claim.runId, step: "self close", message: `handed back to resume from its journal (resume ${count} of ${RUN_SELF_CLOSE_RESUMES} this turn): its harness session closed itself` });
+      return { end, threw };
+    }
+    emit({ type: "error", runId: claim.runId, step: "self close", message: `the turn's self-closed session ${count}, past its ${RUN_SELF_CLOSE_RESUMES} resumes, so the run ends` });
+    return { end: { state: "failed", error: { code: SESSION_CLOSED, message: closedForGood(count, RUN_SELF_CLOSE_RESUMES) } }, threw: true };
   };
 
   const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
@@ -1503,7 +1544,7 @@ export function startRunner(options: RunnerOptions): Runner {
           end = { state: "stopped" };
           if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
-          await endRun(claim, { state: "failed", summary: end.error.message }, [], "withdrawn", landed);
+          await endRun(claim, { state: "failed", summary: end.error.message, cause: causeOfEnd(end) }, [], "withdrawn", landed);
           if (platform) held.platformEnded = "failed";
         }
       }
@@ -1520,7 +1561,8 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       await store.flush();
       // A loop that ended interrupted with no stop asked of it (its Session closed itself) is released with a backoff that
-      // doubles each time in a row, so a Harness that keeps closing is not claimed again every poll. A stopped loop (a
+      // doubles each time in a row, so a Harness that keeps closing is not claimed again every poll, until the turn's
+      // budget ends it (selfClosed). A stopped loop (a
       // shutdown, a lost claim) is released at once, for another runner to take over.
       const closedItself = end.state === "interrupted" && !stoppedBefore;
       const inARow = closedItself ? (interruptedInARow.get(claim.runId) ?? 0) + 1 : 0;
@@ -1529,9 +1571,12 @@ export function startRunner(options: RunnerOptions): Runner {
       // A run let go unfinished says why on its claim's attempt (run_attempts cut): a runner's close drained it, or its
       // loop ended interrupted on its own and the run is tried again. The next claim works its turn again. A loop whose
       // run's process died (LoopEnd `died`) is a retry whatever was asked of it meanwhile: a close that stopped it after
-      // the death still has the death counted (a lost claim's release is fenced and writes nothing).
+      // the death still has the death counted (a lost claim's release is fenced and writes nothing). A claim handed back
+      // for this runner's own cause (givenBack: a read with no room, a run handed back unstarted) is cut drain: a retry
+      // with neither a death nor a store fault is a Session that closed itself alone, which the turn's next claim counts
+      // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : closedItself || died !== undefined ? "retry" as const : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {
@@ -1553,7 +1598,7 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: closed && !closedItself ? "drain" : "interrupted" });
-      if (isFinalRunState(end.state)) await announceEnd(claim);
+      if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined);
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
@@ -1730,6 +1775,8 @@ export function startRunner(options: RunnerOptions): Runner {
         // good, in words (redact.ts mustSeed). A claim's spec checks again once it has opened the claim's own (holdClaimed).
         if (!(settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
         end = settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
+        // Handed back before its harness started, for its host's own cause (no free slot): this runner's give-back.
+        if (end.state === "interrupted" && end.unstarted) held.givenBack = true;
         busyInARow.delete(claim.runId);
       } catch (error) {
         threw = true;
@@ -1741,16 +1788,19 @@ export function startRunner(options: RunnerOptions): Runner {
         else busyInARow.delete(claim.runId);
         // A claim refused before any loop could start (the dispatch's ClaimRefused: a harness this host never holds) is
         // for good: the run fails in its words, whatever woke it.
-        if (busy > 0 && busy < readsBusyTries) threw = false;
+        if (busy > 0 && busy < readsBusyTries) {
+          threw = false;
+          held.givenBack = true;
+        }
         end = busy > 0 && busy < readsBusyTries
           ? { state: "interrupted" }
           : busy > 0
-          ? { state: "failed", error: { code: READS_BUSY, message: `${message(error)}; ${busy} claims in a row found no room for a read's answer, so the run ends` } }
+          ? { state: "failed", error: { code: READS_BUSY, message: `${message(error)}; ${busy} claims in a row found no room for a read's answer, so the run ends`, cause: "platform" } }
           : error instanceof TurnTooLarge
-          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message } }
+          ? { state: "failed", error: { code: TURN_TOO_LARGE, message: error.message, cause: "protocol" } }
           : error instanceof FrameTooLarge
-          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on` } }
-          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : error instanceof RunProcessDied ? PROCESS_DIED : "loop-threw", message: message(error) } };
+          ? { state: "failed", error: { code: TOO_LARGE, message: `a record of the run does not fit the channel to its process (${error.message}), so it cannot go on`, cause: "protocol" } }
+          : { state: "failed", error: { code: error instanceof ClaimRefused ? CLAIM_REFUSED : error instanceof PlatformEnded ? PLATFORM_ENDED : error instanceof RunProcessDied ? PROCESS_DIED : "loop-threw", message: message(error), cause: failureOf(error) } };
         // A run whose process is gone while this runner closes, or whose close begins within RUN_GONE_CLOSE_WAIT_MS: the
         // machine stopping, which may signal every process in it, the run's beside the runner's. Handed back as a run the
         // close stopped for the shutdown is (cut drain), for the next claim to resume, never failed for the machine's stop.
@@ -1769,6 +1819,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // comes, a runner's close after it included.
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
+      ({ end, threw } = selfClosed(held, end, threw));
       await finish(held, end, threw);
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row
@@ -1840,7 +1891,11 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const claim of mine) {
         if (runs.get(claim.runId)?.claim.epoch === claim.epoch || endingClaims.has(`${claim.runId}:${claim.epoch}`) || known.some((k) => k.runId === claim.runId && k.epoch === claim.epoch)) continue;
         emit({ type: "error", runId: claim.runId, step: "claim", message: `run ${claim.runId}: a claim answered Unanswered had landed (epoch ${claim.epoch}); given back` });
-        await release(claim, {}).then(
+        // Cut drain: the claim read back carries no count of its turn's deaths, store faults or self-closes (claimsOf), so
+        // the turn is kept whatever it carries, as keepsDeaths keeps one that carries any: a lost answer never starts the
+        // run's next turn at none of them. A claim that had started a turn (a queued or parked run's) leaves that new turn,
+        // with none yet, to be worked again.
+        await release(claim, { cut: "drain" }).then(
           () => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }),
           (error: unknown) => emit({ type: "error", runId: claim.runId, step: "claim give-back", message: message(error) }),
         );

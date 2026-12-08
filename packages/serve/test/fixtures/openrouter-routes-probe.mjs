@@ -1,16 +1,17 @@
 // For gemini-openrouter-route.test.mjs: the routes Codex, pi and Claude Code get for OpenRouter models on this build,
-// printed as JSON (functions named, credentials read). With PROBE_STRIP_OPENROUTER=1, wires.ts's TRANSLATED is loaded
-// without its openrouter entry (a load hook on the built module), so the two runs differ in that entry alone.
+// printed as JSON (functions named, credentials read). With PROBE_OPENROUTER_GEMINI_ONLY=1, wires.ts's TRANSLATED is loaded
+// with its openrouter entry as it was before OpenRouter's models went onto Messages and Responses (Gemini's API alone; a
+// load hook on the built module), so the two runs differ in that entry alone.
 import { registerHooks } from "node:module";
 
-if (process.env.PROBE_STRIP_OPENROUTER === "1") {
+if (process.env.PROBE_OPENROUTER_GEMINI_ONLY === "1") {
   registerHooks({
     load(url, context, next) {
       const loaded = next(url, context);
       if (!url.endsWith("/dist/wires.js")) return loaded;
       const source = String(loaded.source);
-      const stripped = source.replace(/,\s*openrouter: Object\.freeze\(\["gemini-generate"\]\)/, "");
-      if (stripped === source) throw new Error("the probe found no openrouter entry in TRANSLATED to take out");
+      const stripped = source.replace(/openrouter: Object\.freeze\(\["anthropic-messages", "openai-responses", "gemini-generate"\]\)/, 'openrouter: Object.freeze(["gemini-generate"])');
+      if (stripped === source) throw new Error("the probe found no openrouter entry on Messages and Responses in TRANSLATED to cut back");
       return { ...loaded, source: stripped };
     },
   });

@@ -104,6 +104,11 @@ export interface PromotionRecord {
    *  `runs` waits for the next native turn the draft takes. It collects its checked turns (`check.turns`) and decides once
    *  it holds compile_after of them, as a managed check decides once on its inputs. Absent: a server replay's. */
   readonly via?: "sdk";
+  /** A step-down's (learn/step-down.ts, learning.answer_step_down): `from`, the digest of the promoted revision whose
+   *  text this one is with its answering step on the fast tier. On its first record, and kept on every later record of
+   *  its digest (recordPromotion). Held, `from` serves again (championOf); its hold asks no recompile (learn/compile.ts
+   *  heldNamesOf). Absent: a compiled revision's. */
+  readonly step_down?: { readonly from: string };
 }
 
 /** One audit row a hold was decided on that disagreed: the served run (`served`) and its input, the run whose answer is
@@ -390,11 +395,16 @@ export const promotionOf = (records: readonly PromotionRecord[], workflow: strin
  *  says promote. A newer revision replaying or held never stops it; it stops when a newer revision's check promotes that
  *  one (then the champion), or when its own newest record is a hold (a held revision its owner replays, askReplay, that
  *  promotes wins again). The money rule stops it on its own (runner/workflow-first.ts). A purged run's records are gone
- *  with it (Store.learning purgeRun), so the champion before it serves again. Undefined: none. */
+ *  with it (Store.learning purgeRun), so the champion before it serves again. A step-down (PromotionRecord.step_down)
+ *  promoted last and held since hands back to the revision it stepped down from, while that one's newest record still
+ *  says promote: its fall back is the answer on the agent's model, never the agent. Undefined: none. */
 export function championOf(records: readonly PromotionRecord[], workflow: string): PromotionRecord | undefined {
   const last = lastPromotedOf(records, workflow);
   const now = last === undefined ? undefined : promotionOf(records, workflow, last);
-  return now?.decided === "promote" ? now : undefined;
+  if (now?.decided === "promote") return now;
+  const from = now?.decided === "hold" ? now.step_down?.from : undefined;
+  const back = from === undefined ? undefined : promotionOf(records, workflow, from);
+  return back?.decided === "promote" ? back : undefined;
 }
 
 /** The champion of `workflow` (championOf), or the revision that was its champion until its own newest record held it:
@@ -506,7 +516,9 @@ const blankedRuns = (record: PromotionRecord | undefined): string[] =>
  *  writes nothing, not won, read in the same write (Store.learning changeRecords `held`), so no replay, hold or promote
  *  of a purged run's text lands; `anyDigest`, a failed draft's record (its digest is its run's, which no version holds),
  *  is the one exception, written as its run's (`runId`): its run's purge takes it. One transaction (Store.learning
- *  changeRecords), which also blanks a purged run's copies the record holds (forgetRunIn). */
+ *  changeRecords), which also blanks a purged run's copies the record holds (forgetRunIn). A step-down's mark
+ *  (PromotionRecord.step_down) on the one there now is kept on `record`: a hold its audits or a correction write (which
+ *  name none) is still the step-down's. */
 export function recordPromotion(rows: LearningRecords, agentId: string, record: PromotionRecord, still: (now: PromotionRecord | undefined, items: readonly PromotionRecord[]) => boolean, options: { readonly anyDigest?: true; readonly runId?: string } = {}): Promise<Recorded> {
   return rows.changeRecords<Recorded>(agentId, "promotion", (saved, held) => {
     const kept0 = saved.filter((one) => DECIDED.includes((one.data as PromotionRecord)?.decided));
@@ -514,7 +526,8 @@ export function recordPromotion(rows: LearningRecords, agentId: string, record: 
     const now = promotionOf(items, record.workflow, record.digest);
     if (!options.anyDigest && held !== undefined && !held(record.workflow, record.digest)) return { result: { record: now, won: false } };
     if (!still(now, items)) return { result: { record: now, won: false } };
-    const kept = blankedRuns(now).reduce(forgetRunIn, record);
+    const marked = now?.step_down && !record.step_down ? { ...record, step_down: now.step_down } : record;
+    const kept = blankedRuns(now).reduce(forgetRunIn, marked);
     return { records: [...saved.map((one) => keptWrite(one)), promotionWrite(kept, options.runId ?? null)], result: { record: kept, won: true } };
   }, options.anyDigest ? { anyDigest: record.digest } : undefined);
 }

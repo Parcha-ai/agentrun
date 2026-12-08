@@ -50,7 +50,7 @@ async function builtinReads(env) {
   const out = {};
   for (const id of harness.HARNESSES) {
     out[id] = {
-      picker: modelForm.pickerCandidates(env, id),
+      picker: await modelForm.pickerCandidates(env, id),
       free: await modelForm.freeCandidates(env, id),
       rows: model.MODEL_KEYS.filter((row) => model.keyHarnesses(row, env).includes(id)).map((row) => row.id),
       host: model.hostModel(env, "default", id) ?? null,
@@ -107,9 +107,9 @@ test("a module's adapter harness is offered its wire's vendor's models only, nam
   const keys = { ANTHROPIC_API_KEY: "fake-test-key", OPENAI_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" };
   assert.deepEqual([...harnessIds(anthropic)].slice(-1), ["acme"]);
 
-  const onAnthropic = modelForm.pickerCandidates({ ...anthropic, ...keys }, "acme");
+  const onAnthropic = await modelForm.pickerCandidates({ ...anthropic, ...keys }, "acme");
   assert.ok(onAnthropic.length > 0 && onAnthropic.every((id) => id.startsWith("anthropic/")), onAnthropic.join(", "));
-  const onOpenAI = modelForm.pickerCandidates({ ...openai, ...keys }, "acme-oai");
+  const onOpenAI = await modelForm.pickerCandidates({ ...openai, ...keys }, "acme-oai");
   assert.ok(onOpenAI.length > 0 && onOpenAI.every((id) => id.startsWith("openai/")), onOpenAI.join(", "));
   assert.deepEqual(await modelForm.freeCandidates({ ...anthropic, ...keys }, "acme"), [], "an adapter harness is never offered pi's free models on OpenRouter: on Messages, only the Ollama here's (none in the suites, which turn Ollama off)");
   assert.deepEqual(await modelForm.freeCandidates({ ...openai, ...keys }, "acme-oai"), [], "nor on Responses: only the Ollama here's, none in the suites");

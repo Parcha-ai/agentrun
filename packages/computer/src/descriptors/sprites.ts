@@ -12,6 +12,8 @@ export const SPRITES = defineProvider({
 	label: "Fly Sprites",
 	keys: [{ name: "SPRITES_TOKEN", option: "token", required: true }],
 	metered: true,
+	// Sprites size elastically on their own; its create takes no size (size catalog 12-07: not honored by the adapter).
+	unsized: "a Sprite sizes itself elastically, and its create takes no size",
 	mounts: [],
 	// All three are init's, through root in the microVM (unverified until the live run: the exec user's passwordless sudo).
 	network: ["none", "open", "allow"],

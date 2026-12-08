@@ -50,7 +50,7 @@ export const BODY_FIELDS = {
   callRunComputer: ["method", "params"],
   releaseRunComputer: NONE,
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
-  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "max_cost_usd", "wait"],
+  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait"],
   callHeldComputer: ["method", "params"],
   // A command in the background on a held computer (computer-exec.ts execParams).
   execHeldComputer: ["argv", "cwd", "env"],

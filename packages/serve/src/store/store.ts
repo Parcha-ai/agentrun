@@ -57,6 +57,12 @@ export interface Claim {
    *  store keeps failing ends after RUN_STORE_FAULT_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a
    *  turn. Absent where `turn` is. */
   readonly storeFaults?: number;
+  /** How many claims of this claim's turn before it, on any runner, let the run go because its harness Session closed
+   *  itself (runner.ts selfClosed): released cut `retry` with neither `died` nor `fault`, the one hand-back the runner cuts
+   *  so (a busy runner's give-back is cut `drain`). Read in the same statement as `deaths`, so a turn whose Session keeps
+   *  closing ends after RUN_SELF_CLOSE_RESUMES (run-death.ts) across the fleet. 0 on a claim that starts a turn. Absent
+   *  where `turn` is. */
+  readonly selfCloses?: number;
 }
 
 /** How a run's own process died under its runner, said on the claim's attempt when its runner hands the run back to be
@@ -224,6 +230,9 @@ export interface ListedFilter {
   readonly status?: string;
   /** Only runs still going (no settled status on the row) whose listing is behind. */
   readonly going?: boolean;
+  /** With `status`: the rows whose list_status is `status`, and every run still going whose listing is behind, whatever its
+   *  list_status says (the only rows whose status the row may not tell). No `stale` is read. */
+  readonly orStale?: boolean;
   /** Only rows after this one in the list's order (started earlier, or at the same time with a smaller id): a scan's
    *  place, which rows that leave the set between its reads (a listing built meanwhile) never shift, as they shift an
    *  offset. */
@@ -232,6 +241,17 @@ export interface ListedFilter {
   readonly offset?: number;
   /** Only runs in this workspace (Runs.workspace: the run's own, else its agent's). */
   readonly workspace?: string;
+}
+/** A run as the light list reads it (Runs.lastWorking): what its kept listing says of it, and whether that is behind. */
+export interface LastWorkingRun {
+  readonly id: string;
+  readonly agentId: string;
+  readonly state: string;
+  readonly costUsd: number | null;
+  readonly capUsd: number | null;
+  readonly behind: boolean;
+  /** A runner holds the run now. */
+  readonly held: boolean;
 }
 /** A run as a list reads it (Runs.listed): its row, its agent's archive time, and its listing as kept (null: none built). */
 export interface ListedRun {
@@ -733,7 +753,18 @@ export interface Journal extends Storage {
 export type JournalReads = Pick<
   Journal,
   "runId" | "conversation" | "scanConversations" | "entry" | "findLatestHeadMarker" | "scanEntries" | "task" | "scanTasks" | "submission" | "scanSubmissions" | "submissionByRequest" | "findDocument" | "document" | "scanDocuments" | "commitsAfter" | "close"
->;
+> & {
+  /** What its scans of entries and tasks keep of each end of a call's long input string, in bytes as stored
+   *  (readJournal's `keep`); undefined when it reads whole. */
+  readonly keep?: number;
+};
+
+/** How Store.readJournal reads a run's journal light (journal/light-record.ts): each string of a call's input longer than
+ *  four times `keep` bytes as stored read as its first and last `keep` bytes. A reader that cuts held values from what it
+ *  shows sizes `keep` from the longest of them (lightKeepOf); one that cuts none, by the longest key taken
+ *  (LIGHT_STRING_KEEP). Its two fields are a read-ahead's key (read-ahead.ts): a read with one `keep` never serves one
+ *  with another. */
+export type JournalReadOptions = { readonly light: true; readonly keep: number };
 
 export interface ChannelPost {
   readonly id: string;
@@ -1383,10 +1414,14 @@ export interface Runs {
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
    *  neither); `status` on the row's status (`list_status`: a settled run's from its row, in the write that settled it;
-   *  another's from its listing); `going` keeps only runs still going whose listing is behind. With `status`, `stale`
-   *  tells whether any run still going in the filter's scope has a behind listing in the same read, even outside the
-   *  page. A built-in learning run and an audit's shadow run are never listed. */
-  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean; readonly stale: boolean }>;
+   *  another's from its listing); `going` keeps only runs still going whose listing is behind; `orStale` adds them to a
+   *  `status` filter. A built-in learning run and an audit's shadow run are never listed. */
+  listed(filter: ListedFilter): Promise<{ readonly rows: readonly ListedRun[]; readonly more: boolean }>;
+  /** The unarchived runs last listed `working`, newest first, `offset` on, at most `limit`, in one read of the rows: no
+   *  journal is read and nothing is built. A run is here only while its row says it is still going (queued, running or
+   *  parked), and, when its listing is behind, only while a runner holds it: one let go since (it waits on a person, or
+   *  its runner was lost) may read otherwise now, and the lister builds it next. `workspace` as `listed` takes it. */
+  lastWorking(filter: { limit: number; offset?: number; workspace?: string }): Promise<{ readonly rows: readonly LastWorkingRun[]; readonly more: boolean }>;
   /** The listings of the runs `runIds`, in one read: each run there is that is not purged, with its listing as its row
    *  keeps it, its mark, whether it is behind and its agent's archive time, as `listed` gives them. Whatever the run
    *  otherwise: a built-in learning run and an audit's shadow run too, which the Agent Factory's active scope shows
@@ -1714,11 +1749,17 @@ export interface SettingRow {
   readonly updatedAt: number;
 }
 
+export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
+export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
+  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
+   *  forget and reconcile. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -2379,7 +2420,8 @@ export interface Store {
    *  the run go because its own process died, said on its attempt (run_attempts.died) in the release's own transaction, so
    *  the hand-back and its count land together or not at all, and a fenced release writes neither. `fault`, with `cut`
    *  "retry": the claim lets the run go because the store failed its step with a fault a retry can mend
-   *  (run_attempts.fault), written in that same statement. */
+   *  (run_attempts.fault), written in that same statement. `cut` "retry" with neither: its harness Session closed itself,
+   *  which the next claim of the turn counts as such (Claim.selfCloses). */
   release(claim: Claim, options?: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
@@ -2394,8 +2436,11 @@ export interface Store {
    *  network or disk. Its deadline is the transaction's (StoreDeadline). */
   snapshot<T>(read: (store: Store) => Promise<T>): Promise<T>;
   /** A run's journal opened for reading only (JournalReads): the server's reads of a run, which hold no claim. Its reads
-   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. */
-  readJournal(runId: string): JournalReads;
+   *  alone, never a commit; a read never fences, so it needs no claim. A run with no journal yet reads as empty. `options`:
+   *  its scans of entries and tasks read each long string of a call's input as its two ends (JournalReadOptions), for a
+   *  view that never shows an input whole (a run's GET), so its read follows the run's calls, not the bytes its tools
+   *  wrote; a `keep` that is not a positive whole number reads whole. */
+  readJournal(runId: string, options?: JournalReadOptions): JournalReads;
   /** The run started under origin `key` (runs.create's origin), with the fingerprint recorded then; undefined when no run
    *  was started under it. The one read a retry under a key makes to find the run its first request started. */
   runOfOrigin(key: string): Promise<{ runId: string; fingerprint: string | null } | undefined>;

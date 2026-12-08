@@ -22,7 +22,7 @@
 import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { COMPUTER_LABEL, MAX_AGE_DAYS, MAX_KEY, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isTerminalStatus } from "./run-status.js";
@@ -50,7 +50,12 @@ const GPU = {
 };
 const IMAGE = { type: "string", description: "Optional: the image the computer starts from, by the name its provider offers it under for the kind (computers_providers lists each pick's images). Absent: the kind's default. Only providers that offer it are picked." };
 const ISOLATION = { type: "string", enum: [...ISOLATION_NEEDS], description: "Optional: the least isolation the computer may have. container < gvisor < microvm = vm < machine: a container shares its host's kernel; gVisor runs a kernel of its own in user space; a microVM and a VM each run a guest kernel behind a hypervisor (one level); a machine is hardware of its own. Only providers isolated at that level or above are picked." };
-const NEEDS = { gpu: GPU, image: IMAGE, isolation: ISOLATION };
+const SIZE = { type: "string", minLength: 1, description: "Optional, a sandbox's or a desktop's: one of a provider's sizes by name, as computers_providers lists each pick's sizes.types (\"cpu-4x8\", \"standard-2\"). Only providers that have a size of that name are picked. Not with cpus or memory_gb." };
+const CPUS = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least CPUs it has. A provider that sizes each computer as asked (sizes.range) gives that many, with gpu too; one with named sizes gives the smallest that holds it (and memory_gb); a GPU computer whose provider fixes its size (sizes.gpus per_gpu) has that size; one whose sizes can't hold it is skipped saying why. The answer's size is what was given, and the computer's programs read it in ${SIZE_FILE} (JSON, the answer's size_file) and computers_exec's commands as AGENTRUN_CPUS: inside a Modal sandbox nproc counts physical cores (2 CPUs each), so 8 CPUs reads 4.` };
+const MEMORY_GB = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least memory it has, in GB, picked as cpus is. Its programs read it in ${SIZE_FILE} and computers_exec's commands as AGENTRUN_MEMORY_MB: inside a Modal sandbox free and /proc/meminfo show less than this (gVisor reads out a smaller request); the limit asked is what its programs get.` };
+const NEEDS = { gpu: GPU, image: IMAGE, isolation: ISOLATION, size: SIZE, cpus: CPUS, memory_gb: MEMORY_GB };
+/** The size arguments, which the routes take under the same names. */
+const SIZE_ARGS = ["size", "cpus", "memory_gb"];
 
 /** A tool's gpu argument as the routes take it: {type, count} as given (the route checks their values); anything else is
  *  refused on `gpu`, the tool's own name for it. */
@@ -77,19 +82,19 @@ function answeredAs(answer: Answered, names: Readonly<Record<string, string>>): 
 /** The query parameters of GET /computers/providers that are a tool argument of another name. */
 const PROVIDERS_NAMES = { gpu_type: "gpu", gpu_count: "gpu" };
 /** The body fields of POST /computers/held that are a tool argument of another name. */
-const START_NAMES = { hold_minutes: "minutes", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation" };
+const START_NAMES = { hold_minutes: "minutes", "needs.gpu": "gpu", "needs.image": "image", "needs.isolation": "isolation", "needs.size": "size", "needs.cpus": "cpus", "needs.memory_gb": "memory_gb" };
 
 /** GET /computers/providers for a tool's arguments: its needs as the query's parameters. */
 export function providersCall(args: Json): Call {
   const gpu = gpuOf(args);
-  return { method: "GET", path: "/computers/providers", query: { ...pick(args, ["kind", "prefer", "region", "image", "isolation"]), ...(gpu ? { gpu_type: gpu.type ?? "", gpu_count: gpu.count ?? "" } : {}) } };
+  return { method: "GET", path: "/computers/providers", query: { ...pick(args, ["kind", "prefer", "region", "image", "isolation", ...SIZE_ARGS]), ...(gpu ? { gpu_type: gpu.type ?? "", gpu_count: gpu.count ?? "" } : {}) } };
 }
 
 /** POST /computers/held for a tool's arguments: its needs under `needs`, its minutes as `hold_minutes`, its
  *  idempotency_key as the Idempotency-Key. It waits until the computer is up. */
 export function startCall(args: Json): Call {
   const gpu = gpuOf(args);
-  const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation"]) };
+  const needs = { ...(gpu ? { gpu } : {}), ...pick(args, ["image", "isolation", ...SIZE_ARGS]) };
   const headers = keyHeader(args, MAX_KEY);
   return {
     method: "POST", path: "/computers/held",
@@ -309,7 +314,8 @@ async function wholeShot(context: Context, runId: string, body: Json): Promise<J
 // its output's ends as statusMessage; completed with its exit and the last EXEC_TAIL bytes of each stream once it ends.
 // tasks/cancel kills it (process.signal KILL); a process killed reads completed, its signal saying so (the extension's
 // cancel need not end in cancelled). Each read is a call of the computer, so a client that follows the task keeps it
-// held; once the computer is let go, the task is over and forgotten (-32602).
+// held. Once the computer is let go, the task reads the end its release kept (GET /computers/held/{id}/exec/{process},
+// computers-held.ts keepEnds) for a day, completed as it read before; with none kept, it is over (-32602).
 
 /** How often a client is asked to read an exec task again. */
 const TASK_POLL_MS = 5_000;
@@ -393,11 +399,29 @@ function endedValue(read: ExecRead, processId: string): Json {
   }
 }
 
+/** Process `processId`'s end as its computer's release kept it (GET /computers/held/{id}/exec/{process_id}), read once
+ *  the computer is gone (`gone`): that end as readExec reads an ended process; `gone` again when none was kept. */
+async function keptRead(context: Context, computerId: string, processId: string, gone: ExecError): Promise<ExecRead> {
+  const answer = await context.call({ method: "GET", path: `/computers/held/${id(computerId)}/exec/${id(processId)}` });
+  const body = answer.status === 200 && !answer.tooBig ? json(answer) : {};
+  if (answer.status !== 200 || body.running !== false) throw gone;
+  const stream = (one: unknown): StreamTail => {
+    const read = isObject(one as Json) ? (one as Json) : {};
+    return { size: Number(read.size ?? 0), from: Number(read.from ?? 0), tail: Buffer.from(String(read.data ?? ""), "base64") };
+  };
+  return {
+    id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
+    running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
+    stdout: stream(body.stdout), stderr: stream(body.stderr),
+  };
+}
+
 /** The `exec:` kind of task (mcp.ts gives it to the Tasks extension). */
 export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
     const [taskId, computerId, processId] = execParts(rest);
-    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId));
+    // Its computer let go: the end its release kept, else over.
+    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId).catch((error: unknown) => (error instanceof ExecError && error.kind === "gone" ? keptRead(context, computerId, processId, error) : Promise.reject(error))));
     // Kept as long as its computer is held: no ttl of its own.
     const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
     if (read.running) {
@@ -427,13 +451,13 @@ export function computerTools(): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
-      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image or isolation, only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone). With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
+      description: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image, isolation or a size (a sandbox's or a desktop's: size by name, or cpus and memory_gb at least), only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation, its sizes). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone); sizes, its catalog for a sandbox or a desktop ({range, types, gpus, unsized}: range, the CPUs and GB it sizes each computer in as asked; types, its named sizes {name, via, cpus, memory_gb, disk_gb?}; gpus, each GPU type {type, max, per_gpu} with what comes with one GPU where the provider fixes it, null where the range sizes it; unsized, why it takes no size asked; null for another kind) and size, the one this computer gets ({via, name?, cpus?, memory_gb?, disk_gb?}; null where none is known). With kind, the answer is {kind, picks, skipped}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
       inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS } },
       run: routedAs(providersCall, PROVIDERS_NAMES),
     },
     {
       name: "computers_start", title: "Start a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got as its run reads it (image, gpu: null for the kind's default image, for no GPU) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) goes on, and the answer is {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image and isolation pick only among the providers that give them. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held: release it when you are done. It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (its cap, the token) is answered at once, with no other provider tried.`,
+      description: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got as its run reads it (image, gpu: null for the kind's default image, for no GPU; size, its CPUs and memory where known; size_file, ${SIZE_FILE}, where its programs read that size as JSON, null for none) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) goes on, and the answer is {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image, isolation and a sandbox's or a desktop's size pick only among the providers that give them. A size is one of a pick's sizes by name (size), or CPUs and memory at least (cpus, memory_gb): a provider that sizes each computer as asked gives exactly that (beside gpu too), one with named sizes the smallest that holds it, and a GPU computer whose provider fixes its size has that size, a bigger ask skipping the provider. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held, and no spend cap ends it (a run's cap stops it at a model request, and this run makes none): release it when you are done. It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (the token) is answered at once, with no other provider tried.`,
       inputSchema: {
         type: "object", required: ["kind"],
         properties: {
@@ -443,7 +467,6 @@ export function computerTools(): Tool[] {
           prefer: PREFER,
           region: REGION,
           minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `Optional: how long the computer waits with no call, and no process you started with process.start running, before it is let go (default ${HOLD_MINUTES}).` },
-          max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Optional: the most its run may spend, in dollars." },
           idempotency_key: { type: "string", minLength: 1, maxLength: MAX_KEY, description: "Optional: a key of yours for this start, kept a day; one is made (mcp-<uuid>) when you give none. A retry with the same key answers the same computer instead of starting another (POST /v2/computers/held's Idempotency-Key). An Idempotency-Key sent to POST /v2/runs never names one." },
         },
       },
@@ -479,7 +502,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {
@@ -506,20 +529,23 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
-      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls) and until, when it is let go if no call comes before. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored, until the start's deadline; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
+      description: "The computers computers_start started that are still held (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls), until, when it is let go if no call comes before, and size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null). A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored, until the start's deadline; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
       inputSchema: { type: "object", properties: {} },
       run: (_args, context) => listRun(context),
     },
     {
       name: "computers_release", title: "Release a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      description: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Answers {id, released: true, run_status}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
+      description: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Before it is let go, each command computers_exec started on it is read and its end kept (one still running is killed first): processes says what became of each ({task_id, process_id, exit_code, signal, ended_by: "itself" or "release"}), and its task's tasks/get answers that end for a day after. Answers {id, released: true, run_status, processes}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
       inputSchema: { type: "object", required: ["id"], properties: { id: { ...RUN_ID, description: "The computer's id, from computers_start." } } },
       run: async (args, context) => {
         const computerId = text(args, "id");
         const timing = context.timing ?? MCP_TIMING;
         const released = await within(context.call({ method: "DELETE", path: `/computers/held/${id(computerId)}` }).then((answer) => ({ answer })), timing.startMs, () => undefined);
-        if (released) return resultOf(released.answer);
-        return ownResult({ id: computerId, released: "requested", next: "Its release goes on: computers_list shows the computer gone once it is let go. Call computers_release again to wait for it once more." });
+        if (!released) return ownResult({ id: computerId, released: "requested", next: "Its release goes on: computers_list shows the computer gone once it is let go. Call computers_release again to wait for it once more." });
+        const body = released.answer.status === 200 && !released.answer.tooBig ? json(released.answer) : undefined;
+        // Each command computers_exec started on it: its task's id beside what became of it.
+        if (body && Array.isArray(body.processes)) return ownResult({ ...body, processes: body.processes.map((one) => (isObject(one) ? { task_id: `exec:${String(body.id)}:${String(one.process_id)}`, ...one } : one)) });
+        return resultOf(released.answer);
       },
       late: () => "Its release may still be going: read computers_list, which shows the computer gone once it is let go.",
     },

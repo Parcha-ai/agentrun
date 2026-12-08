@@ -26,7 +26,7 @@ const facts = (over = {}) => ({
 });
 /** `runs` runs that called `name` at `digest` (by `caller`), each at `allIn` all-in, and the agent's by-hand mean. */
 const past = (name, digest, runs, allIn, byHand, caller = "agent") => ({
-  runs: Array.from({ length: runs }, (_, i) => ({ metrics: { path: "handed_back", workflow: name, workflow_calls: [{ workflow: name, digest, caller, outcome: "answered", usd: allIn / 2 }] }, allInUsd: allIn, startedAt: i })),
+  runs: Array.from({ length: runs }, (_, i) => ({ metrics: { path: "handed_back", workflow: name, workflow_calls: [{ workflow: name, digest, caller, outcome: "answered", usd: allIn / 2 }] }, servingUsd: allIn, startedAt: i })),
   by_hand: byHand === null ? null : { runs: 5, mean_usd: byHand },
   by_hand_unknown: 0,
 });
