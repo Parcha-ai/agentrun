@@ -575,6 +575,18 @@ test("a start that asks no size, on a provider whose catalog says the size it gi
     const read = (await routes.route("getHeldComputer", { id: got.body.id })).body;
     assert.deepEqual([read.size, read.size_file], [size, SIZE_FILE], `${provider}: its read says it too`);
   }
+  // A Modal GPU computer with no size asked: its create sizes it as any other (modal.ts create sets cpus and memory from
+  // DEFAULT_CPUS and DEFAULT_MEMORY_MB before it looks at the GPU), and its range sizes GPU computers too (no per_gpu).
+  const gpu = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const t4 = await gpu.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { gpu: { type: "T4", count: 1 } } } });
+  const modalDefault = { via: "default", name: "default", cpus: 2, memory_gb: 4 };
+  assert.deepEqual([t4.status, t4.body.gpu, t4.body.size, t4.body.size_file], [201, { type: "T4", count: 1 }, modalDefault, SIZE_FILE], `a Modal GPU computer: ${JSON.stringify(t4.body)}`);
+  assert.deepEqual(gpu.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }, "nothing asked of its create: the default is what it makes");
+  assert.deepEqual(gpu.computerCalls.map((one) => JSON.parse(Buffer.from(one.params.data, "base64").toString())), [modalDefault], "its default size, written");
+  // Daytona's GPU computer keeps the size its GPU snapshot fixes (per_gpu), not the sandbox default.
+  const daytonaGpu = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
+  const h100 = await daytonaGpu.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { gpu: { type: "H100", count: 1 } } } });
+  assert.deepEqual(h100.body.size, { via: "default", name: "1xH100", cpus: 16, memory_gb: 100, disk_gb: 400 }, JSON.stringify(h100.body));
   const e2b = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
   const plain = await e2b.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b" } });
   assert.deepEqual([plain.body.size, plain.body.size_file, e2b.computerCalls.length], [null, null, 0], "E2B declares no size it gives: none said, nothing written");
