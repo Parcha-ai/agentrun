@@ -193,27 +193,53 @@ func TestCheckIn(t *testing.T) {
 	}
 }
 
-// Lock is held once per port: a second Lock while the first is held is ErrServing; once released, it is taken again.
-func TestLockOnce(t *testing.T) {
+// A port is claimed once: a claim while another holds the lock unmarked is no relay serving, so it waits and, still held
+// at its end, refuses in words, never ErrServing; once the holder marks its relay serving, a claim is ErrServing; once
+// the lock is let go, the next claim takes it and clears the mark the ended relay left.
+func TestClaimOnce(t *testing.T) {
 	d := dir(t)
-	held, err := portrelay.Lock(d, 8000)
+	held, err := portrelay.Claim(d, 8000, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := portrelay.Lock(d, 8000); !errors.Is(err, portrelay.ErrServing) {
-		t.Fatalf("a second lock of the port: %v", err)
+	if _, err := portrelay.Claim(d, 8000, 200*time.Millisecond); err == nil || errors.Is(err, portrelay.ErrServing) || !strings.Contains(err.Error(), "neither served nor ended") {
+		t.Fatalf("a claim while another open is at work: %v", err)
 	}
-	other, err := portrelay.Lock(d, 8001)
+	other, err := portrelay.Claim(d, 8001, time.Second)
 	if err != nil {
-		t.Fatalf("another port's lock: %v", err)
+		t.Fatalf("another port's claim: %v", err)
 	}
 	_ = other.Close()
-	_ = held.Close()
-	again, err := portrelay.Lock(d, 8000)
-	if err != nil {
-		t.Fatalf("the released lock was not taken again: %v", err)
+	if err := portrelay.MarkServing(d, 8000); err != nil {
+		t.Fatal(err)
 	}
-	_ = again.Close()
+	if _, err := portrelay.Claim(d, 8000, time.Second); !errors.Is(err, portrelay.ErrServing) {
+		t.Fatalf("a claim of a port whose relay serves: %v", err)
+	}
+	_ = held.Close()
+	again, err := portrelay.Claim(d, 8000, time.Second)
+	if err != nil {
+		t.Fatalf("the released lock was not claimed again: %v", err)
+	}
+	defer again.Close()
+	if _, err := os.Stat(filepath.Join(d, "8000.serving")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the ended relay's mark outlived it: %v", err)
+	}
+}
+
+// A claim waiting on another open's lock takes it once that open lets it go (it refused the port): then this one checks.
+func TestClaimWaitsForAnOpenAtWork(t *testing.T) {
+	d := dir(t)
+	held, err := portrelay.Claim(d, 8000, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(150*time.Millisecond, func() { _ = held.Close() })
+	taken, err := portrelay.Claim(d, 8000, 5*time.Second)
+	if err != nil {
+		t.Fatalf("the claim did not take the lock let go: %v", err)
+	}
+	_ = taken.Close()
 }
 
 // ListenOut on a port something else listens on refuses in words, never ErrServing: only the lock says a relay of ours

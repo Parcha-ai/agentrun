@@ -651,16 +651,23 @@ const portOutRun = "port-out-run"
 // portOutCheck is how long port-out waits for port-in to serve its socket.
 const portOutCheck = 10 * time.Second
 
-// portOut takes the port's lock, checks port-in serves the socket as uid, listens on the port, then starts the relay in
-// a session of its own with the listener and the lock, and returns once it is started: the vendor's exec ends, and the
-// relay stays until the computer ends.
+// portLockDir is where port-out keeps each port's lock, its relay's mark and its log: portrelay.LockDir, a test's own
+// directory in a test.
+var portLockDir = portrelay.LockDir
+
+// portOut claims the port's lock (portrelay.Claim: a relay marked serving answers at once, another open at work is
+// waited on), checks port-in serves the socket as uid, listens on the port, then starts the relay in a session of its
+// own with the listener and the lock, marks it serving, and returns: the vendor's exec ends, and the relay stays until
+// the computer ends.
 func portOut(logger *log.Logger, args []string) int {
 	port, socket, uid, err := portRelayArgs(args, true)
 	if err != nil {
 		logger.Printf("%v", err)
 		return 2
 	}
-	lock, err := portrelay.Lock(portrelay.LockDir, port)
+	// A relay that passed every check and serves already answers at once; another open still checking the port is waited
+	// on (it may refuse the port), as long as it may wait for port-in and a little more.
+	lock, err := portrelay.Claim(portLockDir, port, portOutCheck+5*time.Second)
 	switch {
 	case errors.Is(err, portrelay.ErrServing):
 		logger.Printf("port-out: a relay serves port %d already", port)
@@ -693,7 +700,7 @@ func portOut(logger *log.Logger, args []string) int {
 	}
 	defer null.Close()
 	// The relay's log: root's alone, appended to, beside its lock.
-	relayLog, err := os.OpenFile(filepath.Join(portrelay.LockDir, strconv.Itoa(int(port))+".log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	relayLog, err := os.OpenFile(filepath.Join(portLockDir, strconv.Itoa(int(port))+".log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		logger.Printf("port-out: the relay's log: %v", err)
 		return 4
@@ -711,6 +718,12 @@ func portOut(logger *log.Logger, args []string) int {
 	})
 	if err != nil {
 		logger.Printf("port-out: starting the relay: %v", err)
+		return 4
+	}
+	// Only now does the port count as served for the opens after: the relay passed every check and holds the lock.
+	if err := portrelay.MarkServing(portLockDir, port); err != nil {
+		_ = process.Kill()
+		logger.Printf("port-out: %v", err)
 		return 4
 	}
 	_ = process.Release()

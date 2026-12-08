@@ -23,6 +23,7 @@ import (
 
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/daemon"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/egress"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/portrelay"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/nocgo"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/windowmanager"
 )
@@ -881,5 +882,55 @@ func TestPortRelaysTakeTheirArguments(t *testing.T) {
 	}
 	if code, stderr := computerd(t, 30*time.Second, "port-out", "--port", "8000", "--socket", socket, "--uid", strconv.Itoa(os.Getuid())); code != 4 {
 		t.Fatalf("port-out as a user: exit %d, want 4; stderr: %s", code, stderr)
+	}
+}
+
+// Two opens of a port something else in the machine listens on (the vendor's own service), overlapping: the first holds
+// the port's lock while it waits for port-in, before it finds the port taken. A lock held is no relay serving, so the
+// second never answers "served already" off it (which would hand the vendor's port to its tunnel): it waits for the
+// first's outcome, then checks for itself. Both are refused.
+func TestTwoOverlappingOpensOfAPortSomethingElseHoldsAreBothRefused(t *testing.T) {
+	dir, err := os.MkdirTemp("", "po")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	was := portLockDir
+	portLockDir = filepath.Join(dir, "locks")
+	defer func() { portLockDir = was }()
+	// The vendor's own service, on every address of the machine.
+	vendor, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vendor.Close()
+	port := vendor.Addr().(*net.TCPAddr).Port
+	socket := filepath.Join(dir, "p.sock")
+	args := []string{"--port", strconv.Itoa(port), "--socket", socket, "--uid", strconv.Itoa(os.Getuid())}
+	logger := log.New(io.Discard, "", 0)
+	codes := make(chan int, 2)
+	go func() { codes <- portOut(logger, args) }()
+	// The first holds the lock, waiting for port-in's socket; the second starts while it does.
+	time.Sleep(200 * time.Millisecond)
+	go func() { codes <- portOut(logger, args) }()
+	time.Sleep(300 * time.Millisecond)
+	in, err := portrelay.ListenIn(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	go func() { _ = portrelay.ServeIn(in, uint16(port), logger) }()
+	for i := 0; i < 2; i++ {
+		select {
+		case code := <-codes:
+			if code != 4 {
+				t.Fatalf("an open of port %d, which the vendor's service holds: exit %d, want 4 (refused)", port, code)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("an open did not end")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(portLockDir, strconv.Itoa(port)+".serving")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused port is marked served: %v", err)
 	}
 }

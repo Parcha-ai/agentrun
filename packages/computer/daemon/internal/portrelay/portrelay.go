@@ -25,11 +25,17 @@ import (
 	"time"
 )
 
-// LockDir is where port-out keeps each port's lock and log: root's alone (0700).
+// LockDir is where port-out keeps each port's lock, its relay's mark and its log: root's alone (0700).
 const LockDir = "/run/agentrun-ports"
 
-// ErrServing is a listen or a lock where a relay of ours for that port serves already: a port opened twice.
+// ErrServing is a listen or a claim where a relay of ours for that port serves already: a port opened twice.
 var ErrServing = errors.New("a relay serves this port already")
+
+// errHeld is a lock another holds: an open of the port at work, or its relay.
+var errHeld = errors.New("the port's lock is held")
+
+// claimPause is how often Claim looks again at a lock another open holds.
+const claimPause = 50 * time.Millisecond
 
 // dialFor bounds each connection to the other side.
 const dialFor = 5 * time.Second
@@ -154,9 +160,53 @@ func CheckIn(socket string, uid int, within time.Duration) error {
 	}
 }
 
-// Lock takes port's lock in dir (root's, made 0700 where it is not there): one port-out a port. Held by another, it is
-// ErrServing. The lock lasts as long as the file stays open, in this process or one it is handed to.
-func Lock(dir string, port uint16) (*os.File, error) {
+// servingMark is the path of port's mark in dir: written once its relay passed every check and serves (MarkServing).
+func servingMark(dir string, port uint16) string {
+	return filepath.Join(dir, strconv.Itoa(int(port))+".serving")
+}
+
+// Claim takes port's lock in dir for one open of it, the open that checks the port and starts its relay. A lock another
+// holds is not yet a relay serving: that open may still be waiting for port-in, or about to find the port taken (the
+// vendor's own service) and refuse it. So Claim waits, up to within, until the holder marks its relay serving
+// (MarkServing), which is ErrServing, or lets the lock go, when Claim takes it and the port is checked again. A mark
+// with no lock behind it is a relay that ended: removed as the lock is taken. The lock lasts as long as its file stays
+// open, in this process or one it is handed to.
+func Claim(dir string, port uint16, within time.Duration) (*os.File, error) {
+	until := time.Now().Add(within)
+	for {
+		file, err := lock(dir, port)
+		if err == nil {
+			if err := os.Remove(servingMark(dir, port)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = file.Close()
+				return nil, fmt.Errorf("the mark an ended relay left for port %d: %w", port, err)
+			}
+			return file, nil
+		}
+		if !errors.Is(err, errHeld) {
+			return nil, err
+		}
+		if _, err := os.Lstat(servingMark(dir, port)); err == nil {
+			return nil, ErrServing
+		}
+		if time.Now().After(until) {
+			return nil, fmt.Errorf("another open of port %d held its lock for %s, and its relay neither served nor ended", port, within)
+		}
+		time.Sleep(claimPause)
+	}
+}
+
+// MarkServing marks port's relay serving, for the claims after (Claim): written by the open that holds the lock, once
+// its relay passed every check and was started with the lock.
+func MarkServing(dir string, port uint16) error {
+	file, err := os.OpenFile(servingMark(dir, port), os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("the mark of port %d's relay: %w", port, err)
+	}
+	return file.Close()
+}
+
+// lock takes port's lock in dir (root's, made 0700 where it is not there), or errHeld where another holds it.
+func lock(dir string, port uint16) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("the lock directory %s: %w", dir, err)
 	}
@@ -168,7 +218,7 @@ func Lock(dir string, port uint16) (*os.File, error) {
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, ErrServing
+			return nil, errHeld
 		}
 		return nil, fmt.Errorf("the lock %s: %w", path, err)
 	}
@@ -176,7 +226,8 @@ func Lock(dir string, port uint16) (*os.File, error) {
 }
 
 // ListenOut listens on port on every address of the machine. A port something else listens on is refused in words:
-// only the lock says a relay of ours serves a port, so a vendor's own service there is never handed a tunnel.
+// only a claim's mark says a relay of ours serves a port (Claim), so a vendor's own service there is never handed a
+// tunnel.
 func ListenOut(port uint16) (net.Listener, error) {
 	l, err := net.Listen("tcp", ":"+strconv.Itoa(int(port)))
 	if err == nil {
