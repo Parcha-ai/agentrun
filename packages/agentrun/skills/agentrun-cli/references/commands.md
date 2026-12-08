@@ -391,6 +391,12 @@ A held computer: where its start is, or the computer.
 
 Route: `GET /computers/held/{id}`.
 
+### `agentrun computers get-held-computer-exec ID PROCESS_ID`
+
+A command a held computer ran in the background, or its kept end.
+
+Route: `GET /computers/held/{id}/exec/{process_id}`.
+
 ### `agentrun computers list`
 
 The computers held for you now.

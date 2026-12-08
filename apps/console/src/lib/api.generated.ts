@@ -3410,6 +3410,30 @@ export interface operations {
       }[];
     };
   };
+  getHeldComputerExec: {
+    body: never;
+    answer: {
+      id: components["Id"];
+      process_id: string;
+      running: boolean;
+      argv: string[];
+      started_at: number;
+      ended_at: number | null;
+      exit_code: number | null;
+      signal: string | null;
+      ended_by: "itself" | "release" | null;
+      stdout: {
+        size: number;
+        from: number;
+        data: string;
+      };
+      stderr: {
+        size: number;
+        from: number;
+        data: string;
+      };
+    };
+  };
   getLearnedWorkflowReplay: {
     body: never;
     answer: {
@@ -7497,6 +7521,12 @@ export interface operations {
       id: components["Id"];
       released: true;
       run_status: components["RunStatus"];
+      processes: {
+        process_id: string;
+        exit_code: number | null;
+        signal: string | null;
+        ended_by: "itself" | "release" | null;
+      }[];
     };
   };
   releaseRunComputer: {

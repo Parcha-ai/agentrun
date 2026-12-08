@@ -1236,6 +1236,29 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "get-held-computer-exec"
+    ],
+    "operationId": "getHeldComputerExec",
+    "method": "GET",
+    "path": "/computers/held/{id}/exec/{process_id}",
+    "pathParams": [
+      "id",
+      "process_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A command a held computer ran in the background, or its kept end"
+  },
+  {
+    "command": [
+      "computers",
       "list"
     ],
     "operationId": "listHeldComputers",

@@ -1594,6 +1594,24 @@ const COMPUTER_CALL_ANSWER = {
 const HELD_MARK = { "x-agentrun-serve": "heldcomputers/1" };
 const HELD_KIND: Json = { enum: [...HELD_KINDS], description: "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone." };
 const HELD_ID = { name: "id", in: "path", required: true, description: "The held computer's id, as POST /computers/held answered it: its run's id.", schema: { type: "string", minLength: 1 } };
+const HELD_PROCESS_ID = { name: "process_id", in: "path", required: true, description: "The process's id on the computer, as POST /computers/held/{id}/exec answered it.", schema: { type: "string", minLength: 1 } };
+/** What became of a command POST /computers/held/{id}/exec started, once its end was kept. */
+const HELD_ENDED_BY = { type: ["string", "null"], enum: ["itself", "release", null], description: "`itself`: it ended on its own (or by a signal you sent); `release`: the computer's release killed it, still running. Null while it runs." };
+/** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
+const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." } });
+const HELD_EXEC_READ = closed({
+  id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
+  argv: { type: "array", items: { type: "string" } },
+  started_at: { type: "number", description: "When it started, in ms since the epoch." },
+  ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
+  exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
+  stdout: HELD_STREAM, stderr: HELD_STREAM,
+}, "A command on the computer: running, or ended (its end as it was kept).");
+const HELD_RELEASED_PROCESSES = {
+  type: "array",
+  description: "What became of each command POST /computers/held/{id}/exec started on it: before the computer was let go, the release read each one's end (killing any still running) and kept it, readable a day with GET /computers/held/{id}/exec/{process_id}. Empty for none.",
+  items: closed({ process_id: { type: "string" }, exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY }),
+};
 const HELD_KEY = { name: "Idempotency-Key", in: "header", required: false, description: `Makes a start safe to retry: a retry under the same key answers the computer the first start got (\`why\` \`replayed\`, with \`Idempotent-Replayed: true\`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most ${MAX_HELD_KEY} characters.`, schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } };
 const HELD_ISOLATION: Json = { enum: [...ISOLATION_NEEDS], description: "The least isolation the computer needs: only providers whose declared configuration isolates at least this much are picked." };
 const HELD_GPU = { ...closed({ type: { type: "string", minLength: 1 }, count: { type: "integer", minimum: 1 } }), description: "GPUs: a type a provider declares (a pick's `gpu.types`) and how many." };
@@ -3325,9 +3343,9 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "releaseHeldComputer", tags: ["computers"], summary: "Let a held computer go",
-      description: `Lets the computer go (its run's release) and waits up to ${RELEASE_MS / 1000} s until its hold reads released and its run has ended: \`run_status\` \`cancelled\` for a computer whose agent never started, as every one these routes hold; still \`queued\` only when its end did not land in time. The computer is deleted with its run's end. One let go already answers released too. The \`id\` of a start still coming up (the one a 202 answered, or an attempt of it not up) lets the whole start go: the attempt it is on now, and any not ended, is let go and read until it ended, no other provider is tried (by this server or another reading the start), and a GET of it is then 409 computer_unavailable; \`run_status\` is the last attempt's. 409 computer_not_released when the hold does not read released in time, or an attempt is not seen to end. 404 for any run that is not a computer these routes started.`,
+      description: `Lets the computer go (its run's release) and waits up to ${RELEASE_MS / 1000} s until its hold reads released and its run has ended: \`run_status\` \`cancelled\` for a computer whose agent never started, as every one these routes hold; still \`queued\` only when its end did not land in time. The computer is deleted with its run's end. Before it is let go, each command POST /computers/held/{id}/exec started on it is read and its end kept (one still running is killed first, \`ended_by\` \`release\`): \`processes\` says what became of each, and GET /computers/held/{id}/exec/{process_id} reads its end for a day after. One let go already answers released too. The \`id\` of a start still coming up (the one a 202 answered, or an attempt of it not up) lets the whole start go: the attempt it is on now, and any not ended, is let go and read until it ended, no other provider is tried (by this server or another reading the start), and a GET of it is then 409 computer_unavailable; \`run_status\` is the last attempt's. 409 computer_not_released when the hold does not read released in time, or an attempt is not seen to end. 404 for any run that is not a computer these routes started.`,
       parameters: [HELD_ID],
-      responses: { "200": json(closed({ id: ref("schemas/Id"), released: { const: true }, run_status: ref("schemas/RunStatus") }), "Let go."), ...errors(401, 404, 409, 429, 500, 503) },
+      responses: { "200": json(closed({ id: ref("schemas/Id"), released: { const: true }, run_status: ref("schemas/RunStatus"), processes: HELD_RELEASED_PROCESSES }), "Let go."), ...errors(401, 404, 409, 429, 500, 503) },
       ...HELD_MARK,
     },
   },
@@ -3361,6 +3379,19 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         "200": json(closed({ id: ref("schemas/Id"), process_id: { type: "string", description: "The process's id on the computer: the `id` process.wait, process.read and process.signal take." }, pid: { type: ["integer", "null"], description: "Its pid on the computer, when the computer says it." } }), "Started."),
         ...errors(401, 404, 409, 422, 429, 500, 503),
         "424": { description: "`upstream_failed`: the computer refused process.start, in its words; its error is in `details.computer_error`. Nothing was started.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/exec/{process_id}": {
+    get: {
+      operationId: "getHeldComputerExec", tags: ["computers"], summary: "A command a held computer ran in the background, or its kept end",
+      description: "A command POST /computers/held/{id}/exec started, or any process on the computer. Its end kept (by the computer's release, which reads each such command before it lets the computer go, or by a read of it here that found it ended) is answered as kept, for a day, the computer gone or not. Otherwise it is read on the computer (a call: it starts the hold's minutes again): `running` true with its streams' ends, or its end, then kept when POST /computers/held/{id}/exec started it. 404 for any run that is not a computer these routes started, and for a process the computer does not have and whose end was not kept (a computer let go included); 424 upstream_failed when the computer refused the read.",
+      parameters: [HELD_ID, HELD_PROCESS_ID],
+      responses: {
+        "200": json(HELD_EXEC_READ, "The command."),
+        ...errors(401, 404, 429, 500),
+        "424": { description: "`upstream_failed`: the computer refused the read, in its words.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
       ...HELD_MARK,
     },

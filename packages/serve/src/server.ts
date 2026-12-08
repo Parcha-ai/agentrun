@@ -104,7 +104,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
 import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
@@ -913,6 +913,7 @@ export const ROUTES: readonly Route[] = [
   { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
+  { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -7203,7 +7204,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getHeldComputer":
       case "releaseHeldComputer":
       case "callHeldComputer":
-      case "execHeldComputer": {
+      case "execHeldComputer":
+      case "getHeldComputerExec": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
@@ -7216,11 +7218,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // with the size the computer got as its env (computers-held.ts sizeEnv).
           const run = await heldRunOf(call, id);
           const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
-          return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run))), { "cache-control": "no-store" });
+          const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
+          // Kept as started, so the computer's release keeps its end for its task and GET (computers-held.ts execStarted).
+          if (typeof started.process_id === "string") await execStarted(heldComputers, run.run_id, started.process_id);
+          return send(res, 200, started, { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];
-        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
+        const processId = found.name === "getHeldComputerExec" && second ? decodeURIComponent(second) : undefined;
+        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
         return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
       }
       case "createPairing":

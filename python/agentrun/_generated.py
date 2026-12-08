@@ -459,6 +459,9 @@ __all__ = [
     "GetHealthResponse",
     "GetHealthResponseChecks",
     "GetHealthResponseReadAhead",
+    "GetHeldComputerExecResponse",
+    "GetHeldComputerExecResponseStderr",
+    "GetHeldComputerExecResponseStdout",
     "GetHeldComputerResponse",
     "GetHeldComputerResponseObject1",
     "GetHeldComputerResponseObject1Gpu",
@@ -1128,6 +1131,7 @@ __all__ = [
     "RegisterRemoteConnectorResponseConnector",
     "RegisterRemoteConnectorResponseConnectorCapabilities",
     "ReleaseHeldComputerResponse",
+    "ReleaseHeldComputerResponseProcessesItem",
     "ReleaseRunComputerBody",
     "ReleaseRunComputerResponse",
     "ReleaseRunComputerResponseHeld",
@@ -4690,6 +4694,26 @@ class GetHeldComputerResponseObject2TriedItem(_GetHeldComputerResponseObject2Tri
     left: str
 
 
+class GetHeldComputerExecResponse(TypedDict):
+    id: Id
+    process_id: str
+    running: bool
+    argv: list[str]
+    started_at: float
+    ended_at: float | None
+    exit_code: int | None
+    signal: str | None
+    ended_by: Literal["itself", "release"] | None
+    stdout: GetHeldComputerExecResponseStdout
+    stderr: GetHeldComputerExecResponseStderr
+
+
+GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str"})
+
+
+GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str"})
+
+
 class ListHeldComputersResponse(TypedDict):
     computers: list[ListHeldComputersResponseComputersItem]
 
@@ -4929,6 +4953,14 @@ class ReleaseHeldComputerResponse(TypedDict):
     id: Id
     released: Literal[True]
     run_status: RunStatus
+    processes: list[ReleaseHeldComputerResponseProcessesItem]
+
+
+class ReleaseHeldComputerResponseProcessesItem(TypedDict):
+    process_id: str
+    exit_code: int | None
+    signal: str | None
+    ended_by: Literal["itself", "release"] | None
 
 
 class _StartHeldComputerBodyRequired(TypedDict):
@@ -14179,6 +14211,7 @@ OPERATIONS: dict[str, Operation] = {
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14558,6 +14591,10 @@ class ComputersResource(Group):
     def get(self, id: str, *, timeout: float | None = None) -> GetHeldComputerResponse:
         """A held computer: where its start is, or the computer (GET /computers/held/{id})."""
         return self._call("getHeldComputer", (id,), None, None, timeout=timeout)
+
+    def get_held_computer_exec(self, id: str, process_id: str, *, timeout: float | None = None) -> GetHeldComputerExecResponse:
+        """A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id})."""
+        return self._call("getHeldComputerExec", (id, process_id), None, None, timeout=timeout)
 
     def list(self, *, timeout: float | None = None) -> ListHeldComputersResponse:
         """The computers held for you now (GET /computers/held)."""
