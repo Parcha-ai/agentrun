@@ -110,6 +110,18 @@ describe("FalModels", () => {
     expect(page.host.textContent).not.toContain("Those prices are not used");
   });
 
+  it("offers any fal model, priced at fal's rate, which saves [\"*\"] alone; picking a model then lists that model alone", async () => {
+    const page = await render({ fal: { permission: "ask", models: ["fal-ai/flux/schnell"] } } as ToolSettings);
+    await click(page.byText("Any fal model (priced at fal's rate)")!);
+    expect(page.last()).toEqual({ fal: { permission: "ask", models: ["*"] } });
+    expect(page.listed("*")!.textContent).toContain("Any fal model");
+    expect(page.listed("fal-ai/flux/schnell")).toBeNull();
+    expect(page.byText("Any fal model (priced at fal's rate)")).toBeUndefined();
+    await click(page.button("Add fal-ai/new-image"));
+    expect(page.last()).toEqual({ fal: { permission: "ask", models: ["fal-ai/new-image"] } });
+    expect(page.listed("*")).toBeNull();
+  });
+
   it("removing the last model drops the models key alone", async () => {
     const page = await render({ fal: { permission: "allow", models: ["fal-ai/flux/schnell"] } } as ToolSettings);
     await click(page.button("Remove fal-ai/flux/schnell"));
