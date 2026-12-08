@@ -114,7 +114,8 @@ export const startingImage = (entry: Pick<ProviderEntry, "namedImage" | "default
  * the image its computer starts from in place of the configuration's where the caller gives one (`caller`). A name a
  * configuration has selects it (configurationOf, the operator's here selecting as none does), and none the kind's
  * default. Another name, for a sandbox of a provider that takes its caller's images (entry.images), selects the default
- * configuration and is the caller's; a spec likewise where that provider builds them, else why not in words. Undefined
+ * configuration and is the caller's; a spec likewise where that provider builds them, else why not in words; either,
+ * where a server refuses them (entry.images.refused: its machines dial it), refused in those words. Undefined
  * where the name selects nothing: the caller says so in its own words, naming the images there are.
  */
 export function imageChoice<Configuration extends Pick<KindCapabilities, "image">>(
@@ -127,12 +128,15 @@ export function imageChoice<Configuration extends Pick<KindCapabilities, "image"
 	if (isImageSpec(image)) {
 		if (kind !== "sandbox") return { reason: `only a sandbox starts from an image built from a spec, not a ${kind}` };
 		if (takes?.builds !== true) return { reason: `${entry.label} builds no image from a spec${takes ? `: it starts from ${takes.names}` : `: its ${kind} starts from its own images alone`}` };
+		if (takes.refused !== undefined) return { reason: takes.refused };
 		const configuration = configurationOf(serving, undefined, entry.defaultImage?.[kind]);
 		return configuration === undefined ? undefined : { configuration, caller: image };
 	}
 	const named = configurationOf(serving, image === undefined ? undefined : selectingImage(entry, image), entry.defaultImage?.[kind]);
 	if (named !== undefined) return { configuration: named };
 	if (image === undefined || takes === undefined) return undefined;
+	// A server whose machines of it dial it takes none of the caller's images (descriptor.ts dialImages).
+	if (takes.refused !== undefined) return { reason: takes.refused };
 	const configuration = configurationOf(serving, undefined, entry.defaultImage?.[kind]);
 	return configuration === undefined ? undefined : { configuration, caller: image };
 }

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
 import { E2BProvider } from "../dist/e2b.js";
-import { builtImageName, callerImageKey, defineProvider, descriptorProblems, entryOf, imageChoice, imageEnvStep, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec, PROVIDERS } from "../dist/index.js";
+import { builtImageName, callerImageKey, defineProvider, descriptorProblems, dialImages, entryOf, imageChoice, imageEnvStep, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec, PROVIDERS } from "../dist/index.js";
 import { ModalProvider } from "../dist/modal.js";
 import { routeComputer } from "../dist/route.js";
 
@@ -107,6 +107,20 @@ test("imageChoice: a configuration's name selects it; another name is the caller
 	assert.deepEqual(imageChoice(builds, serving(builds), SPEC, "sandbox"), { configuration: serving(builds)[0], caller: SPEC });
 	assert.deepEqual(imageChoice(builds, [DESKTOP], SPEC, "desktop"), { reason: "only a sandbox starts from an image built from a spec, not a desktop" });
 	assert.equal(imageChoice(builds, [DESKTOP], "python:3.12-slim", "desktop"), undefined, "a desktop starts from its provider's images alone");
+});
+
+test("dialImages: on a server whose machines dial it, a provider's caller images are refused in words naming its connect setting and exec, a configuration's own image still selected; a descriptor may not say refused itself", () => {
+	const modal = PROVIDERS.find((one) => one.id === "modal");
+	const dialed = { ...entryOf(modal), ...dialImages(modal) };
+	const serving = dialed.capabilities.filter((one) => one.kind === "linux");
+	for (const image of ["python:3.12-slim", "im-AbCdEf0123456789", SPEC]) {
+		const chosen = imageChoice(dialed, serving, image, "sandbox");
+		assert.match(chosen?.reason ?? "", /^Modal's machines here dial this server, which starts them with the box image's agentrun-dial: .* set modalConnect to exec to start one$/, JSON.stringify(image));
+		assert.ok("configuration" in imageChoice(entryOf(modal), serving, image, "sandbox"), "on exec it is taken");
+	}
+	assert.ok("configuration" in imageChoice(dialed, serving, undefined, "sandbox"), "its own image");
+	assert.deepEqual(dialImages(PROVIDERS.find((one) => one.images === undefined)), {}, "a provider that takes none: nothing");
+	assert.ok(descriptorProblems({ ...modal, images: { ...modal.images, refused: "no" } }).some((one) => /images\.refused is a server's/.test(one)));
 });
 
 test("over the real providers: a spec routes to the three that build one, each other skipped saying why; a spec with an exact type, a GPU snapshot or a kept computer is refused in words", () => {

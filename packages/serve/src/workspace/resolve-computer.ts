@@ -28,7 +28,7 @@
 import { noExecWords } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -266,12 +266,13 @@ type HereFields = {
  *  reader of an entry's mounts (Settings → Computers, the claim, a run's start, its shell) reads this, so the
  *  provider made with those keys and the server agree on what it mounts. `options`: the create() options its server
  *  settings give (computer-keys.ts settingOptions): where its machines dial this server by them, mountsOf leaves out
- *  the Archil mount, so its folder is synced where Archil's would be. */
+ *  the Archil mount, so its folder is synced where Archil's would be, and its caller images are refused (dialImages). */
 export function entryHere<Entry extends HereFields>(entry: Entry, set: (name: string) => boolean, options: Readonly<Record<string, unknown>> = {}): Entry {
   const named = entry.imageEnv !== undefined && set(entry.imageEnv);
   const dial = dials(entry, options);
   if (entry.mountsWith === undefined && !named && !dial) return entry;
-  return { ...entry, ...mountsOf(entry as unknown as Parameters<typeof mountsOf>[0], set, dial), ...(named ? { imageNamed: true as const } : {}) };
+  // A machine that dials runs the box image's agentrun-dial: no caller's image is taken (dialImages).
+  return { ...entry, ...mountsOf(entry as unknown as Parameters<typeof mountsOf>[0], set, dial), ...(dial ? dialImages(entry as unknown as Parameters<typeof dialImages>[0]) : {}), ...(named ? { imageNamed: true as const } : {}) };
 }
 
 /** Whether a computer of `entry` made with `options` dials this server (the computer package's connectOf). A connect it

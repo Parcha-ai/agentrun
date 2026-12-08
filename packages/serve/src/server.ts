@@ -296,6 +296,7 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
+import { settingOptions } from "./computer-keys.js";
 import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, inArchilMode, loadArchilSettings, noExecRegionOf, noExecWords, runDiskKept, runDiskKey } from "./archil-settings.js";
 import { learningWorkKey } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
@@ -8499,7 +8500,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
   // A provider is ready for one as the create of a computer held with no agent checks it (computerReady with noFolder): it
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
-  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
+  // Its server settings too, as the claim's registry reads them (settingOptions): a provider whose machines dial this
+  // server offers no caller image (descriptor.ts dialImages), so no start of one is made to be refused at its claim.
+  const heldComputers: ComputersDeps = { providers: async () => {
+    const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
+    return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
+  }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId) };

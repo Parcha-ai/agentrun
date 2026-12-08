@@ -551,6 +551,20 @@ test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that n
   assert.match((await resolveHere({ kind: "desktop", provider: "e2b", image: "windows" }, 2, named, side)).refused, /E2B has no desktop image "windows"\. It offers the desktop image osworld-ubuntu/);
 });
 
+test("on a server whose Modal machines dial it, an agent's Modal sandbox from the caller's own image (a name, an im- id, a spec) is refused before anything starts, naming modalConnect and exec; its own image still resolves; on exec the same names resolve", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { registryHere, resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-key", MODAL_TOKEN_SECRET: "not-a-secret" }), launch: async () => assert.fail("nothing starts") };
+  const dialed = await registryHere(real, async () => undefined, (id) => (id === "modal" ? { connect: "dial" } : {}));
+  for (const image of ["python:3.12-slim", "im-AbCdEf0123456789", { from: "python:3.12-slim", build: ["pip install requests"] }]) {
+    const refused = (await resolveHere({ kind: "sandbox", provider: "modal", image }, 2, dialed, side)).refused;
+    assert.match(refused ?? "", /Modal's machines here dial this server.*agentrun-dial.*modalConnect.*exec/, JSON.stringify(image));
+    assert.equal((await resolveHere({ kind: "sandbox", provider: "modal", image }, 2, real, side)).refused, undefined, `exec: ${JSON.stringify(image)}`);
+  }
+  assert.equal((await resolveHere({ kind: "sandbox", provider: "modal" }, 2, dialed, side)).refused, undefined, "its own image on dial");
+});
+
 test("a sandbox started from the caller's own image, by name or built from a spec, holds the run's folder synced in Mode 2, never Archil's mount (its client is in the provider's own image alone); the provider's own image keeps Archil's", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { resolveComputer: resolveHere } = await import("../dist/workspace/index.js");

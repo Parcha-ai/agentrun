@@ -1038,6 +1038,28 @@ test("GET /computers/providers on a server whose clock is past the shipped table
   assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
 });
 
+test("a provider whose machines dial this server takes no caller image, a name, an im- id or a spec: its pick lists no own_images, the router skips it saying why, and a start that names it is refused before any run is made, naming its connect setting and exec", async () => {
+  const dialed = async () => (await registryHere({ PROVIDERS }, async () => undefined, (id) => (id === "modal" ? { connect: "dial" } : {}))).PROVIDERS;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal", "daytona"], providers: dialed, table: [] });
+  const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", provider: "modal" }) })).body;
+  const pick = listed.picks.find((one) => one.provider === "modal");
+  assert.equal(pick?.own_images, null, `a dial pick offers no image of the caller's: ${JSON.stringify(listed)}`);
+  const words = /Modal's machines here dial this server.*agentrun-dial.*modalConnect.*exec/;
+  for (const image of ["python:3.12-slim", "im-AbCdEf0123456789", { from: "python:3.12-slim", build: ["pip install requests"] }]) {
+    const routed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", ...(typeof image === "string" ? { image } : {}) }) })).body;
+    if (typeof image === "string") assert.match(routed.skipped.find((one) => one.provider === "modal")?.reason ?? "", words, JSON.stringify(routed));
+    await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { image } } }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.match(error.message, words);
+      return true;
+    }, JSON.stringify(image));
+  }
+  assert.deepEqual(routes.bodies, [], "no run made: nothing was created");
+  // Its own image (none asked) still starts there.
+  const own = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal" } });
+  assert.equal(own.status, 201, JSON.stringify(own.body));
+});
+
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {
   const spec = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
   const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });

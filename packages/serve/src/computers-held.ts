@@ -330,8 +330,9 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
   const chosen = entry ? imageChoice(entry, serving, needs.image, kind) : undefined;
   const configuration = chosen !== undefined && "configuration" in chosen ? chosen.configuration : undefined;
   const gpu = configuration?.gpu;
-  // A sandbox's own images, where its provider takes them: what a name is there, and whether it builds a spec.
-  const own = kind === "sandbox" ? entry?.images : undefined;
+  // A sandbox's own images, where its provider takes them here: what a name is there, and whether it builds a spec.
+  // None where this server refuses them (its machines dial it: descriptor.ts dialImages).
+  const own = kind === "sandbox" && entry?.images?.refused === undefined ? entry?.images : undefined;
   const imaged = serving.filter((one) => one.type === undefined || one.size === undefined);
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
