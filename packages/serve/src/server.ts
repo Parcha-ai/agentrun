@@ -2753,6 +2753,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Where the files routes find uploads now: the uploads disk in Mode 2, else this data directory. `make`: an upload,
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
+  /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
+  let uploadsIndexing: Promise<void> | undefined;
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
   let stopUploadRetention: (() => Promise<void>) | undefined;
   if (uploadRetention !== undefined) {
@@ -7477,14 +7479,26 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // This server's own: its uploads, newest first, a page at a time, so an id is never lost with the answer that gave it.
         const limit = limitOf(url.searchParams.get("limit"));
         const offset = cursorOf(url.searchParams.get("cursor"));
-        const ids = await kept.ids();
-        if (workspaceNow() === undefined) {
+        const workspace = workspaceNow();
+        if (workspace === undefined) {
+          const ids = await kept.ids();
           const files = (await Promise.all(ids.slice(offset, offset + limit).map((fileId) => kept.get(fileId)))).filter((file) => file !== null);
           return send(res, 200, { files, next_cursor: nextCursor(offset + limit, ids.length) });
         }
         // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
         // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
-        // Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote read), taken in order.
+        // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
+        // index is then made once, in the background. Records are read FILE_LIST_BATCH at a time in parallel (each may be a
+        // remote read), taken in order.
+        const indexed = await kept.idsIn?.(workspace);
+        if (indexed === undefined && kept.index && !uploadsIndexing) {
+          const index = kept.index.bind(kept);
+          uploadsIndexing = outsideWorkspace(index)
+            .then(() => void log?.(logLine("uploads_indexed", {})))
+            .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
+            .finally(() => (uploadsIndexing = undefined));
+        }
+        const ids = indexed ?? (await kept.ids());
         const files: UploadedFile[] = [];
         let skipped = 0;
         let more = false;
