@@ -106,7 +106,10 @@ type Kept = { at: number; page: FalCatalogPage };
 const kept = new Map<string, Kept>();
 
 /** Forgets every kept answer (tests). */
-export const forgetFalCatalog = (): void => kept.clear();
+export const forgetFalCatalog = (): void => {
+  kept.clear();
+  tried.clear();
+};
 
 /** One page of fal's catalog for `query`, kept CACHE_MS. A 429 is 424 `upstream_failed` with fal's wait
  *  (`retry_after_ms`); any other failure is 424 too, in words; never an empty list. */
@@ -194,10 +197,16 @@ export function offerOf(model: FalCatalogModel, derived?: FalDerived): FalOffere
   return { ...model, priced_by: by === "count" ? "count" : "length" };
 }
 
+/** When each model was last read for a listing (offeredModels), by a count that only rises: the least recently tried go
+ *  first, so models whose reads keep failing (never kept) can't take every listing's reads. At most TRIED_MAX kept. */
+const tried = new Map<string, number>();
+let tries = 0;
+const TRIED_MAX = 2000;
+
 /** `models` as offered (offerOf), each video model that only a length rule from fal's OpenAPI could price read through
  *  `lengths`: the reading kept for it (an hour) when there is one, else at most FAL_OFFER_LOOKUPS read anew, together,
- *  within FAL_OFFER_LOOKUP_MS. A model whose reading is not known (past the cap, or a read that failed) is left out, and
- *  a later listing reads it. */
+ *  within FAL_OFFER_LOOKUP_MS, those never tried or tried longest ago first. A model whose reading is not known (past the
+ *  cap, or a read that failed) is left out, and a later listing reads it. */
 async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLengthRules, signal?: AbortSignal): Promise<FalOfferedModel[]> {
   const needs = models.filter((model) => falPricedBy(model.id) === "count" && model.category.endsWith("-to-video") && derivesLength(model.id, "seconds"));
   const derived = new Map<string, FalDerived>();
@@ -205,7 +214,15 @@ async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLen
     const known = lengths.known(model.id);
     if (known) derived.set(model.id, known);
   }
-  const reads = needs.filter((model) => !derived.has(model.id)).slice(0, FAL_OFFER_LOOKUPS);
+  const reads = needs
+    .filter((model) => !derived.has(model.id))
+    .sort((a, b) => (tried.get(a.id) ?? -1) - (tried.get(b.id) ?? -1))
+    .slice(0, FAL_OFFER_LOOKUPS);
+  for (const model of reads) {
+    tried.delete(model.id);
+    tried.set(model.id, (tries += 1));
+  }
+  while (tried.size > TRIED_MAX) tried.delete(tried.keys().next().value!);
   if (reads.length) {
     const within = AbortSignal.timeout(FAL_OFFER_LOOKUP_MS);
     const bound = signal ? AbortSignal.any([signal, within]) : within;
