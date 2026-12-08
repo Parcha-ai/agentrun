@@ -151,6 +151,9 @@ test("a run's bill on this server's figures never passes its cap: a job booked p
   assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: null, lines: lines(0.3, 0, 0, 0) }).bill_usd, null);
   assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: 0.6, lines: lines(0.3, 0, null, 0) }).bill_usd, null);
   assert.equal(learningSpendOf({ capUsd: 1, usd: null, billableUsd: null, lines: lines(0, 0, 0, 0) }).bill_usd, null);
+  // A job known only as a bound (its usd passed as null) bills nothing known, capped or not, whatever its billable figure.
+  assert.equal(learningSpendOf({ capUsd: null, usd: null, billableUsd: 5, lines: lines(0, 0, 0, 0) }).bill_usd, null);
+  assert.equal(learningSpendOf({ capUsd: 1, usd: null, billableUsd: 0.5, lines: lines(0, 0, 0, 0) }).bill_usd, null);
 });
 
 // A host's run is capped by its limits (the run's allowances and other spend), the cap their sum; a plain run by

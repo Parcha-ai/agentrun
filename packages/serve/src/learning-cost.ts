@@ -373,23 +373,30 @@ export type LearningSpendKind = (typeof LEARNING_SPEND_KINDS)[number];
  *  bill never passes it for learning). Null when the line, or one before it, is unknown: never $0 for unknown. */
 export type LearningSpendLine = { readonly kind: LearningSpendKind; readonly usd: number | null; readonly billable_usd: number | null; readonly absorbed_usd: number | null };
 /** A run's learning spend split at its cap (GET /runs/{id} `cost.learning_spend`): `room_usd`, what its cap left its
- *  learning after its job (null with no cap, or a job's cost unknown); the lines; and their billable and absorbed sums
- *  (null once one is). */
-export type LearningSpend = { readonly room_usd: number | null; readonly billable_usd: number | null; readonly absorbed_usd: number | null; readonly lines: readonly LearningSpendLine[] };
+ *  learning after its job (null with no cap, or a job's cost unknown); the lines; their billable and absorbed sums
+ *  (null once one is); and `bill_usd`, the run's whole bill on these figures, never past its cap. */
+export type LearningSpend = { readonly room_usd: number | null; readonly billable_usd: number | null; readonly absorbed_usd: number | null; readonly bill_usd: number | null; readonly lines: readonly LearningSpendLine[] };
 
 /** The one rule a run's learning spend is split by (learningSpendOf): the room is `capUsd` (read at `rate`, the run's
  *  highest rate on a run with rates, so it is in the same dollars as the job's `usd`) less the job's `usd`, never below
  *  0; each line in LEARNING_SPEND_KINDS order takes what is left of it as billable, and the rest of the line is absorbed.
  *  So the job and the billable learning never pass the cap together. With no cap every line is billable and none
  *  absorbed. A job's cost unknown leaves every split unknown; a line's unknown leaves it and every line after it
- *  unknown. */
-export function learningSpendOf(input: { readonly capUsd: number | null; readonly usd: number | null; readonly rate?: number; readonly lines: Readonly<Record<LearningSpendKind, number | null>> }): LearningSpend {
+ *  unknown. `bill_usd`: the job's `billableUsd` (its `cost.billable_usd`; `usd` when not given), never more than the
+ *  cap, and the billable learning. The job alone can pass its cap (`cap_pricing: "expected"`, a cache miss), and that
+ *  excess is the host's as absorbed learning is, so the bill is at most the cap. Null when a part is unknown. */
+export function learningSpendOf(input: { readonly capUsd: number | null; readonly usd: number | null; readonly billableUsd?: number | null; readonly rate?: number; readonly lines: Readonly<Record<LearningSpendKind, number | null>> }): LearningSpend {
   const sum = (parts: readonly (number | null)[]): number | null => (parts.some((one) => one === null) ? null : noiseOff(parts.reduce<number>((total, one) => total + one!, 0)));
+  // A job whose `usd` is unknown or only a bound (passed as null) bills nothing known, whatever its billable figure says.
+  const job = input.usd === null ? null : input.billableUsd === undefined ? input.usd : input.billableUsd;
+  const billOf = (jobBill: number | null, learning: number | null): number | null => (jobBill === null || learning === null ? null : noiseOff(jobBill + learning));
   if (input.capUsd === null) {
     const lines = LEARNING_SPEND_KINDS.map((kind): LearningSpendLine => ({ kind, usd: input.lines[kind], billable_usd: input.lines[kind], absorbed_usd: 0 }));
-    return { room_usd: null, billable_usd: sum(lines.map((one) => one.billable_usd)), absorbed_usd: 0, lines };
+    const billable_usd = sum(lines.map((one) => one.billable_usd));
+    return { room_usd: null, billable_usd, absorbed_usd: 0, bill_usd: billOf(job, billable_usd), lines };
   }
-  const room = input.usd === null ? null : noiseOff(Math.max(0, input.capUsd / (input.rate ?? 1) - input.usd));
+  const cap = input.capUsd / (input.rate ?? 1);
+  const room = input.usd === null ? null : noiseOff(Math.max(0, cap - input.usd));
   let left = room;
   const lines = LEARNING_SPEND_KINDS.map((kind): LearningSpendLine => {
     const usd = input.lines[kind];
@@ -401,5 +408,6 @@ export function learningSpendOf(input: { readonly capUsd: number | null; readonl
     left = noiseOff(left - billable);
     return { kind, usd, billable_usd: billable, absorbed_usd: noiseOff(usd - billable) };
   });
-  return { room_usd: room, billable_usd: sum(lines.map((one) => one.billable_usd)), absorbed_usd: sum(lines.map((one) => one.absorbed_usd)), lines };
+  const billable_usd = sum(lines.map((one) => one.billable_usd));
+  return { room_usd: room, billable_usd, absorbed_usd: sum(lines.map((one) => one.absorbed_usd)), bill_usd: billOf(room === null || job === null ? null : Math.min(cap, job), billable_usd), lines };
 }

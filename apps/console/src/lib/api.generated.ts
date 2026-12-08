@@ -361,6 +361,7 @@ export interface components {
       room_usd: number | null;
       billable_usd: number | null;
       absorbed_usd: number | null;
+      bill_usd: number | null;
       lines: {
         kind: "compile" | "followup" | "check" | "shadow";
         usd: number | null;

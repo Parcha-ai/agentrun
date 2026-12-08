@@ -3807,6 +3807,7 @@ class CostLearningSpend(TypedDict):
     room_usd: float | None
     billable_usd: float | None
     absorbed_usd: float | None
+    bill_usd: float | None
     lines: list[CostLearningSpendLinesItem]
 
 

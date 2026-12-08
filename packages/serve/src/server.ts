@@ -2640,9 +2640,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
     // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
     // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
+    // `bill_usd` takes the job's `billable_usd` at most up to the cap: a cache miss can book the job alone past it.
     const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
     const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
-    const learning_spend = learningSpendOf({ capUsd, usd: cost.upper_bound === true ? null : all.usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
+    const learning_spend = learningSpendOf({ capUsd, usd: cost.upper_bound === true ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
     return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
   // The agents accessor the routes call, over the one store (module A): the agents-store functions, with the run-row reads

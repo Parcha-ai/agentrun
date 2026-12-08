@@ -649,6 +649,7 @@ export type Cost = {
     room_usd: number | null;
     billable_usd: number | null;
     absorbed_usd: number | null;
+    bill_usd: number | null;
     lines: Array<{
       kind: "compile" | "followup" | "check" | "shadow";
       usd: number | null;
