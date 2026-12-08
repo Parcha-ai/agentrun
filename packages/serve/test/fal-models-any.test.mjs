@@ -10,11 +10,12 @@ import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_PRICING_PATH, falDescription, falJob, forgetGatewayPrices } from "../dist/fal-gateway.js";
+import { FAL_PRICING_PATH, falDescription, falJob, falToolOf, forgetGatewayPrices } from "../dist/fal-gateway.js";
+import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
 import { FAL_ANY_MODEL, falModelsIssues, falModelsOf } from "../dist/fal-gateway-models.js";
 import { agentPackage } from "../dist/agent-package.js";
 import { readPackage } from "../dist/templates.js";
-import { scratch, serve } from "./support.mjs";
+import { scratch, serve, withEnv } from "./support.mjs";
 
 const BASE = "https://gw-any.example";
 const KEY = "sk-run-key-any";
@@ -130,4 +131,44 @@ test("POST /agents and the definition's update keep [\"*\"]; a mixed list is ref
   assert.ok([200, 201].includes(updated.status), JSON.stringify(updated.body));
   const back = await api("PUT", `/agents/${made.body.agent_id}/definition`, { definition: definition(["*"]) });
   assert.ok([200, 201].includes(back.status), JSON.stringify(back.body));
+});
+
+// An inline run's agent (POST /runs with `external`): the same check as a saved agent's, and the definition it keeps is
+// the one its run's fal tool is bound from.
+const inline = (models) => ({
+  external: { source: "src", kind: "media", id: `any-${models.length}`, version: 1 },
+  definition: { name: "Inline fal", instructions: "Make it.", harness: "pi", skills: [], tools: ["read", "fal"], tool_settings: { fal: { models } }, learning: false },
+  input: { content: "Make a zebra." },
+});
+
+test("an inline run's agent with [\"*\"] is taken and kept as written, and its fal tool runs an unlisted model it can price; a mixed list is refused 422 in the same words", { timeout: 120_000 }, async (t) => {
+  // A server on the model gateway, where the fal tool runs.
+  withEnv(t, { AGENT_MODEL_BASE_URL: BASE }, ["FAL_KEY", "AGENT_FAL_PRICES"]);
+  const { api } = await serve(t, { runner: false });
+  const started = await api("POST", "/runs", inline(["*"]));
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const run = await api("GET", `/runs/${started.body.run_id ?? started.body.id}`);
+  const agentId = run.body.agent_id ?? run.body.agent?.id;
+  const agent = await api("GET", `/agents/${agentId}`);
+  const models = agent.body.definition.tool_settings.fal.models;
+  assert.deepEqual(models, ["*"]);
+  // The tool a run of it binds, from that kept definition, on the gateway: an unlisted model priced live, held and run.
+  const env = { AGENT_MODEL_BASE_URL: BASE };
+  layGatewayRunKey(env, { origin: BASE, key: () => KEY });
+  const tool = falToolOf({ env, toolSettings: { fal: { models } } }, () => localWorkspace(mkdtempSync(join(tmpdir(), "fal-any-inline-"))), async () => ({}));
+  forgetGatewayPrices();
+  const gw = gateway({ ...priced(FLUX, 0.003, "megapixels"), ...taken(FLUX) });
+  const admits = [];
+  const was = globalThis.fetch;
+  globalThis.fetch = gw.fetch;
+  try {
+    const out = await bookedIn({ call: "call-1", paid: { admit: async (request) => (admits.push(request), {}), settle: async () => {} } }, () => tool.execute({ model: FLUX, input: { prompt: "a zebra", image_size: "square_hd" } }, undefined, {}));
+    assert.equal(out.details.ok, true, JSON.stringify(out.details));
+  } finally {
+    globalThis.fetch = was;
+  }
+  assert.equal(admits[0]?.holdUsd, 0.006);
+  const mixed = await api("POST", "/runs", inline(["*", FLUX]));
+  assert.equal(mixed.status, 422, JSON.stringify(mixed.body));
+  assert.match(JSON.stringify(mixed.body), /\\"\*\\" stands alone, for any fal model this server can price/);
 });
