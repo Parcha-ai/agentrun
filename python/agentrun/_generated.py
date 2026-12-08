@@ -131,6 +131,8 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostLearningSpend",
+    "CostLearningSpendLinesItem",
     "CostLimits",
     "CostLimitsAllowancesItem",
     "CostPlan",
@@ -1242,6 +1244,8 @@ __all__ = [
     "RunLearningWorkDroppedItem",
     "RunLearningWorkflowsItem",
     "RunList",
+    "RunListWorkingItem",
+    "RunListWorkingItemCost",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -3038,7 +3042,7 @@ class _ListLearningAuditsResponseAuditsItemRequired(TypedDict):
 
 class ListLearningAuditsResponseAuditsItem(_ListLearningAuditsResponseAuditsItemRequired, total=False):
     turn: str
-    skipped: Literal["no allowance"]
+    skipped: Literal["learning_bound", "no allowance"]
     parked: Literal[True]
 
 
@@ -3740,6 +3744,7 @@ class _RunListRequired(TypedDict):
 class RunList(_RunListRequired, total=False):
     scope: Literal["active", "review"]
     observed_at: str
+    working: list[RunListWorkingItem]
 
 
 class _RunSummaryRequired(TypedDict):
@@ -3814,6 +3819,7 @@ class Cost(_CostRequired, total=False):
     shadow_usd: float | None
     check_usd: float | None
     share_usd: float | None
+    learning_spend: CostLearningSpend
     plan: CostPlan
 
 
@@ -3842,6 +3848,21 @@ class _CostTokensRequired(TypedDict):
 class CostTokens(_CostTokensRequired, total=False):
     requests: int
     unmetered: int
+
+
+class CostLearningSpend(TypedDict):
+    room_usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
+    bill_usd: float | None
+    lines: list[CostLearningSpendLinesItem]
+
+
+class CostLearningSpendLinesItem(TypedDict):
+    kind: Literal["compile", "followup", "check", "shadow"]
+    usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
 
 
 class CostPlan(TypedDict):
@@ -4060,7 +4081,7 @@ class RunErrorDetails(TypedDict):
 
 class _RunSummaryLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 
@@ -4180,6 +4201,21 @@ class _RunSummaryWorkflowCallsItemRequired(TypedDict):
 
 class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=False):
     draft: Literal[True]
+
+
+class RunListWorkingItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: Literal["working"]
+    state: str
+    cost: RunListWorkingItemCost
+    behind: bool
+    held: bool
+
+
+class RunListWorkingItemCost(TypedDict):
+    usd: float | None
+    cap_usd: float | None
 
 
 class SetSourceSyncBody(TypedDict):
@@ -7317,7 +7353,7 @@ class RunComputerHeld(_RunComputerHeldRequired, total=False):
 
 class _RunLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
 
@@ -7435,7 +7471,7 @@ class RunLearningWork(_RunLearningWorkRequired, total=False):
 
 class RunLearningWorkDroppedItem(TypedDict):
     kind: Literal["replay", "shadow"]
-    reason: Literal["no_budget"]
+    reason: Literal["learning_bound", "no_budget"]
     at: str
     detail: str
 
@@ -7452,7 +7488,7 @@ class RunLearningReceiptItemsItem1(TypedDict):
 
 class RunLearningReceiptItemsItem2(TypedDict):
     kind: Literal["dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
 
 
 class RunLearningReceiptItemsItem3(TypedDict):
@@ -7530,7 +7566,7 @@ class RunLearningReceiptItemsItem12(TypedDict):
 class RunLearningReceiptItemsItem13(TypedDict):
     kind: Literal["compile"]
     outcome: Literal["refused"]
-    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+    reason: Literal["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
 
 
 class RunLearningReceiptItemsItem14(TypedDict):
@@ -9622,7 +9658,7 @@ GetRunLearningResponse: TypeAlias = "GetRunLearningResponseObject | None"
 class _GetRunLearningResponseObjectRequired(TypedDict):
     run: str
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
     seed: str | None
@@ -9669,11 +9705,15 @@ class GetRunLearningResponseObjectProblemsItem(_GetRunLearningResponseObjectProb
     path: str
 
 
-class GetRunLearningResponseObjectCompiled(TypedDict):
+class _GetRunLearningResponseObjectCompiledRequired(TypedDict):
     workflow: str
     attempts: list[GetRunLearningResponseObjectCompiledAttemptsItem]
     digest: str | None
     promoted: bool | None
+
+
+class GetRunLearningResponseObjectCompiled(_GetRunLearningResponseObjectCompiledRequired, total=False):
+    stopped: Literal["learning_bound"]
 
 
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
@@ -9695,7 +9735,7 @@ class GetRunLearningResponseObjectCompile2(TypedDict):
 
 class GetRunLearningResponseObjectCompile3(TypedDict):
     outcome: Literal["refused"]
-    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+    reason: Literal["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
 
 
 class GetRunLearningResponseObjectCompile4(TypedDict):
@@ -10113,7 +10153,7 @@ class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemSteps
 
 class TimelineRowLearning(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 
@@ -14418,7 +14458,7 @@ OPERATIONS: dict[str, Operation] = {
     "handBackRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/hand-back", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearning": Operation(method="GET", path="/runs/{run_id}/learning", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "sendMessage": Operation(method="POST", path="/runs/{run_id}/messages", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -15243,9 +15283,9 @@ class RunsResource(Group):
         """What the run proposed, file by file (GET /runs/{run_id}/learning/diff)."""
         return self._call("getRunLearningDiff", (run_id,), None, None, timeout=timeout)
 
-    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, timeout: float | None = None) -> ListAllRunsResponse:
+    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
         """Every agent's runs, newest first (GET /runs)."""
-        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model}, timeout=timeout)
+        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view}, timeout=timeout)
 
     def message(self, run_id: str, body: SendMessageBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> SendMessageResponse:
         """Send the run a message (POST /runs/{run_id}/messages)."""

@@ -372,6 +372,18 @@ export type RunList = {
   next_cursor: string | null;
   scope?: "active" | "review";
   observed_at?: string;
+  working?: Array<{
+    run_id: string;
+    agent_id: string;
+    status: "working";
+    state: string;
+    cost: {
+      usd: number | null;
+      cap_usd: number | null;
+    };
+    behind: boolean;
+    held: boolean;
+  }>;
 };
 
 export type RunSummary = {
@@ -520,7 +532,7 @@ export type RunSummary = {
   error?: RunError | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
     workflows?: Array<{
       file: string;
@@ -650,6 +662,18 @@ export type Cost = {
   shadow_usd?: number | null;
   check_usd?: number | null;
   share_usd?: number | null;
+  learning_spend?: {
+    room_usd: number | null;
+    billable_usd: number | null;
+    absorbed_usd: number | null;
+    bill_usd: number | null;
+    lines: Array<{
+      kind: "compile" | "followup" | "check" | "shadow";
+      usd: number | null;
+      billable_usd: number | null;
+      absorbed_usd: number | null;
+    }>;
+  };
   plan?: {
     requests: number;
     tokens: number;
@@ -902,7 +926,7 @@ export type Run = {
   };
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
     at: string;
     workflows?: Array<{
@@ -981,7 +1005,7 @@ export type Run = {
     deadline_at: string | null;
     dropped?: Array<{
       kind: "replay" | "shadow";
-      reason: "no_budget";
+      reason: "learning_bound" | "no_budget";
       at: string;
       detail: string;
     }>;
@@ -993,7 +1017,7 @@ export type Run = {
       why: "agent" | "server" | "use" | "other_disk";
     } | {
       kind: "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
     } | {
       kind: "corrections_added";
       count: number;
@@ -1043,7 +1067,7 @@ export type Run = {
     } | {
       kind: "compile";
       outcome: "refused";
-      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+      reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
     } | {
       kind: "compile";
       outcome: "errored";
@@ -1360,7 +1384,7 @@ export type TimelineRow = {
   tool_result_text?: string | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
   };
 };
@@ -2123,7 +2147,7 @@ export type ListLearningAuditsResponse = {
     shadow_cost: number | null;
     at: string;
     turn?: string;
-    skipped?: "no allowance";
+    skipped?: "learning_bound" | "no allowance";
     parked?: true;
   }>;
 };
@@ -6273,7 +6297,7 @@ export type HandBackRunComputerResponse = {
 export type GetRunLearningResponse = {
   run: string;
   state: "seeded" | "reflecting" | "merged" | "dropped";
-  reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+  reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
   detail: string | null;
   at: string;
   seed: string | null;
@@ -6306,6 +6330,7 @@ export type GetRunLearningResponse = {
     }>;
     digest: string | null;
     promoted: boolean | null;
+    stopped?: "learning_bound";
   } | null;
   draft_errors: Array<string>;
   compile: {
@@ -6318,7 +6343,7 @@ export type GetRunLearningResponse = {
     first_error: string | null;
   } | {
     outcome: "refused";
-    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+    reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
   } | {
     outcome: "errored";
     reason: string;
@@ -6374,6 +6399,7 @@ export interface ListAllRunsParams {
   from?: string;
   to?: string;
   model?: string;
+  view?: "light";
 }
 export type ListAllRunsResponse = RunList;
 
@@ -9164,7 +9190,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   handBackRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearning: {"method":"GET","path":"/runs/{run_id}/learning","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
