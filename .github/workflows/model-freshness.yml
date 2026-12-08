@@ -1,8 +1,9 @@
 name: Model freshness daily
 
-# Says when serve's model list falls behind (scripts/model-freshness.mjs), every day: pi-ai's catalog against npm's
-# latest, OpenRouter's public model list (new models and list prices), each model vendor's own list where its key is a
-# secret here, and the model gateway's list where its URL is. Report only: what is behind goes in one issue, opened or
+# Says when serve's model list falls behind (scripts/model-freshness.mjs), every day. OpenRouter's public model list (new
+# models and list prices, no key) is the first source; then pi-ai's catalog against npm's latest; each model vendor's own
+# list where its key is a secret here (MODEL_FRESHNESS_<vendor>_API_KEY), as a cross-check; and the model gateway's list
+# where its URL is. Report only: what is behind goes in one issue, opened or
 # rewritten each day and closed once nothing is, instead of a red run. A vendor or gateway with no secret is not
 # checked, and the issue says so; a check that fails keeps the issue open.
 on:
@@ -80,6 +81,11 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.MODEL_FRESHNESS_GEMINI_API_KEY }}
           XAI_API_KEY: ${{ secrets.MODEL_FRESHNESS_XAI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.MODEL_FRESHNESS_DEEPSEEK_API_KEY }}
+          META_API_KEY: ${{ secrets.MODEL_FRESHNESS_META_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.MODEL_FRESHNESS_GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.MODEL_FRESHNESS_CEREBRAS_API_KEY }}
+          FIREWORKS_API_KEY: ${{ secrets.MODEL_FRESHNESS_FIREWORKS_API_KEY }}
+          BASETEN_API_KEY: ${{ secrets.MODEL_FRESHNESS_BASETEN_API_KEY }}
           MODEL_GATEWAY_URL: ${{ secrets.MODEL_FRESHNESS_GATEWAY_URL }}
           MODEL_GATEWAY_KEY: ${{ secrets.MODEL_FRESHNESS_GATEWAY_KEY }}
         run: node scripts/model-freshness.mjs --catalog "$RUNNER_TEMP/public-reads/latest-catalog.json" --openrouter "$RUNNER_TEMP/public-reads/openrouter.json" --issue --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

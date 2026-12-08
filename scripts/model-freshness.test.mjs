@@ -299,6 +299,11 @@ test('a vendor pi-ai has no provider for is compared with the gateway\'s routes 
     assert.match(text, /\*\*hostco\*\*: serves `gamma-3`, which the gateway doesn't route\. No longer serves `retired-0`, which the gateway routes\./);
     assert.match(text, /\*\*other\*\*: lists 3 models; nothing to compare \(pi-ai has no provider for it, and no gateway is configured\)\./);
     assert.equal(report({ pinned: '1.8.0', latest: '1.8.0', vendors: { other: none.hostco } }).behind, false);
+    const unread = await checkVendors({ env: { HOSTCO_API_KEY: 'k' }, catalog: {}, gatewayFailed: true, vendors });
+    assert.match(unread.hostco.failed, /the gateway it is compared with could not be read/);
+    const unrouted = await checkVendors({ env: { HOSTCO_API_KEY: 'k' }, catalog: {}, routes: null, vendors });
+    assert.deepEqual(unrouted.hostco, { listed: 3, routesUnknown: true });
+    assert.match(report({ pinned: '1.8.0', latest: '1.8.0', vendors: unrouted }).text, /nothing to compare \(pi-ai has no provider for it, and the gateway's \/model\/info, which names its routes, could not be read\)/);
   } finally {
     globalThis.fetch = real;
   }
