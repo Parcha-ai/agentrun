@@ -372,11 +372,11 @@ async function plantSocket(folder, name = "sock", childPid = () => {}) {
   child.stderr.setEncoding("utf8");
   let stderr = "";
   child.stderr.on("data", (data) => { stderr += data; });
-  const exited = once(child, "exit");
+  const closed = once(child, "close");
   let timer;
   try {
     const [code, signal] = await Promise.race([
-      exited,
+      closed,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`socket fixture child ${child.pid} did not exit`)), 10_000);
       }),
@@ -387,7 +387,7 @@ async function plantSocket(folder, name = "sock", childPid = () => {}) {
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
-      await exited;
+      await closed;
     }
   }
   const at = join(folder, name);
