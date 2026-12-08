@@ -493,6 +493,10 @@ type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promis
 /** One connection held by leases (shared): closed once every lease is closed, or by its own close. */
 type Shared = { lease(): ComputerConnection; close(): Promise<void> };
 
+/** A create refused before any call to the vendor, since this server can't take its machines' dial: code refused, what
+ *  the server lacks (ComputerError.serverLacks), and the fix in words. */
+const undialed = ({ problem, lacks }: { problem: string; lacks: "relay" | "public_url" }): Result<never> => ({ ok: false, error: { code: "refused", message: problem, serverLacks: lacks } });
+
 /** The shared adapter's provider: a ComputerProvider whose vendor is host. */
 export class HostedProvider implements ComputerProvider {
 	readonly id: string;
@@ -750,13 +754,14 @@ export class HostedProvider implements ComputerProvider {
 	 * https address (http only on 127.0.0.1, for tests); or the refusal of a create, in words, where it has none or where
 	 * the provider was given no dial (no hub, so no process to take the machine's socket).
 	 */
-	#dialed(): { attach: string; daemon: string; dial: HostedDial } | { problem: string } {
+	#dialed(): { attach: string; daemon: string; dial: HostedDial } | { problem: string; lacks: "relay" | "public_url" } {
 		if (this.#dial === undefined) {
 			// No dial: a runner in a process of its own (serve's runner subcommand, the image's server-and-runner) that relays
 			// no socket. The fixes are the ones a paired computer's refusal names (serve's workspace/attached-computers.ts
 			// RELAY_FIX, then ONE_PROCESS_FIX).
 			return {
 				problem: `${this.#label} machines dial in to this server, and this runner runs in a process of its own and relays no machine's socket: give the runner AGENTRUN_PUBLIC_URL (this server's public address), or start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)`,
+				lacks: "relay",
 			};
 		}
 		const url = this.#dial.url;
@@ -764,6 +769,7 @@ export class HostedProvider implements ComputerProvider {
 		if (at === undefined || !(at.protocol === "https:" || (at.protocol === "http:" && at.hostname === "127.0.0.1"))) {
 			return {
 				problem: `${this.#label} machines dial this server, and it has no public https address: set AGENTRUN_PUBLIC_URL to one the internet reaches (a tunnel such as cloudflared or tailscale funnel works), or use a provider whose host has exec`,
+				lacks: "public_url",
 			};
 		}
 		// From the parsed address, whose scheme and host are lowercase: "HTTPS://Example.com/" is https://example.com.
@@ -883,7 +889,7 @@ export class HostedProvider implements ComputerProvider {
 	async create(spec: ComputerSpec, context: CreateContext): Promise<Result<CreatedComputer>> {
 		// Before any call to the vendor, so a machine that could never reach this server is never made or billed.
 		const dialed = this.#dialing ? this.#dialed() : undefined;
-		if (dialed !== undefined && "problem" in dialed) return this.#fail("refused", dialed.problem);
+		if (dialed !== undefined && "problem" in dialed) return undialed(dialed);
 		const server = spec.labels?.[RUN_SERVER_LABEL];
 		if (server !== undefined && this.host.facts.labels?.named && !this.host.facts.labels.runServerInName) {
 			// The vendor name cannot attest a server label in the guest file.
@@ -1558,7 +1564,7 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	async #boot(name: string, backstopAt: string, init: Parameters<typeof initFlags>[0], sha256: string, run: string | undefined): Promise<Result<Record<string, string>>> {
 		const dialed = this.#dialed();
-		if ("problem" in dialed) return this.#fail("refused", dialed.problem);
+		if ("problem" in dialed) return undialed(dialed);
 		let token: string;
 		try {
 			token = await dialed.dial.tokens.mint(name, { kind: this.#kind, os: "linux", arch: this.host.facts.arch, expiresAt: new Date(backstopAt), ...(run !== undefined ? { run } : {}) });

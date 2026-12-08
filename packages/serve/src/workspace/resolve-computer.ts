@@ -30,6 +30,7 @@ import { missingSettings, missingSettingsWords, type ProviderSettings } from "..
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, selectingImage, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
+import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
 import { recordedClient, TripwireRefused } from "../computer-calls.js";
@@ -542,7 +543,7 @@ async function defaultSetting(mode: 1 | 2, registry: KindRegistry, side: ClaimSi
  *  workflow runs with no computer: its caller gives kind none. `noFolder`: a computer held with no agent (run-launch.ts
  *  hold.agent false), which holds no run's folder in either mode on any provider, so no sandbox is refused for the
  *  folder and its GPUs are checked for themselves alone. */
-export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { noFolder = false }: { readonly noFolder?: boolean } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
+export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { noFolder = false, servesOwner }: { readonly noFolder?: boolean; readonly servesOwner?: () => Promise<boolean> } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
   const setting = given ?? (await defaultSetting(mode, registry, side));
   const kind = setting.kind as ComputerSettingKind;
   if (!Object.hasOwn(registry.SETTING_KINDS, kind)) {
@@ -692,6 +693,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
         // to the server's log where it was thrown).
         if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // A computer this server can't offer (its machines' dial it can't take): the fact, and its fix only where every
+        // reader is the server's owner (computer-unoffered.ts); the fix went to the runner's log either way.
+        if (error instanceof ServerCantDial) {
+          const owner = (await servesOwner?.().catch(() => false)) === true;
+          return unavailable(unofferedEnd(entry.label, kind, owner ? error.fix : undefined));
+        }
         // Its tripwire's failure (network none's) under the start: the tripwire's words as they are, the run's end already.
         if (error instanceof TripwireRefused) return error;
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.

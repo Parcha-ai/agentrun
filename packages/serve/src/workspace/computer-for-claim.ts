@@ -158,6 +158,10 @@ export type OpenComputerView = (args: {
 export interface ComputerForClaimDeps {
   /** The server's folder mode: 1, a folder of this machine; 2, Archil. */
   readonly mode: 1 | 2;
+  /** Whether this server serves its owner alone (serves-others.ts), read only when a claim's end could name the
+   *  operator's fix: a computer this server can't offer (computer-unoffered.ts). None: it serves others, and the fix
+   *  goes to the runner's log alone. */
+  readonly servesOwner?: () => Promise<boolean>;
   /** In Mode 2, the server's Archil region where it has no serverless exec (archil-settings.ts noExecRegionOf): a run
    *  with no computer that mounts its folder has no shell there (resolve-computer.ts shellPlaceOf). */
   readonly noExec: string | undefined;
@@ -1998,7 +2002,7 @@ export async function computerForClaim(
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
-  const resolved = await resolveComputer(setting, deps.mode, kinds, side, { noFolder: deps.noFolder === true });
+  const resolved = await resolveComputer(setting, deps.mode, kinds, side, { noFolder: deps.noFolder === true, ...(deps.servesOwner ? { servesOwner: deps.servesOwner } : {}) });
   if ("refused" in resolved) throw unavailable(resolved.refused);
   if (resolved.kind === "none") return { computer: undefined, release: noop };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.
