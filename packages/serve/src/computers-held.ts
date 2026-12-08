@@ -48,8 +48,9 @@
 // under one is answered only when it is a computer these routes hold (heldStart): any other is refused, never released
 // or cancelled.
 //
-// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), the run's max_cost_usd,
-// and the janitor, which ends any computer past its deadline or whose run is over.
+// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), its release, and the
+// janitor, which ends any computer past its deadline or whose run is over. No cap does (HELD_CAP_WORDS): a start that
+// asks one is refused.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
@@ -141,7 +142,6 @@ type RunRead = {
   created_at?: string;
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
   labels?: Record<string, string>;
-  cost?: { cap_usd?: number | null };
   computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
 };
 
@@ -220,13 +220,16 @@ export function providersAsk(query: URLSearchParams): { kinds: readonly string[]
 const START_FIELDS: readonly string[] = BODY_FIELDS.startHeldComputer;
 const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "cpus", "memory_gb"];
 
-/** What POST /computers/held asks: its body, checked (422 by field). `max_cost_usd` is the run's to check, as its create
- *  checks every run's. */
-type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; maxCost?: unknown; wait: boolean };
+/** Why a held computer takes no `max_cost_usd`: a run's cap stops it at its next model request, and a held computer's
+ *  run has no agent, so none ever comes, and its time goes on past any cap. Refused, never taken and left not to bite. */
+export const HELD_CAP_WORDS = "A held computer takes no max_cost_usd: a cap stops a run at its next model request, and a held computer's run has no agent, so its time would go on past the cap. Leave it out: the computer is let go once no call comes for hold_minutes, and by DELETE /v2/computers/held/{id} when you are done.";
+
+/** What POST /computers/held asks: its body, checked (422 by field). */
+type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean };
 function startAsk(body: Json): StartAsk {
   const needs = body.needs === undefined ? {} : body.needs;
   const issues = [
-    ...Object.keys(body).filter((key) => !START_FIELDS.includes(key)).map((key) => issue(key, "not_allowed", `The body keeps no field ${key}.`)),
+    ...Object.keys(body).filter((key) => !START_FIELDS.includes(key)).map((key) => issue(key, "not_allowed", key === "max_cost_usd" ? HELD_CAP_WORDS : `The body keeps no field ${key}.`)),
     kindIssue("kind", body.kind),
     textIssue("provider", body.provider),
     choiceIssue("prefer", body.prefer, PREFERS),
@@ -253,7 +256,6 @@ function startAsk(body: Json): StartAsk {
     prefer: (body.prefer as Prefer | undefined) ?? "fast",
     ...(body.region === undefined ? {} : { region: body.region as string }),
     ...(body.hold_minutes === undefined ? {} : { minutes: body.hold_minutes as number }),
-    ...(body.max_cost_usd === undefined ? {} : { maxCost: body.max_cost_usd }),
     wait: body.wait !== false,
   };
 }
@@ -446,7 +448,7 @@ type HeldSetting = Pick<Needs, "image" | "gpu"> & ({ readonly type?: never } | R
 /** A held attempt's inline run. Its external id identifies the immutable setting. An exact type contributes to that
  *  id alongside its pinned image, and a size asked of the create with its CPUs and memory. The run's existing computer
  *  setting starts the pinned image, at that size (`cpus`, `memory_mb`). */
-export function attemptBody(kind: string, provider: string, setting: HeldSetting, minutes: number | undefined, maxCost: unknown, runId: string, labels: Record<string, string>): Json {
+export function attemptBody(kind: string, provider: string, setting: HeldSetting, minutes: number | undefined, runId: string, labels: Record<string, string>): Json {
   const pinned = {
     ...(setting.image === undefined ? {} : { image: setting.image }), ...(setting.gpu === undefined ? {} : { gpu: { type: setting.gpu.type, count: setting.gpu.count } }),
     ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memoryMb === undefined ? {} : { memory_mb: setting.memoryMb }),
@@ -460,7 +462,6 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
     run_id: runId,
     hold: true,
     ...(minutes === undefined ? {} : { hold_minutes: minutes }),
-    ...(maxCost === undefined ? {} : { max_cost_usd: maxCost }),
     labels,
   };
 }
@@ -798,7 +799,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     await recordDrop(deps, first, record);
     return words.unavailable([...all, { provider: next, outcome: `not tried: ${attempt.reason}`, left: "nothing" }]);
   }
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, walk.first.cost?.cap_usd ?? undefined, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: true });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: true });
   // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
   // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
   if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
@@ -908,7 +909,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs) : undefined;
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
   const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, ask.maxCost, first, attemptLabels(labels, attempt?.got)), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   if (created.status >= 400) {
     // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
     // start answers that walk, as a retry does, once its create has landed. A run under the key no start made is

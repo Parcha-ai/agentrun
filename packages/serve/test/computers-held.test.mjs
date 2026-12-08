@@ -12,7 +12,7 @@ import { defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentru
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 
@@ -20,7 +20,7 @@ const LABEL = "agentrun.mcp:computer";
 const runsLabelled = async (server) => (await server.api("GET", `/runs?label=${LABEL}`)).body.runs;
 
 test("a held Daytona type joins the setting identity and launches its pinned snapshot", () => {
-  const make = (setting, runId) => attemptBody("sandbox", "daytona", setting, undefined, undefined, runId, {});
+  const make = (setting, runId) => attemptBody("sandbox", "daytona", setting, undefined, runId, {});
   const small = { type: "cpu-2x4", image: "snapshot-small" };
   const build = { type: "cpu-4x8", image: "snapshot-build" };
   const first = make(small, "first");
@@ -249,8 +249,13 @@ test("POST /computers/held refuses a body not right by field, and a refusal of t
     const refused = await server.api("POST", "/computers/held", body);
     assert.deepEqual([refused.status, refused.body.error.fields?.some((one) => one.field === field)], [422, true], `${JSON.stringify(body)}: ${JSON.stringify(refused.body)}`);
   }
-  const capped = await server.api("POST", "/computers/held", { kind: "desktop", max_cost_usd: -1 });
-  assert.deepEqual([capped.status, capped.body.error.fields[0].field], [422, "max_cost_usd"], JSON.stringify(capped.body));
+  // No cap ends a held computer (its run has no agent, so no model request ever meets one): a cap asked is refused in
+  // those words, never taken and left to not bite.
+  for (const max_cost_usd of [2, -1]) {
+    const capped = await server.api("POST", "/computers/held", { kind: "desktop", max_cost_usd });
+    assert.deepEqual([capped.status, capped.body.error.fields[0].field, capped.body.error.fields[0].reason, capped.body.error.fields[0].message], [422, "max_cost_usd", "not_allowed", HELD_CAP_WORDS], JSON.stringify(capped.body));
+  }
+  assert.match(HELD_CAP_WORDS, /^A held computer takes no max_cost_usd: .*hold_minutes.*DELETE \/v2\/computers\/held\/\{id\}/);
   assert.equal((await runsLabelled(server)).length, 0, "no run was made");
 });
 

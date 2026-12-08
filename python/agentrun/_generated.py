@@ -4940,7 +4940,6 @@ class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
     prefer: Literal["fast", "cheap"]
     region: str
     hold_minutes: int
-    max_cost_usd: float
     wait: bool
 
 

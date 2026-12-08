@@ -3189,7 +3189,6 @@ export type StartHeldComputerBody = {
   prefer?: "fast" | "cheap";
   region?: string;
   hold_minutes?: number;
-  max_cost_usd?: number;
   wait?: boolean;
 };
 export interface StartHeldComputerParams {

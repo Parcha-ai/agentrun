@@ -1432,12 +1432,6 @@ export const COMMANDS = [
         "description": "How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30."
       },
       {
-        "name": "max_cost_usd",
-        "type": "number",
-        "required": false,
-        "description": "The run's spend cap, as POST /runs takes it: each provider tried has its own run, each under this cap."
-      },
-      {
         "name": "wait",
         "type": "boolean",
         "required": false,
