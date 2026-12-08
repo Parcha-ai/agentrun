@@ -6,7 +6,7 @@
 // folder of one.
 //
 // `.` and `..` are no user name: `home/../etc` (a path-traversal input a test refuses) names no one's home, and a home
-// folder past them (`home/../home/<name>/`) is still found where it stands.
+// folder further along such a path is still found where it stands (machine-path.test.mjs builds both).
 //
 // Three such paths are not a person's machine:
 // - one right after a route parameter (`{name}`, not `${...}`) is an API route template, as an agent's home files'
