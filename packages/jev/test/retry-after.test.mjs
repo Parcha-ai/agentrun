@@ -14,27 +14,7 @@ const scripted = answersInOrder => {
 };
 const gaps = calls => calls.slice(1).map((at, index) => at - calls[index]);
 
-test('a 429 with Retry-After in seconds waits that long, past the backoff, then succeeds', async () => {
-  const t = scripted([() => response({}, 429, { 'retry-after': '1' }), () => response({ answers })]);
-  const result = await createJevRunner({ ...settings, fetch: t.fetch })(params);
-  assert.deepEqual(result.answers, answers);
-  assert.equal(t.calls.length, 2);
-  assert.ok(gaps(t.calls)[0] >= 1000, `waited ${gaps(t.calls)[0]} ms, not the 1000 ms Retry-After asked for`);
-});
-
-test('a persistent 429 waits Retry-After before every retry and gives up as today at maxAttempts', async () => {
-  const t = scripted([() => response({}, 429, { 'retry-after': '1' })]);
-  await assert.rejects(createJevRunner({ ...settings, maxAttempts: 3, fetch: t.fetch })(params), error => {
-    assert.ok(error instanceof JevError);
-    assert.equal(error.code, 'http');
-    assert.equal(error.status, 429);
-    assert.equal(error.attempts, 3);
-    assert.equal(error.message, 'Jev returned HTTP 429.');
-    return true;
-  });
-  assert.equal(t.calls.length, 3);
-  for (const gap of gaps(t.calls)) assert.ok(gap >= 1000, `waited ${gap} ms, not the 1000 ms Retry-After asked for`);
-});
+// The two waits of a Retry-After in seconds are timed on a fake clock in retry-after-clock.test.mjs.
 
 test('a Retry-After longer than the time left gives up at once without sleeping', async () => {
   const t = scripted([() => response({}, 429, { 'retry-after': '120' }), () => response({ answers })]);

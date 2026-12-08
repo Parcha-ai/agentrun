@@ -46,6 +46,19 @@ export const ORGO = defineProvider({
 		{ name: "ORGO_WORKSPACE_ID", option: "workspaceId", required: false, picked: true },
 	],
 	metered: true,
+	// The Linux desktop's sizes, its create's cpu and ram (orgo.ts create; check takes 0.5, 1, 2, 4 or 6 CPUs and 4, 8, 16
+	// or 32 GB). Source: docs.orgo.ai (size catalog 12-07, which cites orgo-desktop.ts: the parked desktops' adapter).
+	sizes: {
+		desktop: {
+			types: [
+				{ name: "small", cpus: 0.5, memoryGb: 4 },
+				{ name: "cpu-1x4", cpus: 1, memoryGb: 4 },
+				{ name: "medium", cpus: 2, memoryGb: 8, diskGb: 40 },
+				{ name: "large", cpus: 4, memoryGb: 16 },
+				{ name: "xl", cpus: 6, memoryGb: 32 },
+			],
+		},
+	},
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// None yet: an Archil mount needs an Orgo template that bakes the helper, and a synced folder a /workspace its create

@@ -462,6 +462,7 @@ __all__ = [
     "GetHeldComputerResponse",
     "GetHeldComputerResponseObject1",
     "GetHeldComputerResponseObject1Gpu",
+    "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
     "GetHeldComputerResponseObject2TriedItem",
@@ -500,6 +501,7 @@ __all__ = [
     "GetLocalModelResponsePull",
     "GetLocalModelResponseRecommended",
     "GetMcpPrivateHostsResponse",
+    "GetMcpServerComposioIdResponse",
     "GetMcpServerResponse",
     "GetMcpServerResponseAuth",
     "GetMcpServerResponseComposioAccount",
@@ -795,11 +797,27 @@ __all__ = [
     "ListComputerProvidersResponseObject1",
     "ListComputerProvidersResponseObject1PicksItem",
     "ListComputerProvidersResponseObject1PicksItemGpu",
+    "ListComputerProvidersResponseObject1PicksItemSize",
+    "ListComputerProvidersResponseObject1PicksItemSizes",
+    "ListComputerProvidersResponseObject1PicksItemSizesGpusItem",
+    "ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu",
+    "ListComputerProvidersResponseObject1PicksItemSizesRange",
+    "ListComputerProvidersResponseObject1PicksItemSizesRangeCpus",
+    "ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb",
+    "ListComputerProvidersResponseObject1PicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject1SkippedItem",
     "ListComputerProvidersResponseObject2",
     "ListComputerProvidersResponseObject2KindsItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItem",
     "ListComputerProvidersResponseObject2KindsItemPicksItemGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSize",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizes",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject2KindsItemSkippedItem",
     "ListComputersResponse",
     "ListComputersResponseKindsItem",
@@ -825,6 +843,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
     "ListHomeFilesResponseFilesItem1",
     "ListHomeFilesResponseFilesItem2",
@@ -1389,9 +1408,18 @@ __all__ = [
     "StartHeldComputerResponse",
     "StartHeldComputerResponseObject1",
     "StartHeldComputerResponseObject1Gpu",
+    "StartHeldComputerResponseObject1Size",
     "StartHeldComputerResponseObject1TriedItem",
     "StartHeldComputerResponseObject1Why",
     "StartHeldComputerResponseObject1WhyGpu",
+    "StartHeldComputerResponseObject1WhySize",
+    "StartHeldComputerResponseObject1WhySizes",
+    "StartHeldComputerResponseObject1WhySizesGpusItem",
+    "StartHeldComputerResponseObject1WhySizesGpusItemPerGpu",
+    "StartHeldComputerResponseObject1WhySizesRange",
+    "StartHeldComputerResponseObject1WhySizesRangeCpus",
+    "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
+    "StartHeldComputerResponseObject1WhySizesTypesItem",
     "StartHeldComputerResponseObject2",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
@@ -1823,6 +1851,8 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     provider: str
     image: str
     gpu: DefinitionComputerGpu
+    cpus: float
+    memory_mb: int
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
@@ -2348,6 +2378,8 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     provider: str
     image: str
     gpu: DefinitionInputComputerGpu
+    cpus: float
+    memory_mb: int
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
@@ -3815,6 +3847,8 @@ class _RunSummaryComputerRequired(TypedDict):
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
     image: str
     gpu: RunSummaryComputerGpu
+    cpus: float
+    memory_mb: int
     why: str
     held: RunSummaryComputerHeld
 
@@ -4598,6 +4632,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     until: str | None
     image: str | None
     gpu: GetHeldComputerResponseObject1Gpu | None
+    size: GetHeldComputerResponseObject1Size | None
     run_status: RunStatus
 
 
@@ -4608,6 +4643,17 @@ class GetHeldComputerResponseObject1(_GetHeldComputerResponseObject1Required, to
 class GetHeldComputerResponseObject1Gpu(TypedDict):
     type: str
     count: int
+
+
+class _GetHeldComputerResponseObject1SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class GetHeldComputerResponseObject1Size(_GetHeldComputerResponseObject1SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class _GetHeldComputerResponseObject1TriedItemRequired(TypedDict):
@@ -4652,6 +4698,18 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     kind: str | None
     state: str
     until: str | None
+    size: ListHeldComputersResponseComputersItemSize | None
+
+
+class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListHeldComputersResponseComputersItemSize(_ListHeldComputersResponseComputersItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 ListComputerProvidersResponse: TypeAlias = "ListComputerProvidersResponseObject1 | ListComputerProvidersResponseObject2"
@@ -4678,6 +4736,8 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     isolation: str | None
     gpu: ListComputerProvidersResponseObject1PicksItemGpu | None
     images: list[str]
+    sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
+    size: ListComputerProvidersResponseObject1PicksItemSize | None
 
 
 class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
@@ -4688,6 +4748,68 @@ class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
 class ListComputerProvidersResponseObject1PicksItemGpu(_ListComputerProvidersResponseObject1PicksItemGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class ListComputerProvidersResponseObject1PicksItemSizes(TypedDict):
+    range: ListComputerProvidersResponseObject1PicksItemSizesRange | None
+    types: list[ListComputerProvidersResponseObject1PicksItemSizesTypesItem]
+    gpus: list[ListComputerProvidersResponseObject1PicksItemSizesGpusItem]
+    unsized: str | None
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizesRangeRequired(TypedDict):
+    cpus: ListComputerProvidersResponseObject1PicksItemSizesRangeCpus
+    memory_gb: ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRange(_ListComputerProvidersResponseObject1PicksItemSizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesTypesItem(_ListComputerProvidersResponseObject1PicksItemSizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu | None
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListComputerProvidersResponseObject1PicksItemSize(_ListComputerProvidersResponseObject1PicksItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class ListComputerProvidersResponseObject1SkippedItem(TypedDict):
@@ -4720,6 +4842,8 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     isolation: str | None
     gpu: ListComputerProvidersResponseObject2KindsItemPicksItemGpu | None
     images: list[str]
+    sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
+    size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
 
 
 class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
@@ -4730,6 +4854,68 @@ class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDi
 class ListComputerProvidersResponseObject2KindsItemPicksItemGpu(_ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizes(TypedDict):
+    range: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange | None
+    types: list[ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem]
+    gpus: list[ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem]
+    unsized: str | None
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeRequired(TypedDict):
+    cpus: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus
+    memory_gb: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange(_ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem(_ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSize(_ListComputerProvidersResponseObject2KindsItemPicksItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
@@ -4761,6 +4947,9 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
     gpu: StartHeldComputerBodyNeedsGpu
     image: str
     isolation: Literal["container", "gvisor", "microvm", "vm", "machine"]
+    size: str
+    cpus: float
+    memory_gb: float
 
 
 class StartHeldComputerBodyNeedsGpu(TypedDict):
@@ -4778,6 +4967,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     until: str | None
     image: str | None
     gpu: StartHeldComputerResponseObject1Gpu | None
+    size: StartHeldComputerResponseObject1Size | None
     why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
@@ -4785,6 +4975,17 @@ class StartHeldComputerResponseObject1(TypedDict):
 class StartHeldComputerResponseObject1Gpu(TypedDict):
     type: str
     count: int
+
+
+class _StartHeldComputerResponseObject1SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject1Size(_StartHeldComputerResponseObject1SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class StartHeldComputerResponseObject1Why(TypedDict):
@@ -4802,6 +5003,8 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     isolation: str | None
     gpu: StartHeldComputerResponseObject1WhyGpu | None
     images: list[str]
+    sizes: StartHeldComputerResponseObject1WhySizes | None
+    size: StartHeldComputerResponseObject1WhySize | None
 
 
 class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
@@ -4812,6 +5015,68 @@ class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
 class StartHeldComputerResponseObject1WhyGpu(_StartHeldComputerResponseObject1WhyGpuRequired, total=False):
     isolation: str
     images: list[str]
+
+
+class StartHeldComputerResponseObject1WhySizes(TypedDict):
+    range: StartHeldComputerResponseObject1WhySizesRange | None
+    types: list[StartHeldComputerResponseObject1WhySizesTypesItem]
+    gpus: list[StartHeldComputerResponseObject1WhySizesGpusItem]
+    unsized: str | None
+
+
+class _StartHeldComputerResponseObject1WhySizesRangeRequired(TypedDict):
+    cpus: StartHeldComputerResponseObject1WhySizesRangeCpus
+    memory_gb: StartHeldComputerResponseObject1WhySizesRangeMemoryGb
+
+
+class StartHeldComputerResponseObject1WhySizesRange(_StartHeldComputerResponseObject1WhySizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class StartHeldComputerResponseObject1WhySizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class StartHeldComputerResponseObject1WhySizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _StartHeldComputerResponseObject1WhySizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class StartHeldComputerResponseObject1WhySizesTypesItem(_StartHeldComputerResponseObject1WhySizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class StartHeldComputerResponseObject1WhySizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: StartHeldComputerResponseObject1WhySizesGpusItemPerGpu | None
+
+
+class StartHeldComputerResponseObject1WhySizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _StartHeldComputerResponseObject1WhySizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject1WhySize(_StartHeldComputerResponseObject1WhySizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
 
 
 class _StartHeldComputerResponseObject1TriedItemRequired(TypedDict):
@@ -6134,6 +6399,11 @@ class GetLocalModelResponsePull(_GetLocalModelResponsePullRequired, total=False)
     error: str
 
 
+class GetMcpServerComposioIdResponse(TypedDict):
+    name: str
+    composio_server_id: str | None
+
+
 class GetModelGatewayResponse(TypedDict):
     source: Literal["env", "console"] | None
     base_url: str | None
@@ -6926,6 +7196,8 @@ class _RunComputerRequired(TypedDict):
 class RunComputer(_RunComputerRequired, total=False):
     image: str
     gpu: RunComputerGpu
+    cpus: float
+    memory_mb: int
     why: str
     held: RunComputerHeld
 
@@ -13906,7 +14178,7 @@ OPERATIONS: dict[str, Operation] = {
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13967,6 +14239,7 @@ OPERATIONS: dict[str, Operation] = {
     "getEmailAccount": Operation(method="GET", path="/settings/email", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getGitHubConnection": Operation(method="GET", path="/integrations/github", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getMcpServerComposioId": Operation(method="GET", path="/settings/mcp-servers/{name}/composio-id", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14288,9 +14561,9 @@ class ComputersResource(Group):
         """The computers held for you now (GET /computers/held)."""
         return self._call("listHeldComputers", (), None, None, timeout=timeout)
 
-    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
+    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
-        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count}, timeout=timeout)
+        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb}, timeout=timeout)
 
     def release(self, id: str, *, timeout: float | None = None) -> ReleaseHeldComputerResponse:
         """Let a held computer go (DELETE /computers/held/{id})."""
@@ -14559,6 +14832,10 @@ class LocalResource(Group):
     def get_local_model(self, *, timeout: float | None = None) -> GetLocalModelResponse:
         """This machine, its Ollama, the free local model recommended for them, and the pull here (GET /settings/local-model)."""
         return self._call("getLocalModel", (), None, None, timeout=timeout)
+
+    def get_mcp_server_composio_id(self, name: str, *, timeout: float | None = None) -> GetMcpServerComposioIdResponse:
+        """The Composio identity of one saved MCP server (GET /settings/mcp-servers/{name}/composio-id)."""
+        return self._call("getMcpServerComposioId", (name,), None, None, timeout=timeout)
 
     def get_model_gateway(self, *, timeout: float | None = None) -> GetModelGatewayResponse:
         """The model gateway in force: the environment's, the one saved here, or none (GET /settings/model-gateway)."""

@@ -1435,8 +1435,14 @@ test("Daytona's desktop configuration, as serve builds it over connect exec, mak
 	assert.equal(made.state, "destroyed", "release deleted the sandbox");
 });
 
-test("Daytona's descriptor offers a sandbox and, on connect dial, a desktop, and leaves no kind unserved", () => {
-	assert.deepEqual(DAYTONA.capabilities.map(({ kind, options }) => [kind, options?.connect]), [["linux", undefined], ["desktop", "dial"]]);
+test("Daytona's descriptor offers a sandbox, its sized default snapshots as exact types, and, on connect dial, a desktop, and leaves no kind unserved", () => {
+	assert.deepEqual(DAYTONA.capabilities.map(({ kind, options, type, image }) => [kind, options?.connect, type, image]), [
+		["linux", undefined, undefined, undefined],
+		["linux", undefined, "daytona-small", "daytona-small"],
+		["linux", undefined, "daytona-medium", "daytona-medium"],
+		["linux", undefined, "daytona-large", "daytona-large"],
+		["desktop", "dial", undefined, undefined],
+	]);
 	assert.equal(DAYTONA.unserved, undefined);
 });
 

@@ -1321,6 +1321,24 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With gpu_type: how many."
+      },
+      {
+        "name": "size",
+        "type": "string",
+        "required": false,
+        "description": "A sandbox's size by name: only providers that have one of that name are picked."
+      },
+      {
+        "name": "cpus",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives."
+      },
+      {
+        "name": "memory_gb",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
       }
     ],
     "headers": [],
@@ -2724,6 +2742,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Whether a GitHub App is connected, and if so its id, slug and installations, never a secret"
+  },
+  {
+    "command": [
+      "local",
+      "get-mcp-server-composio-id"
+    ],
+    "operationId": "getMcpServerComposioId",
+    "method": "GET",
+    "path": "/settings/mcp-servers/{name}/composio-id",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The Composio identity of one saved MCP server"
   },
   {
     "command": [

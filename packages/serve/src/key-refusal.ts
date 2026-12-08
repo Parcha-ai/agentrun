@@ -3,6 +3,7 @@
 // holds on every harness. Only the shapes the harnesses give count (REFUSED); a 401 anywhere else in an error (a
 // count, a file name, a duration, another service's status) is no refused key, and the error is left as it is.
 import { DEFAULT_HARNESS } from "./harness.js";
+import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
 import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
@@ -68,14 +69,13 @@ const SHOWN = 2000;
  *  and secret-shaped text), over `secrets`, the values the server holds and handed its run.
  *
  *  Only the head serve can show is read: SHOWN characters, plus room for the longest held value in its widest encoded
- *  form (6 times it, for JSON's \uXXXX; percent is 3, hex 2, base64 4/3) and 16 more. A key whose start the cut can show
+ *  form (held-form.ts widestForm: 9 times it, for a non-ASCII character percent-encoded; JSON's \uXXXX is 6) and 16 more. A key whose start the cut can show
  *  starts before SHOWN, so it ends inside that head and is found whole; one that starts later is never shown. So a long
  *  error costs no more to redact than a short one, whatever it holds. `shown`: a head of another length, for a reader
  *  that is shown more. */
 export function redacted(text: string, secrets: readonly string[], shown = SHOWN): string {
   cutPasses.count++;
-  const longest = secrets.reduce((most, value) => Math.max(most, value.length), 0);
-  const window = shown + 6 * longest + 16;
+  const window = shown + widestForm(secrets);
   if (text.length <= window) return redactSecrets(text, secrets, Buffer.byteLength(text));
   const out = redactSecrets(text.slice(0, window), secrets, window * 4);
   // A replacement moves what follows it left by at most S characters in all: the shortening, plus 2 for each "[redacted]"
@@ -217,7 +217,7 @@ type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span 
  *  and the text where they stopped, `hold` characters the matcher sees of it (peek), goes to the pass the same way.
  *  Each piece is redacted, then shown as `show` makes it: `out` is what the pieces show, the pass reads them unshown. */
 function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[] } {
-  const hold = 6 * secrets.reduce((most, value) => Math.max(most, value.length), 0) + 16;
+  const hold = widestForm(secrets);
   const fold = foldsHeld(secrets);
   const out: string[] = [];
   const shapes: string[] = [];
@@ -570,13 +570,13 @@ export function redactedOutputWhole(value: unknown, secrets: readonly string[]):
 /** What a thinking or text block may show while it streams: what has streamed so far,
  *  redacted by the same rule as redacted(), less a fixed tail held back until the block ends, when its settled row
  *  replaces this one whole. A key whose head has streamed but not its tail cannot be found by any redactor, and a key
- *  ending inside the tail would show its head. So the tail is the most a held value takes in its widest form (6 times it,
- *  plus 16), and only output that comes from raw text before it is kept: as in redacted(), each replacement moves what
+ *  ending inside the tail would show its head. So the tail is the most a held value takes in its widest form (widestForm: 9 times
+ *  it, plus 16), and only output that comes from raw text before it is kept: as in redacted(), each replacement moves what
  *  follows it left by at most S characters in all, so output[0, visible - S) comes from raw text before `visible`, where
  *  every key that starts ends inside what was read and was found whole, a key split by a line break among them. At most
  *  SHOWN characters are read past the tail, so a long stream costs no more than a short one. */
 export function redactedLive(text: string, secrets: readonly string[]): string {
-  const hold = 6 * secrets.reduce((most, value) => Math.max(most, value.length), 0) + 16;
+  const hold = widestForm(secrets);
   const visible = Math.min(SHOWN, text.length - hold);
   if (visible <= 0) return "";
   const window = Math.min(text.length, visible + hold);

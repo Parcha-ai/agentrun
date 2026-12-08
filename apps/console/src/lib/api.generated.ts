@@ -442,6 +442,8 @@ export interface components {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       persistent?: boolean;
       surface?: "code" | "tools";
       exec?: boolean;
@@ -1119,6 +1121,8 @@ export interface components {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -1482,6 +1486,8 @@ export interface components {
         type: string;
         count: number;
       };
+      cpus?: number;
+      memory_mb?: number;
       why?: string;
       held?: {
         state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -3371,6 +3377,13 @@ export interface operations {
         type: string;
         count: number;
       } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
       run_status: components["RunStatus"];
       tried?: {
         provider: string;
@@ -3670,6 +3683,13 @@ export interface operations {
         labels?: string[];
         checked_at: string;
       };
+    };
+  };
+  getMcpServerComposioId: {
+    body: never;
+    answer: {
+      name: string;
+      composio_server_id: string | null;
     };
   };
   getModelGateway: {
@@ -5467,6 +5487,45 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        sizes: {
+          range: {
+            cpus: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb_per_cpu?: number;
+          } | null;
+          types: {
+            name: string;
+            via: "type" | "configuration" | "default";
+            cpus: number;
+            memory_gb: number;
+            disk_gb?: number;
+          }[];
+          gpus: {
+            type: string;
+            max: number;
+            per_gpu: {
+              cpus: number;
+              memory_gb: number;
+              disk_gb: number;
+            } | null;
+          }[];
+          unsized: string | null;
+        } | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
       }[];
       skipped: {
         provider: string;
@@ -5495,6 +5554,45 @@ export interface operations {
             images?: string[];
           } | null;
           images: string[];
+          sizes: {
+            range: {
+              cpus: {
+                least: number;
+                most: number;
+                whole: boolean;
+              };
+              memory_gb: {
+                least: number;
+                most: number;
+                whole: boolean;
+              };
+              memory_gb_per_cpu?: number;
+            } | null;
+            types: {
+              name: string;
+              via: "type" | "configuration" | "default";
+              cpus: number;
+              memory_gb: number;
+              disk_gb?: number;
+            }[];
+            gpus: {
+              type: string;
+              max: number;
+              per_gpu: {
+                cpus: number;
+                memory_gb: number;
+                disk_gb: number;
+              } | null;
+            }[];
+            unsized: string | null;
+          } | null;
+          size: {
+            via: "range" | "type" | "configuration" | "default";
+            name?: string;
+            cpus?: number;
+            memory_gb?: number;
+            disk_gb?: number;
+          } | null;
         }[];
         skipped: {
           provider: string;
@@ -5670,6 +5768,13 @@ export interface operations {
         kind: string | null;
         state: string;
         until: string | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
       }[];
     };
   };
@@ -8279,6 +8384,9 @@ export interface operations {
         };
         image?: string;
         isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+        size?: string;
+        cpus?: number;
+        memory_gb?: number;
       };
       prefer?: "fast" | "cheap";
       region?: string;
@@ -8295,6 +8403,13 @@ export interface operations {
       gpu: {
         type: string;
         count: number;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
       } | null;
       why: {
         provider: string;
@@ -8316,6 +8431,45 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        sizes: {
+          range: {
+            cpus: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb: {
+              least: number;
+              most: number;
+              whole: boolean;
+            };
+            memory_gb_per_cpu?: number;
+          } | null;
+          types: {
+            name: string;
+            via: "type" | "configuration" | "default";
+            cpus: number;
+            memory_gb: number;
+            disk_gb?: number;
+          }[];
+          gpus: {
+            type: string;
+            max: number;
+            per_gpu: {
+              cpus: number;
+              memory_gb: number;
+              disk_gb: number;
+            } | null;
+          }[];
+          unsized: string | null;
+        } | null;
+        size: {
+          via: "range" | "type" | "configuration" | "default";
+          name?: string;
+          cpus?: number;
+          memory_gb?: number;
+          disk_gb?: number;
+        } | null;
       } | "named" | "replayed";
       tried: {
         provider: string;

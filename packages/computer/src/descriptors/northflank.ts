@@ -17,6 +17,18 @@ export const NORTHFLANK = defineProvider({
 		{ name: "NORTHFLANK_COMPUTER_TEAM_ID", option: "teamId", required: false },
 	],
 	metered: true,
+	// Its plans, which its create picks by the CPUs and memory asked (northflank.ts create: planOf). Source:
+	// Northflank's resource plans (cited at PLANS in src/northflank.ts).
+	sizes: {
+		sandbox: {
+			types: [
+				{ name: "nf-compute-100-2", cpus: 1, memoryGb: 2 },
+				{ name: "nf-compute-200", cpus: 2, memoryGb: 4 },
+				{ name: "nf-compute-400", cpus: 4, memoryGb: 8 },
+				{ name: "nf-compute-800-16", cpus: 8, memoryGb: 16 },
+			],
+		},
+	},
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by: Northflank's
 	// get-service (API docs, services/get-service) answers billing.deploymentPlan, required, and the plan maps to its
 	// vCPUs and MB.

@@ -8,20 +8,23 @@
 // message, an answer, a result and every other record read whole. The cut runs before a held value is cut from what it
 // shows, so each end kept must hold every held value a whole read would find there:
 // - the head: a value that starts inside the widest text a row shows (CAPS.text) must end inside it, for the redactor
-//   (key-refusal.ts redacted) to find it whole, as it reads the shown text, the longest value's widest form (six-fold, its
-//   characters as \uXXXX) and 16 more;
+//   (key-refusal.ts redacted) to find it whole, as it reads the shown text, the longest value's widest form
+//   (held-form.ts widestForm: nine-fold, its characters percent-encoded) and 16 more;
 // - the tail: a value split across two strings (timeline.ts argsHeld) needs its part in the first string inside its tail.
-// As stored, a value's character written as \uXXXX text is seven bytes (its backslash escaped) and any other character six
-// at most, so `keep` is seven bytes for each character of the longest value the read's redactor holds, the widest text
-// shown and 16 (lightKeepOf: a run's view sizes it from the run's own cut, each read its own), and a string is cut only
+// As stored, a value's character takes at most WIDEST_FORM_PER_CHARACTER bytes in any spelling the redactor finds (nine
+// percent-encoded, one byte each; seven written as \uXXXX text, its backslash escaped) and a shown character six at most,
+// so `keep` is that many bytes for each character of the longest value the read's redactor holds, the widest text shown
+// and 16 (lightKeepOf: a run's view sizes it from the run's own cut, each read its own), and a string is cut only
 // past four times that: what is not read is at least half of it. A reader that cuts nothing by held values (a run's
 // spend) reads with LIGHT_STRING_KEEP, sized for the longest key taken (MAX_KEY).
 
+import { WIDEST_FORM_PER_CHARACTER } from "../../held-form.js";
 import { MAX_KEY } from "../../run-key-max.js";
 import { CAPS } from "../../timeline/timeline.js";
 
-/** The bytes as stored that hold any character of a call's input at most, a held value's written as \uXXXX text. */
-const STORED_BYTES_PER_CHARACTER = 7;
+/** The bytes as stored that hold a character of a held value in its widest spelling, or a shown character, at most: the
+ *  redactor's own factor (held-form.ts), so the light read keeps what the redactor reads. */
+const STORED_BYTES_PER_CHARACTER = WIDEST_FORM_PER_CHARACTER;
 
 /** What a light read keeps of each end of a cut string, in bytes as stored, when the longest value its reader's redactor
  *  holds is `longest` characters: that value's widest stored form past the widest text a row shows, and 16. */

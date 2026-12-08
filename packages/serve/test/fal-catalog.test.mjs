@@ -211,7 +211,7 @@ test("a video model is offered only where serve names the input that sets the le
   assert.equal(offered("fal-ai/kling-video/v3/standard/text-to-video", "text-to-video").priced_by, "length", "a decided rate, and duration sets its length");
   assert.equal(offered("fal-ai/some-new/video", "image-to-video"), undefined);
   assert.equal(offered("fal-ai/veo3.1/fast", "text-to-video").priced_by, "length");
-  assert.equal(offered("fal-ai/stable-audio-25/text-to-audio", "text-to-audio").priced_by, "length");
+  assert.equal(offered("fal-ai/stable-audio-25/text-to-audio", "text-to-audio").priced_by, "count", "fal bills it per audio");
   assert.equal(offered("fal-ai/flux/schnell", "text-to-image").priced_by, "count");
   assert.equal(offered("fal-ai/nano-banana-2/new-variant", "text-to-image"), undefined, "no rate decided");
   assert.deepEqual(falPricedBy("fal-ai/veo3.1/fast"), { length: "duration" });
