@@ -12,7 +12,7 @@ import { defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentru
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 
@@ -271,6 +271,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   const calls = [];
   const bodies = [];
   const keys = [];
+  const computerCalls = [];
   const runs = new Map();
   const byKey = new Map();
   const walks = memoryWalks();
@@ -307,6 +308,8 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
     if (rest === "/cancel") return (run.cancelled = true), answer(200, {});
+    // A protocol call on the run's computer (computer-held-routes.ts callRunComputer): the computer's own answer.
+    if (rest === "/computer/call") return computerCalls.push({ runId, ...body }), answer(200, { ok: true, value: { size: Buffer.from(body.params?.data ?? "", "base64").length } });
     if (rest === "/computer/release") {
       // As the route's own (computer-held-routes.ts): let go already, 404; not up yet, 409 computer_not_live.
       const read = readOf(runId, run, false);
@@ -318,7 +321,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   };
   const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
-  return { calls, bodies, keys, runs, walks, call, route };
+  return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
 
 const STARTING = { status: "queued", computer: { held: { state: "starting" } } };
@@ -515,6 +518,41 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const sized = (await desk.route("startHeldComputer", { body: { kind: "desktop", needs: { cpus: 4, memory_gb: 8 } } })).body;
   assert.deepEqual(desk.bodies[0].definition.computer, { kind: "desktop", provider: "modal", cpus: 4, memory_mb: 8192 }, "a desktop's size, asked of its create");
   assert.deepEqual(sized.size, { via: "range", cpus: 4, memory_gb: 8 });
+});
+
+test("a sized computer's start writes the size it got to SIZE_FILE on it, once its start answers it up (the answer's size_file); an unsized one has no file; a write the computer refuses leaves the computer up, size_file null", async () => {
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 8, memory_gb: 16 } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  assert.equal(got.body.size_file, SIZE_FILE);
+  assert.equal(SIZE_FILE, "/etc/agentrun/size");
+  assert.equal(routes.computerCalls.length, 1, JSON.stringify(routes.computerCalls));
+  const [write] = routes.computerCalls;
+  assert.deepEqual([write.runId, write.method, write.params.path, write.params.parents, write.params.mode], [got.body.id, "files.write", SIZE_FILE, true, 0o644]);
+  assert.deepEqual(JSON.parse(Buffer.from(write.params.data, "base64").toString()), { via: "range", cpus: 8, memory_gb: 16 }, "the answer's size, as JSON");
+  // A retry under its key answers the same computer, and writes the file again (the same bytes).
+  const keyed = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const body = { kind: "sandbox", needs: { cpus: 2 } };
+  const one = await keyed.route("startHeldComputer", { body, key: "k1" });
+  const again = await keyed.route("startHeldComputer", { body, key: "k1" });
+  assert.deepEqual([one.body.id, again.body.id, again.body.size_file], [one.body.id, one.body.id, SIZE_FILE]);
+  assert.deepEqual(keyed.computerCalls.map((one) => one.params.data), [keyed.computerCalls[0].params.data, keyed.computerCalls[0].params.data]);
+
+  const plain = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
+  const unsized = await plain.route("startHeldComputer", { body: { kind: "sandbox" } });
+  assert.deepEqual([unsized.status, unsized.body.size, unsized.body.size_file, plain.computerCalls.length], [201, null, null, 0], "no size known: nothing written");
+
+  const refusing = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ path }) => (path.endsWith("/computer/call") ? answer(200, { ok: false, error: { code: "denied", message: "read-only file system" } }) : undefined) });
+  const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
+  assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
+  assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
+  assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 8 }), { AGENTRUN_CPUS: "8" });
+  assert.deepEqual(sizeEnv(null), {});
 });
 
 test("a walk keeps the size asked: each next provider gets its own fit of it, an exact type's pinned image never carried to the next", async () => {
