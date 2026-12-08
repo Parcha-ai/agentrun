@@ -1792,7 +1792,8 @@ agentrun computers release "$ID"
   computer, made where missing: Modal Volumes (v2). Only providers that keep them are picks, the
   first alone is tried, and a name a start here used before pins the start to its provider. `GET /v2/computers/volumes`
   lists them with the computers that mount each; `DELETE /v2/computers/volumes/{name}` deletes one and its files on its
-  provider, 409 `volume_in_use` while a computer not ended mounts it.
+  provider, 409 `volume_in_use` while a computer not ended mounts it, 409 `volume_busy` (retryable) while a start
+  naming it is on its way; a start that names it while it is being deleted is `volume_busy` too.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
   Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
   `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a

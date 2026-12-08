@@ -137,6 +137,9 @@ export const ERROR_STATUS = {
   computer_not_released: 409,
   // A named volume's delete (computers-held.ts) while a computer not ended mounts it (details.ids).
   volume_in_use: 409,
+  // A named volume being deleted, named by a start; or a delete of one while a start naming it is on its way or another
+  // delete of it is (computers-held.ts): nothing made or deleted; retryable.
+  volume_busy: 409,
   // A push (computers-push.ts) the held computer refused to unpack, in its words (details.code, the protocol's): what was
   // unpacked before it stays.
   push_refused: 409,
@@ -146,7 +149,7 @@ export const ERROR_STATUS = {
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy"]);
+const RETRYABLE = new Set<ErrorCode>(["home_busy", "idempotency_in_progress", "rate_limited", "internal", "unavailable", "github_failed", "runs_in_flight", "learning_busy", "run_learning", "push_busy", "volume_busy"]);
 
 /** A field that is missing or wrong. `example`: a value the field accepts, read from the request body's schema (explain.ts). */
 export type InputIssue = { field: string; reason: string; message: string; expected?: string; fix?: string; code?: string; example?: unknown };

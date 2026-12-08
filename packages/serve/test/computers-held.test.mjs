@@ -14,6 +14,7 @@ import { scratch, startRun } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
+const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 const { imageKey, keepStartedImage, pinImage } = await import("../dist/image-builds.js");
 
@@ -1123,6 +1124,69 @@ test("a volume outlives the computer that mounted it: once that one ended, the v
   assert.deepEqual([next.body.provider, next.body.why], ["daytona", "volumes"], "on the provider that has it");
   assert.deepEqual(routes.bodies.at(-1).definition.computer.volumes, { "/mnt/again": "kept" });
   await assert.rejects(routes.route("deleteComputerVolume", { id: "kept" }), (error) => (assert.deepEqual(error.extra.details.ids, [next.body.id]), true));
+});
+
+test("a volume being deleted is marked first: a start naming it meanwhile is 409 volume_busy (retryable) and makes no run; the delete then ends, the row gone; a provider delete that fails clears the mark", async () => {
+  let entered;
+  const inDelete = new Promise((resolve) => (entered = resolve));
+  let finish;
+  const held = new Promise((resolve) => (finish = resolve));
+  let failing = false;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP, UP] },
+    deleteVolume: async () => {
+      if (failing) throw new ApiError("upstream_failed", "modal did not delete volume shared: try later");
+      entered();
+      await held;
+      return { deleted: true };
+    },
+  });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  await routes.route("releaseHeldComputer", { id: got.body.id });
+
+  failing = true;
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), refusedWith("upstream_failed"));
+  const again = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(again.status, 201, `a failed delete left no mark: ${JSON.stringify(again.body)}`);
+  await routes.route("releaseHeldComputer", { id: again.body.id });
+
+  failing = false;
+  const deleting = routes.route("deleteComputerVolume", { id: "shared" });
+  await inDelete;
+  const made = routes.bodies.length;
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } }), (error) => {
+    assert.equal(error.code, "volume_busy", error.message);
+    assert.match(error.message, /shared is being deleted/);
+    assert.equal(error.body("r").error.retryable, true);
+    return true;
+  });
+  assert.equal(routes.bodies.length, made, "no run made for it");
+  finish();
+  assert.deepEqual((await deleting).body, { name: "shared", provider: "modal", deleted: true });
+  assert.equal(await routes.walks.get("computers.volume.shared"), undefined, "the row went with the volume");
+});
+
+test("a delete while a start naming the volume is on its way (its run not made yet) is 409 volume_busy, nothing deleted", async () => {
+  const deleted = [];
+  let during;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP, UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    // The second start's create: a delete is tried before it lands.
+    fail: async ({ method, path }) => {
+      if (method === "POST" && path === "/runs" && during === undefined && routes.bodies.length === 1) during = await routes.route("deleteComputerVolume", { id: "shared" }).then(() => "deleted", (error) => error.code);
+      return undefined;
+    },
+  });
+  const first = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  await routes.route("releaseHeldComputer", { id: first.body.id });
+  const second = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  assert.equal(during, "volume_busy");
+  assert.deepEqual(deleted, []);
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => error.code === "volume_in_use", "once its run is made, it mounts it");
 });
 
 test("DELETE /computers/volumes/{name}: a computer not ended whose read fails (not a 404) stops the delete; nothing is deleted on a check that did not finish", async () => {
