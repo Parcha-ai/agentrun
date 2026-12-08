@@ -50,7 +50,8 @@ test("a swap box whose parent is killed goes within seconds, in its watch loop a
     // A parent that starts the box as the test does and says its pid, then is killed as a test process can be.
     const parent = spawn(process.execPath, ["--input-type=module", "-e", `
       const { swapping } = await import(${JSON.stringify(FIXTURE)});
-      const box = swapping(process.argv[1], process.argv[2], "elsewhere", { files: 5 });
+      const [work, name] = process.argv.slice(1);
+      const box = swapping(work, name, "elsewhere", { files: 5 });
       process.stdout.write(String(box.pid) + "\\n");
       setInterval(() => {}, 1000);`, work, `sub-${swapped}`], { stdio: ["ignore", "pipe", "inherit"] });
     const pid = Number(await new Promise((resolve, reject) => {
