@@ -453,19 +453,45 @@ export async function execStarted(deps: ComputersDeps, run: RunRead, processId: 
   throw new ApiError("computer_not_live", `computer ${runId} ${why}, and the process was killed`);
 }
 
+/** A command's read as GET /computers/held/{id}/exec/{process_id} answers it: each stream says its data's `encoding`
+ *  (base64, as a computers_call answer says its own), and `kept_until` when its kept end goes (null for none kept). */
+function readAnswer(end: Json, keptUntil: number | null): Json {
+  const stream = (one: unknown): Json => ({ ...(isObject(one as Json) ? (one as Json) : {}), encoding: "base64" });
+  return { ...end, kept_until: keptUntil, stdout: stream(end.stdout), stderr: stream(end.stderr) };
+}
+
+/** How long a kept end is read: EXEC_KEEP_MS, or a test's timing.execKeepMs. */
+const execKeepMs = (deps: ComputersDeps): number => deps.timing?.execKeepMs ?? EXEC_KEEP_MS;
+
 /** A kept row's end, if one was kept. */
 const keptEnd = (row: unknown): Json | undefined => (isObject(row as Json) && isObject((row as Json).end) ? ((row as Json).end as Json) : undefined);
 
+/** Process `processId`'s kept end on computer `runId`, and when it goes: its row's save time plus the keep, as the sweep
+ *  takes it (sweepWalks). */
+async function keptOf(deps: ComputersDeps, runId: string, processId: string): Promise<{ end: Json; until: number } | undefined> {
+  const key = execKey(runId, processId);
+  const row = (await deps.walks.all({ prefix: key })).find((one) => one.key === key);
+  const end = row && keptEnd(row.value);
+  return row && end ? { end, until: row.updatedAt + execKeepMs(deps) } : undefined;
+}
+
 /** `end` kept as the end of process `processId` on computer `runId`, once: only for a command exec started (its row is
- *  there), and only its first end; the end kept, this one or the one kept first. */
-async function keepEnd(deps: ComputersDeps, runId: string, processId: string, end: Json): Promise<Json | undefined> {
+ *  there), and only its first end. A command its computer's release is killing (`killing` on its row, set before the
+ *  signal) ended by the release, whoever reads that end first. */
+async function keepEnd(deps: ComputersDeps, runId: string, processId: string, end: Json): Promise<void> {
   const key = execKey(runId, processId);
   const had = await deps.walks.get(key);
-  if (!isObject(had as Json)) return undefined;
-  const kept = keptEnd(had);
-  if (kept) return kept;
-  if (await deps.walks.replaceIf(key, had, { ...(had as Json), end })) return end;
-  return keptEnd(await deps.walks.get(key));
+  if (!isObject(had as Json) || keptEnd(had) !== undefined) return;
+  const endedBy = (had as Json).killing === true ? "release" : end.ended_by;
+  await deps.walks.replaceIf(key, had, { ...(had as Json), end: { ...end, ended_by: endedBy } });
+}
+
+/** Process `processId` on computer `runId` marked as being killed by its computer's release, before the signal: an end
+ *  read after it, by any reader, is the release's. None once its end is kept (it ended first). */
+async function markKilling(deps: ComputersDeps, runId: string, processId: string): Promise<void> {
+  const key = execKey(runId, processId);
+  const had = await deps.walks.get(key);
+  if (isObject(had as Json) && keptEnd(had) === undefined) await deps.walks.replaceIf(key, had, { ...(had as Json), killing: true });
 }
 
 /** Computer `runId`'s release begun: its exec gate closed (execStarted refuses each exec after), and the commands exec
@@ -479,18 +505,15 @@ async function closeGate(deps: ComputersDeps, runId: string): Promise<readonly s
  *  A command the computer can't read (it is gone, or has no such process) keeps none. */
 async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string, started: readonly string[]): Promise<void> {
   const open = (await Promise.all(started.map(async (processId) => (keptEnd(await deps.walks.get(execKey(runId, processId))) === undefined ? [processId] : [])))).flat();
-  const ends = await endsBefore(runProcessCall(call, runId), open, "release");
+  // Each one still running marked as the release's kill before its signal (markKilling), so any reader's end of it after
+  // says the release.
+  const ends = await endsBefore(runProcessCall(call, runId), open, "release", {}, (processId) => markKilling(deps, runId, processId));
   await Promise.all(Object.entries(ends).map(([processId, end]) => keepEnd(deps, runId, processId, end)));
 }
 
-/** The end of command `processId` on computer `runId` kept: by its release or a GET (deps.walks), else by its runner when
- *  it let the computer go at its cap or its hold's idle minutes (deps.runnerEnds). */
-async function keptEndOf(deps: ComputersDeps, runId: string, processId: string): Promise<Json | undefined> {
-  return keptEnd(await deps.walks.get(execKey(runId, processId))) ?? (await deps.runnerEnds(runId))[processId];
-}
-
-/** What became of each command started on computer `runId` whose end is kept (keptEndOf): a release answer's and an
- *  ended computer's `processes`. */
+/** What became of each command started on computer `runId` whose end is kept, by its release or a GET (deps.walks) or by
+ *  its runner as it let the computer go at its cap or idle minutes (deps.runnerEnds): a release answer's and an ended
+ *  computer's `processes`. */
 async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
   const rows = await deps.walks.all({ prefix: execPrefix(runId) });
   const ends = new Map<string, Json>(Object.entries(await deps.runnerEnds(runId)));
@@ -503,15 +526,19 @@ async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
     .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
 }
 
-/** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (keptEndOf: by its computer's
- *  release, a GET before, or its runner as it let the computer go) is answered as kept, the computer gone or not; else it is read on the computer: running, or ended (and
+/** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (keptOf: by its computer's
+ *  release or a GET before, until when it goes; else deps.runnerEnds: by its runner as it let the computer go, kept with
+ *  its run) is answered as kept, the computer gone or not; else it is read on the computer: running, or ended (and
  *  then kept, when exec started it). 404 for a process the computer does not have and with no end kept, the computer
  *  let go included. */
 async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string, processId: string): Promise<HeldAnswer> {
   const run = await heldRunOf(call, runId);
-  const answer = (end: Json, running: boolean): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...end } });
-  const kept = await keptEndOf(deps, run.run_id, processId);
-  if (kept) return answer(kept, false);
+  const answer = (end: Json, running: boolean, keptUntil: number | null): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...readAnswer(end, keptUntil) } });
+  const kept = await keptOf(deps, run.run_id, processId);
+  if (kept) return answer(kept.end, false, kept.until);
+  // Kept by its computer's hold as it let the computer go at its cap or idle minutes (deps.runnerEnds): with its run.
+  const byHold = (await deps.runnerEnds(run.run_id))[processId];
+  if (byHold) return answer(byHold, false, null);
   let read: ExecRead;
   try {
     read = await readExec(runProcessCall(call, run.run_id), processId);
@@ -520,8 +547,11 @@ async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string,
     if (error.kind === "failed") throw new ApiError("upstream_failed", error.message);
     throw new ApiError("not_found", `no process ${processId} on computer ${run.run_id}, and no end of it kept: ${error.message}`);
   }
-  if (read.running) return answer(endOf(read, null), true);
-  return answer((await keepEnd(deps, run.run_id, processId, endOf(read, "itself"))) ?? endOf(read, "itself"), false);
+  if (read.running) return answer(endOf(read, null), true, null);
+  // Kept, when exec started it (the first end kept is the one answered); else answered as read, kept by none.
+  await keepEnd(deps, run.run_id, processId, endOf(read, "itself"));
+  const now = await keptOf(deps, run.run_id, processId);
+  return now ? answer(now.end, false, now.until) : answer(endOf(read, "itself"), false, null);
 }
 
 /** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
@@ -927,7 +957,7 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   await Promise.all(
     execs.map(async (row) => {
       if (keptEnd(row.value) !== undefined) {
-        if (now - row.updatedAt > (deps.timing?.execKeepMs ?? EXEC_KEEP_MS)) await deps.walks.removeIf(row.key, row.value);
+        if (now - row.updatedAt > execKeepMs(deps)) await deps.walks.removeIf(row.key, row.value);
         return;
       }
       if (now - row.updatedAt <= keep) return;

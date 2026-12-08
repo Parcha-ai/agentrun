@@ -1616,7 +1616,7 @@ const HELD_JOB = {
 /** Why a held computer was let go. */
 const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "cap", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `cap`, its `limits.max_seconds` passed; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
-const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." } });
+const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." }, encoding: { const: "base64", description: "How `data` is written: base64 of the bytes as they are (as a call's answer says its own `encoding`)." } });
 const HELD_EXEC_READ = {
   ...closedWith({
     id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
@@ -1624,6 +1624,7 @@ const HELD_EXEC_READ = {
     started_at: { type: "number", description: "When it started, in ms since the epoch." },
     ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
     exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
+    kept_until: { type: ["integer", "null"], description: "When its kept end goes, in ms since the epoch: it is read here at least until then (a day after it was kept). Null while it runs, for a process exec did not start (its end is not kept), and for an end its computer's hold kept as it let the computer go at its cap or idle minutes (kept as long as its run is)." },
     stdout: HELD_STREAM, stderr: HELD_STREAM,
   }, {
     unread: { const: true, description: "Its end could not be read before its computer was let go at its cap or idle minutes (the read outlived its bound): the computer's delete killed it, and what it wrote is not known (its streams empty). Absent on an end that was read." },
@@ -5141,6 +5142,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   UsageLine: { unpriced_runs: { type: "integer", minimum: 0, description: "How many of the runs counted on this line have a cost no one knows on it: they add no dollars to `usd`, so no sum passes them off as $0.", "x-agentrun-serve": "costsofar/1" }, not_metered_calls: { type: "integer", minimum: 1, description: "On the `tools` meter's line, set when the runs counted made tool calls with no price (an MCP tool its owner set none for): how many. They are outside `usd`.", "x-agentrun-serve": "mcpservers/1" } },
   Run: {
     existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
+    pane: { type: "string", enum: ["codex", "pi", "claude", "agy"], description: "EXPERIMENTAL: the CLI a pane run is a live session of (its start's `pane`). A pane takes its messages in that CLI, attached with `agentrun <cli> --run <run id>`: POST /runs/{run_id}/messages refuses them (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/3" },
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,

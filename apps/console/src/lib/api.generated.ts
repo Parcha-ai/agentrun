@@ -980,6 +980,7 @@ export interface components {
     cost: components["Cost"];
     poll_after_ms: number;
     existing?: true;
+    pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
       runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
       model: string | null;
@@ -3478,15 +3479,18 @@ export interface operations {
       exit_code: number | null;
       signal: string | null;
       ended_by: "itself" | "release" | "cap" | "idle" | null;
+      kept_until: number | null;
       stdout: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
       stderr: {
         size: number;
         from: number;
         data: string;
+        encoding: "base64";
       };
       unread?: true;
     };

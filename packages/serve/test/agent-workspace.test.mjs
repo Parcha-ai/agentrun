@@ -123,6 +123,10 @@ test("one live pane per agent: a second pane start answers the live one (200, ex
   assert.equal(plain.status, 202, "a run that is no pane starts as before");
   assert.notEqual(plain.body.run_id, first.body.run_id);
   assert.equal(plain.body.existing, undefined);
+  // The run read says which CLI a pane is a session of (Run.pane: a client offers no message box for it, as the server
+  // takes none), on the start's answer and on GET; a run that is no pane says none.
+  assert.deepEqual([first.body.pane, second.body.pane, (await server.api("GET", `/runs/${first.body.run_id}`)).body.pane], ["codex", "codex", "codex"]);
+  assert.deepEqual([plain.body.pane, (await server.api("GET", `/runs/${plain.body.run_id}`)).body.pane], [undefined, undefined]);
   // Ended (by a runner's claim, as a stop ends it: no runner is here), the pane makes room for a new one.
   const claim = await server.store.claim(first.body.run_id, "runner-t");
   assert.ok(claim, "the pane is claimed");

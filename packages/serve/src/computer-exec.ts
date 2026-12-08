@@ -173,8 +173,8 @@ export async function killExec(call: ProcessCall, processId: string): Promise<vo
  *  idle minutes (`idle`). */
 export type EndedBy = "itself" | "release" | "cap" | "idle";
 
-/** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
- *  and its last bytes (as readExec read them), base64, from offset `from`. */
+/** A command's read as its end is kept: each stream's size and its last bytes (as readExec read them), base64, from
+ *  offset `from`. */
 export function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
   const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
   return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
@@ -193,8 +193,9 @@ export function unreadEnd(argv: readonly string[], startedAt: number, letGoBy: E
 /** Before a computer is let go, the end of each of the processes `ids` on it (endOf): one still running is killed
  *  (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as `letGoBy`'s; one that had ended, as
  *  its own. A process the computer can't read (gone, or no such process) has none. Each by its id, put in `ends` as it
- *  is read, so a caller that stops waiting keeps those read by then. */
-export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">, ends: Record<string, Json> = {}): Promise<Record<string, Json>> {
+ *  is read, so a caller that stops waiting keeps those read by then. `beforeKill`, awaited before each kill: what a
+ *  caller marks first so a reader after it knows the kill is the let-go's (computers-held.ts markKilling). */
+export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">, ends: Record<string, Json> = {}, beforeKill?: (processId: string) => Promise<void>): Promise<Record<string, Json>> {
   await Promise.all(
     ids.map(async (processId) => {
       try {
@@ -202,6 +203,7 @@ export async function endsBefore(call: ProcessCall, ids: readonly string[], letG
         let endedBy: EndedBy = "itself";
         if (read.running) {
           endedBy = letGoBy;
+          await beforeKill?.(processId);
           await killExec(call, processId);
           for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
             await new Promise((resolve) => setTimeout(resolve, 100));

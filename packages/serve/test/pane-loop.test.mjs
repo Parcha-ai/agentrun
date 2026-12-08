@@ -53,6 +53,8 @@ const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
 const FAKE_CLAUDE_ASKS = fileURLToPath(new URL("./fixtures/fake-claude-asks.mjs", import.meta.url));
 const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
+const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
+const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-pane";
 
@@ -826,6 +828,101 @@ test("an agy pane on the same loop: its conversation's state (its files under ag
   assert.equal(again, id, "the conversation the person had");
   assert.equal(bytes, "71000", "its file restored as it was, then gone on with");
   assert.equal(brain, "yes", "its brain folder restored with it");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane whose conversation grows past the state's budget over two claims keeps it across two redeploys: each claim's budget counts from its own base, and the third claim goes on with the conversation the person had", { timeout: 180_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  // Each start adds this many fresh bytes to the conversation's store (fake-agy-grows.mjs): two claims' records together
+  // pass the budget (base64 in the journal, a third more), one claim's alone does not.
+  const grow = Math.floor(PANE_STATE_BUDGET * 0.45);
+  const { server, logged, entries, dir } = await paneRun(t, {
+    idleMs: 1_500,
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY_GROWS } },
+  });
+  const said = () => logged.join("\n");
+  const states = async () => (await entries()).filter((e) => e.kind === PANE_STATE).map((e) => e.data);
+  const terminal = async (handover, hello, seen) => {
+    let input;
+    const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+    const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello, WebSocketImpl: WebSocket, pingMs: 200 });
+    const found = await until(() => seen.exec(screen.written), `${seen} on the terminal: ${JSON.stringify(screen.written)} ${said()}`);
+    input(Buffer.from([0x1d]));
+    assert.equal((await done).left, "escape");
+    return found;
+  };
+  /** Parks the pane, takes its working directory away as another runner would not have it, and wakes it: a redeploy. */
+  const redeploy = async (what) => {
+    await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks (${what}): ${said()}`);
+    rmSync(join(dir, "pane-agy"), { recursive: true, force: true });
+    const woken = await paneAttach(server, SEAL_KEY, RUN, "agy", { waitMs: 30_000 });
+    assert.ok(woken, `the attach found the woken session's hand-over (${what}): ${said()}`);
+    return woken;
+  };
+  const keptBytes = async () => (await states()).reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record)), 0);
+
+  const first = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const [, id] = await terminal(first, { pty: "new" }, /NEW ([0-9a-f-]+) MCP/);
+  const second = await redeploy("the first");
+  const [, once] = await terminal(second, {}, /(?:RESUMED|MISSING) (\S+)/);
+  assert.equal(once, id);
+  const third = await redeploy("the second");
+  // Before each claim had a base of its own, the second claim's mirror passed the run's one budget, stopped, and the
+  // third claim started agy on a home with no conversation in it (MISSING).
+  const [shown] = await terminal(third, {}, /(?:RESUMED|MISSING|NEW) \S+[^\r]*/);
+  assert.match(shown, new RegExp(`^RESUMED ${id} BYTES ${70_000 + grow + 2 * (1_000 + grow)} BRAIN yes`), `the conversation the person had, with both claims' growth: ${shown} ${said()}`);
+  assert.ok((await keptBytes()) > PANE_STATE_BUDGET, `the run's records passed one budget: ${await keptBytes()}`);
+  const kept = await states();
+  assert.equal(kept.filter((record) => record.base === true).length, 3, "a base at each claim's start");
+  assert.ok(!kept.some((record) => record.dropped === true), "no claim passed its own budget, and the run its ceiling");
+  assert.doesNotMatch(said(), /kept no more/, "nothing said of a mirror stopped");
+
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("an agy pane whose claim passes the state's budget says so in the run's timeline, in the same commit as the record of the drop: both are kept, or neither", { timeout: 120_000 }, async (t) => {
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const { PANE_STATE, PANE_STATE_BUDGET } = await import("../dist/runner/pane-drivers.js");
+  const { HOST_PHASE } = await import("../dist/timeline/index.js");
+  const { stateClaimPassed } = await import("@parcha/agentrun-harness-acp");
+  const { agyModels } = await import("../dist/harness-agy.js");
+  const { MODEL_PROVIDER } = await import("../dist/model.js");
+  const [model] = agyModels();
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: MODEL_PROVIDER, modelId: model } },
+    hosted: { paneAgy: { binary: FAKE_AGY_GROWS_PAST } },
+  });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runPtyPane({ url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => /NEW \S+/.exec(screen.written), `the conversation began: ${JSON.stringify(screen.written)} ${said()}`);
+  input(Buffer.from([0x1d]));
+  await done;
+  const words = stateClaimPassed(PANE_STATE_BUDGET);
+  const kept = await until(async () => {
+    const all = await entries();
+    const drop = all.findIndex((e) => e.kind === PANE_STATE && e.data?.dropped === true);
+    return drop >= 0 ? { all, drop } : undefined;
+  }, `the claim's drop kept: ${said()}`);
+  const { all, drop } = kept;
+  assert.equal(all[drop].data.limit, PANE_STATE_BUDGET, "a claim's budget, not the run's ceiling");
+  assert.equal(all[drop].data.run, undefined);
+  const phases = all.filter((e) => e.kind === HOST_PHASE && e.data?.summary === words);
+  assert.equal(phases.length, 1, `said once in the timeline: ${JSON.stringify(all.filter((e) => e.kind === HOST_PHASE).map((e) => e.data))}`);
+  assert.equal(all[drop + 1], phases[0], "the words right after the drop's record: one commit");
+  assert.match(said(), new RegExp(`passed the claim's budget[^\\n]*"bytes":\\d+,"limit":${PANE_STATE_BUDGET}`), "the log line names the bytes");
 
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
