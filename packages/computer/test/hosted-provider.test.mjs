@@ -343,7 +343,7 @@ test("a spec's named volumes are made the computer user's, as root, before the d
 	await nothingLeft(failing.fake, "a computer whose volumes were not made its user's");
 });
 
-test("the volumes script, run by sh: each mount chowned to the user as root (sudo -n here), a path that is no folder or is a link refuses", { skip: process.getuid?.() === 0 ? "run as root" : false }, () => {
+test("the volumes script, run by sh: each mount chowned to the user as root (sudo -n here), a link to a folder too (Modal's gVisor mounts one so); a path that is no folder refuses", { skip: process.getuid?.() === 0 ? "run as root" : false }, () => {
 	const root = mkdtempSync(join(tmpdir(), "computer-volumes-"));
 	try {
 		const bin = join(root, "bin");
@@ -358,10 +358,15 @@ test("the volumes script, run by sh: each mount chowned to the user as root (sud
 		const run = (...paths) => spawnSync(volumesCommand("2510:2510", paths)[0], volumesCommand("2510:2510", paths).slice(1), { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
 		assert.equal(run(join(root, "a"), join(root, "b")).status, 0);
 		assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [`2510:2510 ${join(root, "a")}`, `2510:2510 ${join(root, "b")}`]);
-		const link = run(join(root, "link"));
-		assert.equal(link.status, 6);
-		assert.match(link.stdout, /is not a folder/);
-		assert.equal(run(join(root, "missing")).status, 6);
+		assert.equal(run(join(root, "link")).status, 0, "a link to a folder is a folder");
+		assert.equal(readFileSync(log, "utf8").trim().split("\n").at(-1), `2510:2510 ${join(root, "link")}`, "chown follows it");
+		writeFileSync(join(root, "file"), "");
+		symlinkSync(join(root, "gone"), join(root, "dangling"));
+		for (const path of ["missing", "file", "dangling"]) {
+			const refused = run(join(root, path));
+			assert.equal(refused.status, 6, path);
+			assert.match(refused.stdout, /is not a folder/, path);
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
