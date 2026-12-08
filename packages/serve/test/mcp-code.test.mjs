@@ -111,12 +111,15 @@ test("computers_code: a script has the endpoint's answer time less a margin; a s
   assert.equal(textOf(released), "done", "nothing left held: no line");
 });
 
-test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's place held until every call it made has ended (waited on or not); one more is refused, retryable`, async () => {
+test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's place held until every call it made has ended (waited on or not); one more is refused, retryable`, async (t) => {
   const route = gated();
-  const hung = recording(() => route.until(answered({ computers: [] })), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
-  // Half wait on their call; half race it against a value and return at once, the call still running.
+  t.after(route.go);
+  // computers.list's reads wait on the gate; any other route answers at once.
+  const hung = recording((request) => (request.path === "/computers/held" ? route.until(answered({ computers: [] })) : answered({})), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
+  // Half wait on their call; half return while it runs. A call the script makes after it has the host answering it
+  // (jailed, a script that returns at once may end before its call ever reaches the host: no call, nothing left running).
   const waiting = Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "await computers.list({}); return 'waited';" }, hung.context));
-  const raced = await Promise.all(Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "return await Promise.race([computers.list({}), 'quick']);" }, hung.context)));
+  const raced = await Promise.all(Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "const slow = computers.list({});\nawait computers.providers({}).catch(() => {});\nreturn await Promise.race([slow, 'quick']);" }, hung.context)));
   assert.deepEqual(raced.map(textOf), Array(MAX_SCRIPTS / 2).fill("quick"));
   const refused = await tool("computers_code").run({ code: "return 1;" }, hung.context);
   assert.equal(refused.isError, true, textOf(refused));
