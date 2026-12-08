@@ -5,7 +5,7 @@
 // what its compile turn cost. What the server keeps on a run before its end (its seed, its answer's time and costs) is
 // the run's launch's and journal's, not this.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
+import { compileKept, currentLearning, holdsForOk, type ItemStatus, type Learning, LEARNING_REASONS, type Shown } from "../learning.js";
 import { runLearningBody } from "../learning-routes.js";
 import { learningStartOf, learningStartOfStored, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import { appliesKept, said, seedStopped } from "../learning-words.js";
@@ -40,7 +40,7 @@ export type RunLearningEnd = Learning;
 type KeptRow = {
   readonly state?: unknown; readonly reason?: unknown; readonly detail?: unknown; readonly problems?: Learning["problems"]; readonly merged?: unknown;
   readonly workflows?: Learning["workflows"]; readonly corrections?: unknown; readonly dropped_lines?: unknown; readonly correction_applies?: unknown; readonly compiled?: unknown; readonly draft_errors?: unknown;
-  readonly answered_at?: unknown; readonly job_cost_usd?: unknown; readonly look_back_usd?: unknown;
+  readonly compile?: unknown; readonly answered_at?: unknown; readonly job_cost_usd?: unknown; readonly look_back_usd?: unknown;
 };
 
 const timeOf = (ms: number) => new Date(ms).toISOString();
@@ -98,12 +98,13 @@ export async function runLearningEnd(store: Pick<RunRecords, "learning">, runId:
   return { ...endOfKept(kept.createdAt, row), ...answeredOf(row), ...compiledOf(row) };
 }
 
-/** What a kept row says of its compile turn (runner/reflect-hook.ts): the record, and a failed draft's errors; read as
- *  untrusted, an entry out of shape left out. */
-function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors"> {
+/** What a kept row says of its compile turn (runner/reflect-hook.ts): the record, a failed draft's errors, and what
+ *  became of the compile it could ask (`compile`); read as untrusted, an entry out of shape left out. */
+function compiledOf(row: KeptRow): Pick<Learning, "compiled" | "draft_errors" | "compile"> {
   const texts = (list: unknown): string[] => (Array.isArray(list) ? list.filter((one): one is string => typeof one === "string") : []);
   const errors = texts(row.draft_errors);
-  const out: Pick<Learning, "compiled" | "draft_errors"> = errors.length ? { draft_errors: errors } : {};
+  const compile = compileKept(row.compile);
+  const out: Pick<Learning, "compiled" | "draft_errors" | "compile"> = { ...(errors.length ? { draft_errors: errors } : {}), ...(compile ? { compile } : {}) };
   const record = row.compiled;
   if (record && typeof record === "object" && typeof (record as { workflow?: unknown }).workflow === "string") {
     const { workflow, attempts, digest, stopped } = record as { workflow: string; attempts?: unknown; digest?: unknown; stopped?: unknown };
@@ -519,8 +520,10 @@ type RunRecord = NonNullable<Awaited<ReturnType<Store["runs"]["get"]>>>;
  *  summarize over `listed`, its runs as runs.list read them, newest first): of its newest PAST_RUNS runs on no named disk
  *  (learn/learning-of.ts: one on a named disk learns nothing), those since its learning's reset (`since`,
  *  learn/compile.ts sinceReset: a workflow before it is not the one it learned after, whatever its name), each series
- *  run among them with its all-in cost as the series reads it (RunFigures.series_total_usd; a served run cut at its cap,
- *  at its bound), and the by-hand side over
+ *  run among them with what serving it cost (RunFigures.serving_usd: the series' all-in less its audit shadow and its
+ *  check replays, costs of checking a workflow, never of serving the run; a served run cut at its cap, at its bound),
+ *  and the by-hand
+ *  side over
  *  those same runs: the mean job's own $ (RunFigures.usd: no compile turn, follow-up or shadow) of the ones on the
  *  `agent` path, with the ones its mean left out (cost unknown or only a bound). The served side and the by-hand side
  *  read one set of runs: the cost page and a run's launch read the same window (pastRunsOverStore). */
@@ -529,10 +532,10 @@ export function pastRunsOf(out: Summarized, listed: readonly RunRecord[], since:
   const runs = scope.flatMap((run) => {
     const figures = out.figures.get(run.id);
     if (!figures) return [];
-    // A served run cut at its cap reads at its bound with its shadow: it can only overstate the side that stops.
+    // A served run cut at its cap reads at its bound: it can only overstate the side that stops.
     const served = SERVED_PATHS.includes((run.metrics as { path?: RunPath } | null)?.path as RunPath);
-    const bound = served && typeof run.costAtMostUsd === "number" && figures.shadow_usd !== null ? noiseOff(run.costAtMostUsd + figures.shadow_usd) : null;
-    return [{ metrics: run.metrics, startedAt: run.startedAt, allInUsd: figures.series_total_usd ?? bound }];
+    const bound = served && typeof run.costAtMostUsd === "number" ? noiseOff(run.costAtMostUsd) : null;
+    return [{ metrics: run.metrics, startedAt: run.startedAt, servingUsd: figures.serving_usd ?? bound }];
   });
   const ids = new Set(scope.map((run) => run.id));
   const byHand = out.runs.filter((run) => ids.has(run.run_id) && run.path === "agent");
@@ -556,7 +559,7 @@ async function pastRunsRead(store: Store, agentId: string, out: Summarized, list
 /** What the money rule reads for agent `agentId` at a run's launch (pastRunsOf), bounded whatever the agent's history:
  *  its newest PAST_RUNS runs on no named disk (one runs.list page), the ledger of those runs alone (Learning.ledger with
  *  their ids), and each one's launch or rounds read only where its row needs them (no ledger row, a stale one, or no
- *  path). Summed with no revision records: the money rule reads each run's own all-in and job $, never a revision's
+ *  path). Summed with no revision records: the money rule reads what serving each run cost and its job $, never a revision's
  *  share. The cost page reads the same window of the same figures (agentCostOverStore). */
 export async function pastRunsOverStore(store: Store, agentId: string): Promise<PastRuns> {
   const listed = (await store.runs.list({ agentId, disk: null, limit: PAST_RUNS })).filter((run) => run.agentId === agentId);

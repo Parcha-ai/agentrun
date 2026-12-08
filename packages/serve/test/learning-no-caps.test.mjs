@@ -45,6 +45,7 @@ test("a run that spent its whole cap, or whose spend under it is unknown, is sti
     const kept = await run();
     assert.equal(calls.asked, 1, `the compile turn is asked: ${JSON.stringify(facts)}`);
     assert.deepEqual([kept.state, kept.reason, kept.workflows?.map((one) => one.name)], ["merged", null, ["answer"]], JSON.stringify(kept));
+    assert.equal(kept.compile?.outcome, "kept", `the compile reads kept, never refused for the cap: ${JSON.stringify(kept.compile)}`);
   }
 });
 
@@ -57,12 +58,14 @@ test("a compile turn refused at learning's runaway bound is a visible outcome: d
   assert.equal(kept.compiled?.stopped, "learning_bound", JSON.stringify(kept.compiled));
   assert.deepEqual(kept.compiled.attempts.at(-1), { ok: false, errors: [words] }, "its last attempt says why");
   assert.match(words, /safety bound/);
+  assert.deepEqual(kept.compile, { outcome: "refused", reason: "learning_bound" }, "the compile reads refused at the bound, never errored or missing");
 });
 
 test("with the owner's correction, a compile turn refused at the bound still merges the correction and says the bound stopped the workflow", async () => {
   const { run, calls } = hookWith({ facts: {}, answers: [REFUSED], words: ["Keep it short."] });
   const kept = await run();
   assert.deepEqual([kept.state, kept.corrections, kept.compiled?.stopped], ["merged", 1, "learning_bound"], JSON.stringify(kept));
+  assert.deepEqual(kept.compile, { outcome: "refused", reason: "learning_bound" }, "the compile reads refused at the bound beside the merged correction");
   assert.equal(calls.committed[0].draft, undefined, "no draft is committed");
 });
 
@@ -106,8 +109,12 @@ test("a learning child dropped at the bound reads learning_bound on the run's le
 });
 
 test("the receipt says learning's bound: a round that kept nothing for it, and one that merged a correction while the bound stopped its workflow", () => {
-  assert.equal(receiptOf([{ kind: "dropped", reason: "learning_bound" }]).text, "Learning kept nothing from this run: learning reached its safety bound for this run.");
-  assert.equal(receiptOf([{ kind: "corrections_added", count: 1 }, { kind: "learning_bound" }]).text, "Learned 1 correction. Learning reached its safety bound for this run, so my workflow was not written.");
+  const compile = { kind: "compile", outcome: "refused", reason: "learning_bound" };
+  // Said once when the dropped item says it; beside a merged correction, the compile's own sentence says it.
+  assert.equal(receiptOf([{ kind: "dropped", reason: "learning_bound" }, compile]).text, "Learning kept nothing from this run: learning reached its safety bound for this run.");
+  assert.equal(receiptOf([{ kind: "corrections_added", count: 1 }, compile]).text, "Learned 1 correction. I did not write my workflow: learning reached its safety bound for this run.");
+  // A run that ended before the bound still reads its old reason.
+  assert.equal(receiptOf([{ kind: "compile", outcome: "refused", reason: "no_budget" }]).text, "I did not write my workflow: its cap left too little.");
 });
 
 test("a run's learning spend split at its cap: billable within what the job left, absorbed past it, in spend order; unknown is never $0", () => {

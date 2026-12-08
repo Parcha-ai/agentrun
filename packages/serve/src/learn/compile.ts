@@ -671,6 +671,8 @@ const keptProblems = (problems: readonly Problem[]): Problem[] => problems.slice
 
 /** The record's workflow when no attempt named one. */
 export const UNNAMED = "(unnamed)";
+/** An attempt's error when its turn timed out or failed before it answered: no draft. */
+export const UNANSWERED = "the turn ended before it answered";
 
 /** The compile turn, start to end: ask, read, check (`check` over the one draft the answer gives), and on a refusal ask
  *  again with the errors (never after a `final` one), at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
@@ -704,7 +706,7 @@ export async function compileTurn<K>(input: {
     // A turn that timed out or failed ends the step with what it has: every attempt so far and this one, never a guess,
     // and never silent.
     if (!said) {
-      attempts.push({ ok: false, errors: ["the turn ended before it answered"] });
+      attempts.push({ ok: false, errors: [UNANSWERED] });
       break;
     }
     answered = true;

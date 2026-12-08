@@ -347,7 +347,13 @@ takes the runs, and its next run it fits asks one recompile with those disagreem
 answer (a grade's where one was given, else the agent's); S3a's check decides it on its usual inputs plus the
 disagreeing shadows' ones. A second audit hold within `learning.stop_window` (100) served runs of the first stops it
 instead (`audit.stopped`, reason "stopped: the workflow disagreed with the known answer twice"): no compile is asked. The graded hold is gone: a grade is one more row. The money rule
-still stops a workflow that costs more than the agent by hand.
+still stops a workflow that costs more than the agent by hand. It compares like with like: its served side is what
+serving a run cost, the job and its look-back (`runner/workflow-first.ts` costLineOf, `learn/ledger.ts` RunFigures
+`serving_usd`). A run's audit shadow and the replays of a check it started on its own model key are costs of
+checking a workflow, never of serving the run, and the by-hand side carries neither: both stay on the run's bill, its
+learning cost and the cost series, and the money rule leaves both out, so auditing or checking more (a hold window, a
+smaller `learning.audit_every`) never stops a workflow that still saves. A served run whose shadow or check is queued
+or running is read at its serving cost, not left out.
 
 The answer's step-down (`learning.answer_step_down: true`, off by default; `learn/step-down.ts`). A compile writes the
 answering step on the agent's model, and the first revision is checked and promoted that way. With the setting on, a
@@ -618,7 +624,8 @@ harness, and nothing is stored for it:
 
 - the run's learning rounds (`store-reads/learning.ts` roundsOf): the corrections its rounds kept, every round counted
   (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`: kept only when its round merged,
-  so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed);
+  so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed), and what
+  became of the compile its end could ask (`compile`, below: the newest round's `kept`, else the newest round's);
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
@@ -646,3 +653,30 @@ It is null while the run is not settled (not ended, or its end-of-run turn at wo
 run, a replay and a shadow, a withheld run, and a run of an agent with no `learning`. It carries counts, workflow names
 (cut as the learning reads cut them) and dollars, never a correction's words, an input or an answer: a run's purge
 leaves nothing of its content here.
+
+### What became of a compile
+
+A run whose end could ask a compile turn (`compileFacts`: every run that learns but a connected agent's run with no
+workflows) keeps what became of it on its learning row (`compile`, `learning.ts` LearningCompile; GET
+/runs/{id}/learning `compile`), written by `runner/reflect-hook.ts`, so a run with `cost.learning_usd` $0 still says
+whether a compile was asked:
+
+- `kept`: a draft passed its checks and merged; the revision is its `workflow` at its `digest`;
+- `kept_nothing`: every draft failed its checks: how many (`drafts`), and the first one's first error (`first_error`);
+- `refused`: kept nothing for a refusal: `learning_bound` (a request of its turn was refused at learning's runaway
+  bound for the run, its cap and max($2, 2x the cap) past it, by the run's model key, or at its free-request limit;
+  the learning row's reason is `learning_bound` too, or, when a correction merged, its `compiled.stopped`),
+  `secret_in_prompt` (its prompt held a secret, no turn asked), `hook_withheld` (the launch hook's host did not keep a
+  held revise's text, no turn asked). `no_budget` and `unknown_cost` read on rows written while the run's cap still
+  bounded its learning; none is written now;
+- `errored`: its facts threw (never swallowed: kept with the error's words and logged), its turn ended before it
+  answered (with the ask's failure), its facts could not read the agent's learning, or a draft that passed was not
+  merged;
+- `not_due`: `runs` (`runs` of `compile_after`, the caller's own completed runs), `no_caller`, `run_failed`,
+  `has_workflow`, `stopped`, `revise_asked`; no reason when the facts gave none.
+
+The receipt's `compile` item carries the outcome and its codes and counts, never an error's words; its sentence is said
+only where no other item says the same (`workflow_compiled`, `dropped`, `runs_until`). A compile turn's spend stays
+where it was: its revision's, or the bill's `unattributed_usd` when it kept no draft, and the run read's own
+`cost.compile_usd` beside, never in its `cost.usd` or `cost.learning_usd`. No bill line, ledger row or money-rule figure
+reads `compile`.

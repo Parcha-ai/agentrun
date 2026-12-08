@@ -18,7 +18,7 @@ import { putCorrections, readCorrections } from "./learn/commit.js";
 import { blobOid, type ItemHistory, type LearnedItem, LearningBusy, learningOf, type LearningRead, type LearningRows, type LearningWrite, type LogChange, logChange, logOf, PATCH_CAP, type PersonKind, readLearning, readView, runDiff, runDiffKey, writeLearning } from "./learn/rows.js";
 import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
-import { type ItemStatus, detailShown, filesView, type Learning, reasonShown, type Shown } from "./learning.js";
+import { type ItemStatus, detailShown, filesView, type Learning, type LearningCompile, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
@@ -383,6 +383,14 @@ export async function changeWorkflow(rows: Rows, agentId: string, raw: string, i
   }
 }
 
+/** A kept compile as it is served: `text` cuts its words (an error), `name` its workflow. */
+function compileShown(compile: LearningCompile, text: (text: string) => string, name: (name: string) => string): LearningCompile {
+  if (compile.outcome === "kept") return { ...compile, workflow: name(compile.workflow) };
+  if (compile.outcome === "kept_nothing") return { ...compile, first_error: compile.first_error === null ? null : text(compile.first_error) };
+  if (compile.outcome === "errored") return { ...compile, reason: text(compile.reason) };
+  return compile;
+}
+
 /** GET /runs/{id}/learning's body, from the run's learning as it reads now, the seed it started from and whether it
  *  settled: the one shape, read from the one store (store-reads/learning.ts runLearningOverStore). */
 export function runLearningBody(input: { readonly id: string; readonly learning: Learning; readonly seed: string | null; readonly seedFailed?: string | null; readonly seedWaited?: string | null; readonly learnedChars?: number; readonly settled: boolean; readonly used?: LearnedUse; readonly withheld?: readonly Withheld[] }, shown: Shown, secrets: readonly string[]) {
@@ -417,6 +425,9 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // the host's secrets.
     compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}) } : null,
     draft_errors: (learning.draft_errors ?? []).map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)),
+    // What became of the compile the run's end could ask (learning.ts LearningCompile); null when it could ask none. Its
+    // workflow cut as every name is, its words as every text.
+    compile: learning.compile ? compileShown(learning.compile, (text) => shown.text(printable({ rule: "workflow", detail: text }, secrets).detail), shown.name) : null,
     // What the job did with the learned workflows it was offered (store-reads/learning.ts learnedUseOf), each name cut of
     // the host's secrets.
     used: { workflows: (input.used?.workflows ?? []).map(({ name, calls, failed }) => ({ name: shown.name(name), calls, failed })) },
