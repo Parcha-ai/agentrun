@@ -92,6 +92,7 @@ import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
 import { startHeapWatch } from "./heap-watch.js";
+import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
@@ -8721,6 +8722,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;
   const stopHeapWatch = async () => heapWatch?.stop();
   stops.unshift(stopHeapWatch);
+  // Its stall profile (stall-profile.ts): a line naming the code that held the loop, taken from a worker while it is held.
+  const stallProfile = log && !quiet && process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: log }) : undefined;
+  const stopStallProfile = async () => stallProfile?.stop();
+  stops.unshift(stopStallProfile);
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -9005,6 +9010,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     gauge?.stop();
     const uploadRetentionStopped = stopUploadRetention?.();
     await stopHeapWatch();
+    await stopStallProfile();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);
