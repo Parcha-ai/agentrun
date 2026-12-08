@@ -54,3 +54,27 @@ test("Codex's own web search is a web_search call in the log and on the live eve
   assert.deepEqual(rows[0][3], { query: 'reykjavik population 2026', queries: ['reykjavik population 2026'] });
   assert.equal(rows[1][3], false, 'not failed');
 });
+
+test("a search whose row a stopped drive never wrote gets it when the session opens again, once, and its call stays one", async () => {
+  const spec = { key: 'step:native-search-resume', label: 'search', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  // The first drive's host record fails before the row is written, as a process that stops there leaves it.
+  const lost = { opened: async () => { throw new Error('the process stopped'); }, nestedIn: () => {}, ended: async () => { throw new Error('the process stopped'); } };
+  const a = await bare(['search reykjavik population 2026']).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, ownCalls: lost });
+  await a.send('How many people live in Reykjavik?');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  const [search] = [...foldSession(spec.key, await store.read(spec.key)).effects.values()].filter((e) => e.name === 'tool.web_search');
+  assert.equal(search?.status, 'completed', 'the call is in the log');
+  const id = search.key.replace(/^tool:/, '');
+
+  const rows = [];
+  const ownCalls = { opened: async (callId, name, input) => void rows.push(['opened', callId, name, input]), nestedIn: () => {}, ended: async (callId, output, failed) => void rows.push(['ended', callId, failed]) };
+  const b = await bare(['hello']).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, ownCalls });
+  await b.send('and now?');
+  assert.equal((await b.turnEnd()).status, 'completed');
+  await b.close();
+  assert.deepEqual(rows, [['opened', id, 'web_search', { query: 'reykjavik population 2026', queries: ['reykjavik population 2026'] }], ['ended', id, false]], 'the row, written when the session opened again');
+  const calls = [...foldSession(spec.key, await store.read(spec.key)).effects.values()].filter((e) => e.name === 'tool.web_search');
+  assert.deepEqual(calls.map((e) => e.status), ['completed'], 'still one call in the log');
+});

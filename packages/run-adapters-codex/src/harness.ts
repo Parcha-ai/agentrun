@@ -221,6 +221,9 @@ const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-acce
 /** Codex's command actions that only read: a command made of these alone is `safe` (the note says "safe to repeat"). */
 const READ_ACTIONS = new Set(['read', 'listFiles', 'search']);
 
+/** The native journal stream that keeps each provider search Codex reported (`{ id, input }`), before its call and row. */
+const WEB_SEARCH_STREAM = 'codex.web_search';
+
 /** The outcome a provider's search is recorded with: its results went to the model inside its answer, never to the host. */
 export const WEB_SEARCH_OUTCOME = "The model's provider ran this search inside the model's request; its results went to the model there.";
 
@@ -1033,28 +1036,43 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
        * reports it done: a `web_search` call in the log, intent then outcome (the live events and a resume's note), and
        * its row on the host's record (SessionIO.ownCalls), which the run's timeline shows as it shows a host's search.
        * Nothing runs here, and the host's own web_search is never called for it. `safe`: its record says only what the
-       * model searched, and a resume repeats nothing. The host's record takes a call id once, so a resume adds no row.
+       * model searched, and a resume repeats nothing.
+       *
+       * The search is kept first (WEB_SEARCH_STREAM, flushed), since Codex reports it once: a drive that stops before its
+       * call or its row is written writes them when the session opens again (below). Each write takes a call id once (the
+       * log's call returns its outcome, the host's record says nothing to a second start or end), so doing it again adds
+       * nothing.
        */
-      const searched = async (item: Record<string, any>) => {
-        if (typeof item.id !== 'string' || !item.id) return;
-        const input = webSearchInput(item);
-        const start = await calls.begin({ callId: item.id, name: 'web_search', input, replay: 'safe' });
-        if (start.run) await calls.end(item.id, { text: WEB_SEARCH_OUTCOME, isError: false });
+      const searched = async (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        if (!kept) {
+          journal.append(WEB_SEARCH_STREAM, search);
+          await journal.flush();
+        }
+        const start = await calls.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
+        if (start.run) await calls.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
         const own = options.ownCalls;
         if (!own) return;
-        await own.opened(item.id, 'web_search', input);
-        await own.ended(item.id, WEB_SEARCH_OUTCOME, false);
+        await own.opened(search.id, 'web_search', search.input);
+        await own.ended(search.id, WEB_SEARCH_OUTCOME, false);
       };
 
       /** Built-in outcomes being recorded (after their Drive flush): a turn ends only once they are in the log. */
       const ending = new Set<Promise<void>>();
+      /** Records a search on its way into the log; a turn ends only once it is in. */
+      const record = (search: { id: string; input: Record<string, unknown> }, kept = false) => {
+        const done = searched(search, kept).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        ending.add(done);
+        void done.finally(() => ending.delete(done));
+      };
+      // The searches an earlier drive kept: their calls and rows, where a stop left them unwritten.
+      for (const { data } of await journal.read<{ id?: unknown; input?: unknown }>(WEB_SEARCH_STREAM)) {
+        if (typeof data?.id === 'string' && data.id && typeof data.input === 'object' && data.input !== null) record({ id: data.id, input: data.input as Record<string, unknown> }, true);
+      }
       const onNotification = (n: RpcNotification) => {
         const p = n.params ?? {};
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
-          const done = searched(p.item).catch((err) => log('codex: a web search could not be recorded', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
-          ending.add(done);
-          void done.finally(() => ending.delete(done));
+          if (typeof p.item.id === 'string' && p.item.id) record({ id: p.item.id, input: webSearchInput(p.item) });
         } else if (n.method === 'item/completed' && p.item) {
           const done = endItem(p.item).catch(() => {});
           ending.add(done);
