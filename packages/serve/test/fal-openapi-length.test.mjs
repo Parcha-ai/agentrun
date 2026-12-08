@@ -188,3 +188,36 @@ test("fal's OpenAPI is read on fal's host alone: https, no redirect followed, no
   await assert.rejects(readFalOpenApi(answer(200, "{}"))("../../evil", signal), /endpoint id/);
   assert.equal(calls.length, 0, "an id that is not a fal model id is never read");
 });
+
+test("jobs that ask at once share one read of an endpoint's OpenAPI", async () => {
+  const { falLengthRules } = await load();
+  const reads = [];
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const rules = falLengthRules({ read: async (endpoint) => { reads.push(endpoint); await gate; return structuredClone(DOCS[endpoint]); } });
+  const asked = [1, 2, 3].map(() => rules.ruleFor(FLASH, signal));
+  release();
+  const answers = await Promise.all(asked);
+  assert.deepEqual(reads, [FLASH], "one read for three jobs");
+  for (const answer of answers) assert.equal(answer.rule?.field, "duration");
+});
+
+test("a shared read its first job cancelled is read again for a job still live", async () => {
+  const { falLengthRules } = await load();
+  const reads = [];
+  const rules = falLengthRules({
+    read: (endpoint, given) => {
+      reads.push(endpoint);
+      // The first read waits until its job is cancelled; a later one answers.
+      if (reads.length > 1) return Promise.resolve(structuredClone(DOCS[endpoint]));
+      return new Promise((_resolve, reject) => given.addEventListener("abort", () => reject(new Error("the job was cancelled")), { once: true }));
+    },
+  });
+  const first = new AbortController();
+  const cancelled = rules.ruleFor(FLASH, first.signal);
+  const live = rules.ruleFor(FLASH, signal);
+  first.abort();
+  assert.match((await cancelled).why ?? "", /could not be read \(the job was cancelled\)/);
+  assert.equal((await live).rule?.field, "duration", "the live job reads for itself");
+  assert.equal(reads.length, 2);
+});
