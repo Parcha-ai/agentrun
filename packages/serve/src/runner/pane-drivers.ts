@@ -34,9 +34,13 @@ export const PI_SESSION = `${MARK}.pi_session`;
 /** A record of the snapshot of the files a CLI rewrites in place (agy's SQLite conversations): the ACP state mirror's
  *  own record (a piece of a file, by its sha256, or a file's pieces in order), read back by its restoreState. */
 export const PANE_STATE = "agentrun.pane.state";
-/** The most bytes a pane's snapshot records hold, as an ACP session's (its STATE_BUDGET: a quarter of the run channel's
- *  frame). Past it the snapshot stops, says so in the run's log, and the next claim starts the CLI with no store. */
+/** The most bytes one claim of a pane's run adds to its snapshot records, as an ACP session's (its STATE_BUDGET). Past it
+ *  the snapshot stops for the rest of the claim and says so, and the next claim gets the files as of its last good take. */
 export const PANE_STATE_BUDGET = 8 * 1024 * 1024;
+/** The most bytes a pane's snapshot records hold across all of the run's claims: each claim starts its budget anew
+ *  (harness-acp STATE_BASE), and past this the run's mirror stops for good, said once in the run's timeline. The
+ *  journal is read a page at a time, never in one frame. */
+export const PANE_STATE_CEILING = 64 * 1024 * 1024;
 
 /** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS). */
 export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number };
