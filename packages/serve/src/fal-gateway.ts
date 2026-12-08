@@ -163,6 +163,9 @@ function listed(models: FalJobDeps["models"]): string[] {
   return Array.isArray(models) ? models.filter((id) => falModelIdIssue(id) === undefined) : [];
 }
 
+/** The most of an answer's own words a submit not taken repeats, so its charge and call id are never clipped away. */
+const DETAIL_MAX_CHARS = 600;
+
 /** The most of the agent's other models a refusal names; past it, how many more. */
 const OTHERS_NAMED = 20;
 
@@ -190,7 +193,8 @@ function callIdOf(response: Response): string | undefined {
  *  not served, the agent's other models that run. */
 function notTaken(deps: FalJobDeps, model: string, submitted: { status: number; text: string; over?: true; callId?: string }): string {
   const { status } = submitted;
-  const said = submitted.over ? `an answer ${overWords}` : detailOf(submitted.text).trim().replace(/\.+$/, "");
+  // The answer's own words are clipped on their own, so what follows them (the charge, the call id) always fits.
+  const said = submitted.over ? `an answer ${overWords}` : clip(detailOf(submitted.text).trim().replace(/\.+$/, ""), DETAIL_MAX_CHARS);
   const unserved = status === 403 || status === 404;
   const served = !unserved
     ? ""

@@ -92,3 +92,11 @@ test("direct: fal answers 404 for a model it does not serve: named, nothing char
   assert.match(out.error, /This agent's other fal models this server sends: fal-ai\/kling-video\/v2\.1\/standard\/text-to-video\.$/);
   assert.deepEqual(book.settles, [0]);
 });
+
+test("a long answer is clipped on its own: the charge words and the call id always follow it", async () => {
+  const { out, book } = await gatewayJob(() => answer(503, { detail: "x".repeat(5_000) }, { "x-litellm-call-id": CALL_ID }));
+  assert.ok(out.error.length <= 2_000, `${out.error.length} characters`);
+  assert.match(out.error, /The job may have been made, so it is booked at its price/);
+  assert.match(out.error, new RegExp(`The gateway's call id: ${CALL_ID}\\.$`));
+  assert.deepEqual(book.settles, [null]);
+});
