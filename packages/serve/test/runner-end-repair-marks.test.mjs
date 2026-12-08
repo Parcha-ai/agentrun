@@ -4,7 +4,9 @@
 //   - a later end's repair takes over from an earlier one still waiting, and an earlier one never removes or overwrites a
 //     later end's mark;
 //   - the repair keeps one deadline (endRepairMs): a step past it is never made;
-//   - stop() lets go of a mark's write that stalls, so the runner's close is never held.
+//   - stop() lets go of a mark's write that stalls, so the runner's close is never held;
+//   - a gone runner's pending repair (a restart runs under a new name) is taken up by another runner's sweep, never a
+//     live runner's, and its metrics, which only the gone loop could read, are given up and said.
 // The repairs here read metrics only (their cost read is the journal's, which run-end-repair.test.mjs covers end to end),
 // over a store of the settings and Runs.repairEnd the repair calls.
 import assert from "node:assert/strict";
@@ -209,4 +211,32 @@ test("stop() lets go of a mark's write that stalls: the runner's close is never 
   repairs.stop();
   const idle = await Promise.race([repairs.idle().then(() => "idle"), new Promise((resolve) => setTimeout(() => resolve("held"), 2_000))]);
   assert.equal(idle, "idle", "the repair let go at the stop");
+});
+
+test("a gone runner's pending repair is taken up by another runner's sweep, never while it is there; its metrics are given up, said", async () => {
+  const clock = movedClock();
+  const { store, settings, wrote } = repairStore({ epoch: 2 });
+  // Who is there (Runners.live): runner-a, whose end wrote the mark, until its word stops.
+  const there = new Set(["runner-a", "runner-b"]);
+  store.runners = { live: async () => [...there].map((runner) => ({ runner })) };
+  settings.rows.set(KEY, JSON.stringify(endMark(2)));
+  const lines = [];
+  const repairs = endRepairs({ store, runner: "runner-b", delaysMs: [1_000], timer: clock, now: clock.now, sweepMs: 30_000, sweepTimer: clock, log: (line) => lines.push(line) });
+  await repairs.resume();
+  await settled();
+  assert.equal(JSON.parse(settings.rows.get(KEY)).runner, "runner-a", "a live runner's repair is left to it at the start");
+  clock.advance(30_000);
+  await settled();
+  assert.equal(JSON.parse(settings.rows.get(KEY)).runner, "runner-a", "and at a sweep while it is there");
+  // runner-a is gone (a restart under a new name, or a crash): the next sweep takes its repair up.
+  there.delete("runner-a");
+  clock.advance(30_000);
+  await settled();
+  await repairs.idle();
+  const mark = JSON.parse(settings.rows.get(KEY));
+  assert.deepEqual([mark.state, mark.runner], ["gave_up", "runner-b"], `taken up, and given up for its metrics: ${JSON.stringify(mark)}`);
+  assert.match(mark.reason, /runner was gone/);
+  assert.deepEqual(wrote, [], "nothing it could read: nothing written");
+  assert.ok(lines.some((line) => /event=end_repair .*state=gave_up .*left=metrics .*reason=.*gone/.test(line)), JSON.stringify(lines));
+  repairs.stop();
 });

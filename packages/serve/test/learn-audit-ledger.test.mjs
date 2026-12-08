@@ -435,6 +435,29 @@ test("(r2) a served run whose end has not committed holds back the rows until it
   assert.equal(rows[0].served_cost, 0.02, "the older row has its run's cost at the end that drew it");
 });
 
+test("(r2) a served run whose end repair is pending when its shadow ends: its watcher writes the row once the repair lands, with no claim, at the repaired cost", { timeout: 60_000 }, async (t) => {
+  const { addAuditLines } = await import("../dist/learn/audit.js");
+  const { settleWhenShadowEnded } = await import("../dist/runner/audit.js");
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 2, hold_disagree: 2 }, paused: true });
+  await w.create("served", "Question for served");
+  await w.server.runs.create({ id: "audit.served", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Question?" }, title: "t", place: { mode: "runner" }, audit: { of: "served", workflow: "answer", digest: DIGEST } } });
+  const claim = await w.store.claim("served", "runner-x", { leaseMs: 60_000 });
+  await addAuditLines(w.server.learning, "agent-1", [{ source: "started", run: "served", shadow_run: "audit.served", workflow: "answer", digest: DIGEST, promoted_at: null, epoch: claim.epoch, at: new Date().toISOString() }]);
+  // The served run's end could not read its cost or metrics in time: written unknown, its repair pending.
+  await w.store.runs.update(claim, { state: "ended", costUsd: null, metrics: null, endRepair: { runner: "runner-x", cost: true, metrics: true, forMs: 600_000 } });
+  const ended = await w.server.runs.get("served");
+  await w.store.runs.update(await w.store.claim("audit.served", "runner-x", { leaseMs: 60_000 }), { state: "ended", costUsd: 0.01 });
+  const lines = [];
+  settleWhenShadowEnded({ store: w.server, agentId: "agent-1", revisionId: "rev-1", context: BACKGROUND_CONTEXT, shown: async () => ({ text: (text) => text }), log: (line) => lines.push(line) }, "served", "audit.served", claim.epoch);
+  // Both ended: the watcher's settle meets the pending repair and writes no row.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.deepEqual(await w.audits(), [], "no row while the repair is pending");
+  // The repair lands: the watcher, still there, writes the row, at the repaired cost.
+  assert.deepEqual(await w.server.runs.repairEnd("served", ended.epoch, { cost: { costUsd: 0.02, costUpperBound: false }, metrics: { path: "workflow" } }), { cost: true, metrics: true });
+  await until(async () => (await w.audits()).length === 1, "the watcher wrote the row once the repair landed", 20_000).catch((error) => assert.fail(`${error.message}: ${JSON.stringify(lines)}`));
+  assert.equal((await w.audits())[0].served_cost, 0.02, "at the repaired cost");
+});
+
 test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose hold write failed hold the workflow at the next claim, which adds no row", { timeout: 300_000 }, async (t) => {
   const ids = Array.from({ length: 400 }, (_, i) => `c-${i}`);
   const wrong = ids.filter((id) => drawn(id, 5)).slice(0, 3);

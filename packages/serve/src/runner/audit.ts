@@ -317,7 +317,7 @@ const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
  *  since holds nothing back: the row is of the turn the audit drew. Runs beside the claim in the runner's process until
  *  then or the shadow's deadline passed (LEARNING_CHILD_MS, its runner cancels it there); a read that fails ends it, and
  *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). */
-function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
+export function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
   const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
   const now = deps.now ?? Date.now;
   const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)!;
