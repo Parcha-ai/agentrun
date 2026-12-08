@@ -2,8 +2,8 @@
 // from the run's journal. The runner mirrors each transcript file there as it grows (runner/pane-loop.ts mirrorThreads:
 // ROLLOUT entries, a file's path under the CLI's sessions folder and the whole lines it gained). The importer's reader
 // of that CLI reads the file joined again (memoryFile: from memory, never written to a disk), and its turns become the
-// same pi entries an imported run's journal holds (import-entries.ts), so a pane run's prompts, answers, thinking and
-// tool calls read as a headless run's do.
+// same pi entries an imported run's journal holds (import-entries.ts), so a pane run's prompts, answers and tool calls
+// read as a headless run's do. (The readers keep no thinking block, so a pane's thinking is not on its timeline.)
 //
 // What the server journaled itself stays the server's: a call of the pane's MCP servers is journaled by the runner
 // (pane-mcp.ts, its input and output redacted, its status the gate's), so the transcript's copy of it is left out; a
@@ -13,9 +13,11 @@
 import { createHash } from "node:crypto";
 import { memoryFile, readSession, type Session, type Turn } from "@parcha/agentrun-import";
 import { CLAUDE_CLI, CODEX_CLI, PI_CLI } from "../attach-clis.js";
+import { ByteLru } from "../byte-lru.js";
 import { entriesOf } from "../import-entries.js";
 import { KINDS } from "../runner/journal-kinds.js";
 import { ROLLOUT } from "../runner/pane-rollout.js";
+import type { Store } from "../store/store.js";
 import type { EntryLike } from "../timeline/index.js";
 
 /** The importer's source that reads each pane CLI's transcript. */
@@ -38,9 +40,16 @@ export function mcpCallName(name: string): string | undefined {
   return named ? `${named[1]}.${named[2]}` : undefined;
 }
 
-/** `turns` without the calls the runner journaled itself (`journaled`, by `server.tool`), their results, and an answer
- *  left with nothing to show. (A request's cost is never read from here: a pane's run reads its booking, journal.ts.) */
+/** A `server.tool` name with every character but a letter or digit as `_`: how a CLI may rename a server's or tool's
+ *  punctuation (pi names `github-tools`' tool `mcp__github_tools__create_issue`), so a transcript's name and the one the
+ *  runner journaled compare alike. */
+export const mcpCallKey = (name: string): string => name.replace(/[^A-Za-z0-9]/g, "_");
+
+/** `turns` without the calls the runner journaled itself (`journaled`, by `server.tool`, compared as mcpCallKey), their
+ *  results, and an answer left with nothing to show. (A request's cost is never read from here: a pane's run reads its
+ *  booking, journal.ts.) */
 export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>): Turn[] {
+  const keys = new Set([...journaled].map(mcpCallKey));
   const dropped = new Set<string>();
   const out: Turn[] = [];
   for (const turn of turns) {
@@ -54,7 +63,7 @@ export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>)
     }
     const calls = turn.calls.filter((call) => {
       const name = mcpCallName(call.name);
-      if (name === undefined || !journaled.has(name)) return true;
+      if (name === undefined || !keys.has(mcpCallKey(name))) return true;
       dropped.add(call.id);
       return false;
     });
@@ -64,20 +73,46 @@ export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>)
   return out;
 }
 
-/** Sessions read, by their transcript's bytes: a live pane's timeline is rendered again at each mirror (2 s), and a file
- *  that did not grow is not read again. */
-const read = new Map<string, Session | null>();
-const READ_KEPT = 64;
+/** What each store's timeline keeps of the sessions it read from pane transcripts, in bytes: a live pane's timeline is
+ *  rendered again at each mirror (2 s), and a file that did not grow is not read again. One entry per run's file, its
+ *  newest read alone (a grown file replaces its read), the least recently used going first past the budget. */
+export const transcriptBudget = { bytes: 32 * 2 ** 20 };
+type Read = { readonly digest: string; readonly session: Session | null; readonly chars: number };
+const sessionsRead = new WeakMap<Store, ByteLru<Read>>();
+/** A read's cost: its transcript's text as UTF-16, its parsed session counted as about as much again. */
+const readCost = (key: string, read: Read): number => 2 * key.length + 4 * read.chars;
+/** How many times each store's pane transcripts were forgotten (forgetPaneTranscripts): a read begun before a purge
+ *  keeps what it read only while this is unchanged, so it never puts a purged run's conversation back. */
+const forgets = new WeakMap<Store, number>();
 
-async function sessionOf(source: string, path: string, text: string): Promise<Session | null> {
-  const key = createHash("sha256").update(`${source}\0${path}\0`).update(text).digest("hex");
-  if (read.has(key)) return read.get(key)!;
+/** Run `runId`'s sessions dropped from what the timeline of `store` keeps (store-reads/journal.ts forgetServedAnswers): a
+ *  purged or deleted run's conversation kept in no memory of this process. The keys it dropped. */
+export function forgetPaneTranscripts(store: Store, runId: string): string[] {
+  forgets.set(store.origin, (forgets.get(store.origin) ?? 0) + 1);
+  const kept = sessionsRead.get(store.origin);
+  const dropped = [...(kept?.keys() ?? [])].filter((key) => key.startsWith(`${runId}\0`));
+  for (const key of dropped) kept!.delete(key);
+  return dropped;
+}
+
+/** For tests: the keys (run, NUL, file) of the sessions the timeline of `store` keeps now. */
+export const paneTranscriptsKept = (store: Store): string[] => [...(sessionsRead.get(store.origin)?.keys() ?? [])];
+
+async function sessionOf(store: Store, runId: string, source: string, path: string, text: string): Promise<Session | null> {
+  const since = forgets.get(store.origin) ?? 0;
+  const key = `${runId}\0${path}`;
+  const digest = createHash("sha256").update(`${source}\0`).update(text).digest("hex");
+  const hit = sessionsRead.get(store.origin)?.get(key);
+  if (hit?.digest === digest) return hit.session;
   const file = memoryFile(path, Buffer.from(text, "utf8"));
   // A transcript its reader can't read shows nothing of itself, never a timeline that fails.
   const session = await readSession(file.file, source).catch(() => null);
   file.drop();
-  read.set(key, session);
-  if (read.size > READ_KEPT) read.delete(read.keys().next().value!);
+  if ((forgets.get(store.origin) ?? 0) === since) {
+    let kept = sessionsRead.get(store.origin);
+    if (!kept) sessionsRead.set(store.origin, (kept = new ByteLru<Read>(() => transcriptBudget.bytes, readCost)));
+    kept.set(key, { digest, session, chars: text.length });
+  }
   return session;
 }
 
@@ -87,10 +122,10 @@ const atOf = (entry: EntryLike): number | undefined => {
   return typeof at === "number" ? at : undefined;
 };
 
-/** `entries` (a run's journal, in log order) with the conversation the pane's CLI `cli` wrote, read from its mirrored
- *  transcripts, placed among them by time: each of its entries before the first of the journal's written after it.
- *  `entries` as they are for a run that mirrored none, or a CLI whose transcript no reader reads. */
-export async function withPaneTranscripts(entries: readonly EntryLike[], cli: unknown): Promise<readonly EntryLike[]> {
+/** `entries` (run `runId`'s journal in `store`, in log order) with the conversation the pane's CLI `cli` wrote, read from
+ *  its mirrored transcripts, placed among them by time: each of its entries before the first of the journal's written
+ *  after it. `entries` as they are for a run that mirrored none, or a CLI whose transcript no reader reads. */
+export async function withPaneTranscripts(store: Store, runId: string, entries: readonly EntryLike[], cli: unknown): Promise<readonly EntryLike[]> {
   const source = SOURCE_OF[String(cli)];
   const rollouts = entries.filter((entry) => entry.kind === ROLLOUT);
   if (source === undefined || rollouts.length === 0) return entries;
@@ -107,7 +142,7 @@ export async function withPaneTranscripts(entries: readonly EntryLike[], cli: un
   const said: EntryLike[] = [];
   let file = 0;
   for (const [path, pieces] of files) {
-    const session = await sessionOf(source, path, pieces.join(""));
+    const session = await sessionOf(store, runId, source, path, pieces.join(""));
     const base = ID_BASE + file++ * PER_FILE;
     if (!session) continue;
     entriesOf({ ...session, turns: ownTurns(session.turns, journaled) }).forEach((entry, i) => said.push({ ...entry, id: base + i, ...(conversationId !== undefined ? { conversationId } : {}) }));

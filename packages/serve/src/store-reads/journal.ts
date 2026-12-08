@@ -26,7 +26,7 @@ import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { ROLLOUT } from "../runner/pane-rollout.js";
-import { withPaneTranscripts } from "./pane-transcript.js";
+import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
  *  no input at all) reads a run's journal (Store.readJournal): light, each long string of a call's input read as its two
@@ -245,7 +245,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // A pane's run shows the conversation its CLI wrote, read from the transcript mirrored into its journal
   // (pane-transcript.ts), among the journal's own rows; its cost is its booking's, as a CLI harness's is.
   const pane = entries.some((entry) => entry.kind === ROLLOUT) ? await paneOf(store, runId) : undefined;
-  const shown = pane === undefined ? entries : await withPaneTranscripts(entries, pane);
+  const shown = pane === undefined ? entries : await withPaneTranscripts(store, runId, entries, pane);
   const cli = isCliRecord(shown);
   const reflect = reflectOf(records) as Reflect | undefined;
   // A CLI names a file by its absolute path under its working directory (CallStartData.cwd): the rows name it by its
@@ -501,8 +501,8 @@ const answersServed = new WeakMap<Store, ByteLru<string>>();
 const forgetsOf = new WeakMap<Store, number>();
 export const servedSince = (store: Store): number => forgetsOf.get(store.origin) ?? 0;
 
-/** Run `runId`'s answer rows dropped from what the readers of `store` last served (wholeAnswers), and its texts from what
- *  they last cut (rowCutsOnce): a purged or deleted run's text kept in no memory of this process (store-view.ts
+/** Run `runId`'s answer rows dropped from what the readers of `store` last served (wholeAnswers), its texts from what
+ *  they last cut (rowCutsOnce), and a pane's sessions read from its transcripts (pane-transcript.ts): a purged or deleted run's text kept in no memory of this process (store-view.ts
  *  forgetServed). Counted (servedSince), so no read begun before it keeps what it read. The answer keys it dropped. */
 export function forgetServedAnswers(store: Store, runId: string): string[] {
   forgetsOf.set(store.origin, servedSince(store) + 1);
@@ -512,6 +512,7 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
   forgetCuts(store.origin, runId);
   const renders = rendersKept.get(store.origin);
   for (const key of [...(renders?.keys() ?? [])]) if (key.startsWith(`${runId}\0`)) renders!.delete(key);
+  forgetPaneTranscripts(store, runId);
   return dropped;
 }
 

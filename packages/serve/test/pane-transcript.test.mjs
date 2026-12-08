@@ -14,7 +14,8 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { ROLLOUT } = await import("../dist/runner/pane-drivers.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
-const { mcpCallName } = await import("../dist/store-reads/pane-transcript.js");
+const { mcpCallName, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
+const { forgetServed } = await import("../dist/store-view.js");
 
 const T0 = Date.UTC(2026, 0, 1);
 const at = (s) => new Date(T0 + s * 1000).toISOString();
@@ -35,7 +36,7 @@ async function paneTimeline(t, pane, entries, options = {}) {
   });
   await store.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: {} });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `${pane} session` }, pane } });
-  return (journal) => runTimeline(store, "run-1", ctx, { settled: true, ...options }, { entries: journal ?? entries });
+  return Object.assign((journal) => runTimeline(store, "run-1", ctx, { settled: true, ...options }, { entries: journal ?? entries }), { store });
 }
 
 const rollout = (id, path, text) => ({ id, conversationId: 1, kind: ROLLOUT, data: { path, text } });
@@ -130,4 +131,27 @@ test("a transcript's MCP call is named as the runner journals it: server.tool", 
   assert.equal(mcpCallName("agentrun__web_search"), "agentrun.web_search");
   assert.equal(mcpCallName("agentrun.web_search"), "agentrun.web_search");
   assert.equal(mcpCallName("Bash"), undefined);
+});
+
+test("a pane's sessions are kept once per file, its newest read alone, and a purge of the run drops them", async (t) => {
+  const timeline = await paneTimeline(t, "claude", CLAUDE_JOURNAL);
+  await timeline(CLAUDE_JOURNAL.slice(0, 1));
+  await timeline();
+  // The file grew between the two reads: one entry for it, not one per size it had. (The subagent's file is not read.)
+  assert.deepEqual(paneTranscriptsKept(timeline.store), ["run-1\0-workspace/s1.jsonl"]);
+  forgetServed(timeline.store, "run-1");
+  assert.deepEqual(paneTranscriptsKept(timeline.store), [], "a purged run's conversation stays in no memory");
+  // Read again after the purge, it is read from the journal again, whole.
+  assert.ok(said(await timeline()).includes("final_answer It is sunny, says sk-pane-secret-0001."));
+});
+
+test("a transcript's MCP call whose CLI renamed the server's punctuation is still the runner's own: shown once", () => {
+  const call = { id: "c1", name: "mcp__github_tools__create_issue", arguments: {} };
+  const turns = [
+    { role: "assistant", text: "", calls: [call] },
+    { role: "toolResult", callId: "c1", text: "made" },
+    { role: "assistant", text: "Done.", calls: [] },
+  ];
+  assert.deepEqual(ownTurns(turns, new Set(["github-tools.create_issue"])).map((turn) => turn.role), ["assistant"], "pi's copy and its result are dropped");
+  assert.equal(ownTurns(turns, new Set(["other.create_issue"])).length, 3, "another server's call stays");
 });
