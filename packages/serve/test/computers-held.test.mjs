@@ -457,6 +457,7 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   assert.deepEqual(plain.modal.sizes.gpus.find((one) => one.type === "T4"), { type: "T4", max: 8, per_gpu: null }, "Modal's GPU computer: its CPUs and memory the range's");
   assert.deepEqual(plain.daytona.sizes.gpus, [{ type: "H100", max: 1, per_gpu: { cpus: 16, memory_gb: 100, disk_gb: 400 } }]);
   assert.deepEqual(plain.daytona.sizes.types.map((one) => [one.name, one.via, one.cpus, one.memory_gb]), [["daytona-small", "configuration", 1, 1], ["daytona-medium", "configuration", 2, 4], ["daytona-large", "configuration", 4, 8], ["default", "default", 1, 1]]);
+  assert.deepEqual(plain.daytona.images, [], "a sized exact type is a size, said under sizes alone: its pinned snapshot is no image to choose");
   assert.deepEqual(plain.e2b.sizes, { range: null, types: [], gpus: [], unsized: "an E2B sandbox has the size its template was built with, and its create takes no other" });
   assert.deepEqual([plain.modal.size, plain.e2b.size, plain.daytona.size], [{ via: "default", name: "default", cpus: 2, memory_gb: 4 }, null, { via: "default", name: "default", cpus: 1, memory_gb: 1 }], "none asked: the provider's own, where it is known");
 
@@ -655,7 +656,7 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
   const plain = await ask({ kind: "sandbox" });
   const images = Object.fromEntries(plain.picks.map((one) => [one.provider, one.images]));
-  assert.deepEqual([images.e2b, images.daytona, images.modal], [["my-template"], ["my-snapshot", "daytona-small", "daytona-medium", "daytona-large"], []], JSON.stringify(images));
+  assert.deepEqual([images.e2b, images.daytona, images.modal], [["my-template"], ["my-snapshot"], []], `the operator's snapshot an image, the sized types sizes alone: ${JSON.stringify(images)}`);
   assert.deepEqual(plain.picks.find((one) => one.provider === "daytona").gpu.images, ["daytona-gpu", "default"], "the images its GPU computers start from");
   const template = await ask({ kind: "sandbox", image: "my-template" });
   assert.deepEqual(template.picks.map((one) => [one.provider, one.isolation, one.images]), [["e2b", "microvm", ["my-template"]]], JSON.stringify(template));
