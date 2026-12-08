@@ -609,34 +609,34 @@ test("a run before the agent's learning reset, or on a named disk, starts no aud
   assert.deepEqual(await endOf(servedRow("named", 20_000, "disk-b")), [], "a run on a named disk starts none");
 });
 
-// Review on #3061 r4 (PRRT_kwDOUmdVMs64QkBm): the shadow's cap is what its served run's cap left, read at the served
-// run's end, so the two never spend past it; less than a run's smallest cap left starts no shadow.
-test("(r4) a shadow's cap is the served run's cap less what it spent: served cap $1.00, spent $0.30, the shadow's cap is $0.70", { timeout: 240_000 }, async (t) => {
+// Review on #3061 r4 (PRRT_kwDOUmdVMs64QkBm): the shadow's cap is what its served run's learning bound left, read at the
+// served run's end, so the two never spend past it; less than a run's smallest cap left starts no shadow. The bound is
+// the served run's cap and learning's runaway bound past it (learning-work.ts learningCeilingOf): a run's cap bounds its
+// job, never its learning.
+test("(r4) a shadow's cap is the served run's learning bound less what it spent: served cap $1.00 (bound $3.00), spent $0.30, the shadow's cap is $2.70", { timeout: 240_000 }, async (t) => {
   // Every request is booked at $0.30: the served run's workflow takes one (its node's call).
   const w = await world(t, { learning: { audit_every: 1 }, priced: () => 0.3 });
   const served = await w.start("capped-1", "What is six times seven", { max_cost_usd: 1 });
   assert.deepEqual([served.state, served.metrics?.path, served.costUsd], ["ended", "workflow", 0.3], JSON.stringify(served));
   const shadow = await w.shadowOf("capped-1");
   assert.ok(shadow, "drawn at 1 in 1: a shadow");
-  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.row.id)).body).maxCostUsd, 0.7, "the shadow's cap: $1.00 less the $0.30 spent");
+  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.row.id)).body).maxCostUsd, 2.7, "the shadow's cap: the $3.00 bound less the $0.30 spent");
   assert.equal(shadow.row.state, "ended", "its answer given within its cap");
-  assert.ok(shadow.row.costUsd <= 0.7, `within its cap: ${shadow.row.costUsd}`);
+  assert.ok(shadow.row.costUsd <= 2.7, `within its cap: ${shadow.row.costUsd}`);
 });
 
 test("(r4) a shadow that stops on its cap is `parked`: no verdict, never counted toward the hold (hold_window 1, hold_disagree 1), where an uncapped disagreement holds", { timeout: 300_000 }, async (t) => {
-  // The workflow answers these wrong; the agent (and so each shadow) answers 42. Every request is booked at $0.30, and
-  // admitted only when the cap holds its least first: its input and the least answer (1,024 output tokens at $15/M,
-  // over $0.015) at the model's price.
-  const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1 }, priced: () => 0.3, submit: (text) => (text.includes("Wrong question") ? WRONG : { answer: 42, sure: true }) });
-  // Its cap leaves $0.011 after the $0.30 it spent: a shadow is started (over a run's smallest cap, $0.01), and its first
-  // request is refused at that cap.
+  // The workflow answers these wrong; the agent (and so each shadow) answers 42. The served run's one request is booked
+  // at $0.30, every later one at $2.50.
+  let booked = 0;
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1 }, priced: () => (booked++ === 0 ? 0.3 : 2.5), submit: (text) => (text.includes("Wrong question") ? WRONG : { answer: 42, sure: true }) });
+  // Its learning bound ($0.311 and $2 past it) leaves $2.011 after the $0.30 it spent: a shadow is started, and its first
+  // request's $2.50 passes that cap.
   const served = await w.start("tight-1", "Wrong question one", { max_cost_usd: 0.311 });
   assert.deepEqual([served.state, served.metrics?.path, served.costUsd], ["ended", "workflow", 0.3], JSON.stringify(served));
   const shadow = (await w.shadowOf("tight-1")).row;
-  const { AUDIT_PARKED } = await import("../dist/runner/audit.js");
-  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.id)).body).maxCostUsd, 0.011);
+  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.id)).body).maxCostUsd, 2.011);
   assert.equal(shadow.state, "failed", `never parked for a raise: ${JSON.stringify(shadow)}`);
-  assert.equal(shadow.summary, `${AUDIT_PARKED}: it would wait on a raise of its cap`);
   const next = await w.start("tight-next", "Question 99");
   assert.equal(next.metrics?.path, "workflow", `not held: ${JSON.stringify(next.metrics)}`);
   const row = (await w.audits()).find((one) => one.run === "tight-1");
@@ -859,7 +859,9 @@ test("(r5) a follow-up asks something else and the run answers it: no false disa
   assert.deepEqual([next.metrics?.path, held.decided, held.reason.startsWith(CORRECTED_HOLD), held.audit], ["agent", "hold", true, undefined], `${JSON.stringify(next.metrics)} ${JSON.stringify(held)}`);
 });
 
-test("(r4) a drawn run whose cap leaves under a run's smallest cap (or a spend not known) starts no shadow: its row says skipped \"no allowance\", no verdict", async (t) => {
+// The room is what the served run's learning bound leaves (runner/learning-end.ts auditRoomOf): never nothing for a cap
+// its job spent whole, or for a spend no one knows (learning-no-caps.test.mjs). Only learning's own bound, spent, skips.
+test("(r4) a drawn run whose learning bound leaves under a run's smallest cap starts no shadow: its row says skipped \"learning_bound\", no verdict", async (t) => {
   const { startAudit } = await import("../dist/runner/audit.js");
   const learning = { audit_every: 1 };
   const serve = { name: "answer", digest: DIGEST };
@@ -874,9 +876,9 @@ test("(r4) a drawn run whose cap leaves under a run's smallest cap (or a spend n
   const fits = await endOf("room-fits", 0.7);
   assert.deepEqual(fits.made, ["audit.room-fits"]);
   assert.equal(fits.launches.get("audit.room-fits").max_cost_usd, 0.7, "the room it was given, never the served launch's $1.00");
-  for (const [runId, room] of [["room-short", 0.005], ["room-unknown", null]]) assert.deepEqual((await endOf(runId, room)).made, [], `${runId}: no shadow`);
+  for (const [runId, room] of [["room-short", 0.005], ["room-spent", 0]]) assert.deepEqual((await endOf(runId, room)).made, [], `${runId}: no shadow`);
   const rows = await readAudits(learned, "agent-1");
-  assert.deepEqual(rows.map((row) => [row.run, row.shadow_run, row.agreed, row.skipped]), [["room-short", null, null, "no allowance"], ["room-unknown", null, null, "no allowance"]], JSON.stringify(rows));
+  assert.deepEqual(rows.map((row) => [row.run, row.shadow_run, row.agreed, row.skipped]), [["room-short", null, null, "learning_bound"], ["room-spent", null, null, "learning_bound"]], JSON.stringify(rows));
   // Its end again (a follow-up's): the row stands, no second row and no shadow.
   assert.deepEqual((await endOf("room-short", 0.5)).made, [], "once per run");
   assert.equal((await readAudits(learned, "agent-1")).filter((row) => row.run === "room-short").length, 1);

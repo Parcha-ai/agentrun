@@ -37,7 +37,10 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   assert.ok(start.description.length < 400, `computers_start's listing is short: ${start.description.length} characters`);
   assert.match(start.docs, /idempotency_key: a retry with the same key/);
   assert.ok(all.includes("idempotency_key: a retry with the same key"), "its docs are in the API's declarations");
-  for (const name of ["computers_providers", "computers_call", "computers_exec"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
+  for (const name of ["computers_providers", "computers_call", "computers_exec", "computers_release"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
+  // The release's processes (how each computers_exec command ended) is in its short listing, and its docs say the rest.
+  assert.match(tool("computers_release").description, /processes.*ended_by/);
+  assert.match(tool("computers_release").docs, /\{task_id, process_id, exit_code, signal, ended_by: "itself" or "release"\}/);
 
   const background = textOf(await search.run({ query: "run a long command in the background" }, recording().context));
   assert.match(background, /^\s*exec\(args/m, background);

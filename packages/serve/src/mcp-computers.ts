@@ -351,7 +351,8 @@ async function wholeShot(context: Context, runId: string, body: Json): Promise<J
 // its output's ends as statusMessage; completed with its exit and the last EXEC_TAIL bytes of each stream once it ends.
 // tasks/cancel kills it (process.signal KILL); a process killed reads completed, its signal saying so (the extension's
 // cancel need not end in cancelled). Each read is a call of the computer, so a client that follows the task keeps it
-// held; once the computer is let go, the task is over and forgotten (-32602).
+// held. Once the computer is let go, the task reads the end its release kept (GET /computers/held/{id}/exec/{process},
+// computers-held.ts keepEnds) for a day, completed as it read before; with none kept, it is over (-32602).
 
 /** How often a client is asked to read an exec task again. */
 const TASK_POLL_MS = 5_000;
@@ -435,11 +436,29 @@ function endedValue(read: ExecRead, processId: string): Json {
   }
 }
 
+/** Process `processId`'s end as its computer's release kept it (GET /computers/held/{id}/exec/{process_id}), read once
+ *  the computer is gone (`gone`): that end as readExec reads an ended process; `gone` again when none was kept. */
+async function keptRead(context: Context, computerId: string, processId: string, gone: ExecError): Promise<ExecRead> {
+  const answer = await context.call({ method: "GET", path: `/computers/held/${id(computerId)}/exec/${id(processId)}` });
+  const body = answer.status === 200 && !answer.tooBig ? json(answer) : {};
+  if (answer.status !== 200 || body.running !== false) throw gone;
+  const stream = (one: unknown): StreamTail => {
+    const read = isObject(one as Json) ? (one as Json) : {};
+    return { size: Number(read.size ?? 0), from: Number(read.from ?? 0), tail: Buffer.from(String(read.data ?? ""), "base64") };
+  };
+  return {
+    id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
+    running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
+    stdout: stream(body.stdout), stderr: stream(body.stderr),
+  };
+}
+
 /** The `exec:` kind of task (mcp.ts gives it to the Tasks extension). */
 export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
     const [taskId, computerId, processId] = execParts(rest);
-    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId));
+    // Its computer let go: the end its release kept, else over.
+    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId).catch((error: unknown) => (error instanceof ExecError && error.kind === "gone" ? keptRead(context, computerId, processId, error) : Promise.reject(error))));
     // Kept as long as its computer is held: no ttl of its own.
     const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
     if (read.running) {
@@ -531,7 +550,7 @@ function routeTools(): Tool[] {
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: "Starts a long command on a held computer in the background (a build, a training job, a server) and answers at once with its process (an MCP task where the client takes tasks); the computer stays held while it runs. Follow it with computers_call process.wait and process.read.",
-      docs: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      docs: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {
@@ -564,14 +583,18 @@ function routeTools(): Tool[] {
     },
     {
       name: "computers_release", title: "Release a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      description: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Answers {id, released: true, run_status}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
+      description: `Lets a held computer go and waits until it is (DELETE /v2/computers/held/{id}): answers {id, released: true, run_status, processes}, processes saying how each computers_exec command on it ended (ended_by "itself", or "release" when the release killed it). It is billed until released.`,
+      docs: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Before it is let go, each command computers_exec started on it is read and its end kept (one still running is killed first): processes says what became of each ({task_id, process_id, exit_code, signal, ended_by: "itself" or "release"}), and its task's tasks/get answers that end for a day after. Answers {id, released: true, run_status, processes}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
       inputSchema: { type: "object", required: ["id"], properties: { id: { ...RUN_ID, description: "The computer's id, from computers_start." } } },
       run: async (args, context) => {
         const computerId = text(args, "id");
         const timing = context.timing ?? MCP_TIMING;
         const released = await within(context.call({ method: "DELETE", path: `/computers/held/${id(computerId)}` }).then((answer) => ({ answer })), timing.startMs, () => undefined);
-        if (released) return resultOf(released.answer);
-        return ownResult({ id: computerId, released: "requested", next: "Its release goes on: computers_list shows the computer gone once it is let go. Call computers_release again to wait for it once more." });
+        if (!released) return ownResult({ id: computerId, released: "requested", next: "Its release goes on: computers_list shows the computer gone once it is let go. Call computers_release again to wait for it once more." });
+        const body = released.answer.status === 200 && !released.answer.tooBig ? json(released.answer) : undefined;
+        // Each command computers_exec started on it: its task's id beside what became of it.
+        if (body && Array.isArray(body.processes)) return ownResult({ ...body, processes: body.processes.map((one) => (isObject(one) ? { task_id: `exec:${String(body.id)}:${String(one.process_id)}`, ...one } : one)) });
+        return resultOf(released.answer);
       },
       late: () => "Its release may still be going: read computers_list, which shows the computer gone once it is let go.",
     },

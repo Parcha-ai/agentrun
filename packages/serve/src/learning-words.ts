@@ -134,13 +134,18 @@ export const said = {
     : `Not kept: it didn't pass the checks (${rulesIn(problems)}).`,
   /** The owner's correction would take corrections.md past its cap (learn/corrections.ts): `why`, the cap's words. */
   correctionsFull: (why: string) => `Not kept: ${why.replace(/\.$/, "")}.`,
-  noBudget: "Skipped: no budget left in this run to write what it learned.",
-  /** A piece of learning work the run's cap left too little for (learning-work.ts, `no_budget`): dropped before it
-   *  started, nothing spent. */
-  childDropped: (kind: "replay" | "shadow") => kind === "replay"
-    ? "Skipped a check replay of its learned workflow: this run's cap left too little for it. Nothing was spent on it."
-    : "Skipped the audit's shadow run: this run's cap left too little for it. Nothing was spent on it.",
-  unknownCost: "Skipped: this run's spend is unknown, so its budget can't cover writing what it learned.",
+  /** A compile turn a request of which was refused while the run learned (runner/reflect-hook.ts, `learning_bound`): its
+   *  learning reached its runaway bound (its cap and learningOverCapOf past it, learning-work.ts), the run's model key
+   *  held no more, or its free-request limit was reached. `why`: the refusal's own words. Never the run's cap alone,
+   *  which bounds its agent's work, not its learning. */
+  learningBound: (why: string) => `Not kept: learning reached this run's safety bound for it (${why.replace(/\.$/, "")}).`,
+  /** A piece of learning work dropped before it started, nothing spent (learning-work.ts): `learning_bound`, the run's
+   *  learning bound left too little for it; `no_budget`, as a row written before a run's cap stopped bounding its
+   *  learning says it, its cap left too little. */
+  childDropped: (kind: "replay" | "shadow", reason: "learning_bound" | "no_budget" = "learning_bound") => {
+    const why = reason === "learning_bound" ? "learning reached this run's safety bound for it (its cap and what learning may spend past it)" : "this run's cap left too little for it";
+    return kind === "replay" ? `Skipped a check replay of its learned workflow: ${why}. Nothing was spent on it.` : `Skipped the audit's shadow run: ${why}. Nothing was spent on it.`;
+  },
   stopped: (cause: string) => `Not kept: learning stopped (${cause}).`,
   /** A run whose learning seed predates a reset of its agent's learning (runner/learning-end.ts, reason `reset`). */
   reset: "Dropped: its learning seed predates a reset of the agent's learning.",

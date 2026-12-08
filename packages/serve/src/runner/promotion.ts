@@ -727,7 +727,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   // server's; skipped where the run's key was erased, or the server holds none (claimSpendOff).
   const off = deps.spendOff?.("A learned workflow's replay check");
   if (off) return void log(`workflow-first: ${off} ${workflow.name} at ${digest} is not checked and does not serve this run`);
-  // On the run's own key it starts at the run's end, out of what the run's cap leaves then (keyedCapOf): never beside
+  // On the run's own key it starts at the run's end, out of what learning's bound for the run leaves then (keyedCapOf): never beside
   // the run's own turn, which it would leave no room. Only where the runner can seal the key for its runs.
   const keyed = deps.keyed?.() === true;
   if (keyed && !deps.ending) {
@@ -772,12 +772,13 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     await stopUnchecked(deps, workflow.name, digest, bar, why, (was) => was === undefined);
     return;
   }
-  // Each keyed replay's share of what the run's cap leaves; too little for each, it drops (`no_budget`), named as the
-  // run's learning work so its learning_work reads ended, and nothing is reserved: a later claim checks it.
+  // Each keyed replay's share of what the run's learning bound leaves (never what its cap leaves: the cap bounds its
+  // agent's work, not its learning); too little for each, it drops (`learning_bound`), named as the run's learning work
+  // so its learning_work reads ended and says why, and nothing is reserved: a later claim checks it.
   const capUsd = keyed ? await keyedCapOf(deps, inputs.length) : undefined;
   if (capUsd === null) {
-    await noteLearningChild(store.settings, deps.runId!, { run: null, kind: "replay", at: (deps.now ?? Date.now)(), keyed: true, dropped: "no_budget" });
-    return void log(`workflow-first: ${workflow.name} at ${digest} is not checked: what this run's cap leaves is too little for ${plural(inputs.length, "replay run")} on its own key, or not known (no_budget); it does not serve this run`);
+    await noteLearningChild(store.settings, deps.runId!, { run: null, kind: "replay", at: (deps.now ?? Date.now)(), keyed: true, dropped: "learning_bound" });
+    return void log(`workflow-first: ${workflow.name} at ${digest} is not checked: what this run's learning bound (its cap and learning's runaway bound past it) leaves is too little for ${plural(inputs.length, "replay run")} on its own key (learning_bound); it does not serve this run`);
   }
   const said = `checking ${down ? `its answer on the fast tier (a step-down of ${from})` : "it"} on ${plural(inputs.length, "input")} of the agent's last ${plural(bar.compile_after, "completed run")} against its own answers${through ? ` (${through})` : ""}`;
   const reserved = await reserve(deps, workflow, digest, inputs, said, (was) => was === undefined, bar, keyed ? { capUsd } : undefined, down);
@@ -1110,16 +1111,16 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
   return reserved;
 }
 
-/** The cap of each of `n` replay runs of a check on the claimed run's own key, at that run's end: what its cap leaves
- *  then (learning-end.ts roomAtEndOf: its turns, its compile turn, and the learning work it started already), shared
- *  among them to a millionth. Undefined for a run with no cap (its replays have none either). Null where that share is
- *  under a run's smallest cap, or what it spent is not known: the check drops (`no_budget`). */
+/** The cap of each of `n` replay runs of a check on the claimed run's own key, at that run's end: what its learning bound
+ *  leaves then (learning-end.ts roomAtEndOf: its cap and learning's runaway bound past it, less its turns, its compile
+ *  turn, and the learning work it started already; a run that spent its whole cap still leaves that bound), shared among
+ *  them to a millionth. Undefined for a run with no cap (its replays have none either). Null where that share is under a
+ *  run's smallest cap: the check drops (`learning_bound`). */
 async function keyedCapOf(deps: PromotionDeps, n: number): Promise<number | undefined | null> {
   const capUsd = deps.launch.maxCostUsd;
   if (capUsd === undefined || !deps.runId) return undefined;
-  // On a run with rates, what its cap leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
+  // On a run with rates, what its learning bound leaves, given in the replays' dollars (learning-end.ts auditRoomOf).
   const room = await roomAtEndOf(deps.store, deps.runId, capUsd, rateOfLimits(deps.launch.limits));
-  if (room === null) return null;
   const each = Math.floor((room / n) * 1e6 + 1e-6) / 1e6;
   return each < RUN_CAP_MIN_USD ? null : each;
 }
