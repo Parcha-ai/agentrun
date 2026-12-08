@@ -2762,7 +2762,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   // Mode 2 (uploads-archil.ts): the uploads on this server's own Archil disk, and each run's placed in its folder at its
   // start, so its runner reads no upload. Mode 1 keeps them in this data directory (uploads above), as before.
-  const archilFiles = archilUploads({ store, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) });
+  const archilFiles = archilUploads({ store, sealKey, env: withSecrets(process.env, "own"), ...(log ? { log } : {}), ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where the files routes find uploads now: the uploads disk in Mode 2, else this data directory. `make`: an upload,
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
