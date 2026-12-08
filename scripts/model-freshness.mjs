@@ -331,14 +331,14 @@ if (isMain(import.meta)) {
   const pinned = JSON.parse(readFileSync(join(root, 'node_modules', PI_AI, 'package.json'), 'utf8')).version;
   const models = await modelsAt(root);
   const current = catalogIds(models);
-  /** What `given` holds (else what a child, run with `flag` where no key is, writes), checked by `check`. */
-  const readUntrusted = (given, flag, check) => {
+  /** What `given` holds (else what a child, run with `flag` and `extra` where no key is, writes), checked by `check`. */
+  const readUntrusted = (given, flag, check, extra = []) => {
     const scratch = given ? undefined : mkdtempSync(join(tmpdir(), 'model-freshness-read-'));
     try {
       const file = given ?? join(scratch, 'read.json');
       if (scratch) {
         // Read where no key is: a child whose environment is only the PATH and HOME npm needs.
-        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), flag, file, ...(against ? ['--against', against] : [])], { stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } });
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), flag, file, ...extra], { stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } });
         if (child.status !== 0) throw new Error(`reading it failed (${child.error?.message ?? `status ${child.status}`})`);
       }
       return check(JSON.parse(readFileSync(file, 'utf8')));
@@ -350,7 +350,7 @@ if (isMain(import.meta)) {
   };
   let latest, release = {}, catalogFailed;
   try {
-    const read = readUntrusted(argOf(args, '--catalog'), '--catalog-out', readCatalog);
+    const read = readUntrusted(argOf(args, '--catalog'), '--catalog-out', readCatalog, against ? ['--against', against] : []);
     latest = read.latest;
     if (latest !== pinned) release = diffCatalogs(current, read.ids);
   } catch (error) {
