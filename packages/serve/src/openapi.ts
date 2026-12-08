@@ -205,6 +205,14 @@ const MODEL_PARAMETER: Json = {
   "x-agentrun-serve": "runmodel/1",
 };
 
+/** runslight/1: GET /runs' light view, for a host that polls which runs still work. */
+const VIEW_PARAMETER: Json = {
+  name: "view", in: "query", required: false,
+  description: "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`.",
+  schema: { type: "string", enum: ["light"] },
+  "x-agentrun-serve": "runslight/1",
+};
+
 /** Why each capability this server turns off answers 501, by the route's capability. */
 export const UNSUPPORTED: Readonly<Record<string, string>> = {
   quotes: "This server has no billing, so it gives no quotes.",
@@ -2919,6 +2927,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         FROM_PARAMETER,
         TO_PARAMETER,
         MODEL_PARAMETER,
+        VIEW_PARAMETER,
       ],
       responses: { "200": json(ref("schemas/RunList"), "One page of runs, newest first."), ...errors(400, 401, 429, 500) },
     },
@@ -4905,6 +4914,23 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunList: {
     scope: { enum: ["active", "review"], description: "Present only for a scoped factory list.", "x-agentrun-serve": "factory/1" },
     observed_at: { type: "string", format: "date-time", description: "When this scoped read began. Each run is a consistent snapshot; pages are not one frozen snapshot. Re-read from the first page to discover newer admissions.", "x-agentrun-serve": "factory/1" },
+    working: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["run_id", "agent_id", "status", "state", "cost", "behind", "held"],
+        properties: {
+          run_id: { type: "string" },
+          agent_id: { type: "string" },
+          status: { type: "string", enum: ["working"] },
+          state: { type: "string", description: "The run's `state` as last listed." },
+          cost: { type: "object", additionalProperties: false, required: ["usd", "cap_usd"], properties: { usd: { type: ["number", "null"], description: "The run's `cost.usd` as last listed; null while unknown." }, cap_usd: { type: ["number", "null"], description: "The run's `cost.cap_usd` as last listed; null for none." } } },
+          behind: { type: "boolean", description: "The run moved since it was last listed: its status, state and cost may read otherwise now." },
+          held: { type: "boolean", description: "A runner holds the run now. False between runners, and for a run no runner is left to take." },
+        },
+      },
+      description: "Present only with `view=light`: the runs last listed working, newest first.",
+      "x-agentrun-serve": "runslight/1",
+    },
   },
   Limits: {
     free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
