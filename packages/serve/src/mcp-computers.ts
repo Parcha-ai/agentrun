@@ -402,12 +402,13 @@ function endedValue(read: ExecRead, processId: string, endedBy: string | null): 
 
 /** An ended process's end as GET /computers/held/{id}/exec/{process_id} answers it: kept (by its computer's release, or
  *  by this read, which keeps the end of one exec started), how it ended (ended_by) and until when it is read
- *  (kept_until). `missing` when the route has no end of it. */
+ *  (kept_until). `missing` when the route has no end of it (its 404); any other answer is the read's failure, failed. */
 type KeptEnd = { read: ExecRead; endedBy: string | null; keptUntil: number | null };
 async function keptRead(context: Context, computerId: string, processId: string, missing: ExecError): Promise<KeptEnd> {
   const answer = await context.call({ method: "GET", path: `/computers/held/${id(computerId)}/exec/${id(processId)}` });
-  const body = answer.status === 200 && !answer.tooBig ? json(answer) : {};
-  if (answer.status !== 200 || body.running !== false) throw missing;
+  if (answer.status === 404) throw missing;
+  const body = answer.status === 200 && !answer.tooBig ? json(answer) : undefined;
+  if (!body || body.running !== false) throw new ExecError("failed", `the end of process ${processId} on ${computerId} was not read: ${body ? "the route reads it running" : routeWords(answer)}`);
   const stream = (one: unknown): StreamTail => {
     const read = isObject(one as Json) ? (one as Json) : {};
     return { size: Number(read.size ?? 0), from: Number(read.from ?? 0), tail: Buffer.from(String(read.data ?? ""), "base64") };

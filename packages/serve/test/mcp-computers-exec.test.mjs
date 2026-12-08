@@ -268,6 +268,7 @@ function execServer(state) {
     if (method === "GET") {
       assert.equal(path, "/computers/held/run-1/exec/p1");
       calls.push(["GET", path]);
+      if (state.routeStatus) return answer(state.routeStatus, { error: { code: "upstream_failed", message: "the computer refused the read" } });
       const end = state.kept ?? (status === 200 && state.listed && !state.running ? routeEnd(state) : undefined);
       return end ? answer(200, end) : answer(404, { error: { code: "not_found", message: "no end kept for process p1" } });
     }
@@ -358,6 +359,17 @@ test("an exec task whose ended process its computer drops between the task's rea
   const { status, ttlMs, result } = answered.result;
   assert.deepEqual([status, ttlMs], ["completed", null], "kept by none: no ttl");
   assert.deepEqual(result.structuredContent, { ok: true, value: { process: "p1", exitCode: 2, signal: null, ended_by: "itself", stdout: "built\n", stderr: "", stdout_bytes: 6, stderr_bytes: 0, encoding: "utf8" } });
+});
+
+test("an exec task whose ended process the route fails to read (not a 404: the computer refused, the store was busy) is an error to ask again, never a completed end said as its own", async () => {
+  for (const evictAfterList of [false, true]) {
+    const state = { listed: true, running: false, evictAfterList, routeStatus: 502, startedAt: Date.now() - 10_000, stdout: Buffer.from("built\n"), stderr: Buffer.from("") };
+    const server = execServer(state);
+    const answered = await tasksExtension(new Map([["exec", EXEC_TASKS]])).answer("tasks/get", { taskId: "exec:run-1:p1" }, server.context, DECLARES);
+    assert.equal(answered.result, undefined, `no result: ${JSON.stringify(answered.result)}`);
+    assert.equal(answered.error?.code, -32603, JSON.stringify(answered));
+    assert.match(answered.error.message, /502|upstream_failed|refused the read/, answered.error.message);
+  }
 });
 
 /** The completed exec task's result for a process that ended with `stdout` and `stderr`, checked whole: structured
