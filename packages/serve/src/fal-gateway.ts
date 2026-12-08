@@ -163,6 +163,45 @@ function listed(models: FalJobDeps["models"]): string[] {
   return Array.isArray(models) ? models.filter((id) => falModelIdIssue(id) === undefined) : [];
 }
 
+/** The most of the agent's other models a refusal names; past it, how many more. */
+const OTHERS_NAMED = 20;
+
+/** The agent's fal models other than `model` that this server would send a job on (all it lists, direct; on the gateway,
+ *  those the operator prices), in words a refusal ends with, so the next call can pick one that runs; none, undefined. */
+function othersWords(deps: FalJobDeps, model: string): string | undefined {
+  const prices = deps.prices;
+  const others = listed(deps.models).filter((id) => id !== model && (deps.route === "direct" || (prices !== undefined && !("issue" in prices) && prices.prices.has(id))));
+  if (!others.length) return undefined;
+  const named = others.slice(0, OTHERS_NAMED).join(", ");
+  return `This agent's other fal models this server sends: ${named}${others.length > OTHERS_NAMED ? `, and ${others.length - OTHERS_NAMED} more` : ""}.`;
+}
+
+/** The gateway's id for one request, as its answer names it (LiteLLM's `x-litellm-call-id`, the id its spend log keeps),
+ *  when it is a plain token: what an operator looks the request up by. */
+const CALL_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+function callIdOf(response: Response): string | undefined {
+  const id = response.headers.get("x-litellm-call-id")?.trim();
+  return id && CALL_ID.test(id) ? id : undefined;
+}
+
+/** A submit `submitted` that was not taken (a non-2xx), in words a user can act on: what answered and its words; for a
+ *  403 or 404, that the model is not served on this route; whether a job may have been made and is charged (a 408 or a
+ *  5xx: it may, and is held at its price) or not (any other 4xx); the gateway's id for the request; and, where the model is
+ *  not served, the agent's other models that run. */
+function notTaken(deps: FalJobDeps, model: string, submitted: { status: number; text: string; over?: true; callId?: string }): string {
+  const { status } = submitted;
+  const said = submitted.over ? `an answer ${overWords}` : detailOf(submitted.text).trim().replace(/\.+$/, "");
+  const unserved = status === 403 || status === 404;
+  const served = !unserved
+    ? ""
+    : deps.route === "direct"
+      ? ` fal does not serve ${model} on this server's key: check its id on fal.ai/models.`
+      : ` The model gateway does not serve ${model} to this run's key, though this server's operator prices it (${FAL_PRICES_ENV}): its operator's price list names a model the gateway does not route.`;
+  const charged = status === 408 || status >= 500 ? " The job may have been made, so it is booked at its price; its answer named no request id to collect it by." : " No job was made and nothing was charged.";
+  const call = deps.route !== "direct" && submitted.callId ? ` The gateway's call id: ${submitted.callId}.` : "";
+  return `${peer(deps)} answered ${status}: ${said}.${served}${charged}${call}${unserved ? ` ${othersWords(deps, model) ?? "This agent lists no other fal model this server sends."}` : ""}`;
+}
+
 /** The operator's price of one `model` job on the gateway, or why there is none, in the refusal's words. */
 function operatorPrice(prices: FalJobDeps["prices"], model: string): number | { refused: string } {
   if (prices === undefined) return { refused: `refused: this server's operator sets no prices for fal jobs on the model gateway (${FAL_PRICES_ENV}), so it sends none. Nothing was sent.` };
@@ -274,7 +313,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; text: string; over?: true }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; text: string; over?: true; callId?: string }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -283,7 +322,8 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     redirect: "error",
     signal,
   });
-  return { status: response.status, ...(await boundedText(response)) };
+  const callId = callIdOf(response);
+  return { status: response.status, ...(await boundedText(response)), ...(callId ? { callId } : {}) };
 }
 
 /** A direct job's price: fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
@@ -341,7 +381,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // A new job only (collecting one made before submits nothing and charges nothing): on the gateway, the operator's price
   // for the model, and none is no job; direct, fal's list price for its input (directQuote, below).
   const price = deps.route === "direct" ? 0 : operatorPrice(deps.prices, model);
-  if (typeof price !== "number") return { ok: false, model, refused: price.refused };
+  if (typeof price !== "number") return { ok: false, model, refused: [price.refused, othersWords(deps, model)].filter(Boolean).join(" ") };
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -354,7 +394,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     if ("refused" in quoted) return { ok: false, model, refused: quoted.refused };
     ({ holdUsd: hold, basis } = quoted);
   }
-  let submitted: { status: number; text: string; over?: true };
+  let submitted: { status: number; text: string; over?: true; callId?: string };
   try {
     const stepped = await paidStep(
       ledger.paid,
@@ -376,7 +416,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and is booked at its price; it is not sent again. Call fal again only to make a new job.`, key) };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
-  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(`${peer(deps)} answered ${submitted.status}: ${submitted.over ? `an answer ${overWords}` : detailOf(submitted.text)}`, key) };
+  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, model, submitted), key) };
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   let id: unknown;
   try {
