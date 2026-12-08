@@ -18,7 +18,7 @@ const number = (value) => ({ type: "string", default: String(value) });
 const { values: args } = parseArgs({ options: {
   arm: { type: "string", multiple: true }, rounds: number(3), seconds: number(300), load: number(1), warm: number(20), out: { type: "string" }, pg: { type: "string" }, profile: { type: "boolean", default: false },
   ended: number(1000), big: number(5), "big-working": number(1), "big-mib": number(20), working: number(4), busy: number(1), calls: number(20), "busy-calls": number(2000), "result-bytes": number(4000),
-  "every-ms": number(2000), "busy-every-ms": number(250), "timeout-ms": number(60_000), only: { type: "string", multiple: true },
+  "every-ms": number(2000), "busy-every-ms": number(250), "timeout-ms": number(60_000), polled: number(0), "polled-every-ms": number(1000), only: { type: "string", multiple: true },
 } });
 const n = (name) => {
   const value = Number(args[name]);
@@ -54,6 +54,12 @@ const requests = [
   ]),
   ...range(Math.min(3, data.ended)).map((at) => ({ route: "run, ended", path: `/runs/${id("ended", at)}`, every: 5_000 })),
   ...range(Math.min(1, data.big)).map((at) => ({ route: "run, ended, big result", path: `/runs/${id("big", at)}`, every: 10_000 })),
+  // Clients that never stop polling a run long over: its view, timeline and usage in turn.
+  ...range(Math.min(n("polled"), data.ended)).map((at) => id("ended", data.ended + 1 - at)).flatMap((run) => [
+    { route: "run, polled", path: `/runs/${run}`, every: n("polled-every-ms") },
+    { route: "timeline, polled", path: `/runs/${run}/timeline`, every: n("polled-every-ms") },
+    { route: "usage, polled", path: `/runs/${run}/usage`, every: n("polled-every-ms") },
+  ]),
   { route: "list, working", path: "/runs?status=working", every: 5_000 },
   { route: "list", path: "/runs", every: 10_000 },
   { route: "agent", path: "/agents/load-agent", every: 2_000 },
@@ -223,6 +229,8 @@ function report(cells) {
     row("**holds of 200 ms or more, per minute**", (ones) => spread(ones.map((one) => (heldOver(one, 200).length * 60) / one.server.seconds))),
     row("**share of time in holds of 200 ms or more**", (ones) => spread(ones.map((one) => heldOver(one, 200).reduce((a, b) => a + b, 0) / 10 / one.server.seconds), (value) => `${value.toFixed(1)}%`)),
     row("server CPU, cores", (ones) => spread(ones.map((one) => one.server.cpu_s / one.server.seconds), (value) => value.toFixed(2))),
+    row("server CPU, ms per request", (ones) => spread(ones.map((one) => (one.server.cpu_s * 1_000) / one.requests.length))),
+    row("server peak heap, MiB", (ones) => spread(ones.map((one) => one.server.peak_heap_mib))),
     row("server peak memory, MiB", (ones) => spread(ones.map((one) => one.server.peak_rss_mib))),
     row("commits to working runs", (ones) => spread(ones.map((one) => one.commits))),
     row("host load average at the start", (ones) => spread(ones.map((one) => one.host_load[0]))),

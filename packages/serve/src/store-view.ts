@@ -27,6 +27,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
+import { forgetKeptAnswers } from "./kept-answers.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -168,16 +169,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   return out;
 }
 /** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
- *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
- *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
- *  (agent-delete.ts). What it dropped, by slot and key. */
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
+ *  whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of
+ *  this process (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
-  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
+  const answers = forgetKeptAnswers(store, runId) ? [`answers ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...answers, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>

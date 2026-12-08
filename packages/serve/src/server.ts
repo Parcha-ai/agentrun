@@ -144,6 +144,7 @@ import { heldWait, heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
+import { KeptAnswers, type Sources } from "./kept-answers.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
@@ -2631,10 +2632,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run-usage.ts absorbedUsdOf), what a caller bills: `usd` itself with none, null only when `usd` is or an absorbed
    *  line's cost is unknown. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
    *  work (store-view.ts runViewOverStore), so a run at work subtracts only time its `usd` holds. */
-  const allInViewOf = async (runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
+  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
     const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
-    const { all, tools_usd, absorbed_usd } = await runCostOverStore(store, runId, own, atWork);
+    const { all, tools_usd, absorbed_usd } = await runCostOverStore(from, runId, own, atWork);
     if (!all) return {};
     // A bound stays the view's bound. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
@@ -3069,17 +3070,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The run's key read from this server's environment with the keys a person saved, as its Timeline reads it (keyEnv below).
   // The learning routes' cut: the server's secrets and agent `agentId`'s own sign-in pointers, live and forgotten; 403 when
   // one of them can't be read here (agentPointers), never a shorter cut.
-  const learningValues = async (agentId: string): Promise<string[]> => {
-    const pointers = await agentPointers(signIns, agentId);
+  const learningValues = async (agentId: string, from: ReadSources = readSources): Promise<string[]> => {
+    const pointers = await agentPointers(from.signIns, agentId);
     if (pointers === "unreadable") throw new ApiError("forbidden", WITHHELD_LEARNING);
-    return [...serverSecrets(), ...pointers];
+    return [...from.serverSecrets(), ...pointers];
   };
-  const learningShown = async (agentId: string) => secretsShown(await learningValues(agentId));
+  const learningShown = async (agentId: string, from?: ReadSources) => secretsShown(await learningValues(agentId, from));
   // The agent's audit ledger (learn/audit.ts), oldest first.
   const auditsOfAgent = (agentId: string) => readAudits(store.learning, agentId);
   // What a run held for its owner's OK reads as it stands in its agent's learning (statusesOf).
   const statuses = (agentId: string) => statusesOf(store, agentId);
-  const viewDepsFor = (origin: string): ViewDeps => ({ origin, serverSecrets, signIns, sealKey, keyEnv: () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway), statuses });
+  const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
+  // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
+  // noted as they are read (kept-answers.ts).
+  type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings">>;
+  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
   const recordingsOnDisk = (runId: string) => serverRecordingsWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
@@ -3095,23 +3100,36 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // machine (run-recordings.ts), where a runner beside the server writes them, and in Mode 2 those its runner put on its
   // disk (recordings-disk.ts), where a server apart from its runner reads them; every other read of the view opens none.
   const recordings = async (agentId: string, runId: string, endedAt: number | null) => recordingsOf(recordingsFolder(data, agentId, runId), endedAt, await keptRecordings(runId));
-  const runReadDepsFor = (origin: string): ViewDeps => ({ ...viewDepsFor(origin), recordings });
+  const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings };
+  // By the store an answer is built over, what it is built with: a timeline's page is handed its store alone.
+  const sourcesBy = new WeakMap<Store, ReadSources>();
+  const sourcesOf = (from: Store): ReadSources => sourcesBy.get(from) ?? readSources;
+  const keptAnswers = new KeptAnswers(readSources, (from, recorder) => {
+    const noted: ReadSources = {
+      ...from,
+      signIns: { ...signIns, peek: recorder.outside("signIns.peek", signIns.peek), forgotten: recorder.outside("signIns.forgotten", signIns.forgotten) },
+      keyEnv: recorder.environment("keyEnv", keyEnv), statuses: recorder.outside("statuses", statuses), recordings: recorder.outside("recordings", recordings),
+    };
+    sourcesBy.set(from.store, noted);
+    return noted;
+  });
+  const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings });
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */
-  const runRead = async (runId: string, origin: string): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(store, runId, runReadDepsFor(origin));
+  const runRead = async (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> => {
+    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(store, runId, view, { context: ctx })), ...(await allInViewOf(runId, view, absorbedAtWork)) };
-    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole) };
+    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork)) };
+    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
   };
   /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
    *  fields and its records, its learning cost the read's `cost.learning_usd`; workflow names cut as the learning reads
    *  cut them. Null when it has none, and when the agent's learning can't be shown here (learningShown's 403). */
-  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>): Promise<Receipt | null> => {
+  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>, from: ReadSources): Promise<Receipt | null> => {
     const agentId = typeof whole.agent_id === "string" ? whole.agent_id : undefined;
     if (agentId === undefined) return null;
     try {
-      const receipt = await receiptOverStore(store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId) });
+      const receipt = await receiptOverStore(from.store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId, from) });
       return withLearningCost(receipt, (whole.cost as { learning_usd?: number | null } | undefined)?.learning_usd);
     } catch (error) {
       if (error instanceof ApiError) return null;
@@ -3144,7 +3162,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The run timeline reader over the store (run-reads-over-store runTimelines): one change-numbered RowLog per run, synced
   // from its journal (store-reads) on each read, its view (viewOverStore) for status/state/cost and whether it is final.
   // The route frames the SSE around its `page`, which long-polls the journal, byte-identical to the old live run's page.
-  const servedTimelineDeps: ServedTimelineDeps = { serverSecrets, signIns, sealKey, keyEnv: () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway), statuses, ...(options.noCostWords ? { costWords: false } : {}) };
+  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
+  const servedTimelineDeps = timelineDepsFor(readSources);
   const timelines = runTimelines({
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
@@ -3153,8 +3172,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // shows and each browser sign-in pointer the run was handed; its decision rows among them, its error rows in the
     // error's words. A run whose hand can't be read back here is withheld: none of its rows. A run's Timeline is read
     // from its journal, which keeps what the run said whole.
-    timelineRows: (forStore, runId, context, calls) => servedTimelineRows(servedTimelineDeps, forStore, runId, context, calls),
-    runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf())),
+    timelineRows: (forStore, runId, context, calls) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls),
+    runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf(), sourcesOf(forStore))),
     // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
     // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
     // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
@@ -5848,7 +5867,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
-  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string): Promise<void> {
+  /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
+  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean): Promise<void> {
     const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
     const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
     // `calls=whole`: each call's arguments and its output too, whole to CALL_RESULT_CHARS (tool_input, tool_result_text), for a grader.
@@ -5865,8 +5885,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
     // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
     if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
-      const page = await timelines.page(store, runId, after, waitMs, limit, calls);
-      return send(res, 200, { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 });
+      const pageOf = async (from: Store) => {
+        const page = await timelines.page(from, runId, after, waitMs, limit, calls);
+        return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
+      };
+      if (!ended) return send(res, 200, (await pageOf(store)).body);
+      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
+      return sendJson(res, 200, await keptAnswers.read(runId, `timeline ${after} ${limit} ${calls}`, (from) => pageOf(from.store)));
     }
     const last = req.headers["last-event-id"];
     if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
@@ -6571,6 +6596,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A purged run or agent (DELETE /runs/{id}, /agents/{id}): every route of it but its DELETE answers 410 purged, with
     // its tombstone in the details. A purged run's usage is the one read kept: the answer its purge kept, with `purged`
     // and when (run-usage.ts purgedRunUsage); 410 too when it kept none (a withheld run, a tombstone from before it).
+    // Whether the run's row is in a final state, so what it answers may be a kept answer (kept-answers.ts).
+    let ended = false;
     if (id && ID.test(id)) {
       if (found.name !== "deleteRun" && found.pattern.source.startsWith("^\\/runs\\/([^/]+)")) {
         const row = await store.runs.get(id);
@@ -6579,6 +6606,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (usage) return send(res, 200, usage);
           throw purgedRun(row);
         }
+        ended = row !== undefined && FINAL_STATES.includes(row.state);
       }
       if (found.name !== "deleteAgent" && found.pattern.source.startsWith("^\\/agents\\/([^/]+)")) {
         const agent = await store.agents.get(id);
@@ -6924,15 +6952,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await runsPage(url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)));
       }
       case "getRun": {
+        if (ended) {
+          const origin = linkOrigin(req);
+          return sendJson(res, 200, await keptAnswers.read(id, `run ${origin}`, async (from) => {
+            const run = await runRead(id, origin, from);
+            if (!run) throw new ApiError("not_found", `no run ${id}`);
+            return { body: run, final: run.poll_after_ms === 0 };
+          }));
+        }
         const run = await runRead(id, linkOrigin(req));
         if (!run) throw new ApiError("not_found", `no run ${id}`);
         return send(res, 200, run);
       }
       case "getTimeline":
-        await needRun(id);
+        if (!ended) await needRun(id);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
-        return await timeline(req, res, url, id);
+        return await timeline(req, res, url, id, ended);
       case "sendMessage": {
         const run = await needRun(id);
         if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
@@ -7458,11 +7494,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // a run whose output is withheld is refused (403), as the route refused it.
         return send(res, 200, await runGraphView(store, id, runReadsDeps));
       case "getRunUsage":
-        await needRun(id);
         // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
         // or where its figure is not its booking's.
         // Names through the run's cut, and a withheld run refused (403), as its trace is.
-        return send(res, 200, await servedRunUsage({ serverSecrets, signIns, sealKey }, store, id));
+        if (!ended) {
+          await needRun(id);
+          return send(res, 200, await servedRunUsage({ serverSecrets, signIns, sealKey }, store, id));
+        }
+        return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
+          // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
+          await needRun(id);
+          const usage = await servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id);
+          // A computer still open is billed up to now: its usage moves with the clock.
+          return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
+        }));
       case "getRunExport": {
         await needRun(id);
         const restore = restoreIdsOf(url);
@@ -8457,9 +8502,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
-    const text = JSON.stringify(body);
+    sendJson(res, status, JSON.stringify(body), headers);
+  }
+  /** `json`, an answer already written as JSON. */
+  function sendJson(res: ServerResponse, status: number, json: string | Buffer, headers: Record<string, string | string[]> = {}): void {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
-    res.end(text);
+    res.end(json);
   }
 
   /**

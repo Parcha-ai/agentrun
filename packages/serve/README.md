@@ -943,7 +943,10 @@ bytes, not by a count of runs, so runs read in turn stay kept however many there
 searches keeps about 300 KiB, so the default keeps about 440 such runs; the whole answers a run's view serves are kept
 in two more memos of an eighth of the bound each, and the rows a read rendered (so a run read again with nothing
 changed, a Timeline's long-poll among them, is not rendered again) in one of half the bound. What is kept is counted at
-2 bytes a character, more than it costs the heap. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
+2 bytes a character, more than it costs the heap. An ended run's own answers (the run, its final timeline pages, its
+usage) are kept whole in another of half the bound, one run taking at most a quarter of it. Each is served again only
+while everything it was built from still reads the same, so a client polling a run long over is answered without its
+journal being read. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
 as 4096. A value that is not a number reads as the default.
 
 A run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) changes nothing the
