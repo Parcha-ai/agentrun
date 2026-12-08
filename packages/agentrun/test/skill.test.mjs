@@ -452,7 +452,7 @@ test("skill install never installs into its own skill folder, inside it or over 
   assert.deepEqual(treeOf(source), before);
 });
 
-test("generate-clients --check passes on the committed skill, and fails on a hand-edited SKILL.md or a recipe naming a command the CLI does not have", { timeout: 60_000 }, (t) => {
+test("generate-clients --check passes on the committed skill, and fails on a hand-edited SKILL.md or a recipe or guide naming a command the CLI does not have", { timeout: 60_000 }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-skill-check-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const check = (...args) => spawnSync(process.execPath, [GENERATOR, "--check", ...args], { encoding: "utf8", cwd: ROOT });
@@ -474,6 +474,15 @@ test("generate-clients --check passes on the committed skill, and fails on a han
   const missing = check("--resources", renamed);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /the skill names agentrun runs files, a command the CLI does not have/);
+
+  // A hand-written guide is held to the table too: named `triggers run-now`, the guide's `triggers fire` is gone, and
+  // the problem names the guide.
+  const refired = join(dir, "refired.json");
+  writeFileSync(refired, JSON.stringify({ ...resources, commands: { ...resources.commands, fireTrigger: ["triggers", "run-now"] } }));
+  const guide = check("--resources", refired);
+  assert.equal(guide.status, 1);
+  assert.match(guide.stderr, /references\/scheduled-report\.md: the skill names agentrun triggers fire, a command the CLI does not have/);
+  assert.doesNotMatch(guide.stderr, /^ {2}the skill names agentrun triggers fire/m, "SKILL.md itself names no trigger firing");
 
   // A public field (left in what a secret command prints) must be a string field of the secret body by its full path,
   // never a map's value: a header's value is always a secret, whatever its name.
