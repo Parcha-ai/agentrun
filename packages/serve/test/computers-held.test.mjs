@@ -12,7 +12,7 @@ import { defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentru
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 
@@ -664,6 +664,20 @@ test("a command's kept end goes once its keep is over (EXEC_KEEP_MS, a test's ti
   await new Promise((resolve) => setTimeout(resolve, 20));
   await sweep();
   assert.deepEqual(execRows(), [], "and goes once its computer's run has ended");
+});
+
+test("a command's kept end is answered with each stream's encoding, and kept_until as its row's save time plus the keep (when the sweep takes it), whatever the row holds", async () => {
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const got = (await routes.route("startHeldComputer", { body: { kind: "sandbox" } })).body;
+  const key = `computers.exec.${got.id}.p1`;
+  // An end as a server before these fields kept it: its streams with no encoding, no kept_until.
+  const stream = { size: 3, from: 0, data: Buffer.from("ok\n").toString("base64") };
+  await routes.walks.putIfAbsent(key, { started_at: 1, end: { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself", stdout: stream, stderr: { size: 0, from: 0, data: "" } } });
+  const [{ updatedAt }] = await routes.walks.all({ prefix: key });
+  const read = await routes.route("getHeldComputerExec", { id: got.id, processId: "p1" });
+  assert.equal(read.status, 200, JSON.stringify(read.body));
+  assert.deepEqual([read.body.running, read.body.stdout.encoding, read.body.stderr.encoding, read.body.kept_until], [false, "base64", "base64", updatedAt + EXEC_KEEP_MS], JSON.stringify(read.body));
+  assert.deepEqual(await routes.walks.get(key), { started_at: 1, end: { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself", stdout: stream, stderr: { size: 0, from: 0, data: "" } } }, "the row as it was: read, not rewritten");
 });
 
 test("a walk keeps the size asked: each next provider gets its own fit of it, an exact type's pinned image never carried to the next", async () => {

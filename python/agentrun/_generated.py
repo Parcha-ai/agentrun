@@ -4742,14 +4742,15 @@ class GetHeldComputerExecResponse(TypedDict):
     exit_code: int | None
     signal: str | None
     ended_by: Literal["itself", "release"] | None
+    kept_until: int | None
     stdout: GetHeldComputerExecResponseStdout
     stderr: GetHeldComputerExecResponseStderr
 
 
-GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str"})
+GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str", "encoding": "Literal[\"base64\"]"})
 
 
-GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str"})
+GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str", "encoding": "Literal[\"base64\"]"})
 
 
 class ListHeldComputersResponse(TypedDict):

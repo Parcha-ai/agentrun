@@ -3046,15 +3046,18 @@ export type GetHeldComputerExecResponse = {
   exit_code: number | null;
   signal: string | null;
   ended_by: "itself" | "release" | null;
+  kept_until: number | null;
   stdout: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
   stderr: {
     size: number;
     from: number;
     data: string;
+    encoding: "base64";
   };
 };
 
