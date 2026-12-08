@@ -2972,6 +2972,7 @@ export type GetHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_file: string | null;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -3210,6 +3211,7 @@ export type StartHeldComputerResponse = {
     memory_gb?: number;
     disk_gb?: number;
   } | null;
+  size_file: string | null;
   why: {
     provider: string;
     unmeasured: boolean;

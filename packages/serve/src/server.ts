@@ -104,7 +104,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, heldComputersRoute, heldRunOf } from "./computers-held.js";
+import { type ComputersDeps, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
 import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
@@ -7210,10 +7210,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           return send(res, 200, await heldRoute("callRunComputer", run.run_id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
         }
         if (found.name === "execHeldComputer") {
-          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's.
+          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
+          // with the size the computer got as its env (computers-held.ts sizeEnv).
           const run = await heldRunOf(call, id);
           const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
-          return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
+          return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run))), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];

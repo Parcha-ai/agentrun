@@ -12,7 +12,7 @@ import { defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentru
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 
@@ -276,6 +276,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   const calls = [];
   const bodies = [];
   const keys = [];
+  const computerCalls = [];
   const runs = new Map();
   const byKey = new Map();
   const walks = memoryWalks();
@@ -312,6 +313,8 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
     if (rest === "/cancel") return (run.cancelled = true), answer(200, {});
+    // A protocol call on the run's computer (computer-held-routes.ts callRunComputer): the computer's own answer.
+    if (rest === "/computer/call") return computerCalls.push({ runId, ...body }), answer(200, { ok: true, value: { size: Buffer.from(body.params?.data ?? "", "base64").length } });
     if (rest === "/computer/release") {
       // As the route's own (computer-held-routes.ts): let go already, 404; not up yet, 409 computer_not_live.
       const read = readOf(runId, run, false);
@@ -323,7 +326,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   };
   const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
-  return { calls, bodies, keys, runs, walks, call, route };
+  return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
 
 const STARTING = { status: "queued", computer: { held: { state: "starting" } } };
@@ -512,14 +515,105 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
   assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
+  // A size asked, not an image: the type's pinned snapshot is how the size is made, said under size alone.
+  assert.equal(medium.image, null, "no image asked: the kind's default, as the answer says it, never the sized type's snapshot");
+  assert.equal((await daytona.route("getHeldComputer", { id: medium.id })).body.image, null, "its read says the same");
   const byImage = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
   const started = (await byImage.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "daytona-medium" } } })).body;
   assert.deepEqual(started.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "its image's exact type: that type's size, not the provider's default");
+  assert.equal(started.image, "daytona-medium", "an image asked: that image");
+  assert.equal((await byImage.route("getHeldComputer", { id: started.id })).body.image, "daytona-medium");
 
   const desk = fakeRoutes({ script: { modal: [UP] }, kind: "desktop", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   const sized = (await desk.route("startHeldComputer", { body: { kind: "desktop", needs: { cpus: 4, memory_gb: 8 } } })).body;
   assert.deepEqual(desk.bodies[0].definition.computer, { kind: "desktop", provider: "modal", cpus: 4, memory_mb: 8192 }, "a desktop's size, asked of its create");
   assert.deepEqual(sized.size, { via: "range", cpus: 4, memory_gb: 8 });
+});
+
+test("a sized computer's start writes the size it got to SIZE_FILE on it, once its start answers it up (the answer's size_file); an unsized one has no file; a write the computer refuses leaves the computer up, size_file null", async () => {
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 8, memory_gb: 16 } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  assert.equal(got.body.size_file, SIZE_FILE);
+  // In the computer's home, which its programs' user owns: /etc is root's, and computerd's calls run as agentrun-tool
+  // (live 12-08 on Modal and Daytona: mkdir /etc/agentrun: permission denied).
+  assert.equal(SIZE_FILE, "/work/.agentrun/size");
+  assert.equal(routes.computerCalls.length, 1, JSON.stringify(routes.computerCalls));
+  const [write] = routes.computerCalls;
+  assert.deepEqual([write.runId, write.method, write.params.path, write.params.parents, write.params.mode], [got.body.id, "files.write", SIZE_FILE, true, 0o644]);
+  assert.deepEqual(JSON.parse(Buffer.from(write.params.data, "base64").toString()), { via: "range", cpus: 8, memory_gb: 16 }, "the answer's size, as JSON");
+  // A retry under its key answers the same computer and its size_file, and writes nothing: each call on the computer
+  // keeps it held for its minutes again, so a client that retries would hold it past its minutes.
+  const keyed = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const body = { kind: "sandbox", needs: { cpus: 2 } };
+  const one = await keyed.route("startHeldComputer", { body, key: "k1" });
+  const again = await keyed.route("startHeldComputer", { body, key: "k1" });
+  assert.deepEqual([one.body.id, again.body.id, again.body.size_file], [one.body.id, one.body.id, SIZE_FILE]);
+  assert.equal(keyed.computerCalls.length, 1, JSON.stringify(keyed.computerCalls));
+
+  const plain = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
+  const unsized = await plain.route("startHeldComputer", { body: { kind: "sandbox" } });
+  assert.deepEqual([unsized.status, unsized.body.size, unsized.body.size_file, plain.computerCalls.length], [201, null, null, 0], "no size known: nothing written");
+
+  const refusing = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ path }) => (path.endsWith("/computer/call") ? answer(200, { ok: false, error: { code: "denied", message: "read-only file system" } }) : undefined) });
+  const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
+  assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
+  assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("a sized start answered 202 (wait: false) gets its size file once: the first read that finds it up writes it (a GET of its id, or a retry under its key, as computers_start's), and every read after answers size_file and writes nothing", async () => {
+  const body = { kind: "sandbox", wait: false, needs: { cpus: 8, memory_gb: 16 } };
+  const upOf = async (read) => {
+    for (let i = 0; i < 20; i++) {
+      const got = await read();
+      if (got.status !== 202) return got;
+    }
+    assert.fail("never up");
+  };
+  // GET /computers/held/{id} until up, as a 202's location says.
+  const routes = fakeRoutes({ script: { modal: [STARTING, STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const started = await routes.route("startHeldComputer", { body });
+  assert.deepEqual([started.status, routes.computerCalls.length], [202, 0], JSON.stringify(started.body));
+  const read = () => routes.route("getHeldComputer", { id: started.body.id });
+  const up = await upOf(read);
+  assert.deepEqual([up.status, up.body.size, up.body.size_file], [200, { via: "range", cpus: 8, memory_gb: 16 }, SIZE_FILE], JSON.stringify(up.body));
+  assert.equal(routes.computerCalls.length, 1, JSON.stringify(routes.computerCalls));
+  const [write] = routes.computerCalls;
+  assert.deepEqual([write.runId, write.method, write.params.path], [up.body.id, "files.write", SIZE_FILE]);
+  assert.deepEqual(JSON.parse(Buffer.from(write.params.data, "base64").toString()), { via: "range", cpus: 8, memory_gb: 16 });
+  for (const again of [await read(), await read()]) assert.deepEqual([again.status, again.body.size_file], [200, SIZE_FILE]);
+  assert.equal(routes.computerCalls.length, 1, "a GET after the first writes nothing");
+
+  // A retry under the start's key until up (computers_start's "starting", then the same call again).
+  const keyed = fakeRoutes({ script: { modal: [STARTING, STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const retry = () => keyed.route("startHeldComputer", { body, key: "mcp-1" });
+  assert.equal((await retry()).status, 202);
+  const got = await upOf(retry);
+  assert.deepEqual([got.status, got.body.size_file], [201, SIZE_FILE], JSON.stringify(got.body));
+  assert.deepEqual([(await retry()).body.size_file, (await keyed.route("getHeldComputer", { id: got.body.id })).body.size_file], [SIZE_FILE, SIZE_FILE]);
+  assert.equal(keyed.computerCalls.length, 1, JSON.stringify(keyed.computerCalls));
+
+  // A write the computer refused is not tried again either: size_file stays null.
+  const refusing = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ path }) => (path.endsWith("/computer/call") ? answer(200, { ok: false, error: { code: "denied", message: "read-only file system" } }) : undefined) });
+  const off = await refusing.route("startHeldComputer", { body });
+  const kept = await upOf(() => refusing.route("getHeldComputer", { id: off.body.id }));
+  assert.deepEqual([kept.status, kept.body.size_file, (await refusing.route("getHeldComputer", { id: off.body.id })).body.size_file], [200, null, null]);
+  assert.equal(refusing.calls.filter((one) => one.endsWith("/computer/call")).length, 1);
+
+  // What the write came to is kept only while its computer is: once it ended, the next start's sweep removes it.
+  const sizeRows = () => [...routes.walks.rows.keys()].filter((key) => !key.startsWith("computers.walk."));
+  assert.equal(sizeRows().length, 1, JSON.stringify([...routes.walks.rows.keys()]));
+  await routes.route("releaseHeldComputer", { id: up.body.id });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(sizeRows(), []);
+});
+
+test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
+  assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 8 }), { AGENTRUN_CPUS: "8" });
+  assert.deepEqual(sizeEnv(null), {});
 });
 
 test("a walk keeps the size asked: each next provider gets its own fit of it, an exact type's pinned image never carried to the next", async () => {

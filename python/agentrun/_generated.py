@@ -4633,6 +4633,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     image: str | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
+    size_file: str | None
     run_status: RunStatus
 
 
@@ -4967,6 +4968,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     image: str | None
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
+    size_file: str | None
     why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
