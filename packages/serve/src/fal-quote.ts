@@ -4,6 +4,7 @@
 // alone. The operator's alone (the server's own token, sent for no person and in no workspace: server.ts byHost), as it
 // sets what a job costs. It holds no fal key and calls no fal API; where fal bills a job by its input media's length, that
 // media is read on fal's own media alone (fal.media), as a server's own fal key reads it.
+import { BODY_FIELDS } from "./body-fields.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { falModelIdIssue } from "./fal-gateway-models.js";
 import { falQuote, type FalQuote, type MediaReader } from "./fal-price.js";
@@ -21,7 +22,7 @@ export const FAL_QUOTE_OPERATOR_ONLY = "A fal quote is the operator's: it takes 
  *  a finite number of USD, 0 or more), and nothing else. 400 bad_request naming each field that is not. */
 export function falQuoteBody(body: Record<string, unknown>): { endpoint: string; input: Record<string, unknown>; price: { unit: string; unitPrice: number } } {
   const issues: InputIssue[] = [];
-  for (const name of Object.keys(body)) if (!["endpoint", "input", "price"].includes(name)) issues.push({ field: name, reason: "not_allowed", message: `${name} is not a field of a fal quote: endpoint, input and price are` });
+  for (const name of Object.keys(body)) if (!(BODY_FIELDS.quoteFalJob as readonly string[]).includes(name)) issues.push({ field: name, reason: "not_allowed", message: `${name} is not a field of a fal quote: endpoint, input and price are` });
   const idIssue = falModelIdIssue(body.endpoint);
   if (idIssue) issues.push({ field: "endpoint", reason: typeof body.endpoint === "string" ? "invalid" : "wrong_type", message: `endpoint is the fal model id the job is made on, such as fal-ai/flux/schnell: ${typeof body.endpoint === "string" ? JSON.stringify(body.endpoint.slice(0, 200)) : "the one given"} ${idIssue}` });
   const input = body.input;

@@ -3,10 +3,12 @@
 // only fal key, charges the key for the job, and bills it beside the run's model requests; this server holds no fal key
 // and sends none.
 //
-// One call: the model's own route takes the submit (POST <gateway>/fal-queue/<model>, the input as given), its app's
-// request routes answer its status and its result (GET <gateway>/fal-queue/<app>/requests/<id>/status, then
+// One call: the model's own route takes the submit (POST <gateway>/fal-submit/<model>, the input as given), its app's
+// request routes answer its status and its result (GET <gateway>/fal-requests/<app>/requests/<id>/status, then
 // .../requests/<id>, the app being the model's first two segments, as fal's queue serves them), built here from the model
-// and the request id, never from the URLs fal's answer names. Each output file the result names is saved into the run's
+// and the request id, never from the URLs fal's answer names (they name fal's own queue). For one release, a gateway
+// without those routes is still served: a submit its /fal-submit answers 404 goes once more to its queue route
+// (/fal-queue/<model>), and that job's status and result are read there too (legacy routes). Each output file the result names is saved into the run's
 // folder under media/ through web_save's public-host guard and its one write (web-save.ts webSave): fal's file host is
 // public, and the key never goes there. A job still running at the deadline answers its request id, and a call that names
 // it collects the job with no new submit and no new charge.
@@ -56,7 +58,13 @@ import type { Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
 
-/** The model gateway's fal queue route (LiteLLM's pass-through to queue.fal.run). */
+/** The model gateway's fal submit route: POST <gateway>/fal-submit/<model> makes one job, priced and charged by the
+ *  gateway. */
+export const FAL_SUBMIT_PATH = "/fal-submit";
+/** The model gateway's fal request routes: a job's status, result and cancel under <gateway>/fal-requests/<app>/requests/<id>. */
+export const FAL_REQUESTS_PATH = "/fal-requests";
+/** The model gateway's fal queue route before its submit and request routes, one route for both: used only where a
+ *  gateway's /fal-submit answers 404, for one release. */
 export const FAL_QUEUE_PATH = "/fal-queue";
 /** The model gateway's route to fal's pricing API (FAL_PRICING's answer, on the gateway's own fal key): an endpoint's unit
  *  price and unit, read on the run's own model key. It makes no job. */
@@ -155,8 +163,13 @@ export function falRouteOf(env: NodeJS.ProcessEnv): { route: FalRoute; base: str
   return undefined;
 }
 
-/** The queue a job's requests go to: the gateway's fal route, or fal's own. */
-const queueOf = (deps: FalJobDeps): string => (deps.route === "direct" ? `${deps.base}` : `${deps.base}${FAL_QUEUE_PATH}`);
+/** Which of the gateway's fal routes a job goes by: `current`, its submit and request routes; `legacy`, its queue route
+ *  (a gateway without them). Direct, fal's own queue either way. */
+type GatewayRoutes = "current" | "legacy";
+/** Where a job is submitted: the gateway's submit route (or, legacy, its queue route), or fal's own queue. */
+const submitOf = (deps: FalJobDeps, routes: GatewayRoutes): string => (deps.route === "direct" ? `${deps.base}` : `${deps.base}${routes === "legacy" ? FAL_QUEUE_PATH : FAL_SUBMIT_PATH}`);
+/** Where a job's status and result are read: the gateway's request routes (or, legacy, its queue route), or fal's own. */
+const requestsOf = (deps: FalJobDeps, routes: GatewayRoutes): string => (deps.route === "direct" ? `${deps.base}` : `${deps.base}${routes === "legacy" ? FAL_QUEUE_PATH : FAL_REQUESTS_PATH}`);
 /** Who answers a job's requests, as an answer names it. */
 const peer = (deps: FalJobDeps): string => (deps.route === "direct" ? "fal" : "the gateway");
 
@@ -452,7 +465,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   }
   /** What a submit the gateway took is settled at: what its answer says the gateway charged the key, else the hold. */
   const takenAt = (result: { cost?: number }): number => (deps.route !== "direct" && result.cost !== undefined ? result.cost : hold);
-  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number };
+  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {
     const stepped = await paidStep(
       ledger.paid,
@@ -460,7 +473,13 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       deps.route === "direct"
         ? { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL }
         : { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
-      () => ask(deps, key, "POST", `${queueOf(deps)}/${model}`, input),
+      // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
+      // A 404 makes no job and charges nothing, so the one paid step covers both.
+      async () => {
+        const sent = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, input);
+        if (deps.route === "direct" || sent.status !== 404) return { ...sent, routes: "current" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input)), routes: "legacy" as const };
+      },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input): nothing, as a refused submit
       // makes no job. A 408 or a 5xx, or an answer lost after it was sent: its hold, since the job may have been made.
@@ -483,13 +502,15 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
-  return collect(deps, key, model, id, takenAt(submitted));
+  return collect(deps, key, model, id, takenAt(submitted), submitted.routes);
 }
 
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
- *  collects a job made before). */
-async function collect(deps: FalJobDeps, key: string, model: string, id: string, usd: number | undefined): Promise<FalAnswer> {
-  const at = `${queueOf(deps)}/${appOf(model)}/requests/${id}`;
+ *  collects a job made before). `routes`: the gateway's routes its submit went by; none when it collects a job made
+ *  before, whose first status read goes to the request routes and, answered 404 there, to the queue route (legacy). */
+async function collect(deps: FalJobDeps, key: string, model: string, id: string, usd: number | undefined, routes?: GatewayRoutes): Promise<FalAnswer> {
+  let known = routes !== undefined || deps.route === "direct";
+  let at = `${requestsOf(deps, routes ?? "current")}/${appOf(model)}/requests/${id}`;
   const now = deps.now ?? Date.now;
   const wait = deps.wait ?? ((ms: number, signal?: AbortSignal) => sleep(ms, undefined, signal ? { signal } : {}));
   const deadline = now() + (deps.deadlineMs ?? FAL_DEADLINE_MS);
@@ -501,6 +522,13 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     } catch (error) {
       return { ok: false, model, request_id: id, error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
     }
+    if (!known && status.status === 404) {
+      // A gateway with no request routes: the job is read on its queue route (legacy), once.
+      known = true;
+      at = `${requestsOf(deps, "legacy")}/${appOf(model)}/requests/${id}`;
+      continue;
+    }
+    known = true;
     if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
     let state = "";
     try {

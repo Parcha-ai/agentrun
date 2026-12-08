@@ -2714,24 +2714,28 @@ Only an agent that names `web_save` has it; no workflow node or call node may na
 #### fal on the model gateway
 
 `fal {model, input}` makes one fal job through the model gateway the run's model requests go to (`AGENT_MODEL_BASE_URL`,
-a LiteLLM proxy that serves fal's queue under `/fal-queue`), on the run's own model key (`model_key`): this server holds
-no fal key and sends none. The gateway holds the fal key, charges the run's key the price of the model's route, and
-bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
+which serves fal's submit under `/fal-submit`, its request routes under `/fal-requests` and its pricing under
+`/fal-pricing`), on the run's own model key (`model_key`): this server holds no fal key and sends none. The gateway
+holds the fal key, charges the run's key for the job, and bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
 is used in its place.
 
 - **The agent's models.** An agent lists the models it may use in its own tool settings,
   `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). A model not listed is refused unsent. Each
-  id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
+  id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
   slash is refused.
-- **The operator's prices.** An agent never prices a job. On the gateway, each job is held and booked at the operator's
-  price for its model, set where the server is configured: `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD
-  of one job (`{"fal-ai/flux/schnell": 0.003}`), each above 0 and at most 100, the price the gateway charges for the
-  model's route. A model the operator lists no price for, or every model when `AGENT_FAL_PRICES` is unset or does not
-  read, is refused unsent, and the tool's description says so. A change of price is a change to the server's config,
-  never to an agent.
+- **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
+  as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
+  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
+  read or worked out is refused unsent, never sent at a guess. For one more release the operator may still set
+  `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
+  0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
+- **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
+  what this server's pricer makes of one job at a fal unit price its caller read: `{usd, unit, units, words}`, or
+  `{unpriceable}` with why. It is the hold a server on its own `FAL_KEY` puts on that job at that price. Only the server's
+  own token reaches it, sent for no person and in no workspace; it holds no fal key and stores nothing.
 - **The shape before.** A definition or a package that still writes `{"<id>": <USD>}` reads for one more release, as its
   ids alone: the prices are not used, and the save answers a warning on `definition.tool_settings.fal.models`. Nothing
-  stored is migrated. A save also warns of a listed model the operator prices no job of.
+  stored is migrated. A save also warns of an operator price list that does not read.
 - **The models to pick from.** `GET /v2/settings/fal/models` (`agentrun local list-fal-models`) lists priced models
   alone, read-only, and takes no price. On the gateway it is the operator's `AGENT_FAL_PRICES` and nothing else, each id
   with the price of one job, searched with `q`; fal is not asked. With no prices that read, it lists none and says why.
@@ -2740,16 +2744,18 @@ is used in its place.
   marked `priced_by` `length` (the input that sets the length fal bills is known) or `count` (priced only where fal bills
   it per image, megapixel, audio or 1000 characters). A video model with no known length input is not listed. Each job
   is priced at fal's list price for its input when it is made. With neither, it lists none.
-- **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
-  (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
+- **One call.** The submit goes to the model's route (`/fal-submit/<model>`). Its status and result are read on its app's
+  request routes (`/fal-requests/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the
+  URLs fal answers. For one release, a gateway whose `/fal-submit` answers 404 gets the submit once more on its older
+  queue route (`/fal-queue/<model>`), and that job is read there (`/fal-queue/<owner>/<app>/requests/<id>`).
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
   result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
   host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
-- **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the operator's price for the model before it is sent
-  and refuses it unsent in the cap's words when it does not fit. It settles at that price when the gateway takes the
-  job, at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
+- **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
+  and refuses it unsent in the cap's words when it does not fit. It settles, when the gateway takes the job, at what the
+  gateway's answer says it charged the key (`x-litellm-response-cost`), else at the hold; at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
   words), and at its hold when its answer is lost, in which case it is never sent again. Its usage line is fal's
   `tools` line marked `on_model_key`, and `cost.tools_usd` leaves it out: the gateway has billed the key for it, so a
   caller that bills the key's spend has billed it already.

@@ -1,5 +1,5 @@
 // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own
-// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
+// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-submit/<model>), polls its
 // app's request routes (built from the model and the request id, never from the URLs fal answers), and saves each output
 // into the run's folder through web_save's guard. It books the job once on the run's ledger at the agent's price for the
 // model (tool_settings.fal.models), marked on the run's model key. The gateway is a recording fake; the files' host is a
@@ -57,9 +57,9 @@ function gateway(routes) {
 const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 /** fal's answers for a job that completes with one image; its submit names URLs on another host, which are never used. */
 const completes = (result = { images: [{ url: CDN, content_type: "image/png", width: 512, height: 512 }], seed: 7 }) => ({
-  [`POST ${BASE}/fal-queue/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}`, response_url: `https://elsewhere.example/r/${REQ}`, cancel_url: `https://elsewhere.example/c/${REQ}` }),
-  [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
-  [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: json(result),
+  [`POST ${BASE}/fal-submit/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}`, response_url: `https://elsewhere.example/r/${REQ}`, cancel_url: `https://elsewhere.example/c/${REQ}` }),
+  [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+  [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: json(result),
 });
 
 /** A run ledger that records each admit and settle; `refuse` makes admit throw it. */
@@ -102,9 +102,9 @@ test("one job: submitted on the run's key to the model's own route, polled on it
   const answer = await run(book, { model: MODEL, input: { prompt: "a zebra", num_images: 1 } }, deps({ fetch: gw.fetch, work: ws, guard: net.guard }));
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(gw.calls.map((c) => `${c.method} ${c.url}`), [
-    `POST ${BASE}/fal-queue/${MODEL}`,
-    `GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`,
-    `GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`,
+    `POST ${BASE}/fal-submit/${MODEL}`,
+    `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`,
+    `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`,
   ], "the gateway alone, on routes built from the model and the request id: never the URLs fal named");
   for (const call of gw.calls) {
     assert.equal(call.auth, `Bearer ${KEY}`, "each request carries the run's own key");
@@ -164,7 +164,7 @@ test("a model id that could reach another route is refused unsent, even where th
 });
 
 for (const status of [400, 402, 422, 429]) test(`the gateway refuses the key for its spent budget (${status}): no job, nothing charged, in words, nothing more sent`, async () => {
-  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, status) });
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, status) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -174,7 +174,7 @@ for (const status of [400, 402, 422, 429]) test(`the gateway refuses the key for
 });
 
 test("fal refuses the input (a 4xx): nothing charged, fal's words given", async () => {
-  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ detail: [{ loc: ["body", "prompt"], msg: "field required" }] }, 422) });
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: json({ detail: [{ loc: ["body", "prompt"], msg: "field required" }] }, 422) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: {} }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -229,7 +229,7 @@ test("a job collected by its request_id: polled and saved, never submitted again
 });
 
 test("a job still running at the deadline answers its request_id to collect later, charged once", async () => {
-  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`]: json({ status: "IN_PROGRESS" }) });
+  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "IN_PROGRESS" }) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard, deadlineMs: 0 }));
   assert.equal(answer.ok, false);
@@ -240,7 +240,7 @@ test("a job still running at the deadline answers its request_id to collect late
 });
 
 test("a job fal failed: its words, the submit's charge stands", async () => {
-  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: json({ detail: "Internal error while generating" }, 500) });
+  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: json({ detail: "Internal error while generating" }, 500) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -313,7 +313,7 @@ test("a gateway answer past the most the tool reads is never read whole: the job
       const body = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`{"images":[],"pad":"${huge}"}`)); controller.close(); } });
       return new Response(body, { status: 200, headers: { "content-type": "application/json", ...(declared ? { "content-length": String(huge.length + 30) } : {}) } });
     };
-    const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: answerOf });
+    const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: answerOf });
     const book = ledger();
     const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
     assert.equal(answer.ok, false);

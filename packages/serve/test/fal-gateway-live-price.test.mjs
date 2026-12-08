@@ -38,9 +38,9 @@ function gateway(routes) {
 }
 /** A job that is taken (its submit answered with `submitHeaders`) and completes with no output file. */
 const taken = (base, submitHeaders = {}) => ({
-  [`POST ${base}/fal-queue/${MODEL}`]: json({ request_id: REQ }, 200, submitHeaders),
-  [`GET ${base}/fal-queue/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
-  [`GET ${base}/fal-queue/fal-ai/flux/requests/${REQ}`]: json({ seed: 7 }),
+  [`POST ${base}/fal-submit/${MODEL}`]: json({ request_id: REQ }, 200, submitHeaders),
+  [`GET ${base}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+  [`GET ${base}/fal-requests/fal-ai/flux/requests/${REQ}`]: json({ seed: 7 }),
 });
 function ledger() {
   const admits = [];
