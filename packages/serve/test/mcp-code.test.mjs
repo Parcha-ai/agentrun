@@ -240,7 +240,8 @@ test("served: one computers_code call starts a desktop, runs four commands on it
   const summary = JSON.parse(textOf(result));
   assert.deepEqual(summary, { provider: "faux-dial", out: ["ran sh -c echo 1", "ran sh -c echo 2", "ran sh -c echo 3", "ran sh -c echo 4"] }, textOf(result));
   assert.equal(seam.boxes[0].calls.filter(([method]) => method === "exec.run").length, 4, "four commands ran on the computer");
-  assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers, [], "nothing left held");
+  // computers_list shows those let go in the last day too: its one computer, ended by its release.
+  assert.deepEqual((await mcp.tool("computers_list", {})).structuredContent.computers.map((one) => [one.state, one.ended_by]), [["ended", "release"]], "nothing left held");
   const runs = (await server.api("GET", "/runs?label=agentrun.mcp:computer")).body.runs;
   assert.deepEqual(runs.map((one) => one.status), ["cancelled"], "its one run ended");
   assert.ok(await letGoSeen(seam, runs[0].run_id), "the claim let the computer go");

@@ -467,9 +467,12 @@ __all__ = [
     "GetHeldComputerResponse",
     "GetHeldComputerResponseObject1",
     "GetHeldComputerResponseObject1Gpu",
+    "GetHeldComputerResponseObject1Limits",
+    "GetHeldComputerResponseObject1ProcessesItem",
     "GetHeldComputerResponseObject1Size",
     "GetHeldComputerResponseObject1TriedItem",
     "GetHeldComputerResponseObject2",
+    "GetHeldComputerResponseObject2Limits",
     "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
@@ -848,6 +851,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
     "ListHomeFilesResponseFilesItem1",
@@ -1413,11 +1417,13 @@ __all__ = [
     "StartCliLearningRunResponseLearningCheckWorkflow",
     "StartCliLearningRunResponseLearningWorkflowsItem",
     "StartHeldComputerBody",
+    "StartHeldComputerBodyLimits",
     "StartHeldComputerBodyNeeds",
     "StartHeldComputerBodyNeedsGpu",
     "StartHeldComputerResponse",
     "StartHeldComputerResponseObject1",
     "StartHeldComputerResponseObject1Gpu",
+    "StartHeldComputerResponseObject1Limits",
     "StartHeldComputerResponseObject1Size",
     "StartHeldComputerResponseObject1TriedItem",
     "StartHeldComputerResponseObject1Why",
@@ -1431,6 +1437,7 @@ __all__ = [
     "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
     "StartHeldComputerResponseObject1WhySizesTypesItem",
     "StartHeldComputerResponseObject2",
+    "StartHeldComputerResponseObject2Limits",
     "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
     "StartLearnedWorkflowReplayResponse",
@@ -3893,7 +3900,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
-    why: Literal["timeout", "lost"]
+    why: Literal["release", "cancel", "timeout", "lost", "cap"]
     agent: Literal[False]
 
 
@@ -4071,7 +4078,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "unreached", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -4671,17 +4678,23 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     id: Id
     provider: str | None
     kind: str | None
-    state: Literal["starting", "waiting", "started", "ended", "released"] | None
+    state: Literal["starting", "waiting", "ended"] | None
+    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
     until: str | None
     image: str | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
     size_file: str | None
+    name: str | None
+    limits: GetHeldComputerResponseObject1Limits | None
+    age_s: int | None
+    gpu_seconds: int
     run_status: RunStatus
 
 
 class GetHeldComputerResponseObject1(_GetHeldComputerResponseObject1Required, total=False):
     tried: list[GetHeldComputerResponseObject1TriedItem]
+    processes: list[GetHeldComputerResponseObject1ProcessesItem]
 
 
 class GetHeldComputerResponseObject1Gpu(TypedDict):
@@ -4700,6 +4713,10 @@ class GetHeldComputerResponseObject1Size(_GetHeldComputerResponseObject1SizeRequ
     disk_gb: float
 
 
+class GetHeldComputerResponseObject1Limits(TypedDict):
+    max_seconds: int
+
+
 class _GetHeldComputerResponseObject1TriedItemRequired(TypedDict):
     provider: str
     run_id: Id
@@ -4712,12 +4729,27 @@ class GetHeldComputerResponseObject1TriedItem(_GetHeldComputerResponseObject1Tri
     left: str
 
 
+class GetHeldComputerResponseObject1ProcessesItem(TypedDict):
+    process_id: str
+    exit_code: int | None
+    signal: str | None
+    ended_by: Literal["itself", "release", "cap", "idle"] | None
+
+
 class GetHeldComputerResponseObject2(TypedDict):
     id: Id
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
     provider: str
+    name: str | None
+    limits: GetHeldComputerResponseObject2Limits | None
+    age_s: int | None
+    gpu_seconds: int
     tried: list[GetHeldComputerResponseObject2TriedItem]
+
+
+class GetHeldComputerResponseObject2Limits(TypedDict):
+    max_seconds: int
 
 
 class _GetHeldComputerResponseObject2TriedItemRequired(TypedDict):
@@ -4732,7 +4764,7 @@ class GetHeldComputerResponseObject2TriedItem(_GetHeldComputerResponseObject2Tri
     left: str
 
 
-class GetHeldComputerExecResponse(TypedDict):
+class _GetHeldComputerExecResponseRequired(TypedDict):
     id: Id
     process_id: str
     running: bool
@@ -4741,10 +4773,14 @@ class GetHeldComputerExecResponse(TypedDict):
     ended_at: float | None
     exit_code: int | None
     signal: str | None
-    ended_by: Literal["itself", "release"] | None
+    ended_by: Literal["itself", "release", "cap", "idle"] | None
     kept_until: int | None
     stdout: GetHeldComputerExecResponseStdout
     stderr: GetHeldComputerExecResponseStderr
+
+
+class GetHeldComputerExecResponse(_GetHeldComputerExecResponseRequired, total=False):
+    unread: Literal[True]
 
 
 GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str", "encoding": "Literal[\"base64\"]"})
@@ -4761,9 +4797,14 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     id: Id
     provider: str | None
     kind: str | None
-    state: str
+    state: Literal["starting", "waiting", "ended"]
+    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
     until: str | None
     size: ListHeldComputersResponseComputersItemSize | None
+    name: str | None
+    limits: ListHeldComputersResponseComputersItemLimits | None
+    age_s: int | None
+    gpu_seconds: int
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
@@ -4775,6 +4816,10 @@ class ListHeldComputersResponseComputersItemSize(_ListHeldComputersResponseCompu
     cpus: float
     memory_gb: float
     disk_gb: float
+
+
+class ListHeldComputersResponseComputersItemLimits(TypedDict):
+    max_seconds: int
 
 
 ListComputerProvidersResponse: TypeAlias = "ListComputerProvidersResponseObject1 | ListComputerProvidersResponseObject2"
@@ -4999,7 +5044,7 @@ class ReleaseHeldComputerResponseProcessesItem(TypedDict):
     process_id: str
     exit_code: int | None
     signal: str | None
-    ended_by: Literal["itself", "release"] | None
+    ended_by: Literal["itself", "release", "cap", "idle"] | None
 
 
 class _StartHeldComputerBodyRequired(TypedDict):
@@ -5013,6 +5058,8 @@ class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
     region: str
     hold_minutes: int
     wait: bool
+    name: str
+    limits: StartHeldComputerBodyLimits
 
 
 class StartHeldComputerBodyNeeds(TypedDict, total=False):
@@ -5029,6 +5076,10 @@ class StartHeldComputerBodyNeedsGpu(TypedDict):
     count: int
 
 
+class StartHeldComputerBodyLimits(TypedDict, total=False):
+    max_seconds: int
+
+
 StartHeldComputerResponse: TypeAlias = "StartHeldComputerResponseObject1 | StartHeldComputerResponseObject2"
 
 
@@ -5041,6 +5092,10 @@ class StartHeldComputerResponseObject1(TypedDict):
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
     size_file: str | None
+    name: str | None
+    limits: StartHeldComputerResponseObject1Limits | None
+    age_s: int | None
+    gpu_seconds: int
     why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
@@ -5059,6 +5114,10 @@ class StartHeldComputerResponseObject1Size(_StartHeldComputerResponseObject1Size
     cpus: float
     memory_gb: float
     disk_gb: float
+
+
+class StartHeldComputerResponseObject1Limits(TypedDict):
+    max_seconds: int
 
 
 class StartHeldComputerResponseObject1Why(TypedDict):
@@ -5169,7 +5228,15 @@ class StartHeldComputerResponseObject2(TypedDict):
     kind: Literal["sandbox", "desktop", "phone"]
     state: Literal["starting"]
     provider: str
+    name: str | None
+    limits: StartHeldComputerResponseObject2Limits | None
+    age_s: int | None
+    gpu_seconds: int
     tried: list[StartHeldComputerResponseObject2TriedItem]
+
+
+class StartHeldComputerResponseObject2Limits(TypedDict):
+    max_seconds: int
 
 
 class _StartHeldComputerResponseObject2TriedItemRequired(TypedDict):
@@ -7289,7 +7356,7 @@ class _RunComputerHeldRequired(TypedDict):
 
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
-    why: Literal["timeout", "lost"]
+    why: Literal["release", "cancel", "timeout", "lost", "cap"]
     agent: Literal[False]
 
 
@@ -14273,7 +14340,7 @@ OPERATIONS: dict[str, Operation] = {
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14297,6 +14364,7 @@ OPERATIONS: dict[str, Operation] = {
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "writeWorkspaceDiskFile": Operation(method="PUT", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=OperationBody(required=True, types=("application/json", "application/octet-stream", "*/*")), answer="json", secret=False, public_fields=(), tagged=False),
     "listHarnessKeys": Operation(method="GET", path="/settings/harness-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14657,9 +14725,9 @@ class ComputersResource(Group):
         """A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id})."""
         return self._call("getHeldComputerExec", (id, process_id), None, None, timeout=timeout)
 
-    def list(self, *, timeout: float | None = None) -> ListHeldComputersResponse:
-        """The computers held for you now (GET /computers/held)."""
-        return self._call("listHeldComputers", (), None, None, timeout=timeout)
+    def list(self, *, name: str | None = None, timeout: float | None = None) -> ListHeldComputersResponse:
+        """The computers held for you now, and those let go in the last day (GET /computers/held)."""
+        return self._call("listHeldComputers", (), None, {"name": name}, timeout=timeout)
 
     def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
@@ -14768,6 +14836,10 @@ class FsResource(Group):
     def ls(self, *, under: str | None = None, timeout: float | None = None) -> ListWorkspaceDiskFilesResponse:
         """EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files)."""
         return self._call("listWorkspaceDiskFiles", (), None, {"under": under}, timeout=timeout)
+
+    def rm(self, path: str, *, timeout: float | None = None) -> None:
+        """EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path})."""
+        return self._call("deleteWorkspaceDiskFile", (path,), None, None, timeout=timeout)
 
     def setup(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
         """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""

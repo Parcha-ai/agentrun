@@ -1,6 +1,7 @@
 // What the MCP endpoint's tools are made of (mcp.ts, mcp-computers.ts): a tool's shape, the route call it makes in process
 // with the caller's token, a route's answer as a tool's result, and the checks of a tool's arguments.
 import { randomUUID } from "node:crypto";
+import type { Agentless } from "./computer-held.js";
 import { isObject, type Json } from "./validate.js";
 
 /** The most a route's answer may hold here; a file is read up to MAX_TEXT. */
@@ -8,9 +9,10 @@ export const MAX_ANSWER = 4 << 20;
 /** The most of a file `runs_files` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
 export const MAX_TEXT = 64 << 10;
 
-/** One route call in process. `agentless`: a POST /runs that makes a computer held with no agent (in-process.ts
- *  AGENTLESS), which only a route's own call carries (the held computers' start), never an MCP tool's. */
-export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string>; agentless?: true };
+/** One route call in process. `agentless`: a POST /runs that makes a computer held with no agent, with its cap where it
+ *  has one (in-process.ts AGENTLESS), which only a route's own call carries (the held computers' start), never an MCP
+ *  tool's. */
+export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string>; agentless?: Agentless };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
 /** How long the endpoint lets a call go on, so none stays silent for the 60 s a stock Claude Code cuts a tool call at

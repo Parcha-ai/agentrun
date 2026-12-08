@@ -15,7 +15,7 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -27,6 +27,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
+import { forgetKeptAnswers } from "./kept-answers.js";
 import { forgetPersonText, PERSON_CUT, personClean, titleHeadHeld } from "./person-text.js";
 import {
   momentOf,
@@ -168,16 +169,17 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   return out;
 }
 /** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
- *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts) and its whole answer rows
- *  (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of this process
- *  (agent-delete.ts). What it dropped, by slot and key. */
+ *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
+ *  whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of
+ *  this process (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
-  return [...dropped, ...person, ...receipts, ...forgetServedAnswers(store, runId)];
+  const answers = forgetKeptAnswers(store, runId) ? [`answers ${runId}`] : [];
+  return [...dropped, ...person, ...receipts, ...answers, ...forgetServedAnswers(store, runId)];
 }
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
@@ -236,7 +238,8 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
  *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
  *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
- *  for capacity (computer-capacity.ts capacityEnd), the one retryable failure, `details.reason` `capacity`; every other failure is run_failed. */
+ *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`; every other failure is run_failed. */
 const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -244,6 +247,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
   const capacity = capacityEndMessage(summary);
   if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
+  // A computer whose provider was not reached past its launch's tries (computer-capacity.ts unreachedEnd): retryable too.
+  const unreached = unreachedEndMessage(summary);
+  if (unreached !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unreached, retryable: true, details: { reason: UNREACHED_REASON } };
   // A computer this server can't offer (its machines' dial it can't take, computer-unoffered.ts): computer_unavailable.
   const unoffered = unofferedEndMessage(summary);
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };

@@ -315,6 +315,11 @@ test("ui.act with foreground counts what its steps hold the phone for: a right c
 const walk = (first, k, status, created) => ({ run_id: k === 0 ? first : `${first}.${k}`, status, created_at: created, labels: { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "daytona docker" } });
 const ago = (ms) => new Date(Date.now() - ms).toISOString();
 /** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
+/** A start on its way as computers_list says it: its job's fields too (no limits asked, no GPU-seconds yet), and its age
+ *  from its first attempt's create, `ago` ms back (to the second, give or take the test's own time). */
+const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, age_s: ago / 1000, gpu_seconds: 0 });
+/** `computers` with each age_s within a second of what `want` says, read as it. */
+const aged = (computers, want) => computers.map((one, i) => (typeof one.age_s === "number" && typeof want[i]?.age_s === "number" && one.age_s >= want[i].age_s && one.age_s <= want[i].age_s + 1 ? { ...one, age_s: want[i].age_s } : one));
 const listOver = (runs) => scripted((request) => {
   if (request.method === "GET" && request.path === "/computers/held") return { computers: [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }] };
   if (request.method === "GET" && request.path === "/runs") return { runs, next_cursor: null };
@@ -331,10 +336,8 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
     walk("w-fresh", 0, "failed", ago(30_000)),
   ];
   const answer = await listOver(runs).run({});
-  assert.deepEqual(answer.structuredContent.computers, [
-    { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
-    { id: "w-fresh", provider: "docker", state: "starting" },
-  ], "only the start within its deadline");
+  const want = [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }, starting("w-fresh", "docker", 30_000)];
+  assert.deepEqual(aged(answer.structuredContent.computers, want), want, "only the start within its deadline");
 });
 
 test("computers_list counts a run once when GET /runs's offset pages list it twice (a start made between two pages pushes the last row of one onto the next): a failed first attempt with a provider left stays starting, on that provider", async () => {
@@ -346,10 +349,8 @@ test("computers_list counts a run once when GET /runs's offset pages list it twi
   }, "computers_list");
   const answer = await list.run({});
   assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}${one.query?.cursor ? ` ${one.query.cursor}` : ""}`), ["GET /computers/held", "GET /runs", "GET /runs p2"]);
-  assert.deepEqual(answer.structuredContent.computers, [
-    { id: "w-new", provider: "daytona", state: "starting" },
-    { id: "w-between", provider: "docker", state: "starting" },
-  ]);
+  const want = [starting("w-new", "daytona", 1_000), starting("w-between", "docker", 59_000)];
+  assert.deepEqual(aged(answer.structuredContent.computers, want), want);
 });
 
 test("GET /computers/held lists a computer once when GET /runs's offset pages list its run twice", async () => {
@@ -362,7 +363,8 @@ test("GET /computers/held lists a computer once when GET /runs's offset pages li
     if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
     return assert.fail(`no step: ${method} ${path}`);
   };
-  const got = await heldComputersRoute("listHeldComputers", runs, {}, { query: new URLSearchParams() });
+  const deps = { now: () => new Date(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const got = await heldComputersRoute("listHeldComputers", runs, deps, { query: new URLSearchParams() });
   assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });
 
@@ -378,11 +380,8 @@ test("computers_list only reads: a start on its way is listed starting from its 
   const list = listOver(runs);
   const answer = await list.run({});
   assert.deepEqual(list.sent.map((one) => `${one.method} ${one.path}`), ["GET /computers/held", "GET /runs"]);
-  assert.deepEqual(answer.structuredContent.computers, [
-    { id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null },
-    { id: "w-coming", provider: "daytona", state: "starting" },
-    { id: "w-between", provider: "docker", state: "starting" },
-  ]);
+  const want = [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }, starting("w-coming", "daytona", 60_000), starting("w-between", "docker", 59_000)];
+  assert.deepEqual(aged(answer.structuredContent.computers, want), want);
   const tool = computerTools().find((one) => one.name === "computers_list");
   assert.equal(tool.annotations.readOnlyHint, true);
   assert.doesNotMatch(tool.description, /moved on by the read/);

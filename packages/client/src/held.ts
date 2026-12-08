@@ -15,7 +15,9 @@ import { createReadStream } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { type AgentRun, SEND } from "./client.js";
-import { AgentRunError, AgentRunRefused } from "./errors.js";
+import { AgentRunError, AgentRunRefused, ComputerEnded } from "./errors.js";
+
+export { ComputerEnded };
 import { pause } from "./http.js";
 
 /** The longest one process.wait asks for: under the 60 s a client such as Claude Code gives a silent call. */
@@ -529,7 +531,8 @@ export class Computers {
   }
 
   /** A computer up and held for you: the start sent with wait: false, then read until it is up. A field this server
-   *  does not have yet throws NotSupportedYet; no other provider or default is tried. If a read fails, the computer
+   *  does not have yet throws NotSupportedYet; no other provider or default is tried. One that had already ended when
+   *  read (its cap between reads) throws ComputerEnded with its `ended_by`. If a read fails, the computer
    *  the start asked for is released before the error is thrown, as no handle reached the caller. */
   async start(options: StartOptions = {}): Promise<Computer> {
     const body = startBody(options);
@@ -545,6 +548,8 @@ export class Computers {
     try {
       for (;;) {
         const info = await this.backend.get(id);
+        // A computer that ended before this read (its cap between reads, a retry onto one let go) is no computer up.
+        if ("run_status" in info && info.state === "ended") throw new ComputerEnded(String(info.id ?? id), typeof info.ended_by === "string" ? info.ended_by : null);
         if ("run_status" in info) return new Computer(this, { ...(options.name !== undefined ? { name: options.name } : {}), ...info });
         await pause(this.pollMs);
       }
@@ -572,7 +577,8 @@ export class Computers {
     return new Computer(this, await this.backend.get(id));
   }
 
-  /** The computers held for you now; with `name`, those started under it. */
+  /** The computers held for you now, and those let go in the last day (`info.state` "ended", `info.ended_by`); with
+   *  `name`, those started under it. */
   async list(options: { name?: string } = {}): Promise<Computer[]> {
     return (await this.backend.list()).filter((one) => options.name === undefined || one.name === options.name).map((one) => new Computer(this, one));
   }
