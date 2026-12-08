@@ -264,6 +264,17 @@ test("a start whose run folder already holds files (a caller's run id used befor
   assert.deepEqual(["a.txt", "docs/b.txt", "a-2.txt", "docs/b-2.txt"].map(read), ["there before", "there before", "a.txt", "docs/b.txt"]);
 });
 
+test("a log that throws on a placing's steps is not the start's failure: the files are placed, and the undo is answered", async (t) => {
+  const { files, disks } = await mode2(t, { log: () => { throw new Error("the log is gone (a test's)"); } });
+  const uploads = await files.here(true);
+  const { file } = await (await uploads.take(new URLSearchParams({ path: "a.txt" }), "text/plain", [Buffer.from("a")])).commit();
+  const placed = await files.place("run-a", "agent-a", { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: [file.file_id] });
+  const disk = disks.get(placed.launch.archilDisk.diskId);
+  assert.ok(disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
+  await placed.undo();
+  assert.ok(!disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
+});
+
 test("a start whose file marks can't be written is refused, with no file written, no step said and its folder removed", async (t) => {
   let failing = false;
   const puts = [];

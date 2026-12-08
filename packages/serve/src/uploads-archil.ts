@@ -591,7 +591,10 @@ export function archilUploads(options: ArchilUploadsOptions) {
       await undo();
       throw error instanceof ApiError ? error : refused(String((error as Error)?.message ?? error));
     }
-    for (const line of steps) options.log?.(line);
+    // A log that throws is never the start's failure (step-marks.ts): the files are placed, and the caller needs the undo.
+    try {
+      for (const line of steps) options.log?.(line);
+    } catch {}
     const launchDisk: LaunchDisk = launch.archilDisk ?? { diskId: disk!.diskId, kind: disk!.kind };
     return { launch: { ...launch, archilDisk: launchDisk, filesPlaced: true }, undo };
   }
