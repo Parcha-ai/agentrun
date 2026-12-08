@@ -8,9 +8,10 @@
 // The gate's cases run the pinned binary: without it they skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing or
 // different one fails.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -221,18 +222,67 @@ test('required, a code-mode model\'s session opens only with the wrapper in plac
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
 });
 
-// A refusal ends the session there and then: the caller hears it from open, never waits on a turn that can't start.
-test('required and refused, a code-mode session ends at once in its words: open rejects within 2 s, and no process of it is left', { skip, timeout: 30_000 }, async () => {
+/** Every process this test's process starts, by child_process, while `during` runs (given the list as it grows): the adapter's Codex (app-server, its
+ *  catalog read, its state seed) is started through it and nothing else. */
+async function startedDuring(during) {
+  const names = ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'];
+  const real = Object.fromEntries(names.map((name) => [name, childProcess[name]]));
+  const started = [];
+  for (const name of names) {
+    childProcess[name] = function (command, args, ...rest) {
+      started.push([String(command), ...(Array.isArray(args) ? args.map(String) : [])].join(' '));
+      return real[name].call(this, command, args, ...rest);
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    return { result: await during(started), started };
+  } finally {
+    Object.assign(childProcess, real);
+    syncBuiltinESMExports();
+  }
+}
+
+// Fail closed: a session the jail can't hold ends with its words from open, at once, and Codex is never started for it,
+// not unjailed, not from another layout, not on a retry. Making the adapter runs the checked binary once, `--version`
+// (src/verify.ts), whatever the setting and before any session: counted on its own. The control: the same session with
+// the jail off starts Codex, so the count sees a start when there is one.
+test('required and refused, a code-mode session ends at once in its words and no Codex is ever started for it, on a retry neither', { skip, timeout: 60_000 }, async () => {
   const codex = realPackage();
+  const pkg = dirname(dirname(codex));
   const jail = fakeJail();
-  const children = () => spawnSync('ps', ['--ppid', String(process.pid), '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(dirname(dirname(codex))));
-  const started = performance.now();
-  const r = await openWith(codex, { mode: 'required', binary: jail });
-  const took = performance.now() - started;
-  assert.ok(r.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), r.refused);
-  assert.ok(took < 2000, `refused after ${Math.round(took)} ms`);
-  assert.equal(r.asked, 0);
-  assert.deepEqual(children(), [], 'no Codex, host or jail of the refused session is running');
+  let asked = 0;
+  const adapterOn = (codeModeHostJail) => codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'not-a-secret-canary-1' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch: async () => { asked += 1; throw new Error('no provider here'); }, binary: { path: codex }, codeModeHostJail });
+  const spec = { key: 'step:fail-closed', label: 'fail closed', system: [], tools: [], context: 'fresh' };
+  const openOn = async (adapter, hold = async () => {}) => {
+    const store = memorySessionStore();
+    try {
+      const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+      await hold();
+      await session.close();
+      return undefined;
+    } catch (error) {
+      return String(error?.message ?? error);
+    }
+  };
+  const made = await startedDuring(() => adapterOn({ mode: 'required', binary: jail }));
+  assert.deepEqual(made.started, [`${codex} --version`], 'making the adapter runs only the pin check\'s --version');
+  const t0 = performance.now();
+  const { result: refused, started } = await startedDuring(async () => [await openOn(made.result), await openOn(made.result)]);
+  const took = performance.now() - t0;
+  for (const words of refused) assert.ok(words?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), words);
+  assert.deepEqual(started, [], 'no process at all was started for the refused session or its retry');
+  assert.ok(took < 2000, `both refused after ${Math.round(took)} ms`);
+  assert.equal(asked, 0, 'the provider was never asked');
+  const running = spawnSync('ps', ['--ppid', String(process.pid), '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(pkg));
+  assert.deepEqual(running, [], 'no Codex, host or jail of the package is running');
+  const off = adapterOn({ mode: 'off' });
+  // An opened session starts its Codex while its host writes the first message (adapter.ts, warm): held open until it has.
+  const control = await startedDuring((seen) => openOn(off, async () => {
+    for (const until = Date.now() + 15_000; Date.now() < until && !seen.some((line) => line.includes(`${codex} app-server`)); ) await new Promise((resolve) => setTimeout(resolve, 50));
+  }));
+  assert.equal(control.result, undefined, control.result);
+  assert.ok(control.started.some((line) => line.includes(`${codex} app-server`)), `the jail off, Codex is started and counted: ${JSON.stringify(control.started)}`);
 });
 
 // Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under
