@@ -101,6 +101,7 @@ import {
 	NOT_HELD,
 	READY_DONE,
 	START_REFUSED,
+	volumesCommand,
 } from "./scripts.js";
 import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
@@ -1703,6 +1704,14 @@ export class HostedProvider implements ComputerProvider {
 		if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const gpu = spec.gpu !== undefined;
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
+		// Named volumes mount root's: each made the computer user's before anything of the create's runs as it.
+		if (spec.volumes !== undefined) {
+			at = performance.now();
+			const owned = await runToExit(this.host, ref.id, volumesCommand(user, Object.keys(spec.volumes)), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `making the volumes ${user}'s in ${ref.name}` });
+			marked(mark, "volumes", at);
+			if (!owned.ok) return owned;
+			if (owned.value.exitCode !== 0) return this.#fail("refused", `making the volumes the computer user's failed (exit ${owned.value.exitCode}): ${`${owned.value.stdout} ${owned.value.stderr}`.trim().slice(0, 300)}`);
+		}
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);

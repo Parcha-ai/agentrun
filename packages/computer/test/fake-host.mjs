@@ -241,6 +241,8 @@ export function fakeHost({
 	socketsFail,
 	startFails,
 	rootOnlyFail,
+	volumesFail,
+	deleteVolume,
 	stale = false,
 	descriptor = FAKE_DESCRIPTOR,
 	clock = { now: () => Date.now() },
@@ -731,6 +733,18 @@ export function fakeHost({
 			});
 			return proc;
 		}
+		if (kind === "volumes") {
+			// volumes: [u, paths...]: each named volume's mount made u's, recorded on the machine; volumesFail: its words, exit 5.
+			queueMicrotask(() => {
+				if (volumesFail !== undefined) {
+					proc.out.push(`${volumesFail}\n`);
+					return proc.exit(5);
+				}
+				m.volumes = [...script.args];
+				proc.exit(0);
+			});
+			return proc;
+		}
 		if (kind === "verify") {
 			// verify: [d, e, n, k, u]: the daemon in place read back and held to e, then the folder and the marker.
 			queueMicrotask(() => {
@@ -908,6 +922,8 @@ export function fakeHost({
 
 	const host = {
 		descriptor,
+		// A host that keeps named volumes (deleteVolume given): the descriptor says so too.
+		...(deleteVolume === undefined ? {} : { deleteVolume }),
 		facts: {
 			daemon: "child",
 			isolation: "microvm",

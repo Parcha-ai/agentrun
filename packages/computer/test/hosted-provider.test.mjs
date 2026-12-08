@@ -18,7 +18,7 @@ import { MAX_READ_BYTES } from "../dist/surface/index.js";
 import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, tarOfPath, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
+const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote, volumesCommand } = await import("../dist/hosted/scripts.js");
 const VALUES = await import("../dist/hosted/values.js");
 
 const COMPUTER = "agentrun.computer";
@@ -321,6 +321,50 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	assert.deepEqual(failing.fake.uploads, [], "no daemon went in");
 	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start" || what === "run boot"), "nothing installed or started");
 	await nothingLeft(failing.fake, "a computer whose system paths would not close");
+});
+
+test("a spec's named volumes are made the computer user's, as root, before the daemon goes in; one that can't be is refused and the machine deleted", async () => {
+	const descriptor = { ...FAKE_DESCRIPTOR, capabilities: FAKE_DESCRIPTOR.capabilities.map((one) => (one.kind === "linux" ? { ...one, volumes: { via: "fake volumes" } } : one)) };
+	const deleteVolume = async () => true;
+	const volumes = { "/mnt/models": "weights", "/data": "cache" };
+	const { provider, fake } = setup({ descriptor }, { deleteVolume });
+	assert.deepEqual(provider.capabilities().volumes, { via: "fake volumes" });
+	made(await create(provider, { ...SPEC, volumes }));
+	const machine = only(fake);
+	assert.deepEqual(runsOf(fake, machine.id).slice(0, 2), ["run volumes", "run boot"], "before the daemon's install and init");
+	assert.deepEqual(machine.volumes, ["2510:2510", "/mnt/models", "/data"], "the daemon's user, then each mount");
+	const none = setup({ descriptor }, { deleteVolume });
+	made(await create(none.provider));
+	assert.ok(!runsOf(none.fake, only(none.fake).id).includes("run volumes"), "no volumes, no script");
+	const failing = setup({ descriptor }, { deleteVolume, volumesFail: "the volume at /data was not made the computer user's" });
+	const refused = await create(failing.provider, { ...SPEC, volumes });
+	assert.equal(refused.error?.code, "refused");
+	assert.match(refused.error.message, /making the volumes the computer user's failed \(exit 5\): the volume at \/data/);
+	await nothingLeft(failing.fake, "a computer whose volumes were not made its user's");
+});
+
+test("the volumes script, run by sh: each mount chowned to the user as root (sudo -n here), a path that is no folder or is a link refuses", { skip: process.getuid?.() === 0 ? "run as root" : false }, () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-volumes-"));
+	try {
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const log = join(root, "chowns");
+		// sudo -n runs its command as it is; chown records its arguments.
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		writeFileSync(join(bin, "chown"), `#!/bin/sh\necho "$@" >> ${log}\n`, { mode: 0o755 });
+		mkdirSync(join(root, "a"));
+		mkdirSync(join(root, "b"));
+		symlinkSync(join(root, "a"), join(root, "link"));
+		const run = (...paths) => spawnSync(volumesCommand("2510:2510", paths)[0], volumesCommand("2510:2510", paths).slice(1), { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		assert.equal(run(join(root, "a"), join(root, "b")).status, 0);
+		assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), [`2510:2510 ${join(root, "a")}`, `2510:2510 ${join(root, "b")}`]);
+		const link = run(join(root, "link"));
+		assert.equal(link.status, 6);
+		assert.match(link.stdout, /is not a folder/);
+		assert.equal(run(join(root, "missing")).status, 6);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("the root-only script, run by sh: group and other write go from each path and everything under it, an owner not root is made root or refused, a link inside is never followed, a missing path is skipped, a path that is a link refuses", { skip: process.getuid?.() === 0 ? "run as root, every file here is already root's" : false }, () => {
