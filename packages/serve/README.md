@@ -5663,8 +5663,9 @@ network, environment, keys, files or clock of its own; only its console output a
 JavaScript script's calls run as it makes them (16 at once at most), so `await Promise.all(...)` fans them out; a Python
 script's run one after another. A script has 90% of the endpoint's answer time (49.5 s), and the answer names each
 computer it started and did not release, and each start still on its way when it ended (by its `idempotency_key`): each
-is held, and billed, until released. At most 8 scripts run at once on a server; one more is refused `too_many_scripts`,
-retryable. This is script execution on the server: the engine's sandbox (and the jail where it is required) is the
+is held, and billed, until released. A call the deadline cut, or one the script never waited on, goes on to its own
+end, and a script counts until every call it made has ended: at most 8 count at once on a server; one more is refused
+`too_many_scripts`, retryable. This is script execution on the server: the engine's sandbox (and the jail where it is required) is the
 boundary, and every call it makes is one the caller's token could make itself.
 
 A number argument that arrives as a string holding one (`"minutes": "5"`) is refused on that argument, nothing done, in

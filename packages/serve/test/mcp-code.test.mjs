@@ -84,10 +84,22 @@ test("computers_code: a JavaScript script's calls run as it makes them, so Promi
   assert.equal(most, 4);
 });
 
+/** A route answer held back until `go` is called: a call on it hangs until then. */
+const gated = () => {
+  let go;
+  const gate = new Promise((resolve) => (go = resolve));
+  return { go, until: (value) => gate.then(() => value) };
+};
+/** A few ticks for a call let go to end, and its script's place to come free. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
 test("computers_code: a script has the endpoint's answer time less a margin; a start its end cut, and a computer it left held, are named in the answer", async () => {
-  // The start's route never answers: the script's deadline ends it (before the start's own 1.5 s).
-  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? new Promise(() => {}) : answered({})), { answerMs: 1_000, startMs: 2_000, stepMs: 500 });
+  // The start's route doesn't answer in time: the script's deadline ends it (before the start's own 1.5 s).
+  const route = gated();
+  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? route.until(answered({ id: "run-6", state: "starting" }, 202)) : answered({})), { answerMs: 1_000, startMs: 2_000, stepMs: 500 });
   const cut = await tool("computers_code").run({ code: "await computers.start({ kind: 'sandbox', idempotency_key: 'job-1' });" }, hung.context);
+  route.go();
+  await settle();
   assert.equal(cut.isError, true, textOf(cut));
   assert.match(textOf(cut), /ran past 900 ms/);
   assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-1"/);
@@ -99,15 +111,46 @@ test("computers_code: a script has the endpoint's answer time less a margin; a s
   assert.equal(textOf(released), "done", "nothing left held: no line");
 });
 
-test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once; one more is refused, retryable`, async () => {
-  const hung = recording(() => new Promise(() => {}), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
-  const running = Array.from({ length: MAX_SCRIPTS }, () => tool("computers_code").run({ code: "await computers.list({});" }, hung.context));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's place held until every call it made has ended (waited on or not); one more is refused, retryable`, async () => {
+  const route = gated();
+  const hung = recording(() => route.until(answered({ computers: [] })), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
+  // Half wait on their call; half race it against a value and return at once, the call still running.
+  const waiting = Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "await computers.list({}); return 'waited';" }, hung.context));
+  const raced = await Promise.all(Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "return await Promise.race([computers.list({}), 'quick']);" }, hung.context)));
+  assert.deepEqual(raced.map(textOf), Array(MAX_SCRIPTS / 2).fill("quick"));
   const refused = await tool("computers_code").run({ code: "return 1;" }, hung.context);
-  assert.equal(refused.isError, true);
+  assert.equal(refused.isError, true, textOf(refused));
   assert.deepEqual([refused.structuredContent.error.code, refused.structuredContent.error.retryable], ["too_many_scripts", true]);
-  await Promise.all(running);
-  assert.equal(textOf(await tool("computers_code").run({ code: "return 1;" }, hung.context)), "1", "once they ended, one runs");
+  route.go();
+  assert.deepEqual((await Promise.all(waiting)).map(textOf), Array(MAX_SCRIPTS / 2).fill("waited"));
+  await settle();
+  assert.equal(textOf(await tool("computers_code").run({ code: "return 1;" }, hung.context)), "1", "once their calls ended, one runs");
+});
+
+test("computers_code in Python: a call past the script's deadline is cut there, so it answers in time, naming the start it cut", async () => {
+  // The start's route answers at 2 s, before its own 3.5 s: the script's deadline (900 ms) comes first.
+  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? new Promise((resolve) => setTimeout(() => resolve(answered({ id: "run-8", provider: "modal", kind: "sandbox" }, 201)), 2_000)) : answered({})), { answerMs: 1_000, startMs: 4_000, stepMs: 500 });
+  const began = Date.now();
+  const cut = await tool("computers_code").run({ language: "python", code: "await computers.start(kind='sandbox', idempotency_key='job-py')" }, hung.context);
+  const took = Date.now() - began;
+  assert.equal(cut.isError, true, textOf(cut));
+  assert.match(textOf(cut), /ran past 900 ms/);
+  assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-py"/);
+  assert.ok(took < 1_800, `it answered at the deadline, not when the start did: ${took} ms`);
+  await new Promise((resolve) => setTimeout(resolve, 2_000 - took + 100));
+});
+
+test("computers_code: a start that answered starting stays named when a retry under its key fails", async () => {
+  let posts = 0;
+  const { context } = recording((request) => {
+    if (request.path !== "/computers/held" || request.method !== "POST") return answered({});
+    posts += 1;
+    return posts === 1 ? answered({ id: "run-5", state: "starting", idempotency_key: "job-2" }, 202) : answered({ error: { code: "idempotency_key_reused", message: "job-2 was used for other arguments" } }, 422);
+  });
+  const code = "await computers.start({ kind: 'sandbox', idempotency_key: 'job-2' });\ntry { await computers.start({ kind: 'desktop', idempotency_key: 'job-2' }); } catch (error) { return 'caught'; }";
+  const result = await tool("computers_code").run({ code }, context);
+  assert.equal(posts, 2);
+  assert.match(textOf(result), /^caught\nStill held, and billed until released: a start under idempotency_key "job-2"/);
 });
 
 test("computers_code in Python: the API is the module computers, its calls one after another", async () => {

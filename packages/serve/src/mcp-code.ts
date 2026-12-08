@@ -16,7 +16,8 @@
 //
 // A script is held to the endpoint's answer time (CODE_SHARE of MCP_TIMING.answerMs), so it answers before a client
 // cuts the tool call. A computer it started and did not let go, and a start still on its way when it ended, are named in
-// its answer: each is held, and billed, until released.
+// its answer: each is held, and billed, until released. A call its end cut, or one it never waited on, goes on to its own
+// end, and the script counts among MAX_SCRIPTS until each has: what a script leaves running is bounded with it.
 import { renderDeclarations } from "@earendil-works/pi-codemode";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { type ScriptAnswer, type ScriptBinding, runScript, searchTools } from "./runner/meta-tools.js";
@@ -59,38 +60,72 @@ function nestedOf(result: Json): NestedResult {
   };
 }
 
-/** What a script left held: the computers it started and did not let go (id: provider), and the starts still on their
- *  way when it ended (by idempotency_key). */
-type Left = { held: Map<string, string>; starting: Set<string> };
+/** What a script left held: the computers it started and did not let go (id: provider); the starts that answered
+ *  `starting` and have no outcome since (idempotency_key: the id they answered); and the starts whose call has not ended
+ *  (idempotency_key: how many), which may still bring a computer up. `calls`: each of its calls that has not ended, waited
+ *  on or not, cut by its deadline or not: the script keeps its place among MAX_SCRIPTS until they have. */
+type Left = { held: Map<string, string>; pending: Map<string, string>; calling: Map<string, number>; calls: Set<Promise<unknown>> };
+
+/** `work`, or the reason `signal` aborted with once it did first: `work` goes on, its end no longer waited on here. */
+function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
 /** The calls a script makes, each the tool's own run with the caller's context: as a client without MCP tasks (a command
  *  in the background answers its process id), and keeping what it left held. A start goes under an idempotency_key (one
- *  made when it names none), so a start the script's end cuts is named by it. */
+ *  made when it names none), so a start the script's end cuts is named by it. A call waits on its tool's run until the
+ *  script's stop (a Python script's deadline) and no longer: the run goes on, and what it left is kept as it ends. */
 function nestedCalls(tools: readonly Tool[], context: Context, left: Left): NestedCalls {
   const byName = new Map(tools.map((tool) => [callName(tool), tool]));
+  const count = (key: string, by: number) => {
+    const now = (left.calling.get(key) ?? 0) + by;
+    if (now > 0) left.calling.set(key, now);
+    else left.calling.delete(key);
+  };
+  const run = async (name: string, args: Json): Promise<NestedResult> => {
+    const tool = byName.get(name)!;
+    const given = tool.keyed === undefined ? args : withKey(args);
+    const key = name === "start" ? String(given.idempotency_key) : undefined;
+    if (key !== undefined) count(key, 1);
+    let result: NestedResult;
+    try {
+      result = nestedOf(await tool.run(given, { ...context, client: {} }));
+    } catch (error) {
+      if (!(error instanceof ArgumentError)) throw error;
+      result = { text: `${error.field}: ${error.message}`, isError: true, fresh: true };
+    } finally {
+      if (key !== undefined) count(key, -1);
+    }
+    const value = isObject(result.structured) ? result.structured : {};
+    // A start's outcome is known once it answers a computer up (held), or starting again (still pending); a refusal
+    // (a retry under its key with other arguments) says nothing of the start that key named.
+    if (key !== undefined && !result.isError && typeof value.id === "string") {
+      if (value.state === "starting") left.pending.set(key, value.id);
+      else {
+        left.pending.delete(key);
+        left.held.set(value.id, String(value.provider ?? ""));
+      }
+    }
+    if (name === "release" && !result.isError) {
+      const id = String(args.id);
+      left.held.delete(id);
+      for (const [key, pending] of left.pending) if (pending === id) left.pending.delete(key);
+    }
+    return result;
+  };
   return {
     memo: async (_key, value) => (typeof value === "function" ? await value() : value),
-    async call(name, args) {
-      const tool = byName.get(name)!;
-      const given = tool.keyed === undefined ? (args as Json) : withKey(args as Json);
-      const key = name === "start" ? String(given.idempotency_key) : undefined;
-      if (key !== undefined) left.starting.add(key);
-      let result: NestedResult;
-      try {
-        result = nestedOf(await tool.run(given, { ...context, client: {} }));
-      } catch (error) {
-        if (!(error instanceof ArgumentError)) throw error;
-        result = { text: `${error.field}: ${error.message}`, isError: true, fresh: true };
-      } finally {
-        if (key !== undefined) left.starting.delete(key);
-      }
-      const value = isObject(result.structured) ? result.structured : {};
-      if (name === "start" && !result.isError && typeof value.id === "string") {
-        if (value.state === "starting") left.starting.add(key!);
-        else left.held.set(value.id, String(value.provider ?? ""));
-      }
-      if (name === "release" && !result.isError) left.held.delete(String((args as Json).id));
-      return result;
+    call(name, args, _key, signal) {
+      const work = run(name, args as Json);
+      left.calls.add(work);
+      const ended = () => left.calls.delete(work);
+      work.then(ended, ended);
+      return signal ? until(work, signal) : work;
     },
   };
 }
@@ -99,7 +134,7 @@ function nestedCalls(tools: readonly Tool[], context: Context, left: Left): Nest
 function leftLine(left: Left): string | undefined {
   const parts = [
     ...[...left.held].map(([id, provider]) => `${id}${provider ? ` (${provider})` : ""}`),
-    ...[...left.starting].map((key) => `a start under idempotency_key "${key}" (computers_start with that key answers its id)`),
+    ...[...new Set([...left.pending.keys(), ...left.calling.keys()])].map((key) => `a start under idempotency_key "${key}" (computers_start with that key answers its id)`),
   ];
   return parts.length ? `Still held, and billed until released: ${parts.join(", ")}. Release each with computers_release, or computers.release({id}) in a script.` : undefined;
 }
@@ -145,9 +180,9 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
         const code = text(args, "code");
         const language = args.language ?? CODE_LANGUAGES[0];
         if (!CODE_LANGUAGES.includes(language as (typeof CODE_LANGUAGES)[number])) throw new ArgumentError("language", "not_an_option", `language is ${CODE_LANGUAGES.join(" or ")}`);
-        if (running >= MAX_SCRIPTS) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once, and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
+        if (running >= MAX_SCRIPTS) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once (a script counts until every call it made has ended), and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
         running += 1;
-        const left: Left = { held: new Map(), starting: new Set() };
+        const left: Left = { held: new Map(), pending: new Map(), calling: new Map(), calls: new Set() };
         try {
           const nested = nestedCalls(tools, context, left);
           const options = { ms: Math.floor((context.timing ?? MCP_TIMING).answerMs * CODE_SHARE), binding: COMPUTERS };
@@ -155,7 +190,10 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
           const answer = language === "python" ? await (await import("./runner/codemode-python.js")).runPython(code, hosts, nested, signal, options) : await runScript(code, hosts, nested, signal, { ...options, concurrent: true });
           return codeResult(answer, left);
         } finally {
-          running -= 1;
+          // Its answer goes now; its place, once the calls it did not wait on (or its deadline cut) have ended.
+          void Promise.allSettled(left.calls).then(() => {
+            running -= 1;
+          });
         }
       },
     },
