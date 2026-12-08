@@ -3653,7 +3653,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
           // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
           // count of runs with that old stopped layout is zero on every store that can reopen them.
-          if (!lastInRoot && !inFlight && claim.from === "running" && !claim.lost && session!.state === "new") {
+          if (!lastInRoot && !inFlight && claim.from === "running" && session!.state === "new") {
             const [, previous] = (await gate.journal.scanConversations({ order: "ascending" }, 2, undefined, context)).items;
             if (previous && !previous.owner && !previous.parent) {
               const { items } = await gate.journal.scanEntries({ conversationId: previous.id, order: "ascending" }, 2, undefined, context);

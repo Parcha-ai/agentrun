@@ -1965,7 +1965,18 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   const { RECIPE_TURN_PERSON_ONLY } = await import("../dist/harness-keys.js");
   const { sendCommand } = await import("../dist/runner/commands.js");
   const { journalEntries } = await import("../dist/runner/journal-reader.js");
-  const { data, file, origin } = await installed(t, (o) => signingIn(o));
+  const { raw } = await import("./store-target.mjs");
+  const { until } = await import("./runner-support.mjs");
+  const recoveryText = "Keep this placed follow-up.";
+  const heardFollowUp = Promise.withResolvers();
+  const finishRequest = Promise.withResolvers();
+  const { data, file, origin } = await installed(t, (o) => signingIn(o), async (body) => {
+    if (JSON.stringify(body.messages).includes(recoveryText)) {
+      heardFollowUp.resolve();
+      await finishRequest.promise;
+    }
+    return checkStep(body);
+  });
   assert.equal((await signIn(file, data)).status, 0);
   await noteChecked(data, file);
   const lines = [];
@@ -1981,10 +1992,11 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   const existing = await prepare("existing-root");
   const completed = await prepare("old-completed");
   const takenOver = await prepare("old-taken-over", takeoverLaunch);
+  const placed = await prepare("old-placed-follow-up");
   const stopped = { state: "stopped", outcome: "stopped", summary: "stopped by a person" };
 
   // The old stop recorded a single end on a minted, ownerless conversation rather than on the durable root.
-  for (const runId of [...Object.values(old), completed, takenOver]) {
+  for (const runId of [...Object.values(old), completed, takenOver, placed]) {
     const claim = await store.claim(runId, "fixture", { leaseMs: 60_000 });
     const journal = store.journal(claim);
     const conversationId = await journal.mintId();
@@ -2014,9 +2026,10 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
   assert.equal(lost.from, "running");
   const beforeTakeover = (await store.runAttempts.forRun(takenOver)).length;
   // Closed here, before serve()'s own teardown (its after-hook runs first).
-  const runner = await startInProcessRunner(server.data, { data: server.data, faux: FAUX, mcpOwn: server.own, harnessRecipes: [file], harnessSignIn: true, childRuns, runnerTiming: FAST_BEATS, onEvent: (event) => {
+  const startRunner = () => startInProcessRunner(server.data, { data: server.data, faux: FAUX, mcpOwn: server.own, harnessRecipes: [file], harnessSignIn: true, childRuns, runnerTiming: FAST_BEATS, onEvent: (event) => {
     if (event.type === "released" && event.end === "stopped") releases.get(event.runId)?.resolve();
   } });
+  const runner = await startRunner();
   const commandAndRequests = async (runId, body) => {
     const heard = origin.messages().length;
     const before = (await store.runAttempts.forRun(runId)).length;
@@ -2065,7 +2078,41 @@ test("reopening a queued stop on the owner's sign-in never sends the stopped lau
       assert.equal(row?.refused, RECIPE_TURN_PERSON_ONLY, JSON.stringify(row));
       assert.deepEqual([run.state, run.outcome], ["ended", null]);
     });
+    await t.test("a replacement runner recovers a follow-up already placed on the old stopped run", async () => {
+      const command = await store.runs.reopen(placed, { kind: "steer", body: { text: recoveryText, answers: true } });
+      await heardFollowUp.promise;
+      await until(async () => (await journalEntries(store.readJournal(placed), BACKGROUND_CONTEXT)).some(
+        ({ kind, conversationId, data }) => kind === "agentrun.message" && conversationId === ROOT_CONVERSATION_ID && data.text === recoveryText,
+      ), "the follow-up is on the root before the crash", 30_000);
+      const held = await store.runs.get(placed);
+      const before = (await store.runAttempts.forRun(placed)).length;
+      const heard = origin.messages().length;
+      runner.kill();
+      finishRequest.resolve();
+      // Expire only the claim we just killed, without waiting for the runner's lease.
+      const db = await raw(join(server.data, "store.sqlite"));
+      try {
+        const { changes } = await db.run("UPDATE runs SET claimed_until = 0 WHERE id = ? AND epoch = ? AND runner = ?", placed, held.epoch, held.runner);
+        assert.equal(changes, 1);
+      } finally {
+        await db.close();
+      }
+      const replacement = await startRunner();
+      try {
+        const { claims, row, run } = await claimsAfterRow(store, placed, command.id, before, replacement.beats);
+        const takeover = (await store.runAttempts.forRun(placed)).at(-1);
+        assert.deepEqual([claims, takeover.epoch, takeover.cause], [1, held.epoch + 1, "crash"]);
+        assert.equal(row?.refused, null, JSON.stringify(row));
+        assert.deepEqual([run.state, run.outcome], ["ended", null]);
+        const recovered = origin.messages().slice(heard);
+        assert.equal(recovered.length, 1);
+        assert.ok(JSON.stringify(recovered[0].body.messages).includes(recoveryText), "the recovery reached the vendor with the placed follow-up");
+      } finally {
+        await replacement();
+      }
+    });
   } finally {
+    finishRequest.resolve();
     await runner();
   }
 });
