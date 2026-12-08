@@ -166,16 +166,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let writeCtx = ctx;
           let rooted = false;
           let sequence = Promise.resolve();
-          // Entries of `kind`, each of `datas`, in one commit: all of them or none (a state take's pieces and its files'
-          // records). The patch and the command taken are the last entry's.
-          const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => {
+          // `entries` in one commit: all of them or none (a state take's pieces and its files' records, and the words its
+          // mirror said of it). The patch and the command taken are the last entry's.
+          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number) => {
             const write = async () => {
               const writes: StorageWrite[] = [];
               if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
               let id: Awaited<ReturnType<typeof journal.mintId>> | undefined;
-              for (const data of datas) {
+              for (const { kind, data } of entries) {
                 id = await journal.mintId();
-              writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
+                writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               }
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
@@ -186,6 +186,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             sequence = written.catch(() => undefined);
             return written;
           };
+          // Entries of `kind`, each of `datas`, in one commit (commitEntries).
+          const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
           const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
@@ -791,11 +793,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               }
             }
             // Its log line names the run and the bytes; its words (the budget or the run's ceiling passed) go in the run's
-            // timeline too, once: the mirror stops at either.
+            // timeline too, once: the mirror stops at either. They are said during the take, and committed with its records
+            // (snap): both are stored, or neither and the take, words and all, is made again.
             const stateLog = (message: string, fields?: Record<string, unknown>) => host.log?.(`pane ${claim.runId}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+            let stateSaid: string[] = [];
             const stateSay = (words: string) => {
               host.log?.(`pane ${claim.runId}: ${words}`);
-              void append(HOST_PHASE, { summary: words, at: Date.now() }).catch(() => undefined);
+              stateSaid.push(words);
             };
             const stateMirror = () =>
               driver.state && acp
@@ -805,14 +809,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const snap = async () => {
               if (!snapshot) return;
               const taken: Record<string, unknown>[] = [];
+              stateSaid = [];
               snapshot.take({ append: (_stream: string, data: unknown) => taken.push(data as Record<string, unknown>) > 0 });
               if (!taken.length) return;
+              const said = stateSaid.map((summary) => ({ kind: HOST_PHASE, data: { summary, at: Date.now() } }));
               try {
-                await appendAll(PANE_STATE, taken);
+                await commitEntries([...taken.map((data) => ({ kind: PANE_STATE, data })), ...said]);
                 stored.push(...taken);
               } catch (error) {
                 snapshot = stateMirror();
                 throw error;
+              } finally {
+                stateSaid = [];
               }
             };
             // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
