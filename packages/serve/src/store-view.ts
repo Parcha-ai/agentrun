@@ -15,7 +15,7 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -236,7 +236,8 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
  *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
  *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
- *  for capacity (computer-capacity.ts capacityEnd), the one retryable failure, `details.reason` `capacity`; every other failure is run_failed. */
+ *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`; every other failure is run_failed. */
 const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -244,6 +245,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
   const capacity = capacityEndMessage(summary);
   if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
+  // A computer whose provider was not reached past its launch's tries (computer-capacity.ts unreachedEnd): retryable too.
+  const unreached = unreachedEndMessage(summary);
+  if (unreached !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unreached, retryable: true, details: { reason: UNREACHED_REASON } };
   // A computer this server can't offer (its machines' dial it can't take, computer-unoffered.ts): computer_unavailable.
   const unoffered = unofferedEndMessage(summary);
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
