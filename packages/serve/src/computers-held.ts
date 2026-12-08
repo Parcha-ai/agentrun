@@ -53,7 +53,7 @@
 // asks one is refused.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, builtImageName, type CallerImage, callerImageKey, type ComputerSettingKind, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { asksSize, builtImageName, type CallerImage, callerImageKey, type ComputerSettingKind, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -465,6 +465,10 @@ async function providersAnswer(call: Dispatch, deps: ComputersDeps, query: URLSe
  *  and the CPUs and memory (MiB) its create is asked for, where its provider sizes per call (attemptOf). */
 type HeldSetting = Pick<Needs, "image" | "gpu"> & ({ readonly type?: never } | RouteSetting) & { readonly cpus?: number; readonly memoryMb?: number };
 
+/** An image asked, as a start's identity holds it: a name as it is, a spec as `spec:` and its digest, never equal to a
+ *  name (its built image's own included, which a later start asks by id). */
+const askedImageKey = (image: CallerImage): string => (typeof image === "string" ? image : `spec:${imageSpecDigest(image)}`);
+
 /** A held attempt's inline run. Its external id identifies the immutable setting. An exact type contributes to that
  *  id alongside its pinned image, and a size asked of the create with its CPUs and memory. The run's existing computer
  *  setting starts the pinned image, at that size (`cpus`, `memory_mb`). */
@@ -473,8 +477,9 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
     ...(setting.image === undefined ? {} : { image: setting.image }), ...(setting.gpu === undefined ? {} : { gpu: { type: setting.gpu.type, count: setting.gpu.count } }),
     ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memoryMb === undefined ? {} : { memory_mb: setting.memoryMb }),
   };
-  // A spec is in the identity by its built name (its digest's), so its env's order makes no other definition.
-  const keyed = setting.image === undefined ? pinned : { ...pinned, image: callerImageKey(setting.image) };
+  // A spec is in the identity by its digest (askedImageKey), so its env's order makes no other definition, and the name
+  // of its built image asked as a name (a reuse by id) is another.
+  const keyed = setting.image === undefined ? pinned : { ...pinned, image: askedImageKey(setting.image) };
   const identity = setting.type === undefined ? keyed : { ...keyed, type: setting.type };
   const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
   return {
@@ -657,7 +662,7 @@ const imageOf = async (deps: ComputersDeps, run: RunRead): Promise<Json | null> 
 function differs(run: RunRead, ask: StartAsk): string | undefined {
   const had: NonNullable<RunRead["computer"]> = run.computer ?? {};
   const needs = needsOf(run);
-  const imageKey = (image: CallerImage | undefined) => (image === undefined ? undefined : callerImageKey(image));
+  const imageKey = (image: CallerImage | undefined) => (image === undefined ? undefined : askedImageKey(image));
   const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && imageKey(needs.image) === imageKey(ask.needs.image) && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs);
   return same ? undefined : computerWords(String(had.kind), String(had.provider), needs);
 }

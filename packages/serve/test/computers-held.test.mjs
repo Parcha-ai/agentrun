@@ -959,6 +959,12 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
   assert.deepEqual(again.body.image, { ref: "im-built1", id: "im-built1" });
   assert.deepEqual(routes.bodies.at(-1).definition.computer, { kind: "sandbox", provider: "modal", image: "im-built1" });
 
+  // A start's identity tells a spec from its built image's name (Daytona's and E2B's id is that name): a reuse by id is
+  // another definition, never one that "already ran with a different definition" (live 12-08, Daytona by id: 409).
+  const external = (image) => attemptBody("sandbox", "daytona", { image }, undefined, "run-x", {}).external.id;
+  assert.notEqual(external(spec), external(builtImageName(spec)));
+  assert.equal(external(spec), external({ env: { HALO_MODE: "eval" }, build: ["pip install requests"], from: "python:3.12-slim" }), "the env's order makes no other definition");
+
   const made = routes.bodies.length;
   for (const [body, field] of [
     [{ kind: "sandbox", needs: { image: { from: "python 3" } } }, "needs.image.from"],
