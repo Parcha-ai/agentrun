@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_QUEUE_PATH, FAL_REQUESTS_PATH, FAL_SUBMIT_PATH, falJob } from "../dist/fal-gateway.js";
+import { FAL_COST_HEADER, FAL_QUEUE_PATH, FAL_REQUESTS_PATH, FAL_SUBMIT_MS, FAL_SUBMIT_PATH, falJob } from "../dist/fal-gateway.js";
 
 const BASE = "https://gw-routes.example";
 const KEY = "sk-run-key-routes";
@@ -103,4 +103,34 @@ test("collecting a job made before reads its request routes, and on a gateway wi
   const lost = await run(neither.fetch, { model: MODEL, request_id: REQ });
   assert.equal(lost.answer.ok, false);
   assert.equal(neither.calls.length, 2);
+});
+
+// The gateway sent the job to fal but fal's answer was lost (a read timeout, a dropped connection after the body went):
+// it answers 202 with error type fal_answer_lost and still charges the key, stating the charge in x-litellm-response-cost.
+// The job may have run: it is booked as charged, never sent again, and the agent is told in plain words.
+const lost = (headers = {}) => () => new Response(JSON.stringify({ error: { type: "fal_answer_lost", message: "fal's answer was lost after the job was sent" } }), { status: 202, headers: { "content-type": "application/json", ...headers } });
+
+test("a 202 fal_answer_lost: charged at the gateway's stated cost, never resubmitted, the agent told the job may have run", async () => {
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: lost({ [FAL_COST_HEADER]: "0.0031" }) });
+  const { answer, settles } = await run(gw.fetch);
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /may have run/);
+  assert.match(answer.error, /charged \$0\.0031/);
+  assert.match(answer.error, /result was lost/);
+  assert.match(answer.error, /not sent again/);
+  assert.equal(answer.request_id, undefined);
+  assert.deepEqual(gw.calls, [`POST ${BASE}/fal-submit/${MODEL}`], "one submit, no poll, no resend");
+  assert.deepEqual(settles, [0.0031]);
+});
+
+test("a 202 fal_answer_lost with no stated cost is charged at the hold", async () => {
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: lost() });
+  const { answer, settles } = await run(gw.fetch);
+  assert.match(answer.error, /charged \$0\.003\b/);
+  assert.deepEqual(settles, [0.003]);
+  assert.equal(gw.calls.length, 1);
+});
+
+test("a submit waits at least as long as the gateway's 180 s on a queue submission", () => {
+  assert.ok(FAL_SUBMIT_MS >= 180_000, String(FAL_SUBMIT_MS));
 });
