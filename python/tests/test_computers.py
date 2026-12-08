@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from helpers import KEY, Listener, Reply, Request, json_answer
 
 from agentrun import AgentRun, AgentRunRefused, computers
-from agentrun.computers import CommandFailed, ComputerCallError, Computers, Image, NotSupportedYet, gpu_of
+from agentrun.computers import CommandFailed, ComputerCallError, ComputerEnded, Computers, Image, NotSupportedYet, gpu_of
 from agentrun.computers._core import CHUNK, JsonObject, _files_of, files_hash, tar_to
 from agentrun.computers.testing import RING_BYTES, FakeCall, FakeComputers, FakeResult
 
@@ -48,6 +48,22 @@ class StartTest(FakeTest):
         self.assertEqual(c.port(8000), {"url": f"https://{c.id}-8000.fake.invalid/", "auth": {"kind": "none"}}, "a URL that reaches nothing")
         c.release()
         self.assertEqual(fake.left(), [])
+
+    def test_a_start_whose_read_finds_its_computer_ended_raises_computer_ended_never_a_dead_handle(self) -> None:
+        class Ended:
+            def start(self, body: JsonObject, idempotency_key: str) -> JsonObject:
+                return {"id": "walk-1", "kind": "sandbox", "state": "starting", "provider": "modal", "tried": []}
+
+            def get(self, id: str) -> JsonObject:
+                return {"id": id, "provider": "modal", "kind": "sandbox", "state": "ended", "ended_by": "cap", "until": None, "run_status": "cancelled", "processes": []}
+
+            def release(self, id: str) -> JsonObject:
+                return {"id": id, "released": True}
+
+        with self.assertRaises(ComputerEnded) as raised:
+            Computers(backend=Ended(), poll_s=0.01).start(max_seconds=30)  # type: ignore[arg-type]
+        self.assertEqual((raised.exception.id, raised.exception.ended_by, raised.exception.kind), ("walk-1", "cap", "refused"))
+        self.assertIn("ended_by cap", str(raised.exception))
 
     def test_gpu_strings_as_launchers_write_them(self) -> None:
         self.assertEqual(gpu_of("H100"), {"type": "H100", "count": 1})
@@ -85,9 +101,11 @@ class StartTest(FakeTest):
     def test_the_module_functions_use_the_fake_inside_its_block_and_list_by_name(self) -> None:
         with FakeComputers() as fake:
             a = computers.start(name="arm-a")
-            computers.start(name="arm-b").release()
+            b = computers.start(name="arm-b")
+            b.release()
             self.assertEqual([one.id for one in computers.list(name="arm-a")], [a.id])
-            self.assertEqual([one.id for one in computers.list()], [a.id])
+            # A released one is listed a day after, ended, as the server lists it.
+            self.assertEqual([(one.id, one.info["state"]) for one in computers.list()], [(a.id, "started"), (b.id, "ended")])
             self.assertEqual(computers.get(a.id).name, "arm-a")
             a.release()
             self.assertEqual(fake.left(), [])
@@ -463,6 +481,43 @@ def tar_bytes(entries: Any) -> bytes:
 
 
 class CapTest(FakeTest):
+    def test_the_fake_says_a_let_go_computer_as_the_server_does_and_a_start_onto_an_ended_one_raises_computer_ended(self) -> None:
+        fake = self.fake()
+        c = fake.start()
+        c.release()
+        info = c.refresh()
+        self.assertEqual((info["state"], info["ended_by"], info["run_status"]), ("ended", "release", "cancelled"))
+        # The cap passes between the start and its first read.
+        backend: Any = fake.backend
+        answered = backend.start
+
+        def start_then_cap(body: JsonObject, idempotency_key: str) -> JsonObject:
+            answer = answered(body, idempotency_key)
+            fake.advance(10)
+            return answer
+
+        backend.start = start_then_cap
+        with self.assertRaises(ComputerEnded) as raised:
+            fake.start(max_seconds=5)
+        self.assertEqual((raised.exception.id, raised.exception.ended_by), ("fake-2", "cap"))
+        self.assertEqual(fake.left(), [])
+
+    def test_the_fake_lists_a_computer_let_go_for_a_day_by_name_too_and_left_says_only_live_ones(self) -> None:
+        fake = self.fake()
+        released = fake.start(name="job")
+        capped = fake.start(name="other", max_seconds=10)
+        live = fake.start(name="job")
+        released.release()
+        fake.advance(20)
+        listed = [(one.id, one.info["state"], one.info.get("ended_by")) for one in fake.list()]
+        self.assertEqual(listed, [(released.id, "ended", "release"), (capped.id, "ended", "cap"), (live.id, "started", None)])
+        self.assertEqual([one.id for one in fake.list(name="job")], [released.id, live.id])
+        self.assertEqual(fake.left(), [live.id])
+        # A day after each ended, it is listed no more.
+        fake.advance(24 * 3600)
+        self.assertEqual([one.id for one in fake.list()], [live.id])
+        live.release()
+
     def test_max_seconds_ends_the_computer_its_commands_with_it(self) -> None:
         fake = self.fake()
         fake.on(["train"], lambda call: FakeResult(hang=True))
@@ -472,7 +527,7 @@ class CapTest(FakeTest):
         self.assertEqual(c.refresh()["gpu_seconds"], 80)
         fake.advance(70)
         info = c.refresh()
-        self.assertEqual((info["state"], info["ended_by"], info["gpu_seconds"]), ("released", "cap", 200))
+        self.assertEqual((info["state"], info["ended_by"], info["gpu_seconds"]), ("ended", "cap", 200))
         self.assertEqual(fake.left(), [])
         with self.assertRaises(AgentRunRefused) as caught:
             p.wait(1)
