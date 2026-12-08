@@ -221,3 +221,22 @@ test("a shared read its first job cancelled is read again for a job still live",
   assert.equal((await live).rule?.field, "duration", "the live job reads for itself");
   assert.equal(reads.length, 2);
 });
+
+test("a job cancelled while it waits on another job's read stops waiting, gets no rule, and leaves the read to the live job", async () => {
+  const { falLengthRules } = await load();
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const reads = [];
+  const rules = falLengthRules({ read: async (endpoint) => { reads.push(endpoint); await gate; return structuredClone(DOCS[endpoint]); } });
+  const live = rules.ruleFor(FLASH, signal);
+  const waiting = new AbortController();
+  const cancelled = rules.ruleFor(FLASH, waiting.signal);
+  waiting.abort();
+  // Answered before the shared read ends: the read is still held at the gate.
+  assert.match((await cancelled).why ?? "", /cancelled/);
+  release();
+  assert.equal((await live).rule?.field, "duration", "the live job still gets the shared read's rule");
+  assert.deepEqual(reads, [FLASH]);
+  // A job whose own signal has already ended is refused at once, never handed a rule.
+  assert.match((await rules.ruleFor(V4, AbortSignal.abort())).why ?? "", /cancelled/);
+});
