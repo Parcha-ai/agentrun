@@ -192,7 +192,7 @@ test("Daytona builds a spec as a snapshot named by its digest: POST /snapshots w
 	const fresh = daytonaApi({ [`GET ${path}`]: () => (fresh.posted ? snapshot(states.shift()) : { status: 404, body: { message: "not found" } }), "POST /api/snapshots": ({ body }) => ((fresh.posted = body), snapshot("pending")) });
 	const said = [];
 	assert.equal(value(await fresh.provider.buildImage(SPEC, { onProgress: (words) => said.push(words) })), name, "a create takes it by name");
-	assert.deepEqual(fresh.posted, { name, buildInfo: { dockerfileContent: imageSpecDockerfile(SPEC) } });
+	assert.deepEqual(fresh.posted, { name, buildInfo: { dockerfileContent: imageSpecDockerfile(SPEC) }, entrypoint: ["sleep", "infinity"] }, "an entrypoint that never ends: python's own command would end the sandbox");
 	assert.deepEqual(said, ["pending", "building", "active"].map((state) => `Daytona's build of ${name} reads ${state}`));
 
 	const hit = daytonaApi({ [`GET ${path}`]: snapshot("active") });

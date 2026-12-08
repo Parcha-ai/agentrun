@@ -3373,7 +3373,10 @@ export interface operations {
       kind: string | null;
       state: "starting" | "waiting" | "started" | "ended" | "released" | null;
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
@@ -3400,6 +3403,10 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       tried: {
         provider: string;
         run_id: components["Id"];
@@ -5489,6 +5496,10 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
         sizes: {
           range: {
             cpus: {
@@ -5556,6 +5567,10 @@ export interface operations {
             images?: string[];
           } | null;
           images: string[];
+          own_images: {
+            names: string;
+            builds: boolean;
+          } | null;
           sizes: {
             range: {
               cpus: {
@@ -8384,7 +8399,11 @@ export interface operations {
           type: string;
           count: number;
         };
-        image?: string;
+        image?: string | {
+          from: string;
+          build?: string[];
+          env?: Record<string, string>;
+        };
         isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
         size?: string;
         cpus?: number;
@@ -8400,7 +8419,10 @@ export interface operations {
       provider: string;
       kind: "sandbox" | "desktop" | "phone";
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
@@ -8433,6 +8455,10 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
         sizes: {
           range: {
             cpus: {
@@ -8486,6 +8512,10 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       tried: {
         provider: string;
         run_id: components["Id"];

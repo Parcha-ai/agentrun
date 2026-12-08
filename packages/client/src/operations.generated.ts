@@ -2961,7 +2961,10 @@ export type GetHeldComputerResponse = {
   kind: string | null;
   state: "starting" | "waiting" | "started" | "ended" | "released" | null;
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -2988,6 +2991,10 @@ export type GetHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3051,6 +3058,10 @@ export type ListComputerProvidersResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3118,6 +3129,10 @@ export type ListComputerProvidersResponse = {
         images?: Array<string>;
       } | null;
       images: Array<string>;
+      own_images: {
+        names: string;
+        builds: boolean;
+      } | null;
       sizes: {
         range: {
           cpus: {
@@ -3181,7 +3196,11 @@ export type StartHeldComputerBody = {
       type: string;
       count: number;
     };
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
     size?: string;
     cpus?: number;
@@ -3200,7 +3219,10 @@ export type StartHeldComputerResponse = {
   provider: string;
   kind: "sandbox" | "desktop" | "phone";
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -3233,6 +3255,10 @@ export type StartHeldComputerResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3286,6 +3312,10 @@ export type StartHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   tried: Array<{
     provider: string;
     run_id: Id;

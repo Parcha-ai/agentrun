@@ -38,6 +38,8 @@ const PINNED = /^[^\s@]+@sha256:[0-9a-f]{64}$/;
 const PUT_MS = 300_000;
 /** The pause between two reads of a build's state. */
 const BUILD_POLL_MS = 3_000;
+/** A caller's built snapshot's entrypoint: one that never ends, as the sandbox lives as long as it runs. */
+const BUILT_ENTRYPOINT = ["sleep", "infinity"];
 /** The most pages of /snapshots read for a prefix. */
 const MAX_PAGES = 50;
 
@@ -144,7 +146,9 @@ export function daytonaImageBuild({ rest, target, pause }: { rest: Rest; target?
 		const failed = had !== undefined && (had.state === "error" || had.state === "build_failed");
 		if (failed) await drop(had.id as string, ctx.signal);
 		if (had === undefined || failed) {
-			const posted = await rest.json("POST", rest.url("/snapshots"), { json: { name, buildInfo: { dockerfileContent: imageSpecDockerfile(spec) }, ...(target === undefined ? {} : { regionId: target }) }, named: true }, ctx.signal);
+			// sleep infinity as its entrypoint, as a bake's base has: a registry image's own command (python's REPL) ends, and
+			// the sandbox with it, before computerd is in.
+			const posted = await rest.json("POST", rest.url("/snapshots"), { json: { name, buildInfo: { dockerfileContent: imageSpecDockerfile(spec) }, entrypoint: BUILT_ENTRYPOINT, ...(target === undefined ? {} : { regionId: target }) }, named: true }, ctx.signal);
 			// 409: another server's build of the same spec, under the same name: waited for as this one's.
 			if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
 		}
