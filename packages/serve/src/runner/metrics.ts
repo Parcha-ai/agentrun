@@ -40,6 +40,26 @@ export type BookedSpend = { readonly usd: number | null; readonly known: number;
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
 
+/** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
+ *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
+export const END_CUT_FIELD = "endCut";
+
+/** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:
+ *  each request once, and only where that cut is its booking (the first runner.turn of its turn, as every reader of the
+ *  booking takes it). The run read's `cut_at_end`: why its cost is a bound, or unknown. */
+export function endCutsOf(entries: readonly EntryLike[]): number {
+  const seen = new Set<string>();
+  let cut = 0;
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.turn || typeof (e.data as { turn?: unknown } | undefined)?.turn !== "number") continue;
+    const key = turnOf(e);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if ((e.data as Record<string, unknown>)[END_CUT_FIELD] === true) cut += 1;
+  }
+  return cut;
+}
+
 /** How a run's cost was reached, by how its model requests were priced: `reported` when every request priced had the
  *  provider's or its gateway's own figure (LiteLLM's `x-litellm-response-cost`, OpenRouter's usage `cost`); `estimate`
  *  when any was priced from a price table (the catalog, AGENT_MODEL_PRICE, a cut request's hold); `unpriced` when no

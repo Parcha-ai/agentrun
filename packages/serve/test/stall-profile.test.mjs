@@ -1,0 +1,55 @@
+// A server whose event loop is held says which code held it (stall-profile.ts): a worker thread sees the loop stand still,
+// profiles this thread while it is held, and the line names the busiest functions with their callers. A loop that turns
+// is never profiled, and a run of stalls is profiled once.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const { busiest, stallProfileLine, startStallProfile } = await import("../dist/stall-profile.js");
+
+/** A hold of this thread, made as a long render makes one: many calls of one function. */
+function rendersOne(text) {
+  return JSON.stringify([...text].reverse()).length;
+}
+function holdsTheLoop(ms) {
+  const text = "a long tool result ".repeat(2_000);
+  for (const end = performance.now() + ms; performance.now() < end; ) rendersOne(text);
+}
+const lineWithin = async (lines, ms) => {
+  for (const end = Date.now() + ms; !lines.length && Date.now() < end; ) await sleep(50);
+  return lines[0];
+};
+
+test("a held loop is profiled while it is held: the line names the function that held it, and later stalls in the same spell say no second line", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const watch = startStallProfile({ write: (line) => lines.push(line), afterMs: 300, forMs: 1_000, everyMs: 60_000 });
+  t.after(() => watch.stop());
+  await sleep(1_000);
+  assert.deepEqual(lines, [], "a loop that turns is not profiled");
+  holdsTheLoop(3_000);
+  const line = await lineWithin(lines, 20_000);
+  assert.match(line ?? "no line", /event=server_stall_profile started_after_ms=\d+ samples=\d+ top1="\d+% [^"]*rendersOne stall-profile\.test\.mjs:\d+/);
+  assert.match(line, /level=warn$/);
+  holdsTheLoop(1_500);
+  await sleep(1_500);
+  assert.equal(lines.length, 1);
+});
+
+test("a profile's busiest functions: idle time left out, each with its share and its callers, node's own frames and a function's calls to itself passed over", () => {
+  const node = (id, functionName, url, children = []) => ({ id, callFrame: { functionName, url, lineNumber: 9 }, children });
+  const profile = {
+    nodes: [node(1, "(root)", "", [2, 3]), node(2, "(idle)", ""), node(3, "serve", "file:///app/dist/a.js", [4, 7]), node(4, "emit", "node:events", [5]), node(5, "walk", "file:///app/dist/b.js", [6]), node(6, "walk", "file:///app/dist/b.js"), node(7, "", "file:///app/dist/c.js")],
+    samples: [2, 2, 2, 6, 6, 6, 7],
+  };
+  assert.deepEqual(busiest(profile), { busy: 4, top: [{ percent: 75, path: "walk b.js:10 < serve a.js:10" }, { percent: 25, path: "(anonymous) c.js:10 < serve a.js:10" }] });
+  assert.equal(stallProfileLine({ ...profile, samples: [2, 2] }, 500), undefined, "no work seen, no line");
+});
+
+test("a watch whose worker fails says so once, and the process goes on", { timeout: 30_000 }, async (t) => {
+  const lines = [];
+  const watch = startStallProfile({ write: (line) => lines.push(line), workerUrl: new URL("./no-such-worker.mjs", import.meta.url) });
+  t.after(() => watch.stop());
+  assert.match((await lineWithin(lines, 10_000)) ?? "no line", /event=server_stall_profile_off why=(?:ERR_)?MODULE_NOT_FOUND level=warn$/);
+  await sleep(200);
+  assert.equal(lines.length, 1);
+});
