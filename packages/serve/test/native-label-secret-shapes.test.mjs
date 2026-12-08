@@ -36,7 +36,39 @@ assert.ok(samples.every(([, value]) => typeof value === "string"));
 
 // Contextual assignment rules are not portable format rows. They stay controls instead of widening a metadata guard.
 const contextual = new Set(["aws-secret-access-key", "quoted-credential-assignment"]);
-const formats = samples.filter(([id]) => !contextual.has(id));
+const word = (length) => "a7P3k1wQ9gY8u6V0".repeat(Math.ceil(length / 16)).slice(0, length);
+const hex = (length) => "0123456789abcdef".repeat(Math.ceil(length / 16)).slice(0, length);
+const variants = (family, prefixes, body) => prefixes.map((prefix, index) => [`expanded ${family}-${index + 1}`, prefix + body]);
+const json64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64");
+const expanded = [
+  ["expanded huggingface-token", `hf_${word(36)}`],
+  ...variants("digitalocean-token", ["dop_v1_", "doo_v1_", "dor_v1_"], hex(64)),
+  ["expanded pypi-token", `pypi-${"AgEIcHlwaS5vcmc"}${word(48)}`],
+  ["expanded sendgrid-key", `SG.${word(22)}.${word(43)}`],
+  ...variants("stripe-key", ["sk_live_", "rk_live_", "sk_test_", "rk_test_"], word(32)),
+  ["expanded gitlab-token", `glpat-${word(24)}`], ["expanded npm-token", `npm_${word(36)}`],
+  ["expanded linear-token", `lin_api_${word(40)}`], ["expanded groq-key", `gsk_${word(52)}`],
+  ["expanded tailscale-key", `tskey-auth-${word(12)}-${word(24)}`],
+  ["expanded notion-token", `ntn_${"12345678901"}${word(35)}`],
+  ["expanded onepassword-token", `ops_${json64({ example: "x".repeat(68) })}`],
+  ["expanded vault-service-token", `hvs.${word(96)}`], ["expanded vault-batch-token", `hvb.${word(146)}`],
+  ["expanded vault-recovery-token", `hvr.${word(96)}`],
+  ...variants("vercel-token", ["vcp_", "vci_", "vca_", "vcr_", "vck_"], word(32)),
+  ["expanded databricks-token", `dapi${hex(32)}`], ["expanded databricks-token-with-index", `dapi${hex(32)}-2`],
+  ["expanded figma-token", `figd_${word(40)}`],
+  ...variants("shopify-token", ["shppa_", "shpca_", "shpat_", "shpss_"], word(32)),
+  ["expanded grafana-cloud-token", `glc_${word(40)}`], ["expanded grafana-service-token", `glsa_${word(32)}_${hex(8)}`],
+  ["expanded sentry-organization-token", `sntrys_${json64({ iat: 0, org: "fixture" })}_${word(43)}`],
+  ...variants("sentry-user-token", ["sntryu_", "sntrya_"], hex(64)),
+  ...variants("doppler-token", ["dp.pt.", "dp.st.", "dp.sa.", "dp.said.", "dp.ct.", "dp.scim.", "dp.audit."], word(42)),
+  ["expanded doppler-config-token", `dp.st.fixture.${word(42)}`],
+  ...variants("supabase-access-token", ["sbp_", "sbp_oauth_", "sbp_v0_"], hex(40)),
+  ["expanded supabase-secret-key", `sb_secret_${word(22)}_${word(8)}`], ["expanded replicate-token", `r8_${word(37)}`],
+  ["expanded rubygems-token", `rubygems_${hex(48)}`], ["expanded postman-key", `PMAK-${hex(24)}-${hex(34)}`],
+  ["expanded age-key", `AGE-SECRET-KEY-1${"QZRY9X8G".repeat(8).slice(0, 58)}`],
+];
+const formats = [...samples.filter(([id]) => !contextual.has(id)), ...expanded];
+const allSamples = [...samples, ...expanded];
 
 async function serveResults(field) {
   const settings = new Map();
@@ -62,10 +94,10 @@ async function serveResults(field) {
     selections: [{ source_id: "example", harness: "codex", mode: "harness", external_session_id: null, include_future_sessions: true }],
   });
   const rejected = new Set();
-  for (const [id, value] of samples) {
+  for (const [index, [id, value]] of allSamples.entries()) {
     try {
       await observer.events(connector.id, credential, { selections_revision: 1, events: [{
-        event_id: randomUUID(), source_id: "example", external_session_id: id, sequence: 1,
+        event_id: randomUUID(), source_id: "example", external_session_id: `fixture-${index}`, sequence: 1,
         type: "session_observed", occurred_at: new Date().toISOString(),
         metadata: { harness: "codex", activity: "idle", [field]: value },
       }] });
@@ -84,7 +116,7 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 from agentrun_connector.session_labels import label
 json.dump([name for name, value in json.load(sys.stdin) if label(value, project=${project ? "True" : "False"}) is None], sys.stdout)
-`, source], { input: JSON.stringify(samples), encoding: "utf8" })));
+`, source], { input: JSON.stringify(allSamples), encoding: "utf8" })));
 }
 
 function assertFormats(rejected, reader) {
