@@ -603,8 +603,11 @@ export function startRunner(options: RunnerOptions): Runner {
   // (redact.ts holdClaimed): a stored key is cut wherever a key of the runner's environment is.
   const redact = heldRedactor(given);
   // What an end wrote unknown for want of an answer, read again after it (end-repair.ts); this runner's own left pending
-  // by its last process, and a gone runner's (a restart runs under a new name), are taken up now and at each sweep.
-  const repairs = endRepairs({ store, runner: name, redact, ...(options.endRepairDelaysMs ? { delaysMs: options.endRepairDelaysMs } : {}), ...(options.endRepairTimer ? { timer: options.endRepairTimer } : {}), ...(options.endRepairSweepMs ? { sweepMs: options.endRepairSweepMs } : {}) });
+  // by its last process, and a gone runner's (a restart runs under a new name), are taken up now and at each sweep. A run
+  // this runner holds, or whose end it is still handing to repairs.start() (`handing`), is never swept: its own repair,
+  // with its metrics' reader, is about to begin. (`runs` is read only after the first sweep's store read.)
+  const handing = new Set<string>();
+  const repairs = endRepairs({ store, runner: name, redact, holds: (runId) => runs.has(runId) || handing.has(runId), ...(options.endRepairDelaysMs ? { delaysMs: options.endRepairDelaysMs } : {}), ...(options.endRepairTimer ? { timer: options.endRepairTimer } : {}), ...(options.endRepairSweepMs ? { sweepMs: options.endRepairSweepMs } : {}) });
   void repairs.resume();
   // The process's tracing, made at its runner's start rather than at its first claim: on, it says so then, and where its
   // spans go (otel/tracer.ts); off (no OTLP endpoint), nothing of OpenTelemetry loads and nothing is said.
@@ -1833,11 +1836,17 @@ export function startRunner(options: RunnerOptions): Runner {
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
-      await finish(held, end, threw);
-      // An end the loop wrote with its cost or metrics unknown for want of an answer: read again after it, never waited on.
-      // The ended row's epoch is the claim's one on (an ending patch moves it, store/sqlite/run-patch.ts): the repair writes
-      // only while the row is still that end's.
-      if (!threw && !killed && "endRepair" in end && end.endRepair) repairs.start({ runId: claim.runId, epoch: claim.epoch + 1 }, end.endRepair);
+      // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
+      handing.add(claim.runId);
+      try {
+        await finish(held, end, threw);
+        // An end the loop wrote with its cost or metrics unknown for want of an answer: read again after it, never waited
+        // on. The ended row's epoch is the claim's one on (an ending patch moves it, store/sqlite/run-patch.ts): the repair
+        // writes only while the row is still that end's.
+        if (!threw && !killed && "endRepair" in end && end.endRepair) repairs.start({ runId: claim.runId, epoch: claim.epoch + 1 }, end.endRepair);
+      } finally {
+        handing.delete(claim.runId);
+      }
     })();
     // The claim's first delivery, after its loop started: deps.delivered resolves once it has handed on every untaken row
     // it read. It opens the claim to deliveries (deliver): none reaches the loop before, so the first is the only one
