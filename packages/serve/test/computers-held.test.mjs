@@ -537,13 +537,14 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const [write] = routes.computerCalls;
   assert.deepEqual([write.runId, write.method, write.params.path, write.params.parents, write.params.mode], [got.body.id, "files.write", SIZE_FILE, true, 0o644]);
   assert.deepEqual(JSON.parse(Buffer.from(write.params.data, "base64").toString()), { via: "range", cpus: 8, memory_gb: 16 }, "the answer's size, as JSON");
-  // A retry under its key answers the same computer, and writes the file again (the same bytes).
+  // A retry under its key answers the same computer and its size_file, and writes nothing: each call on the computer
+  // keeps it held for its minutes again, so a client that retries would hold it past its minutes.
   const keyed = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
   const body = { kind: "sandbox", needs: { cpus: 2 } };
   const one = await keyed.route("startHeldComputer", { body, key: "k1" });
   const again = await keyed.route("startHeldComputer", { body, key: "k1" });
   assert.deepEqual([one.body.id, again.body.id, again.body.size_file], [one.body.id, one.body.id, SIZE_FILE]);
-  assert.deepEqual(keyed.computerCalls.map((one) => one.params.data), [keyed.computerCalls[0].params.data, keyed.computerCalls[0].params.data]);
+  assert.equal(keyed.computerCalls.length, 1, JSON.stringify(keyed.computerCalls));
 
   const plain = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
   const unsized = await plain.route("startHeldComputer", { body: { kind: "sandbox" } });
@@ -553,6 +554,54 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
   assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("a sized start answered 202 (wait: false) gets its size file once: the first read that finds it up writes it (a GET of its id, or a retry under its key, as computers_start's), and every read after answers size_file and writes nothing", async () => {
+  const body = { kind: "sandbox", wait: false, needs: { cpus: 8, memory_gb: 16 } };
+  const upOf = async (read) => {
+    for (let i = 0; i < 20; i++) {
+      const got = await read();
+      if (got.status !== 202) return got;
+    }
+    assert.fail("never up");
+  };
+  // GET /computers/held/{id} until up, as a 202's location says.
+  const routes = fakeRoutes({ script: { modal: [STARTING, STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const started = await routes.route("startHeldComputer", { body });
+  assert.deepEqual([started.status, routes.computerCalls.length], [202, 0], JSON.stringify(started.body));
+  const read = () => routes.route("getHeldComputer", { id: started.body.id });
+  const up = await upOf(read);
+  assert.deepEqual([up.status, up.body.size, up.body.size_file], [200, { via: "range", cpus: 8, memory_gb: 16 }, SIZE_FILE], JSON.stringify(up.body));
+  assert.equal(routes.computerCalls.length, 1, JSON.stringify(routes.computerCalls));
+  const [write] = routes.computerCalls;
+  assert.deepEqual([write.runId, write.method, write.params.path], [up.body.id, "files.write", SIZE_FILE]);
+  assert.deepEqual(JSON.parse(Buffer.from(write.params.data, "base64").toString()), { via: "range", cpus: 8, memory_gb: 16 });
+  for (const again of [await read(), await read()]) assert.deepEqual([again.status, again.body.size_file], [200, SIZE_FILE]);
+  assert.equal(routes.computerCalls.length, 1, "a GET after the first writes nothing");
+
+  // A retry under the start's key until up (computers_start's "starting", then the same call again).
+  const keyed = fakeRoutes({ script: { modal: [STARTING, STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const retry = () => keyed.route("startHeldComputer", { body, key: "mcp-1" });
+  assert.equal((await retry()).status, 202);
+  const got = await upOf(retry);
+  assert.deepEqual([got.status, got.body.size_file], [201, SIZE_FILE], JSON.stringify(got.body));
+  assert.deepEqual([(await retry()).body.size_file, (await keyed.route("getHeldComputer", { id: got.body.id })).body.size_file], [SIZE_FILE, SIZE_FILE]);
+  assert.equal(keyed.computerCalls.length, 1, JSON.stringify(keyed.computerCalls));
+
+  // A write the computer refused is not tried again either: size_file stays null.
+  const refusing = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ path }) => (path.endsWith("/computer/call") ? answer(200, { ok: false, error: { code: "denied", message: "read-only file system" } }) : undefined) });
+  const off = await refusing.route("startHeldComputer", { body });
+  const kept = await upOf(() => refusing.route("getHeldComputer", { id: off.body.id }));
+  assert.deepEqual([kept.status, kept.body.size_file, (await refusing.route("getHeldComputer", { id: off.body.id })).body.size_file], [200, null, null]);
+  assert.equal(refusing.calls.filter((one) => one.endsWith("/computer/call")).length, 1);
+
+  // What the write came to is kept only while its computer is: once it ended, the next start's sweep removes it.
+  const sizeRows = () => [...routes.walks.rows.keys()].filter((key) => !key.startsWith("computers.walk."));
+  assert.equal(sizeRows().length, 1, JSON.stringify([...routes.walks.rows.keys()]));
+  await routes.route("releaseHeldComputer", { id: up.body.id });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(sizeRows(), []);
 });
 
 test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
