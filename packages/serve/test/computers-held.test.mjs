@@ -83,6 +83,7 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   const ran = await server.api("POST", `/computers/held/${got.id}/call`, { method: "exec.run", params: { argv: ["sh", "-c", "echo hi"], timeoutMs: 5_000 } });
   assert.equal(ran.status, 200, JSON.stringify(ran.body));
   assert.deepEqual([ran.body.ok, Buffer.from(ran.body.value.stdout, "base64").toString()], [true, "ran sh -c echo hi\n"], "the computer's answer verbatim");
+  assert.deepEqual(seam.boxes.at(-1).calls.filter(([method]) => method === "exec.run").at(-1)?.[1], { argv: ["sh", "-c", "echo hi"], timeoutMs: 5_000 }, "an unsized computer's call goes as sent: no size env");
   const unknown = await server.api("POST", `/computers/held/${got.id}/call`, { method: "no.such" });
   assert.equal(unknown.status, 422, "a method the protocol does not have");
 
