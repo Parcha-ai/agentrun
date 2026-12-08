@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+// On a server's own fal key, the listing (GET /settings/fal/models) offers a video model that no hand rule prices when
+// fal's OpenAPI gives it a length rule (fal-length-rule.ts): a job of it is priced at the duration it names. The listing
+// never reads the OpenAPI of every model it shows: a reading kept from before (an hour) is used as it is, and at most
+// FAL_OFFER_LOOKUPS models a listing are read anew; a model whose reading is not known yet is left out, and a later
+// listing reads it. The documents are fal's own, read 2026-12-08 and trimmed (fixtures/fal-openapi.json).
+const DOCS = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
+const { falModelOptions, forgetFalCatalog, offerOf, FAL_OFFER_LOOKUPS } = await import("../dist/fal-catalog.js");
+const { falLengthRules } = await import("../dist/fal-length-rule.js");
+
+const FLASH = "kling/v4/flash/text-to-video";
+const V4 = "kling/v4/text-to-video";
+const KEY = { FAL_KEY: "fal-server-key-1" };
+const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+const entry = (endpoint_id, category) => ({ endpoint_id, metadata: { display_name: `${endpoint_id} name`, category, kind: "inference" } });
+/** fal's catalog, faked: one page of `entries`, answered to every read. */
+const catalog = (entries) => async () => json({ models: entries, has_more: false });
+/** Length rules over the recorded documents, keeping each endpoint read; one with none recorded fails as fal's 404. */
+const recorded = (docs = DOCS) => {
+  const reads = [];
+  const rules = falLengthRules({
+    read: async (endpoint) => {
+      reads.push(endpoint);
+      if (!Object.hasOwn(docs, endpoint)) throw new Error("fal's OpenAPI answered 404");
+      return structuredClone(docs[endpoint]);
+    },
+  });
+  return { reads, rules };
+};
+const ids = (answer) => answer.models.map((model) => `${model.id}:${model.priced_by}`);
+
+test("offerOf lists a video model with no hand rule only with a length rule from fal's OpenAPI, priced by length", () => {
+  const model = { id: FLASH, name: FLASH, category: "text-to-video" };
+  assert.deepEqual(offerOf(model, { rule: { field: "duration", type: "integer" } }), { ...model, priced_by: "length" });
+  assert.equal(offerOf(model, { why: "gives its input multi_prompt" }), undefined);
+  assert.equal(offerOf(model), undefined, "no reading known: left out");
+  // A hand rule and a counted model are as before, whatever is passed.
+  assert.equal(offerOf({ id: "fal-ai/kling-video/v3/pro/text-to-video", name: "k", category: "text-to-video" }).priced_by, "length");
+  assert.equal(offerOf({ id: "fal-ai/flux/schnell", name: "f", category: "text-to-image" }).priced_by, "count");
+});
+
+test("the listing offers a per-second video model whose OpenAPI gives a length rule, leaves out one that gives none", async () => {
+  forgetFalCatalog();
+  const { reads, rules } = recorded();
+  const answer = await falModelOptions(new URLSearchParams("q=kling"), KEY, { fetch: catalog([entry(FLASH, "text-to-video"), entry(V4, "text-to-video"), entry("fal-ai/new-image", "text-to-image")]), lengths: rules });
+  assert.deepEqual(ids(answer), [`${FLASH}:length`, "fal-ai/new-image:count"]);
+  assert.deepEqual(reads.sort(), [V4, FLASH].sort());
+});
+
+test("a reading kept from before is used without a read; a model with a hand rule or a family's undecided rate is never read", async () => {
+  forgetFalCatalog();
+  const { reads, rules } = recorded();
+  const page = catalog([entry(FLASH, "text-to-video"), entry("fal-ai/kling-video/v3/pro/text-to-video", "text-to-video"), entry("fal-ai/veo3.1/new-ultra", "text-to-video")]);
+  const first = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
+  const again = await falModelOptions(new URLSearchParams("q=b"), KEY, { fetch: page, lengths: rules });
+  for (const answer of [first, again]) assert.deepEqual(ids(answer), [`${FLASH}:length`, "fal-ai/kling-video/v3/pro/text-to-video:length"]);
+  assert.deepEqual(reads, [FLASH], "read once, and only the model with no hand rule");
+});
+
+test("at most FAL_OFFER_LOOKUPS models are read a listing; the rest are left out until a later listing reads them", async () => {
+  forgetFalCatalog();
+  const extra = Array.from({ length: FAL_OFFER_LOOKUPS + 3 }, (_, at) => `acme/video-${at}/text-to-video`);
+  const docs = Object.fromEntries(extra.map((id) => [id, { ...DOCS[FLASH], info: { "x-fal-metadata": { endpointId: id, category: "text-to-video" } }, paths: { [`/${id}`]: DOCS[FLASH].paths[`/${FLASH}`] } }]));
+  const { reads, rules } = recorded(docs);
+  const page = catalog(extra.map((id) => entry(id, "text-to-video")));
+  const first = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
+  assert.equal(reads.length, FAL_OFFER_LOOKUPS);
+  assert.equal(first.models.length, FAL_OFFER_LOOKUPS, "only the models read are offered");
+  const second = await falModelOptions(new URLSearchParams("q=b"), KEY, { fetch: page, lengths: rules });
+  assert.equal(reads.length, extra.length, "the next listing reads the rest");
+  assert.equal(second.models.length, extra.length);
+});
+
+test("a failed read leaves the model out and the listing answers; the next listing reads it again", async () => {
+  forgetFalCatalog();
+  const { reads, rules } = recorded({});
+  const page = catalog([entry(FLASH, "text-to-video"), entry("fal-ai/new-image", "text-to-image")]);
+  for (const q of ["q=a", "q=b"]) assert.deepEqual(ids(await falModelOptions(new URLSearchParams(q), KEY, { fetch: page, lengths: rules })), ["fal-ai/new-image:count"]);
+  assert.deepEqual(reads, [FLASH, FLASH]);
+});
