@@ -940,6 +940,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
   { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
   { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
+  { method: "DELETE", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "deleteWorkspaceDiskFile" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
   { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
   { method: "GET", pattern: /^\/files$/, name: "listFiles" },
@@ -7355,6 +7356,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const written = await entryAt(disk, rel.slice(cut + 1));
         if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
         return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
+      }
+      case "deleteWorkspaceDiskFile": {
+        // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
+        // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
+        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
+        const rel = diskFilePath(first!, true, { verb: "removed" });
+        const cut = rel.indexOf("/");
+        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
+        const entry = await entryAt(disk, rel.slice(cut + 1));
+        if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
+        if (entry === undefined) throw new ApiError("not_found", "no such file");
+        await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
+          if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
+          throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+        });
+        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        return void res.end();
       }
       case "listRunFiles": {
         await needRun(id);

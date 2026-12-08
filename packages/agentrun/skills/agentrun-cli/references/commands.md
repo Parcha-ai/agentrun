@@ -688,6 +688,12 @@ Route: `GET /workspace/disk/files`.
 
 - `--under STRING` (string): A folder of the disk to list instead of `desk/` and `agents/`, from its root.
 
+### `agentrun fs rm PATH`
+
+EXPERIMENTAL: delete one file under desk/ or an agent's folder.
+
+Route: `DELETE /workspace/disk/files/{path}`. PATH keeps its slashes.
+
 ### `agentrun fs setup`
 
 EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again.

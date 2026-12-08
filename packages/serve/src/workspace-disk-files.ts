@@ -1,6 +1,6 @@
-// EXPERIMENTAL: the files of a workspace's own disk (workspace/workspace-disk.ts) as GET and PUT
+// EXPERIMENTAL: the files of a workspace's own disk (workspace/workspace-disk.ts) as GET, PUT and DELETE
 // /v2/workspace/disk/files[/{path}] take them. Anything on the disk is read, so a person or a pane's owner sees every
-// pane's folder live; only what people write is written here:
+// pane's folder live; only what people write is written (or deleted) here:
 //   desk/...               the workspace's instructions and notes (desk/AGENTS.md)
 //   agents/<agent>/...     each agent's folder (agents/<agent>/AGENTS.md)
 // and never
@@ -33,16 +33,17 @@ export function diskWriteRefusal(rel: string): string | undefined {
 }
 
 /** A path on the workspace disk as its file routes take it (this module's header): refused in words when it is not one,
- *  or, for a write, when it is not under desk/ or an agent's folder. `raw` is a URL path's, each segment percent-encoded;
- *  `decoded`: it was decoded already (a query value), and is checked as it is, never decoded again. */
-export function diskFilePath(raw: string, write: boolean, { decoded = false }: { decoded?: boolean } = {}): string {
+ *  or, for a write or a delete, when it is not under desk/ or an agent's folder. `raw` is a URL path's, each segment
+ *  percent-encoded; `decoded`: it was decoded already (a query value), and is checked as it is, never decoded again;
+ *  `verb`: what a refusal says is not done to the path. */
+export function diskFilePath(raw: string, write: boolean, { decoded = false, verb = "written" }: { decoded?: boolean; verb?: "written" | "removed" } = {}): string {
   const rel = decoded ? raw : decodedPath(raw);
   if (!rel.split("/").every(plain)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
   checkedPath(rel, "not served here: a dot-name on the workspace disk is its owner's");
   if (rel.length > 1024 || rel.split("/").some((part) => Buffer.byteLength(part) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");
   if (!write) return rel;
   const refusal = diskWriteRefusal(rel);
-  if (refusal !== undefined) throw new ApiError("system_file_forbidden", `${rel} is not written through the API: ${refusal}`, { details: { reason: "not_written_here" } });
+  if (refusal !== undefined) throw new ApiError("system_file_forbidden", `${rel} is not ${verb} through the API: ${refusal}`, { details: { reason: "not_written_here" } });
   if (rel.split("/").length - 1 > WALK_DEPTH) throw new ApiError("invalid_file_path", `a file is written at most ${WALK_DEPTH} directories deep, as deep as the list goes`);
   return rel;
 }

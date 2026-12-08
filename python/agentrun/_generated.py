@@ -14295,6 +14295,7 @@ OPERATIONS: dict[str, Operation] = {
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "writeWorkspaceDiskFile": Operation(method="PUT", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=OperationBody(required=True, types=("application/json", "application/octet-stream", "*/*")), answer="json", secret=False, public_fields=(), tagged=False),
     "listHarnessKeys": Operation(method="GET", path="/settings/harness-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -14766,6 +14767,10 @@ class FsResource(Group):
     def ls(self, *, under: str | None = None, timeout: float | None = None) -> ListWorkspaceDiskFilesResponse:
         """EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files)."""
         return self._call("listWorkspaceDiskFiles", (), None, {"under": under}, timeout=timeout)
+
+    def rm(self, path: str, *, timeout: float | None = None) -> None:
+        """EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path})."""
+        return self._call("deleteWorkspaceDiskFile", (path,), None, None, timeout=timeout)
 
     def setup(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
         """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""

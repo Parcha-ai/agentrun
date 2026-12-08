@@ -2115,6 +2115,30 @@ export const COMMANDS = [
   {
     "command": [
       "fs",
+      "rm"
+    ],
+    "operationId": "deleteWorkspaceDiskFile",
+    "method": "DELETE",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete one file under desk/ or an agent's folder"
+  },
+  {
+    "command": [
+      "fs",
       "setup"
     ],
     "operationId": "ensureWorkspaceDisk",

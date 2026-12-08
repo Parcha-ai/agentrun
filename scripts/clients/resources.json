@@ -18,7 +18,8 @@
     "writeHomeFile": "path",
     "deleteHomeFile": "path",
     "readWorkspaceDiskFile": "path",
-    "writeWorkspaceDiskFile": "path"
+    "writeWorkspaceDiskFile": "path",
+    "deleteWorkspaceDiskFile": "path"
   },
   "rawBody": ["writeWorkspaceDiskFile"],
   "emit": ["customer", "owner"],
@@ -99,6 +100,7 @@
     "listWorkspaceDiskFiles": ["fs", "ls"],
     "readWorkspaceDiskFile": ["fs", "cat"],
     "writeWorkspaceDiskFile": ["fs", "write"],
+    "deleteWorkspaceDiskFile": ["fs", "rm"],
     "listHomeFiles": ["home", "list"],
     "readHomeFile": ["home", "read"],
     "writeHomeFile": ["home", "write"],
