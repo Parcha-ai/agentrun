@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/mounttable"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/netstate"
 )
 
@@ -137,20 +139,114 @@ const SystemSockets = "/run"
 // another uid reaches none of them. The owner's and group's access stays, so root and the services keep theirs; the
 // computer's own sockets are not world-writable (the Archil sync socket is root:2510, computerd's lives in the programs'
 // own folder). An unreadable folder is skipped, as a program could not reach in either; a chmod that fails is an error.
+//
+// The walk goes into a mount below root only when it is an in-memory filesystem services leave their sockets in
+// (SocketFilesystems: systemd's /run/user/<uid> is a tmpfs of its own). Any other (a FUSE disk, a network one, the
+// kernel's views) is not gone into, and is told from the mount table (MountTable) alone, never by a call into it. A
+// tmpfs or ramfs mounted below one it does not go into (a container runtime's, below its proc) is walked from its own
+// mount point. On 12-06 a FUSE disk mounted under /run held a 35,000-file clone, and this walk, as root before hello,
+// crossed it whole over the network until every box on that disk timed out at hello.
+//
+// The walk is bounded (SystemSocketsBudget), and runs beside the wait for it, so a call into a filesystem that never
+// returns (a FUSE disk whose daemon does not answer, entered when the mount table could not be read) holds the walk but
+// not init: past the bound it fails, and init refuses to start in words rather than leave a socket it did not reach open
+// to the programs.
 func CloseSystemSockets(root string) error {
-	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.Type()&fs.ModeSocket == 0 {
+	mounts := mounttable.Read(MountTable)
+	return bounded(root, SystemSocketsBudget, func() error { return closeSockets(root, mounts, time.Now, SystemSocketsBudget) })
+}
+
+// MountTable is the kernel's mount table CloseSystemSockets reads.
+const MountTable = "/proc/self/mountinfo"
+
+// SystemSocketsBudget bounds CloseSystemSockets' walk: well inside the 30 s a computer's hello waits, and far more than
+// a vendor base's /run takes (a few hundred entries).
+const SystemSocketsBudget = 10 * time.Second
+
+// SocketFilesystems are the types of mount, as the mount table names them, that CloseSystemSockets goes into below its
+// root: in memory, so the walk stays fast, and where services leave their sockets.
+var SocketFilesystems = map[string]bool{"tmpfs": true, "ramfs": true}
+
+// bounded runs walk beside a wait of budget, and a second more for the walk's own error to arrive first: walk's answer
+// when it returns in time, else an error naming root. A walk still held in a call goes on, but nothing waits for it.
+func bounded(root string, budget time.Duration, walk func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- walk() }()
+	timer := time.NewTimer(budget + time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("cannot take others' access off the sockets under %s within %s: a call into a filesystem there did not return, and init's programs could reach a socket not yet closed, so the computer does not start", root, budget)
+	}
+}
+
+// socketRoots are where closeSockets starts a walk: root, then each tmpfs or ramfs mounted below it whose nearest mount
+// point above it, below root, is of a type the walk does not go into, so no walk from above reaches it. Each mount the
+// walk goes into is reached by exactly one of them.
+func socketRoots(root string, mounts map[string]string) []string {
+	starts := []string{root}
+	points := make([]string, 0, len(mounts))
+	for point := range mounts {
+		points = append(points, point)
+	}
+	sort.Strings(points)
+	below := strings.TrimSuffix(root, "/") + "/"
+	for _, point := range points {
+		if !SocketFilesystems[mounts[point]] || !strings.HasPrefix(point, below) {
+			continue
+		}
+		for up := filepath.Dir(point); len(up) > len(root); up = filepath.Dir(up) {
+			if kind, mounted := mounts[up]; mounted {
+				if !SocketFilesystems[kind] {
+					starts = append(starts, point)
+				}
+				break
+			}
+		}
+	}
+	return starts
+}
+
+// closeSockets is CloseSystemSockets' walk, with the mount table (mount point -> type; nil when it could not be read,
+// and then every folder is gone into, as before the table was read), the clock and the budget given.
+func closeSockets(root string, mounts map[string]string, now func() time.Time, budget time.Duration) error {
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real // the table names mount points by their real paths
+	}
+	deadline := now().Add(budget)
+	for _, start := range socketRoots(root, mounts) {
+		err := filepath.WalkDir(start, func(path string, entry fs.DirEntry, err error) error {
+			if now().After(deadline) {
+				return fmt.Errorf("cannot take others' access off the sockets under %s within %s (stopped at %s): init's programs could reach one not yet closed, so the computer does not start", root, budget, path)
+			}
+			if err != nil {
+				return nil
+			}
+			if entry.IsDir() {
+				if kind, mounted := mounts[path]; mounted && path != start && !SocketFilesystems[kind] {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if entry.Type()&fs.ModeSocket == 0 {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil || info.Mode().Perm()&0o002 == 0 {
+				return nil
+			}
+			if err := os.Chmod(path, info.Mode().Perm()&^0o007); err != nil {
+				return fmt.Errorf("cannot take others' access off the socket %s, which init's programs could then reach: %w", path, err)
+			}
 			return nil
+		})
+		if err != nil {
+			return err
 		}
-		info, err := entry.Info()
-		if err != nil || info.Mode().Perm()&0o002 == 0 {
-			return nil
-		}
-		if err := os.Chmod(path, info.Mode().Perm()&^0o007); err != nil {
-			return fmt.Errorf("cannot take others' access off the socket %s, which init's programs could then reach: %w", path, err)
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // Stranger is another process that holds the uid init's programs run as.
