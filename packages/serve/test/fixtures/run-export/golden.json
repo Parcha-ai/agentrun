@@ -392,11 +392,11 @@
     "stopped_for": null,
     "title": "Connect with PGPASSWORD=[redacted:secret-assign] psql -h db"
   },
-  "sha256": "c593499bb681d8d4a1c84ab4b8e5ed3089fccdd1327ac9dbfa010745ce415231",
+  "sha256": "b51818c12f6262613ff8e7519924a9972fe97523ef0142c18a3f60306b74a8ea",
   "source": {
     "agentrun": "0.0.0-golden",
     "scrubber": {
-      "rules": "aa1b4bf9b43632e60b9f18435f5d2e889c5320bd5e822d7239aae271be328385",
+      "rules": "4f4b65666dfe0cac754fad3292e9d23e43769648f708f3c477443b40361167c8",
       "version": 1
     }
   }

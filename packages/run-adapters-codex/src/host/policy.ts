@@ -56,10 +56,22 @@ const SIDE_KEYS = new Set(["max_tool_calls"]);
 const SIDE_INCLUDE = new Set(["web_search_call.action.sources"]);
 /** Provider-hosted tools the CLI adds to every request whatever its config says: dropped, never offered. */
 const DROPPED_TOOLS = new Set(["web_search", "web_search_preview"]);
-/** The web search tool the pinned CLI sends with `web_search = "live"` through the session's provider, recorded
- *  (test/fixtures/responses-request-web-search-live.json): its keys and their values, and nothing else. */
-const LIVE_SEARCH: Readonly<Record<string, unknown>> = Object.freeze({ type: "web_search", external_web_access: true });
-const isLiveSearch = (tool: Record<string, unknown>) => Object.keys(tool).length === Object.keys(LIVE_SEARCH).length && Object.entries(LIVE_SEARCH).every(([key, value]) => tool[key] === value);
+/** The web search tools the pinned CLI sends with `web_search = "live"` through the session's provider, recorded: its keys
+ *  and their values, and nothing else. On a model its catalog does not list, the first
+ *  (test/fixtures/responses-request-web-search-live.json); on a classic model it lists (gpt-5.5), the same with the
+ *  catalog's `web_search_tool_type` "text_and_image" as `search_content_types` (test/web-search-models.test.mjs). On a
+ *  model it runs in code mode it sends none (the facts' webSearchOff). */
+const LIVE_SEARCHES: readonly string[] = Object.freeze([
+  { type: "web_search", external_web_access: true },
+  { type: "web_search", external_web_access: true, search_content_types: ["text", "image"] },
+].map((tool) => canonical(tool)));
+/** `value` as JSON with each object's keys in order: two tools with the same keys and values say it alike. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+const isLiveSearch = (tool: Record<string, unknown>) => LIVE_SEARCHES.includes(canonical(tool));
 
 /**
  * OpenAI's price of one web search call by model: "Web search (all models)", $10.00 / 1k calls, with its search content

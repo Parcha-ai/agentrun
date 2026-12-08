@@ -136,6 +136,9 @@ const NOT_A_SHADOW_RUN = "substr(runs.id, 1, 6) <> 'audit.'";
  *  folding). A run with no metrics yet sent none. */
 const runUsedModel = (d: Dialect): string => d.jsonObjectHasKey("runs.metrics", ["models"]);
 /** A runner holds the run's claim at `now` (SQL), and the run is not over. */
+/** A listing that may be behind is in one of these (listingBehind's three ways), each with its partial index (schema.ts
+ *  RUN_LISTING_DDL). */
+const STALE_CANDIDATES = ["runs.listing_mark < runs.list_mark", "runs.listing_live = 1", "runs.listing_until IS NOT NULL"];
 const heldAt = (now: string) => `(runs.runner IS NOT NULL AND runs.claimed_until >= ${now} AND runs.state NOT IN (${FINAL_SQL}))`;
 /** The run's listing is behind at `now` (SQL; its parameters twice, `params`): built before the latest write that moved
  *  what its view shows, or while a runner held it and that claim has run out, or past the time an ask it waits on expires. */
@@ -1963,7 +1966,7 @@ class SqliteStore implements Store {
       },
       // A list's page from the rows alone: filtered, ordered and cut to the page in the query, one read whatever the number
       // of runs, each row with its listing (schema.ts RUN_LISTING_COLUMNS) and its agent's archive time.
-      listed: async ({ agentId, revisionId, labels, source, startedFrom, startedBefore, model, archived, status, going, after, limit, offset = 0, workspace }) => {
+      listed: async ({ agentId, revisionId, labels, source, startedFrom, startedBefore, model, archived, status, going, orStale, after, limit, offset = 0, workspace }) => {
         const n = clock();
         const behind = listingBehind(n.sql);
         // Neither a built-in learning run nor an audit's shadow run (learn/audit.ts SHADOW_PREFIX, matched as it is, case and all).
@@ -1984,32 +1987,53 @@ class SqliteStore implements Store {
         if (after) (where.push("(runs.started_at < ? OR (runs.started_at = ? AND runs.id < ?))"), params.push(after.startedAt, after.startedAt, after.id));
         const scope = `FROM runs JOIN agents ON agents.id = runs.agent_id WHERE ${where.join(" AND ")}`;
         const stale = `(${SETTLED_LIST_STATUS}) IS NULL AND ${behind.sql}`;
-        const page = `SELECT ${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
-                  ${behind.sql} AS behind
-             ${scope}${going ? ` AND ${stale}` : ""}${status === undefined ? "" : " AND runs.list_status = ?"}
-             ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`;
-        const pageParams = [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
-        // The status page and the check for stale nonterminal listings share a snapshot. Keep the marker even if
-        // the status or offset leaves the page empty. Check the three partial indexes before applying the stale
-        // predicate, so a settled store does not pay for a second scan of its runs.
-        const staleCandidates = ["runs.listing_mark < runs.list_mark", "runs.listing_live = 1", "runs.listing_until IS NOT NULL"];
-        const probe = staleCandidates.map((candidate) => `SELECT 1 ${scope} AND ${candidate} AND ${stale}`).join(" UNION ALL ");
-        const sql = status === undefined ? page
-          : `SELECT page.*, freshness.stale
-               FROM (SELECT CASE WHEN EXISTS (${probe}) THEN 1 ELSE 0 END AS stale) AS freshness
-               LEFT JOIN (${page}) AS page ON TRUE ORDER BY page.started_at DESC, page.id DESC`;
-        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number; stale?: number };
-        const result = await db.all<PageRow | { id: null; stale: number }>(
-          sql, ...(status === undefined ? [] : staleCandidates.flatMap(() => [...params, ...behind.params(n.params)])), ...pageParams,
-        );
-        const rows = result.filter((row) => row.id !== null);
+        const order = "ORDER BY runs.started_at DESC, runs.id DESC";
+        const columns = `${RUN_COLUMNS.split(", ").map((column) => `runs.${column}`).join(", ")}, agents.archived_at AS agent_archived_at, runs.listing, runs.list_status, runs.list_mark,
+                  ${behind.sql} AS behind`;
+        // orStale: the status's rows (runs_by_list_status) and the stale ones (each by its partial index), each read in
+        // list order to the page's end, so neither part scans the history the other skips.
+        const reach = offset + limit + 1;
+        const parts = status !== undefined && orStale ? ["runs.list_status = ?", ...STALE_CANDIDATES.map((candidate) => `${candidate} AND ${stale}`)] : [];
+        const hits = parts.map((part, i) => `SELECT hit${i}.id FROM (SELECT runs.id ${scope} AND ${part} ${order} LIMIT ?) AS hit${i}`).join(" UNION ");
+        const page = parts.length > 0
+          ? `SELECT ${columns} FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id IN (${hits}) ${order} LIMIT ? OFFSET ?`
+          : `SELECT ${columns} ${scope}${going ? ` AND ${stale}` : ""}${status === undefined ? "" : " AND runs.list_status = ?"} ${order} LIMIT ? OFFSET ?`;
+        const pageParams = parts.length > 0
+          ? [...behind.params(n.params), ...params, ...(status === undefined ? [] : [status]), reach, ...STALE_CANDIDATES.flatMap(() => [...params, ...behind.params(n.params), reach]), limit + 1, offset]
+          : [...behind.params(n.params), ...params, ...(going ? behind.params(n.params) : []), ...(status === undefined ? [] : [status]), limit + 1, offset];
+        type PageRow = RunRecord & { agent_archived_at: number | null; listing: string | null; list_status: string | null; list_mark: number; behind: number };
+        const rows = await db.all<PageRow>(page, ...pageParams);
         return {
           rows: rows.slice(0, limit).map((row) => ({
             row: runOf(row), agentArchivedAt: row.agent_archived_at, listStatus: row.list_status, listMark: Number(row.list_mark), behind: Boolean(Number(row.behind)),
             listing: row.listing === null ? null : (JSON.parse(row.listing) as KeptListing),
           })),
           more: rows.length > limit,
-          stale: result[0]?.stale === 1,
+        };
+      },
+      // The runs still going by their rows (runs_claimable), each as its kept listing says it: only those few rows' listings
+      // are read, and only the fields served leave the database.
+      lastWorking: async ({ limit, offset = 0, workspace }) => {
+        const n = clock();
+        const behind = listingBehind(n.sql);
+        const listing = readableJson(d, "runs.listing"); // its title is a run's own text
+        const item = (...path: string[]) => ["item", ...path];
+        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
+          `SELECT runs.id, runs.agent_id, ${d.jsonText(listing, item("state"))} AS state, ${d.jsonNumber(listing, item("cost", "usd"))} AS cost_usd,
+                  ${d.jsonNumber(listing, item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
+                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
+             FROM runs JOIN agents ON agents.id = runs.agent_id
+            WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
+              AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
+              AND ${d.jsonText(listing, item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+            ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
+          ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
+        );
+        // Postgres answers a JSON number as numeric, which its driver reads as text.
+        const usd = (value: number | string | null) => (value === null ? null : Number(value));
+        return {
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)) })),
+          more: rows.length > limit,
         };
       },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run

@@ -18,7 +18,7 @@ import { type EntryLike, isUserEntry } from "./timeline/index.js";
 /** What a person's words are cut by, named: the scrubber's rule ids and this cut's own version (up one whenever what is
  *  held of a person's words changes in a way the rule ids don't say). A run list's kept item names it (store-view.ts
  *  listingOverStore), so a list built under another is built again. */
-const PERSON_CUT_VERSION = 1;
+const PERSON_CUT_VERSION = 2;
 export const PERSON_CUT = createHash("sha256").update(`${PERSON_CUT_VERSION}\n${SCRUB_RULES.map((rule) => rule.id).join("\n")}`).digest("hex");
 
 /** The scrubber's cuts that are not held of a person's words: a home path's user name, an email, a private address
