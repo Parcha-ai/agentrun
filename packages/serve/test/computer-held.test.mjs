@@ -567,6 +567,76 @@ test("a process the owner started in the background keeps the computer while it 
   assert.equal(await idle, "moved");
 });
 
+test("a hold that lapses keeps the end of each process its owner started, taken before it lets the computer go, in its released entry; one with none takes none", async () => {
+  const written = [];
+  let clock = 1_000;
+  const minutes = 0.01; // 600 ms
+  const taken = [];
+  const ends = async (ids, by) => (taken.push([[...ids], by]), Object.fromEntries(ids.map((id) => [id, { exit_code: 0, signal: null, ended_by: "itself" }])));
+  const held = journalHeld({ minutes }, async (entries) => void written.push(...entries), () => clock, async () => [], ends);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  held.ownerStarted("p2");
+  const waiting = held.untilStarted(new Promise(() => {}));
+  // Seen ended at the first lapse: kept for the hold's minutes more to read what they left, then let go.
+  clock = 1_700;
+  await until(() => written.some((one) => one.data?.kept === 0), "kept after the end");
+  clock = 2_400;
+  assert.equal(await waiting, "moved");
+  assert.deepEqual(taken, [[["p1", "p2"], "idle"]], "every process the owner started, the ended ones too");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual([released.state, released.why, Object.keys(released.ends)], ["released", "timeout", ["p1", "p2"]]);
+  assert.deepEqual(heldIn(written).ends, released.ends, "the run's read finds them");
+
+  const quiet = [];
+  const none = journalHeld({ minutes }, async (entries) => void quiet.push(...entries), () => clock, async () => [], async () => assert.fail("no process to take"));
+  assert.equal(await none.up([]), "held");
+  const lapsed = none.untilStarted(new Promise(() => {}));
+  clock += 700;
+  assert.equal(await lapsed, "moved");
+  assert.equal(quiet.at(-2).data.ends, undefined, "no ends taken, none written");
+});
+
+test("a capped hold lets its computer go at its cap whatever runs on it: calls are refused from then, a call in flight is waited for and the process it started taken too, each still running killed as the cap's; the release entry says cap", async () => {
+  const written = [];
+  let clock = 1_000;
+  const taken = [];
+  const ends = async (ids, by) => (taken.push([[...ids], by]), Object.fromEntries(ids.map((id) => [id, { exit_code: null, signal: "KILL", ended_by: by }])));
+  // Its idle minutes far off, and its processes still running: only the cap lets it go.
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1");
+  const waiting = held.untilStarted(new Promise(() => {}));
+  let over = false;
+  waiting.then(() => (over = true));
+  // A call in flight when the cap comes (a process.start): waited for, its process taken with the rest.
+  held.callStarted();
+  clock = 3_000;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(over, false, "the call in flight is waited for");
+  assert.match(held.refusesCall(), /reached its limit of 2 seconds/, "every call is refused once the cap came");
+  assert.match(held.decide({ id: 9, kind: "computer_release", body: {} }).refused, /reached its limit/);
+  held.ownerStarted("p2");
+  held.callEnded(clock);
+  assert.equal(await waiting, "moved");
+  assert.deepEqual(taken, [[["p1", "p2"], "cap"]]);
+  assert.deepEqual([held.state(), held.lapse()], ["released", "cap"]);
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual([released.why, released.ends.p2.ended_by], ["cap", "cap"]);
+  assert.match(written.at(-1).data.summary, /^The computer was let go: it reached its limit of 2 seconds/);
+  assert.deepEqual(heldIn(written).why, "cap");
+
+  // A cap already past when the hold comes up: let go at once.
+  const late = journalHeld({ minutes: 30, cap: { at: 500, seconds: 1 } }, async () => {}, () => clock, async () => [], async () => ({}));
+  assert.equal(await late.up([]), "held");
+  assert.equal(await late.untilStarted(new Promise(() => {})), "moved");
+  assert.equal(late.lapse(), "cap");
+});
+
+test("the hold's read says a release by its owner's row as `release`", () => {
+  assert.equal(heldIn([{ kind: "computer.held", data: { state: "waiting", at: 1, minutes: 1 } }, { kind: "computer.held", data: { state: "released", at: 2, minutes: 1, by: 4 } }]).why, "release");
+});
+
 test("a process.list that never answers holds up no owner's start or release and no cut: the wait ends at once, the probe aborted, nothing kept", async () => {
   const minutes = 0.01; // 600 ms
   for (const end of ["start", "release", "cut"]) {
