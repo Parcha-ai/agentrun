@@ -67,6 +67,7 @@ import {
 	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
+	type PortOpen,
 	type Refusal,
 	type ReleaseContext,
 	type ReleaseHow,
@@ -97,6 +98,7 @@ import {
 	INSTALL_REFUSED,
 	installerOf,
 	NOT_HELD,
+	portCommands,
 	READY_DONE,
 	START_REFUSED,
 } from "./scripts.js";
@@ -494,6 +496,7 @@ interface Made extends DaemonRead {
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
+type Port = (ref: ComputerRef, port: number, context?: CallContext) => Promise<Result<PortOpen>>;
 
 /** One connection held by leases (shared): closed once every lease is closed, or by its own close. */
 type Shared = { lease(): ComputerConnection; close(): Promise<void> };
@@ -509,6 +512,7 @@ export class HostedProvider implements ComputerProvider {
 	/** The vendor's machines, for the live sweep (conformance/sweep.ts); nothing else reaches past the provider to them. */
 	readonly host: MachineHost;
 	readonly extend?: Extend;
+	readonly port?: Port;
 	/** The host's descriptor's configuration of this provider's kind: its groups and GPUs. */
 	readonly #configuration: KindCapabilities;
 	readonly #label: string;
@@ -645,6 +649,9 @@ export class HostedProvider implements ComputerProvider {
 		if (host.facts.labels?.runServerInName) this.listForBulkRecovery = (filter, { signal } = {}) => this.#list({}, signal, filter);
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
+		// A port where the vendor has a tunnel with a guard, as its descriptor declares: the two agree, or nothing is made.
+		if ((host.descriptor.ports !== undefined) !== (typeof host.port === "function")) throw new Error(`${label}'s descriptor ${host.descriptor.ports === undefined ? "declares no ports, and its host opens them" : "declares ports, and its host opens none"}: the two agree`);
+		if (host.port) this.port = (ref, port, context) => this.#port(ref, port, context?.signal);
 		const { bake = {} } = options;
 		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs }, not ${JSON.stringify(bake)}`);
 		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
@@ -2856,6 +2863,41 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			await opened.value.close();
 		}
+	}
+
+	/**
+	 * A port of the computer's programs, opened through the vendor's tunnel (ComputerProvider.port). The programs run in a
+	 * network of their own (init --own-network) and the tunnel ends in the machine's, so two relays carry the port across
+	 * (computerd port-in and port-out, daemon/internal/portrelay): port-in through the daemon (process.start, as the
+	 * computer's user, in the programs' network), then port-out as root through the vendor's exec, which waits for
+	 * port-in and leaves its relay listening on the port; then the vendor's tunnel to it (MachineHost.port). Each step is
+	 * idempotent, so a port opened again answers its tunnel again. A port something else in the machine listens on (the
+	 * vendor's own service) is refused: only the relay is ever handed a tunnel. A machine that dials this server takes no
+	 * root command, so it opens none. The relays and the tunnel end with the machine.
+	 */
+	async #port(ref: ComputerRef, port: number, signal?: AbortSignal): Promise<Result<PortOpen>> {
+		const problem = this.#refProblem(ref);
+		if (problem) return this.#fail("invalid", problem);
+		if (!isWhole(port) || port < 1 || port > 65_535) return this.#fail("invalid", `port is a whole number from 1 to 65535, not ${show(port)}`);
+		if (this.#dialing) return this.#fail("unsupported", `${ref.name} dials this server, so no root command reaches it, and no port of it is carried out to ${this.#label}'s tunnel`);
+		const found = await this.#own(ref, signal);
+		if (!found.ok) return found;
+		if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running`);
+		const relays = portCommands(port, this.#uid);
+		const opened = await this.#open(ref, signal);
+		if (!opened.ok) return this.#fail(opened.error.code, `the daemon in ${ref.name} was not reached to open port ${port}: ${opened.error.message}`);
+		try {
+			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
+			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
+		} finally {
+			await opened.value.close();
+		}
+		const out = await runToExit(this.host, ref.id, relays.out, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `port ${port}'s relay out of ${ref.name}` });
+		if (!out.ok) return out;
+		if (out.value.exitCode !== 0) return this.#fail("refused", `port ${port} of ${ref.name} was not carried out to ${this.#label}'s tunnel (exit ${out.value.exitCode}): ${out.value.stderr.trim().slice(-500) || "it said nothing"}`);
+		const open = this.host.port!.bind(this.host);
+		const tunnel = await this.#call(`${this.#label}'s tunnel to port ${port} of ${ref.name}`, (ctx) => open(ref.id, port, ctx), this.#timeouts.requestMs, signal);
+		return tunnel.ok ? tunnel : this.#fail(tunnel.error.code, `${this.#label} gave no tunnel to port ${port} of ${ref.name}: ${tunnel.error.message}`);
 	}
 
 	/**

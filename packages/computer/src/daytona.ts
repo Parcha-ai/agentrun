@@ -19,7 +19,7 @@ import type { ProviderNote } from "./mount-archil.js";
 import { dialLaunch, shellLine } from "./hosted/scripts.js";
 import { dateOf, isWhole, sizeRefusals } from "./hosted/values.js";
 import { MAX_LINE_BYTES } from "./protocol.js";
-import { type ComputerResources, type ComputerSpec, checkGpu, type Refusal } from "./provider.js";
+import { type ComputerResources, type ComputerSpec, checkGpu, type PortOpen, type Refusal } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, ok, type Result, vendorFail } from "./result.js";
 
 /** The parts of a WebSocket the host uses: Node's global WebSocket, or a stand-in in tests. */
@@ -579,6 +579,18 @@ class DaytonaHost implements MachineHost {
 			if (attempt < DELETE_ATTEMPTS) await sleep(DEFAULT_RETRY_MS);
 		}
 		throw new HostError(failure?.code ?? "vendor", failure?.message ?? `could not delete ${id}`);
+	}
+
+	/**
+	 * GET /sandbox/{id}/ports/{port}/preview-url: the port's preview link, its URL https alone, and its token, which
+	 * Daytona's proxy takes as x-daytona-preview-token: the sandbox is made not public (create), so a request without it
+	 * is refused (401). A sandbox made with its network blocked still takes requests through it (probed live 12-08).
+	 */
+	async port(id: string, port: number, ctx: HostCall): Promise<PortOpen> {
+		const answer = orThrow(await this.#rest.json("GET", sandboxUrl(this.#rest, id, `/ports/${port}/preview-url`), { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal)) as { url?: unknown; token?: unknown } | null;
+		const url = typeof answer?.url === "string" ? httpsBase(answer.url, `the preview URL Daytona gave for port ${port} of ${id}`) : undefined;
+		if (url === undefined || typeof answer?.token !== "string" || answer.token === "") throw new HostError("vendor", `Daytona's preview link for port ${port} of ${id} has no URL or no token`);
+		return { url, auth: { type: "provider_token", header: "x-daytona-preview-token", value: answer.token } };
 	}
 
 	/** The sandbox's toolbox, as an https URL: never another scheme, so the key is never sent in the clear. */

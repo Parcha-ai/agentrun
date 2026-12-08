@@ -1,0 +1,114 @@
+// The shared adapter's port (src/hosted/provider.ts port): a port of a computer's programs opened through the vendor's
+// tunnel, over the fake host. The programs run in a network of their own, so the port is carried out by two relays
+// (computerd port-in through the daemon, as the computer's user; port-out as root through the vendor's exec), then the
+// vendor's tunnel to it is answered, with how the vendor guards it. A port is declared by the descriptor, and the host
+// and the descriptor agree.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { DAEMON, FAKE_DESCRIPTOR, fakeHost } from "./fake-host.mjs";
+import { dialServer } from "./fake-dial-host.mjs";
+
+const { HostedProvider } = await import("../dist/hosted/provider.js");
+
+const dir = mkdtempSync(join(tmpdir(), "computer-port-"));
+const DAEMON_PATH = join(dir, "computerd");
+writeFileSync(DAEMON_PATH, "a stand-in for computerd, linux/amd64\n");
+test.after(() => rmSync(dir, { recursive: true, force: true }));
+
+const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
+const SPEC = { image: "img", lifetimeMs: 600_000, network: "open" };
+const PORTS = { ...FAKE_DESCRIPTOR, network: ["none", "open", "allow"], ports: "provider_token" };
+const SOCKET = "/run/agentrun/port-8000.sock";
+
+function setup(fakeOptions = {}, options = {}) {
+	const fake = fakeHost({ descriptor: PORTS, tunnel: "ok", ...fakeOptions });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	return { fake, provider };
+}
+let requests = 0;
+async function computer(provider) {
+	const created = await provider.create(SPEC, { requestId: `req-${++requests}` });
+	assert.equal(created.ok, true, created.ok ? "" : created.error.message);
+	return created.value;
+}
+const only = (fake) => [...fake.machines.values()][0];
+
+test("a provider opens ports exactly where its descriptor declares them and its host has port; the two disagreeing make nothing", () => {
+	assert.equal(typeof setup().provider.port, "function");
+	assert.equal(new HostedProvider(fakeHost().host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }).port, undefined, "no ports declared, no host port: none");
+	assert.throws(() => new HostedProvider(fakeHost({ descriptor: PORTS }).host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), /declares ports, and its host opens none/);
+	assert.throws(() => new HostedProvider(fakeHost({ tunnel: "ok" }).host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS }), /declares no ports, and its host opens them/);
+});
+
+test("port starts port-in through the daemon as the computer's user, then port-out as root for that user, then answers the vendor's tunnel and its guard; opened again, it answers again", async () => {
+	const { fake, provider } = setup();
+	const ref = await computer(provider);
+	const m = only(fake);
+	const opened = await provider.port(ref, 8000);
+	assert.equal(opened.ok, true, opened.ok ? "" : opened.error.message);
+	assert.deepEqual(opened.value, { url: `https://8000-${m.id}.edge.test`, auth: { type: "provider_token", header: "x-fake-token", value: `token-${m.id}` } });
+	assert.deepEqual(m.processes.at(-1).argv, [DAEMON, "port-in", "--port", "8000", "--socket", SOCKET], "port-in, through the daemon's process.start");
+	const uid = m.init.user.split(":")[0];
+	assert.deepEqual(m.portsOut, [{ port: 8000, socket: SOCKET, uid }], "port-out, as root, for the computer's user");
+	const order = fake.calls.map(([name]) => name).filter((name) => name === "port" || name.startsWith("exec port-out"));
+	assert.deepEqual(order, ["exec port-out", "port"], "the tunnel is asked only once port-out serves");
+	assert.equal((await provider.port(ref, 8000)).ok, true, "opened again");
+	assert.deepEqual(fake.tunnels.map(({ port }) => port), [8000, 8000]);
+});
+
+test("a port that is not a whole number from 1 to 65535, or a ref that is no computer's, is refused before any call", async () => {
+	const { fake, provider } = setup();
+	const ref = await computer(provider);
+	const before = fake.calls.length;
+	for (const port of [0, 65_536, 80.5, -1, "8000", Number.NaN]) {
+		const refused = await provider.port(ref, port);
+		assert.equal(refused.error?.code, "invalid", String(port));
+		assert.match(refused.error.message, /whole number from 1 to 65535/);
+	}
+	assert.equal((await provider.port({ id: ref.id, name: "not-a-name" }, 8000)).error?.code, "invalid");
+	assert.equal(fake.calls.length, before, "no host call");
+	assert.deepEqual(fake.tunnels, []);
+});
+
+test("a port something else in the machine listens on is refused in port-out's words, and no tunnel is asked; port-in that never served is port-out's refusal too", async () => {
+	const held = setup({ portOut: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" });
+	const ref = await computer(held.provider);
+	const refused = await held.provider.port(ref, 22);
+	assert.equal(refused.error?.code, "refused");
+	assert.match(refused.error.message, /port 22 .*not carried out .*exit 4.*the vendor's own service/);
+	assert.deepEqual(held.fake.tunnels, []);
+	const unserved = setup();
+	const other = await computer(unserved.provider);
+	// port-in's process ended at once (no socket served): port-out waits for it and says so.
+	const machine = only(unserved.fake);
+	const realPush = machine.processes.push.bind(machine.processes);
+	machine.processes.push = (entry) => realPush({ ...entry, running: false, exitCode: 4 });
+	const noIn = await unserved.provider.port(other, 8000);
+	assert.equal(noIn.error?.code, "refused");
+	assert.match(noIn.error.message, /exit 3.*port-in does not serve/);
+	assert.deepEqual(unserved.fake.tunnels, []);
+});
+
+test("a tunnel the vendor refuses is said in its words; a computer gone or not running opens nothing", async () => {
+	const { fake, provider } = setup({ tunnel: "fail" });
+	const ref = await computer(provider);
+	const refused = await provider.port(ref, 8000);
+	assert.equal(refused.ok, false);
+	assert.match(refused.error.message, /gave no tunnel to port 8000 .*no tunnel today/);
+	assert.equal((await provider.release(ref, "delete")).ok, true);
+	const gone = await provider.port(ref, 8000);
+	assert.equal(gone.ok, false);
+	assert.equal(fake.tunnels.length, 0);
+});
+
+test("a computer that dials this server takes no root command, so it opens no port", async () => {
+	const fake = fakeHost({ descriptor: PORTS, tunnel: "ok", facts: { connect: "dial" } });
+	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, dial: dialServer() });
+	const refused = await provider.port({ id: "m-1", name: "computer-0123456789ab" }, 8000);
+	assert.equal(refused.error?.code, "unsupported");
+	assert.match(refused.error.message, /dials this server/);
+	assert.deepEqual(fake.calls, []);
+});

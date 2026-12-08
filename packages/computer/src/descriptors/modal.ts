@@ -69,5 +69,7 @@ export const MODAL = defineProvider({
 	],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
+	// A port through a Modal connect token (modal.ts port), sent as a bearer; a computer whose network is none has none.
+	ports: "provider_token",
 	load: () => import("../modal.js"),
 });

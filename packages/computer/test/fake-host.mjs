@@ -210,6 +210,10 @@ const START = Date.now();
  *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
  *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
  *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
+ *  - tunnel: the host has port (MachineHost.port): "ok" answers the port's URL on the fake's edge and its token, and
+ *    records each in fake.tunnels; "fail" throws in the vendor's words. Give it a descriptor that declares ports.
+ *    portOut: words port-out fails in (exit 4), as one whose port the vendor's own service holds; without it, port-out
+ *    serves (m.portsOut) once a running process.start of port-in serves its socket, else exits 3.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -258,11 +262,13 @@ export function fakeHost({
 	answersMachine = false,
 	oneShot = false,
 	readyBreaks = 0,
+	tunnel,
+	portOut,
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [], tunnels: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -296,6 +302,7 @@ export function fakeHost({
 			endsAt: new Date(Date.now() + lifetimeMs),
 			files: new Map(),
 			processes: [],
+			portsOut: [],
 			deleted: false,
 			hidden: 0,
 			box: {
@@ -808,6 +815,19 @@ export function fakeHost({
 			});
 			return proc;
 		}
+		if (kind === "port-out") {
+			// computerd port-out [d, port, socket, uid]: it serves once port-in, started through the daemon, serves the socket;
+			// portOut's words make it fail as one whose port something else holds.
+			queueMicrotask(() => {
+				const [, port, socket, uid] = script.args;
+				if (portOut !== undefined) return proc.exit(4, `computerd: port-out: ${portOut}\n`);
+				const served = m.processes.some((p) => p.running && p.argv.join(" ") === `${DAEMON} port-in --port ${port} --socket ${socket}`);
+				if (!served) return proc.exit(3, `computerd: port-out: port-in does not serve ${socket}\n`);
+				m.portsOut.push({ port: Number(port), socket, uid });
+				proc.exit(0);
+			});
+			return proc;
+		}
 		if (kind === "stdio") {
 			bridgeOn(m, proc);
 			return proc;
@@ -1022,6 +1042,19 @@ export function fakeHost({
 			fake.events.push({ machine: id, what: "delete" });
 			if (lingers) m.lingering = { reads: lingers.reads ?? 0, lists: lingers.lists ?? 0, state: lingers.state ?? "running" };
 		},
+		...(tunnel === undefined
+			? {}
+			: {
+					async port(id, port, ctx) {
+						const m = machines.get(id);
+						await step("port", ctx, m);
+						if (gone(m)) throw new NotFound(`machine ${id} not found`);
+						if (tunnel === "fail") throw new Refused("the vendor gives no tunnel today");
+						const open = { url: `https://${port}-${id}.edge.test`, auth: { type: "provider_token", header: "x-fake-token", value: `token-${id}` } };
+						fake.tunnels.push({ machine: id, port });
+						return open;
+					},
+				}),
 		// A dial host has no exec and no upload: its machines dial the server.
 		...(facts.connect === "dial"
 			? {}
