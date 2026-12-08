@@ -562,6 +562,23 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
 });
 
+test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
+  // Daytona's default snapshot: 1 CPU, 1 GB (descriptors/daytona.ts sizes.sandbox.default). Modal's create with no
+  // CPUs or memory asked: 2 CPUs, 4 GiB (modal.ts create, DEFAULT_CPUS and DEFAULT_MEMORY_MB).
+  for (const [provider, size] of [["daytona", { via: "default", name: "default", cpus: 1, memory_gb: 1 }], ["modal", { via: "default", name: "default", cpus: 2, memory_gb: 4 }]]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider } });
+    assert.deepEqual([got.status, got.body.provider, got.body.size, got.body.size_file], [201, provider, size, SIZE_FILE], `${provider}: ${JSON.stringify(got.body)}`);
+    assert.deepEqual(routes.computerCalls.map((one) => [one.method, one.params.path, JSON.parse(Buffer.from(one.params.data, "base64").toString())]), [["files.write", SIZE_FILE, size]], `${provider}: its default size, written once`);
+    assert.deepEqual(sizeEnv(got.body.size), { AGENTRUN_CPUS: String(size.cpus), AGENTRUN_MEMORY_MB: String(size.memory_gb * 1024), AGENTRUN_SIZE: "default" }, `${provider}: its commands' env follows it`);
+    const read = (await routes.route("getHeldComputer", { id: got.body.id })).body;
+    assert.deepEqual([read.size, read.size_file], [size, SIZE_FILE], `${provider}: its read says it too`);
+  }
+  const e2b = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
+  const plain = await e2b.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b" } });
+  assert.deepEqual([plain.body.size, plain.body.size_file, e2b.computerCalls.length], [null, null, 0], "E2B declares no size it gives: none said, nothing written");
+});
+
 test("a sized start answered 202 (wait: false) gets its size file once: the first read that finds it up writes it (a GET of its id, or a retry under its key, as computers_start's), and every read after answers size_file and writes nothing", async () => {
   const body = { kind: "sandbox", wait: false, needs: { cpus: 8, memory_gb: 16 } };
   const upOf = async (read) => {
