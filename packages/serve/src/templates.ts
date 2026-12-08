@@ -25,7 +25,7 @@ import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-g
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
-import { FAL_TOOL, falModelsIssues } from "./fal-gateway-models.js";
+import { FAL_TOOL, falModelsIssues, falModelsOf } from "./fal-gateway-models.js";
 import { type FileSetting, fileIssues } from "./filed-tool.js";
 import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
@@ -230,7 +230,7 @@ export type Package = {
   /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
    *  job of each (fal-gateway.ts) as fal's `models`, the only models its fal tool makes jobs on. */
-  toolPolicy?: { bash?: BashPolicy; fal?: { models: Record<string, number> } };
+  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[] } };
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -261,7 +261,7 @@ export type Package = {
   workflow?: Json;
   /** The agent's instructions: agent.md's body. Empty for a workflow package, whose nodes carry their own. */
   instructions: string;
-  /** Skill files by path under the agent's skills folder (`review/SKILL.md`), each rule beside each SKILL.md. */
+  /** Skill files by path under the agent's skills folder (e.g. `review/SKILL.md`), each rule beside its SKILL.md. */
   skills: Record<string, string>;
   /** The names of its rules/ files (each one in `skills` beside every SKILL.md), so an export writes them as rules/ again. */
   rules?: string[];
@@ -814,13 +814,13 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
   // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
-  let toolPolicy: { bash?: BashPolicy; fal?: { models: Record<string, number> } } | undefined;
+  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[] } } | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: {<fal model id>: <USD for one job>}}}, at least one`;
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...]}}, at least one`;
     if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
     else {
-      const policy: { bash?: BashPolicy; fal?: { models: Record<string, number> } } = {};
+      const policy: { bash?: BashPolicy; fal?: { models: string[] } } = {};
       const refusals: string[] = [];
       if (given.bash !== undefined) {
         if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
@@ -829,13 +829,12 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
       }
       const fal = given[FAL_TOOL];
       if (fal !== undefined) {
-        // The fal tool makes jobs on these models alone, holding each job's price on the run's cap. Where a caller that
-        // owns the model gateway applies the package, it may write its routes' prices over them (the agent's own tool
-        // settings); elsewhere they hold as written, and fal bills the server's own account.
-        const issues = isObject(fal) && !unknownFields(fal, ["models"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: {<fal model id>: <USD for one job>}}" }];
+        // The fal tool makes jobs on these models alone. A package names ids; one written in the shape before ({id: price})
+        // is applied as its ids, its prices never used: a job's price is the operator's (AGENT_FAL_PRICES) or fal's own.
+        const issues = isObject(fal) && !unknownFields(fal, ["models"]).length ? falModelsIssues(fal.models, "tool_policy.fal.models") : [{ message: "tool_policy.fal is {models: [<fal model id>, ...]}" }];
         if (issues.length) refusals.push(issues[0]!.message);
         else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
-        else policy.fal = { models: { ...(fal as { models: Record<string, number> }).models } };
+        else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!] };
       }
       for (const refusal of refusals) bad(MANIFEST, refusal);
       if (!refusals.length) toolPolicy = policy;
@@ -1597,12 +1596,12 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   const tools = granted.length ? [...(named ?? (pick ? [] : chosen.defaultTools)), ...granted] : named;
   // No permission for a tick: a grant is no allow (this server's tool settings decide). Only a pin, or a pin's empty fill's
   // deny; and, where no one can approve, the tick's allow (below).
-  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: Record<string, number> }> = {};
+  const settings: Record<string, { permission?: "allow" | "deny"; pin?: Record<string, PinValue>; policy?: BashPolicy; file?: FileSetting; models?: string[] }> = {};
   // A tool's policy (bash's read-only), written as its setting, whatever its permission: never one an apply grants. With
   // a picked computer, only where the agent's tools hold bash: none for a bash the computer dropped, or never gave.
   if (p.toolPolicy?.bash && (!pick || tools?.includes("bash"))) settings.bash = { ...settings.bash, policy: p.toolPolicy.bash };
   // fal's models, where the agent's tools hold fal: the only models its fal tool makes jobs on.
-  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: { ...p.toolPolicy.fal.models } };
+  if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models] };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {

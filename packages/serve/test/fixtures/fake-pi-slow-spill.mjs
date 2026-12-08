@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // A stand-in for pi's RPC mode (`pi --mode rpc`), for a pane's front: it answers every command, and a person's
-// `!command` (`bash`) as pi 1.5.2 does when it cuts the output. pi writes the whole output to an output file in its
-// TMPDIR, and answers once the command ends, before that file is flushed and closed: its executor ends the file's stream
-// and returns without waiting for it. Here that gap is held open. The answer goes out with the file's first half
+// `!command` (`bash`) as pi 1.5.2 did when it cut the output. pi writes the whole output to an output file in its
+// TMPDIR; 1.5.2 answered once the command ended, before that file was flushed and closed (its executor ended the file's
+// stream and returned without waiting for it; 1.8.0 waits). Here that gap is held open. The answer goes out with the file's first half
 // written and the file still open; the second half follows HOLD_MS later, then the file is closed. A front that copies
 // the file on the answer alone copies half of it.
 import { closeSync, openSync, writeSync } from "node:fs";

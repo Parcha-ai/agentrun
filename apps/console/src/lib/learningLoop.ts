@@ -19,6 +19,24 @@ export const serveAfterOf = (learning: unknown): number => countIn(learning, "se
 /** The completed runs an agent's job compiles at (serve learning-setting.ts draftAfterOf): the definition's opt-in
  *  `learning.draft_after`, else serveAfterOf. */
 export const compileAfterOf = (learning: unknown): number => countIn(learning, "draft_after") ?? serveAfterOf(learning);
+
+/** Where `workflow`'s step-down stands (serve learn/step-down.ts, `learning.answer_step_down`), only for an agent that
+ *  opted in: its newest fast-answer revision (a record with `step_down`) `checking` while it replays, `serving` once
+ *  promoted, `fell_back` once held while the revision it stepped down from still serves. Undefined for none, and for one
+ *  that is history: another revision of the workflow (neither it nor the one it stepped down from) promoted since, which
+ *  replaces what serves (a later revision being checked, or held at its check, replaces nothing). */
+export type StepDown = "checking" | "serving" | "fell_back";
+export function stepDownOf(learning: unknown, promotions: readonly Promotion[], workflow: string): StepDown | undefined {
+  if (typeof learning !== "object" || learning === null || (learning as { answer_step_down?: unknown }).answer_step_down !== true) return undefined;
+  const down = promotions.findLast((one) => one.workflow === workflow && one.step_down !== undefined);
+  if (!down?.step_down) return undefined;
+  const { from } = down.step_down;
+  const at = promotions.findLastIndex((one) => one.workflow === workflow && one.digest === down.digest);
+  if (promotions.findLastIndex((one) => one.workflow === workflow && one.digest !== down.digest && one.digest !== from && one.decided === "promote") > at) return undefined;
+  const now = promotions[at];
+  const fromServes = promotions.findLast((one) => one.workflow === workflow && one.digest === from)?.decided === "promote";
+  return now?.decided === "replaying" ? "checking" : now?.decided === "promote" ? "serving" : now?.decided === "hold" && fromServes ? "fell_back" : undefined;
+}
 /** A takeover's "N times cheaper" needs this many runs after it (serve learning-cost.ts CHEAPER_AFTER_RUNS). */
 export const CHEAPER_AFTER = 20;
 

@@ -54,7 +54,7 @@ export async function learningModelOf(env: NodeJS.ProcessEnv, revision?: { kind:
     // turn in the run's claim, its check's replays and its audit's shadow on a sealed copy of that key (every run of it
     // brings one: a start without one is refused). Only an SDK agent's compile, tied to no run, needs the server's key.
     if (!env[FAUX_ENV] && revision && !body.sdk && serverKeyMissing(env, { kind: "agentic", model: choice.model }))
-      return { location: "server", ready: true, model, needs: null, reason: "Compiles, checks and audits on each run's own model key (`model_key`): this server holds no gateway key of its own. A run's check and audit runs start at its end, within what its cap leaves, and the run lists them in `learning_work` until they end." };
+      return { location: "server", ready: true, model, needs: null, reason: "Compiles, checks and audits on each run's own model key (`model_key`): this server holds no gateway key of its own. A run's check and audit runs start at its end, whatever its job left of its cap (learning has its own safety bound past the cap, and what it spends past the cap is not billed to the run's owner), and the run lists them in `learning_work` until they end." };
     if (!env[FAUX_ENV] && (!revision || body.sdk) && noServerKeyFor(env, "Background learning") !== undefined)
       return notReady(model, "key", "Add a server-owned model gateway key in Settings → API Keys. A connected agent's background learning is tied to no run, so it cannot use a run's own key.");
     // Managed agents compile inside their own harness session, with that harness's model and authentication.

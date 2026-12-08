@@ -6,8 +6,10 @@ import { test } from "node:test";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const { migrate, migrationsIn, openPostgresStore, runnerFloorOf } = await import("../dist/store/index.js");
+/** The floor this build's migrations leave: the version of the last one marked "-- runners: breaking". */
+const lastBreaking = () => Math.max(...migrationsIn().filter((m) => m.breaking).map((m) => m.version));
 
-test("Postgres migration 0041 adds run_attempts.died to a store at 0040: an attempt kept from before has none, a claim after it counts none for it, and the floor stays at 39", postgresOnly("the upgrade from 0040"), async (t) => {
+test("Postgres migration 0041 adds run_attempts.died to a store at 0040: an attempt kept from before has none, a claim after it counts none for it, and the floor stays the last breaking migration's", postgresOnly("the upgrade from 0040"), async (t) => {
   const schema = await freshSchema();
   const sql = await client(schema);
   t.after(async () => {
@@ -27,7 +29,7 @@ test("Postgres migration 0041 adds run_attempts.died to a store at 0040: an atte
   t.after(() => store.close());
   assert.equal(await column(), 1, "this build's server adds the column");
   assert.deepEqual((await sql.query("SELECT name, runners_breaking FROM schema_migrations WHERE version = 41")).rows, [{ name: "run_attempts_died", runners_breaking: false }]);
-  assert.deepEqual((await runnerFloorOf(sql, schema)).runnerFloor, 39, "additive: the floor stays where the panes put it");
+  assert.deepEqual((await runnerFloorOf(sql, schema)).runnerFloor, lastBreaking(), "additive: the floor stays the last breaking migration's");
   assert.deepEqual((await sql.query("SELECT run_id, cut, died FROM run_attempts")).rows, [{ run_id: "run-kept", cut: "retry", died: null }], "the kept attempt, as it was, with no death");
 
   const [claim] = await store.runs.claimMany("runner-new", 1, { leaseMs: 60_000 });

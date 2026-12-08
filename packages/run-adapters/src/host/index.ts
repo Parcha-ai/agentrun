@@ -7,8 +7,8 @@ export { O200K_SHA256, O200K_VOCABULARY, o200kLoad, o200kModel, o200kTokens } fr
 export { CONVERSATION_HEADER, conversationLabel, COUNT_TIMEOUT_MS, PROC_UNREADABLE, countedInputOf, CredentialUnavailable, cutBody, localInputOf, hostHeaderProblems, lastObjectOf, KEEPALIVE_MS, LOCAL_MODEL_STALL_MS, MODEL_REFUSED, MODEL_STALL_MS, OUTPUT_TOKENS_PER_SECOND_MOST, MODEL_STALLED, modelRefusalOf, modelRefusedWords, NATIVE_SEARCH_USD, ProxyRefusal, ROUTE_ORIGIN, sameKey, servedHostOf, stalledWords, startModelProxy, statesUsageCost, streamErrorOf, usageCostOf } from "./proxy.js";
 export { OPENROUTER_APP, OPENROUTER_ATTRIBUTION_ENV, onOpenRouter, openRouterApp, openRouterAttribution } from "./openrouter-attribution.js";
 export type { CapCutSaid, CapRefusalSaid, InputCounter, ModelProxy, ModelProxyHooks, ModelProxyOptions, ModelUsageReport, AnsweredErrorRead, ProviderAnsweredError, ProviderError, ProviderHeard, ProviderInputRead, ProviderPolicy, ProxyRequest, ProxyRequestContext, ProxyRoute, ProxyUsage, ReasoningSeen, StreamError } from "./proxy.js";
-export { PEER_CHECK_ENV, peerModeOf } from "./peer.js";
-export type { PeerMode } from "./peer.js";
+export { launcherPeers, PEER_CHECK_ENV, peerModeOf, trustHostPeers } from "./peer.js";
+export type { PeerMode, ProcessPin } from "./peer.js";
 export { processAlive } from "./alive.js";
 export { serialWriter } from "./serial.js";
 export { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from "./parent-death.js";

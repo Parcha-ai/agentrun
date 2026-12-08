@@ -36,6 +36,7 @@ import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefu
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
+import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -147,6 +148,9 @@ export interface ComputerDepsOptions {
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
   readonly env: KeyEnv;
+  /** What the runner knows of whom its server serves (serves-others.ts): a claim's end names the operator's fix only
+   *  where it serves its owner alone (ComputerForClaimDeps.servesOwner). None: it serves others. */
+  readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
   readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
@@ -441,6 +445,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),
     ...(options.answers ? { answers: options.answers } : {}),
+    ...(options.serverFacts ? { servesOwner: async () => !(await servesOthers(options.serverFacts!())) } : {}),
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),
     ...(options.openComputerView ? { openComputerView: options.openComputerView } : {}),

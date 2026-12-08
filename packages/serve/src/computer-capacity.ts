@@ -6,6 +6,7 @@
 // retryable (store-view.ts errorOfRow), as a lost sandbox's end is served (computer-lost.ts).
 import type { ComputerError } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
+import { ServerCantDial } from "./computer-unoffered.js";
 import { redactSecrets } from "./learn/secrets.js";
 import { asOwnWords, providerError } from "./workspace/provider-error-words.js";
 
@@ -26,9 +27,14 @@ export class CapacityRefused extends Error {
 }
 
 /** What a claim throws for a create `provider` refused for run `runId`: CapacityRefused for code limit, once `log` has
- *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them); else
- *  the provider's failure, marked as the provider's (providerError), for its site to say in serve's words. */
+ *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them);
+ *  ServerCantDial for a create refused since this server can't take its machines' dial (serverLacks), once `log` has its
+ *  fix; else the provider's failure, marked as the provider's (providerError), for its site to say in serve's words. */
 export function createRefusal(error: ComputerError, runId: string, provider: string, log: (line: string) => void, secrets: readonly string[] = []): Error {
+  if (error.code === "refused" && error.serverLacks !== undefined) {
+    log(`run ${runId}: ${provider}'s computer can't be offered on this server: ${error.message}`);
+    return new ServerCantDial(error.message);
+  }
   if (error.code !== "limit") return providerError(error);
   log(`run ${runId}: ${provider} refused its computer's create for capacity: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
   return new CapacityRefused();
@@ -43,3 +49,18 @@ export const capacityEnd = (label: string, kind: string): string => `${CAPACITY_
 /** The message of a run's end in capacityEnd's words: what follows its code; undefined for any other summary. */
 export const capacityEndMessage = (summary: string | null | undefined): string | undefined =>
   typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(CAPACITY_TAIL) ? summary.slice(CAPACITY_END.length) : undefined;
+
+/** The run's error's `details.reason` for a computer whose provider was not reached at its start, past its launch's
+ *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */
+export const UNREACHED_REASON = "unreached";
+
+const UNREACHED_TAIL = " couldn't be reached. Try again, or pick another place in Settings.";
+
+/** The run's end once `label`'s `kind` computer could not be started because its provider was not reached (`words`:
+ *  serve's sentence for a provider down, provider-error-words.ts). It begins with its code, as capacityEnd's does, so a
+ *  reader of the run's summary serves it as computer_unavailable, retryable, never as the run's own failure or its cap. */
+export const unreachedEnd = (label: string, kind: string, words: string): string => `${CAPACITY_END}${label} could not start a ${kind} computer: ${words}`;
+
+/** The message of a run's end in unreachedEnd's words: what follows its code; undefined for any other summary. */
+export const unreachedEndMessage = (summary: string | null | undefined): string | undefined =>
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(UNREACHED_TAIL) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;

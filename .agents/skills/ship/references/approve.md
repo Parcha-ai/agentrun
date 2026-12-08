@@ -38,7 +38,8 @@ current-head independent review and an explicit maintainer note. A matching `SHI
 cleared by a bot score.
 
 Hard-block disclosure and informed maintainer sign-off are required for approval; no consent
-can waive proof, required CI, unresolved threads, identity or queue rules. Generic auto
+can waive proof, required CI, unresolved threads, the owner's approval bar (ship-pr step 5),
+identity or queue rules. Generic auto
 approval or standing consent covers only an AUTO gate without hard blocks. An existing
 task answer can cover hard blocks only if it already explicitly acknowledges those named
 PRs and disclosed changes. Otherwise prepare the concrete batch/handoff and request only

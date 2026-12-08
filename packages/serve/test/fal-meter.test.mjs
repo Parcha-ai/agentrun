@@ -4,6 +4,7 @@
 // for fal's, with fal's tool names, its get_pricing answers for these endpoints (read 2026-11-20) and its reply shapes.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,11 +13,14 @@ import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { falLengthRules } from "../dist/fal-length-rule.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 
 const cap = await import("../../run-adapters/dist/kernel/cap/index.js");
 const { sessionSpendOf } = await import("../../run-adapters/dist/runner.js");
 const TOKEN = "mcp-token";
+/** fal's OpenAPI for some endpoints, read 2026-12-08 and trimmed to their input. */
+const OPENAPI = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
 const T0 = Date.parse("2026-11-20T12:00:00Z");
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 
@@ -133,6 +137,8 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
     now,
+    // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
+    falLengths: falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
     ...(url ? { fetch: (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(url, fake.url), init) } : {}),
     media: async (at, _signal, read) => {
@@ -580,7 +586,8 @@ test("only an endpoint fal bills by the length of the media it is given is price
     ["fal-ai/ffmpeg-api/merge-audio-video", { video_url: "https://media.example/clip.mp4", audio_url: "https://media.example/voice.mp3" }],
   ]) {
     const refused = await capped.call("run_model", { endpoint_id, input });
-    assert.equal(textOf(refused), `mcp:fal/run_model was not sent: fal bills ${endpoint_id} per second, and no input of this endpoint is known to set the length fal bills, so a length it names is not read, so a run with a spend cap can't send it. Nothing was sent.`, endpoint_id);
+    // Nor does fal's OpenAPI for any of them give a length rule: none takes a duration.
+    assert.equal(textOf(refused), `mcp:fal/run_model was not sent: fal bills ${endpoint_id} per second, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it gives its input no duration field naming the length in seconds, so a length it names is not read, so a run with a spend cap can't send it. Nothing was sent.`, endpoint_id);
     // A length it names changes nothing: still refused unsent.
     const named = await capped.call("run_model", { endpoint_id, input: { ...input, duration: 0.001 } });
     assert.equal(textOf(named), textOf(refused), `${endpoint_id} with duration 0.001`);

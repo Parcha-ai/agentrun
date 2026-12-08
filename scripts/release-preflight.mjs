@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers } from './audit-exceptions.mjs';
+import { AUDIT_EXCEPTIONS, auditBlockers } from './audit-exceptions.mjs';
 import { changelogPaths, fold, hasVersionSection, loadFragments, ownVersionPackages, previousRelease, sectionDate, unreleasedSection } from './changes.mjs';
 import { isMain } from './is-main.mjs';
 import { packDirectory } from './pack-packages.mjs';
@@ -162,8 +162,9 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
 // audit-exceptions.mjs accepts it, re-checked here against the raw report at publication time, with the versions the
 // verification's consumer installed at the copies it names (the receipt's audit.installed). With `report` (the release
 // workflow's AGENTRUN_AUDIT=report) the advisories are printed and block nothing; the report must still be there and be the
-// receipt's. Answers the packages accepted and the ones that would block.
-export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}, { report = false } = {}) {
+// receipt's. Answers the packages accepted and the ones that would block. `exceptions`: audit-exceptions.mjs's list
+// (tests: a list of their own).
+export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}, { report = false, exceptions = AUDIT_EXCEPTIONS } = {}) {
   if (!counts?.high && !counts?.critical) {
     assert.equal(counts?.high, 0, 'High dependency advisories block publication');
     assert.equal(counts?.critical, 0, 'Critical dependency advisories block publication');
@@ -173,7 +174,7 @@ export async function checkReleaseAudit(root, counts, now = Date.now(), installe
   try { audit = await json(join(root, '.release/npm-audit.json')); }
   catch (error) { if (error.code === 'ENOENT') assert.fail('High dependency advisories block publication; .release/npm-audit.json is missing'); throw error; }
   assert.deepEqual(audit.metadata?.vulnerabilities, counts, 'The audit report differs from the verification receipt');
-  const { accepted, blocking } = auditBlockers(audit, now, undefined, installed);
+  const { accepted, blocking } = auditBlockers(audit, now, exceptions, installed);
   if (report) {
     if (blocking.length) console.log(`::warning::High or critical dependency advisories no exception accepts, reported and not blocking (AGENTRUN_AUDIT=report): ${blocking.map(entry => `${entry.package} (${entry.severity})`).join(', ')}; the release notes list them`);
     return { accepted, blocking };

@@ -98,7 +98,7 @@ async function heldWithNoAgent(api, data, id) {
   }
   const ran = await api("POST", `/computers/held/${id}/call`, { method: "exec.run", params: { argv: ["uname", "-a"], timeoutMs: 5_000 } });
   assert.deepEqual([ran.status, Buffer.from(ran.body.value?.stdout ?? "", "base64").toString()], [200, "ran uname -a\n"], JSON.stringify(ran.body));
-  assert.deepEqual((await api("DELETE", `/computers/held/${id}`)).body, { id, released: true, run_status: "cancelled" });
+  assert.deepEqual((await api("DELETE", `/computers/held/${id}`)).body, { id, released: true, run_status: "cancelled", processes: [] });
 }
 
 test("Mode 1: a Modal or E2B sandbox held with no agent is ready, comes up and mounts no folder; an agent's held run of it is still refused in today's words, and Settings still says why", { timeout: 240_000 }, async (t) => {

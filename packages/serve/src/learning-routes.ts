@@ -18,7 +18,7 @@ import { putCorrections, readCorrections } from "./learn/commit.js";
 import { blobOid, type ItemHistory, type LearnedItem, LearningBusy, learningOf, type LearningRead, type LearningRows, type LearningWrite, type LogChange, logChange, logOf, PATCH_CAP, type PersonKind, readLearning, readView, runDiff, runDiffKey, writeLearning } from "./learn/rows.js";
 import { ApiError, invalid } from "./errors.js";
 import type { ServingState } from "./learn/promote.js";
-import { type ItemStatus, detailShown, filesView, type Learning, reasonShown, type Shown } from "./learning.js";
+import { type ItemStatus, detailShown, filesView, type Learning, type LearningCompile, reasonShown, type Shown } from "./learning.js";
 import type { Impact } from "./learning-run.js";
 import { isObject, unknownFields } from "./validate.js";
 import { BODY_FIELDS } from "./body-fields.js";
@@ -62,14 +62,17 @@ const retiredOf = (history: ItemHistory, from: "active" | "pending" | undefined,
  *  status, the run whose text it is, its size in bytes, and the ETag of its README.md (the file that says whether it
  *  waits, which an approval names); cut of the host's secrets (a name or a file holding one reads [redacted]).
  *  `status` is one word: its README.md's `pending` or `retired`, else where it stands as the promotions read says it
- *  (`stateOf`, learn/promote.ts servingStateOf): `serving`, `checking`, `held` or `stopped`. */
-type WorkflowView = { name: string; file: string; readme: string; description: string; status: "pending" | "retired" | ServingState; run: string | null; bytes: number; etag: string; retired?: Retired; last_change?: ItemHistory["last"] };
-function workflowView(item: LearnedItem, shown: Shown, stateOf: (workflow: string) => ServingState, unread = false): WorkflowView {
+ *  (`stateOf`, learn/promote.ts servingStateOf): `serving`, `checking`, `held` or `stopped`. `needs_runs`: an active one
+ *  whose check waits for more of the agent's completed runs, how many more (`waitsOf`, runner/promotion.ts checkWaitsOf). */
+type WorkflowView = { name: string; file: string; readme: string; description: string; status: "pending" | "retired" | ServingState; run: string | null; bytes: number; etag: string; retired?: Retired; last_change?: ItemHistory["last"]; needs_runs?: number };
+function workflowView(item: LearnedItem, shown: Shown, stateOf: (workflow: string) => ServingState, unread = false, waitsOf?: (workflow: string) => number | undefined): WorkflowView {
   const file = `${WORKFLOWS_DIR}/${item.name}/workflow.json`;
   const bytes = item.files.find(({ path }) => path === file)?.bytes ?? item.bytes;
   const status = item.status === "active" ? stateOf(item.name) : item.status;
+  const needs = item.status === "active" ? waitsOf?.(item.name) : undefined;
   return {
     name: shown.name(item.name), file: shown.name(file), readme: shown.name(item.file), description: shown.text(item.description), status, run: item.run, bytes, etag: etagOf(item.oid),
+    ...(needs ? { needs_runs: needs } : {}),
     ...(item.history.last ? { last_change: item.history.last } : {}),
     ...(item.status === "retired" ? { retired: retiredOf(item.history, item.retired_from, unread) } : {}),
   };
@@ -140,16 +143,17 @@ export async function pendingCount(rows: Parameters<typeof statusesOf>[0], agent
 /** GET /agents/{id}/learning: its newest save, its corrections.md, its workflow drafts and the first page of its log, and
  *  how the agent's runs fared and what learning changed for them (`counts`, `impact`); an agent with no save (its learning
  *  never on) has an empty one. `stateOf`: where each workflow neither pending nor retired stands, by its folder name (the
- *  promotions read's own word: learn/promote.ts servingStateOf over the agent's records). */
+ *  promotions read's own word: learn/promote.ts servingStateOf over the agent's records); `waitsOf`: how many more of the
+ *  agent's runs each one's check waits for, when it does (runner/promotion.ts checkWaitsOf). */
 type AgentView = { agent: string; main: string | null; corrections: string; workflows: WorkflowView[]; log: Page<Change>; counts: Counts; impact: Impact };
-export async function agentLearning(rows: Rows, agentId: string, shown: Shown, counts: Counts, impact: Impact, stateOf: (workflow: string) => ServingState): Promise<AgentView> {
+export async function agentLearning(rows: Rows, agentId: string, shown: Shown, counts: Counts, impact: Impact, stateOf: (workflow: string) => ServingState, waitsOf?: (workflow: string) => number | undefined): Promise<AgentView> {
   return readLearning(learningOf(rows, agentId), async (read) => {
     const { view } = read;
     if (!view) return { agent: agentId, main: null, corrections: "", workflows: [], log: EMPTY, counts, impact };
     const corrections = readCorrections(read).text;
     // A retired draft whose README.md can't be read is said so (unclearFront), read from its file as its status was.
     const unread = (item: LearnedItem) => item.status === "retired" && unclearFront(read.text(item.file) ?? "");
-    return { agent: agentId, main: view.main, corrections: shown.text(corrections), workflows: view.workflows.map((item) => workflowView(item, shown, stateOf, unread(item))), log: await logPage(rows, agentId, view.main, { limit: LOG_PAGE }, shown), counts, impact };
+    return { agent: agentId, main: view.main, corrections: shown.text(corrections), workflows: view.workflows.map((item) => workflowView(item, shown, stateOf, unread(item), waitsOf)), log: await logPage(rows, agentId, view.main, { limit: LOG_PAGE }, shown), counts, impact };
   });
 }
 
@@ -383,6 +387,14 @@ export async function changeWorkflow(rows: Rows, agentId: string, raw: string, i
   }
 }
 
+/** A kept compile as it is served: `text` cuts its words (an error), `name` its workflow. */
+function compileShown(compile: LearningCompile, text: (text: string) => string, name: (name: string) => string): LearningCompile {
+  if (compile.outcome === "kept") return { ...compile, workflow: name(compile.workflow) };
+  if (compile.outcome === "kept_nothing") return { ...compile, first_error: compile.first_error === null ? null : text(compile.first_error) };
+  if (compile.outcome === "errored") return { ...compile, reason: text(compile.reason) };
+  return compile;
+}
+
 /** GET /runs/{id}/learning's body, from the run's learning as it reads now, the seed it started from and whether it
  *  settled: the one shape, read from the one store (store-reads/learning.ts runLearningOverStore). */
 export function runLearningBody(input: { readonly id: string; readonly learning: Learning; readonly seed: string | null; readonly seedFailed?: string | null; readonly seedWaited?: string | null; readonly learnedChars?: number; readonly settled: boolean; readonly used?: LearnedUse; readonly withheld?: readonly Withheld[] }, shown: Shown, secrets: readonly string[]) {
@@ -415,8 +427,11 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     // its kept draft's digest and whether that serves (its promotion: true, held false, null while undecided); null when
     // the run compiled nothing. A draft that never passed is never silent: its errors are `draft_errors`. Each text cut of
     // the host's secrets.
-    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null } : null,
+    compiled: learning.compiled ? { workflow: shown.name(learning.compiled.workflow), attempts: learning.compiled.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)) })), digest: learning.compiled.digest ?? null, promoted: learning.compiled.promoted ?? null, ...(learning.compiled.stopped ? { stopped: learning.compiled.stopped } : {}) } : null,
     draft_errors: (learning.draft_errors ?? []).map((error) => shown.text(printable({ rule: "workflow", detail: error }, secrets).detail)),
+    // What became of the compile the run's end could ask (learning.ts LearningCompile); null when it could ask none. Its
+    // workflow cut as every name is, its words as every text.
+    compile: learning.compile ? compileShown(learning.compile, (text) => shown.text(printable({ rule: "workflow", detail: text }, secrets).detail), shown.name) : null,
     // What the job did with the learned workflows it was offered (store-reads/learning.ts learnedUseOf), each name cut of
     // the host's secrets.
     used: { workflows: (input.used?.workflows ?? []).map(({ name, calls, failed }) => ({ name: shown.name(name), calls, failed })) },
