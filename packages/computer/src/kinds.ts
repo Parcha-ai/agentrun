@@ -9,6 +9,7 @@
 // The setting kinds themselves (SETTING_KINDS) are a leaf of their own, setting-kinds.ts, which descriptor.ts reads too.
 import { derivedMounts, type ProviderDescriptor } from "./descriptor.js";
 import { DESCRIPTORS } from "./descriptors/index.js";
+import { type CallerImage, isImageSpec } from "./image-spec.js";
 import type { Group, HelloResult } from "./protocol.js";
 import type { ComputerCapabilities } from "./provider.js";
 import type { Result } from "./result.js";
@@ -107,6 +108,34 @@ export const selectingImage = (entry: Pick<ProviderEntry, "namedImage">, image: 
  *  image is the owner's setting. */
 export const startingImage = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, configuration: Pick<KindCapabilities, "image">, kind: ComputerSettingKind): string | undefined =>
 	configuration.image ?? entry.namedImage ?? entry.defaultImage?.[kind];
+
+/**
+ * The configuration `image` (a setting's, a held computer's needs) selects among a kind's (`serving`) on `entry`, and
+ * the image its computer starts from in place of the configuration's where the caller gives one (`caller`). A name a
+ * configuration has selects it (configurationOf, the operator's here selecting as none does), and none the kind's
+ * default. Another name, for a sandbox of a provider that takes its caller's images (entry.images), selects the default
+ * configuration and is the caller's; a spec likewise where that provider builds them, else why not in words. Undefined
+ * where the name selects nothing: the caller says so in its own words, naming the images there are.
+ */
+export function imageChoice<Configuration extends Pick<KindCapabilities, "image">>(
+	entry: Pick<ProviderEntry, "label" | "namedImage" | "defaultImage" | "images">,
+	serving: readonly Configuration[],
+	image: CallerImage | undefined,
+	kind: ComputerSettingKind,
+): { configuration: Configuration; caller?: CallerImage } | { reason: string } | undefined {
+	const takes = kind === "sandbox" ? entry.images : undefined;
+	if (isImageSpec(image)) {
+		if (kind !== "sandbox") return { reason: `only a sandbox starts from an image built from a spec, not a ${kind}` };
+		if (takes?.builds !== true) return { reason: `${entry.label} builds no image from a spec${takes ? `: it starts from ${takes.names}` : `: its ${kind} starts from its own images alone`}` };
+		const configuration = configurationOf(serving, undefined, entry.defaultImage?.[kind]);
+		return configuration === undefined ? undefined : { configuration, caller: image };
+	}
+	const named = configurationOf(serving, image === undefined ? undefined : selectingImage(entry, image), entry.defaultImage?.[kind]);
+	if (named !== undefined) return { configuration: named };
+	if (image === undefined || takes === undefined) return undefined;
+	const configuration = configurationOf(serving, undefined, entry.defaultImage?.[kind]);
+	return configuration === undefined ? undefined : { configuration, caller: image };
+}
 
 /** The images a setting of `kind` may name on `entry` (`serving`: its configurations that serve the kind): the operator's
  *  here first (namedImage), then the configurations' (imagesOf). */

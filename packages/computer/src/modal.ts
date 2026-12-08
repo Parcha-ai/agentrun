@@ -13,6 +13,7 @@ import { MODAL } from "./descriptors/modal.js";
 import { DEFAULT_CPUS, DEFAULT_MEMORY_MB, WORK } from "./drift.js";
 import { createHash } from "node:crypto";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type ImageSpec, imageSpecLayers } from "./image-spec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { AGENTRUN_DIAL, PID_WRAPPER, pidKill, pidStderr } from "./hosted/scripts.js";
@@ -243,6 +244,24 @@ class ModalHost implements MachineHost {
 	}
 
 	readonly bake?: MachineBake;
+
+	/**
+	 * A spec's image built by Modal's image builder (MachineHost.buildImage): FROM its ref (images.fromRegistry), then
+	 * one layer of its env and its steps (dockerfileCommands, image-spec.ts imageSpecLayers), built in the app
+	 * (Image.build), answering its im- id, which a create opens by fromId. Modal keeps an image by its definition
+	 * (ImageGetOrCreate), so the same spec answers the same id and builds nothing. Modal's builder reads out no progress
+	 * to this SDK: the one word is that it builds.
+	 */
+	async buildImage(spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string> {
+		void ctx;
+		const layers = imageSpecLayers(spec);
+		const base = this.#sdk.images.fromRegistry(spec.from);
+		const image = layers.length === 0 ? base : base.dockerfileCommands(layers);
+		say(`Modal builds ${name} FROM ${spec.from}${layers.length === 0 ? "" : ` with ${layers.length} step${layers.length === 1 ? "" : "s"}`}`);
+		const built = await image.build((await this.#theApp(true)) as App);
+		if (typeof built?.imageId !== "string" || !MODAL_IMAGE_ID.test(built.imageId)) throw new HostError("vendor", `Modal's build of ${name} answered no image id`);
+		return built.imageId;
+	}
 
 	/**
 	 * The seed's filesystem as an image (Sandbox.snapshotFilesystem), which creates open by its id (images.fromId), kept by

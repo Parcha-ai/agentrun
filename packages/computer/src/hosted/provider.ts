@@ -19,6 +19,7 @@ import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
+import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
@@ -1414,6 +1415,28 @@ export class HostedProvider implements ComputerProvider {
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, read);
 		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+	}
+
+	/**
+	 * The provider contract's buildImage: the host's (MachineHost.buildImage) under the spec's digest's name
+	 * (builtImageName), within BAKE_BUILD_MS; its progress said on onProgress. unsupported where the host builds none, or
+	 * where its machines dial this server: a built image holds no agentrun-dial, so its machine would never dial.
+	 */
+	async buildImage(image: ImageSpec, { signal, onProgress }: CallContext & { onProgress?: (words: string) => void } = {}): Promise<Result<string>> {
+		const build = this.host.buildImage;
+		if (build === undefined) return this.#fail("unsupported", `${this.#label} builds no image from a spec`);
+		if (this.host.facts.connect === "dial") return this.#fail("unsupported", `${this.#label} computers here dial this server, which takes the box image's agentrun-dial: an image built from a spec has none, so it builds on connect exec alone`);
+		const issues = imageSpecIssues(image, "image");
+		if (issues.length > 0) return this.#fail("invalid", issues.map(({ message }) => message).join("; "));
+		const name = builtImageName(image);
+		const say = (words: string) => {
+			try {
+				onProgress?.(words);
+			} catch {
+				// A listener that throws is no failure of the build's.
+			}
+		};
+		return this.#call(`the build of the image ${name} (FROM ${image.from})`, (ctx) => build.call(this.host, image, name, say, ctx), BAKE_BUILD_MS, signal);
 	}
 
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */

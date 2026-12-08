@@ -181,6 +181,7 @@ export {
 	kindServed,
 	type ProviderEntry,
 	PROVIDERS,
+	imageChoice,
 	selectingImage,
 	serves,
 	servingRefusals,
@@ -189,6 +190,7 @@ export {
 	type TestConnectionOptions,
 } from "./kinds.js";
 export { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS, type SettingKindSpec } from "./setting-kinds.js";
+export { BUILT_IMAGE_PREFIX, builtImageName, type CallerImage, callerImageKey, IMAGE_SPEC_FIELDS, type ImageSpec, imageSpecDigest, imageSpecDockerfile, imageSpecIssues, imageSpecLayers, isImageSpec, keptImageSpec } from "./image-spec.js";
 export { ISOLATION_NEEDS, ISOLATION_RANK, offerOf, offerRefusal, providerSizes, type RouteCandidates, routeComputer, type RouteOptions, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, type RouteSkip } from "./route.js";
 export { asksSize, type ComputerSizes, type ProviderSizes, SIZED_KINDS, type SizedKind, type SizeAsk, type SizeBounds, type SizeCatalog, type SizeFit, type SizeGpu, type SizeType, sizeCatalog, sizeFit, sizeWords } from "./sizes.js";
 export { ROUTE_TABLE } from "./route-table.js";

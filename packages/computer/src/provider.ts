@@ -1,5 +1,6 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
 import type { ArchilTakeOver } from "./mount-archil.js";
+import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
@@ -628,4 +629,11 @@ export interface ComputerProvider {
 	 * optional for every other.
 	 */
 	prepareImage?(context?: CallContext & { onWait?: (making: "build" | "pull", tag: string) => void }): Promise<Result<string>>;
+	/**
+	 * Builds a caller's image from `image` (image-spec.ts: FROM a registry ref, the env, each step) at the vendor, and
+	 * answers the image a create starts from (spec.image): the same spec answers the same image, built once (the vendor
+	 * keeps it by its digest's name, or dedups it by its definition). `onProgress` is told the build's progress in words,
+	 * where the vendor reads it out. A provider whose descriptor's images.builds is true has it.
+	 */
+	buildImage?(image: ImageSpec, context?: CallContext & { onProgress?: (words: string) => void }): Promise<Result<string>>;
 }

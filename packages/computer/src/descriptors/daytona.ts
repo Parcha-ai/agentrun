@@ -168,5 +168,9 @@ export const DAYTONA = defineProvider({
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).
 	imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT",
+	// A sandbox starts from a snapshot its caller names, or one Daytona builds from a spec (daytona-bake.ts buildImage: a
+	// snapshot named by the spec's digest, its Dockerfile FROM the ref with the env and each step), found by that name
+	// once built.
+	images: { names: "the name or id of a snapshot in this Daytona account", builds: true },
 	load: () => import("../daytona.js"),
 });
