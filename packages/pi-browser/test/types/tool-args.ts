@@ -1,6 +1,6 @@
-import { pageTools, type CustodyPort, type PageDriver, type RunAction, type ToolCall } from "../../src/index.js";
+import { pageTools, type CustodyPort, type DriverFactory, type MoveAction, type PageAction, type PageDriver, type RunAction, type ToolCall } from "../../src/index.js";
 import type { RefAction } from "../../src/vendor/stagehand-facade/contract.js";
-import { RUN_ACTION_OPS } from "./run-action-ops.mjs";
+import { MOVE_ACTION_OPS, RUN_ACTION_OPS } from "./run-action-ops.mjs";
 
 declare const port: CustodyPort<PageDriver>;
 declare const call: ToolCall;
@@ -21,7 +21,16 @@ void tools.browser_read({ what: "pdf" }, port, call);
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 const facadeAgrees: Same<Exclude<RunAction, { op: "goto" }>, RefAction> = true;
 const opsAgree: Same<(typeof RUN_ACTION_OPS)[number], RunAction["op"]> = true;
-void [facadeAgrees, opsAgree];
+// scroll, wait and back are an actions-only driver's alone: PageAction has them, and RunAction, what any driver is sent, has not.
+const movesAgree: Same<(typeof MOVE_ACTION_OPS)[number], MoveAction["op"]> = true;
+const pageActions: Same<PageAction["op"], RunAction["op"] | MoveAction["op"]> = true;
+// A host's own driver factory, a plain function with no mark, is still one.
+const plain: DriverFactory<PageDriver> = async () => undefined as unknown as PageDriver;
+void [facadeAgrees, opsAgree, movesAgree, pageActions, plain];
+
+void tools.run({ actions: [{ op: "scroll", to: "down" }, { op: "scroll", to: "top", id: "3" }, { op: "wait", seconds: 5 }, { op: "back" }] }, port, call);
+// @ts-expect-error
+void tools.run({ actions: [{ op: "scroll", to: "left" }] }, port, call);
 
 void tools.run({ actions: [{ op: "goto", url: "https://example.test/" }, { op: "click", id: "12" }, { op: "type", id: "7", text: "hello", delay: 20 }, { op: "select", id: "3", values: ["a", "b"] }] }, port, call);
 // @ts-expect-error

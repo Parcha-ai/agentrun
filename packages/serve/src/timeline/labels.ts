@@ -212,6 +212,22 @@ const browserRefused = (result: ToolResultView | undefined): boolean => {
   const failure = result?.isError === true ? obj(json(result.text)) : undefined;
   return str(failure?.code) === "refused" && str(failure?.effect) === "none";
 };
+const ACTED = "acted on the page";
+/** One action of a run's batch, in plain words: where a goto went, how a scroll, wait or back moved the page, and any act
+ *  on an element as the page acted on. */
+const actionWords = (action: Obj | undefined): string => {
+  const [url, to] = [str(action?.url), str(action?.to)];
+  if (action?.op === "goto" && url) return `opened ${where(url)}`;
+  if (action?.op === "scroll") return to === "down" || to === "up" ? `scrolled ${to}` : to === "top" || to === "bottom" ? `scrolled to the ${to}` : "scrolled";
+  if (action?.op === "wait") return typeof action.seconds === "number" ? `waited ${action.seconds} second${action.seconds === 1 ? "" : "s"}` : "waited";
+  return action?.op === "back" ? "went back a page" : ACTED;
+};
+/** A run's batch as one line: each thing it did, said once where it repeats in a row ("Opened a.example, waited 5 seconds"). */
+const batchWords = (actions: unknown): string => {
+  const words = (Array.isArray(actions) ? actions : []).map((action) => actionWords(obj(action))).filter((word, i, all) => word !== all[i - 1]);
+  const said = words.length ? list(words) : ACTED;
+  return said.charAt(0).toUpperCase() + said.slice(1);
+};
 registerLabel(
   "run",
   (a, result) => {
@@ -223,7 +239,8 @@ registerLabel(
     const requests = Array.isArray(sent)
       ? sent.flatMap((request) => { const r = obj(request); const [method, url] = [str(r?.method), str(r?.url)]; return method && url ? `${method} ${where(url)}` : []; })
       : [];
-    return requests.length ? `Acted on the page (${requests.length} request${requests.length === 1 ? "" : "s"} sent: ${list(requests)})` : "Acted on the page";
+    const did = batchWords(a.actions);
+    return requests.length ? `${did} (${requests.length} request${requests.length === 1 ? "" : "s"} sent: ${list(requests)})` : did;
   },
   { many: (n) => `Acted on the page ${n} times` },
   { name: "Open or act on a page in the browser", saysFailure: browserRefused },

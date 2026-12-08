@@ -189,6 +189,35 @@ test("a run the browser refused before it ran says the browser refused it, not t
   assert.equal(done("e").summary, "Acted on the page failed: The person took the browser after the first action.", "a refusal after some actions ran is no refusal before it ran");
 });
 
+// The browser's actions, as a person reads them: where a goto went, how the page was moved, and an act on an element.
+test("a run's actions read in plain words, a mixed batch in order, with the requests it sent", () => {
+  const goto = { op: "goto", url: "https://shop.example/cart?token=abc" };
+  const click = { op: "click", id: "0-1" };
+  const sent = { sent: [{ method: "POST", url: "https://shop.example/pay?token=abc", held: null }] };
+  const refused = JSON.stringify({ ok: false, code: "refused", retryable: false, effect: "none", message: "There is no earlier page in this tab." });
+  const cases = [
+    [[goto], "Opened shop.example/cart"],
+    [[{ op: "scroll", to: "down" }], "Scrolled down"],
+    [[{ op: "scroll", to: "up", id: "0-1" }], "Scrolled up"],
+    [[{ op: "scroll", to: "bottom" }], "Scrolled to the bottom"],
+    [[{ op: "wait", seconds: 20 }], "Waited 20 seconds"],
+    [[{ op: "wait", seconds: 1 }], "Waited 1 second"],
+    [[{ op: "back" }], "Went back a page"],
+    [[click, { op: "fill", id: "0-2", value: "x" }], "Acted on the page"],
+    [[goto, { op: "wait", seconds: 5 }], "Opened shop.example/cart, waited 5 seconds"],
+    [[goto, click, click, { op: "back" }], "Opened shop.example/cart, acted on the page, +1 more"],
+    [[goto, click], "Opened shop.example/cart, acted on the page (1 request sent: POST shop.example/pay)", "ok", { details: sent }],
+    [[click, { op: "wait", seconds: 2 }], "Acted on the page, waited 2 seconds (1 request sent: POST shop.example/pay)", "ok", { details: sent }],
+    [[{ op: "back" }], "The browser refused the action: There is no earlier page in this tab.", refused, { isError: true }],
+    [[goto, { op: "back" }], "The browser refused the action: There is no earlier page in this tab.", refused, { isError: true }],
+  ];
+  for (const [actions, words, answer = "ok", more] of cases) {
+    const rows = timelineOf([assistant([call("a", "run", { actions })], 0), result("a", "run", answer, 1, more)]);
+    const summary = rows.find((row) => row.kind === "tool_result").summary;
+    assert.ok(summary === words || summary === `${words}: ok`, `${summary} is not ${words}`);
+  }
+});
+
 test("rounds of one call of one tool fold across rounds; thinking, a row or a failure ends the fold", () => {
   const bash = (id, t) => [assistant([call(id, "bash", { command: `ls ${id}` })], t), result(id, "bash", "ok", t)];
   const folded = timelineOf([...bash("a", 0), ...bash("b", 1), ...bash("c", 2)]);
