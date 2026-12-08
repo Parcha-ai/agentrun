@@ -4,7 +4,9 @@
 //    model the operator did not price is never offered.
 //  - On a server's own fal key (FAL_KEY), a short featured order, then fal's own model catalog (api.fal.ai/v1/models),
 //    searched by name or by category, each model one serve can price (falPricedBy): its rate decided, and, for a video
-//    model, the input that sets the length fal bills it by named. Each job is priced at fal's list price for its input
+//    model, the input that sets the length fal bills it by named, by a rule written here or by a length rule fal's
+//    OpenAPI gives it (fal-length-rule.ts: a reading kept an hour, at most FAL_OFFER_LOOKUPS read anew a listing, one not
+//    known yet left out). Each job is priced at fal's list price for its input
 //    when it is made; a model priced by its count (`priced_by: "count"`) is priced only where fal bills it per image,
 //    megapixel, audio or 1000 characters, which only fal's pricing (read with a key, when a job is made) says. The catalog is public and is read with no key: this
 //    server sends none. Only image, video and audio models are offered (the fal tool saves those), never a training
@@ -19,7 +21,8 @@ import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { FAL_KEY_ENV, falRouteOf, falStartWords } from "./fal-gateway.js";
 import { FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
-import { falPricedBy } from "./fal-price.js";
+import { derivesLength, falPricedBy } from "./fal-price.js";
+import { FAL_LENGTH_RULES, type FalDerived, type FalLengthRules } from "./fal-length-rule.js";
 
 /** fal's public model catalog. */
 export const FAL_CATALOG = "https://api.fal.ai/v1/models";
@@ -36,6 +39,10 @@ export const PAGE = 40;
 export const READ_MS = 15_000;
 /** The longest search text. */
 export const QUERY_MAX_CHARS = 100;
+/** The most video models one listing reads fal's OpenAPI for (offeredModels): the rest wait for a later listing. */
+export const FAL_OFFER_LOOKUPS = 6;
+/** One deadline for a listing's OpenAPI reads. */
+export const FAL_OFFER_LOOKUP_MS = 5_000;
 /** The most of one answer of fal's read. */
 const ANSWER_MAX_BYTES = 2 * 1024 * 1024;
 const CURSOR = /^[A-Za-z0-9_=-]{1,200}$/;
@@ -92,13 +99,17 @@ export function falCatalogQuery(params: URLSearchParams): { q?: string; category
   return { ...(q ? { q } : {}), ...(category ? { category } : {}), ...(cursor ? { cursor } : {}) };
 }
 
-/** What a listing reads fal's catalog with (tests: a fetch, a clock). */
-export type FalCatalogDeps = { fetch?: typeof fetch; now?: () => number; signal?: AbortSignal };
+/** What a listing reads fal's catalog with (tests: a fetch, a clock), and `lengths`, the length rules read from fal's
+ *  OpenAPI (none: the ones every fal meter shares, fal-length-rule.ts). */
+export type FalCatalogDeps = { fetch?: typeof fetch; now?: () => number; signal?: AbortSignal; lengths?: FalLengthRules };
 type Kept = { at: number; page: FalCatalogPage };
 const kept = new Map<string, Kept>();
 
 /** Forgets every kept answer (tests). */
-export const forgetFalCatalog = (): void => kept.clear();
+export const forgetFalCatalog = (): void => {
+  kept.clear();
+  tried.clear();
+};
 
 /** One page of fal's catalog for `query`, kept CACHE_MS. A 429 is 424 `upstream_failed` with fal's wait
  *  (`retry_after_ms`); any other failure is 424 too, in words; never an empty list. */
@@ -177,16 +188,53 @@ export type FalModelOptions =
 
 /** A catalog model as offered on a server's own fal key, or none where serve can't price a job of it: its rate is not
  *  decided, or it is a video model (fal bills a video by its length or per video) whose length no input is known to set,
- *  so its every job would be refused. */
-export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
+ *  so its every job would be refused. `derived`: what fal's OpenAPI gives such a video model (fal-length-rule.ts); one
+ *  with a length rule is offered priced by length, as a job of it is when fal bills it per second. */
+export function offerOf(model: FalCatalogModel, derived?: FalDerived): FalOfferedModel | undefined {
   const by = falPricedBy(model.id);
-  if (!by || (by === "count" && model.category.endsWith("-to-video"))) return undefined;
+  if (!by) return undefined;
+  if (by === "count" && model.category.endsWith("-to-video")) return derived && "rule" in derived ? { ...model, priced_by: "length" } : undefined;
   return { ...model, priced_by: by === "count" ? "count" : "length" };
+}
+
+/** When each model was last read for a listing (offeredModels), by a count that only rises: the least recently tried go
+ *  first, so models whose reads keep failing (never kept) can't take every listing's reads. At most TRIED_MAX kept. */
+const tried = new Map<string, number>();
+let tries = 0;
+const TRIED_MAX = 2000;
+
+/** `models` as offered (offerOf), each video model that only a length rule from fal's OpenAPI could price read through
+ *  `lengths`: the reading kept for it (an hour) when there is one, else at most FAL_OFFER_LOOKUPS read anew, together,
+ *  within FAL_OFFER_LOOKUP_MS, those never tried or tried longest ago first. A model whose reading is not known (past the
+ *  cap, or a read that failed) is left out, and a later listing reads it. */
+async function offeredModels(models: readonly FalCatalogModel[], lengths: FalLengthRules, signal?: AbortSignal): Promise<FalOfferedModel[]> {
+  const needs = models.filter((model) => falPricedBy(model.id) === "count" && model.category.endsWith("-to-video") && derivesLength(model.id, "seconds"));
+  const derived = new Map<string, FalDerived>();
+  for (const model of needs) {
+    const known = lengths.known(model.id);
+    if (known) derived.set(model.id, known);
+  }
+  const reads = needs
+    .filter((model) => !derived.has(model.id))
+    .sort((a, b) => (tried.get(a.id) ?? -1) - (tried.get(b.id) ?? -1))
+    .slice(0, FAL_OFFER_LOOKUPS);
+  for (const model of reads) {
+    tried.delete(model.id);
+    tried.set(model.id, (tries += 1));
+  }
+  while (tried.size > TRIED_MAX) tried.delete(tried.keys().next().value!);
+  if (reads.length) {
+    const within = AbortSignal.timeout(FAL_OFFER_LOOKUP_MS);
+    const bound = signal ? AbortSignal.any([signal, within]) : within;
+    // A read that fails gives words, never a rule, and is not kept: the model is left out of this listing.
+    await Promise.all(reads.map(async (model) => derived.set(model.id, await lengths.ruleFor(model.id, bound))));
+  }
+  return models.flatMap((model) => offerOf(model, derived.get(model.id)) ?? []);
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
 export const GATEWAY_PRICING = `each job is held and booked at the operator's price for its model (${FAL_PRICES_ENV}, this server's config), the model gateway's price for its route`;
-export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
+export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it (for one with no rule written here, the duration fal's OpenAPI names, where fal bills it per second), one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
 /** Why a server with no route to fal offers nothing. */
 export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
 
@@ -226,7 +274,7 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
   }
   if (route === "direct") {
     const page = await falCatalogModels(params, deps);
-    return { route, pricing: DIRECT_PRICING, models: page.models.flatMap((model) => offerOf(model) ?? []), ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
+    return { route, pricing: DIRECT_PRICING, models: await offeredModels(page.models, deps.lengths ?? FAL_LENGTH_RULES, deps.signal), ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}) };
   }
   falCatalogQuery(params);
   return { route: "none", models: [], note: NO_ROUTE };
