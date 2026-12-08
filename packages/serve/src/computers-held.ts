@@ -1104,13 +1104,14 @@ function untilOf(run: RunRead): string | null {
  *  end once it ended, so a read a day later says how long it lived) and its GPU-seconds (gpu_seconds:
  *  for each computer its run made, from its provider's create to its proven delete, or to now while none is, times the
  *  GPUs it was made with; whole seconds, 0 for none: live while it is held, final once it was deleted). Read from the
- *  computers' intervals (deps.intervals), the time the provider bills, never the run's own times. */
-async function jobOf(deps: ComputersDeps, run: RunRead): Promise<Json> {
+ *  computers' intervals (deps.intervals), the time the provider bills, never the run's own times. `starting`: `run` is
+ *  the first attempt of a walk still on its way, whose age runs to now whatever came of that attempt. */
+async function jobOf(deps: ComputersDeps, run: RunRead, starting = false): Promise<Json> {
   const now = deps.now().getTime();
   const made = Date.parse(run.created_at ?? "");
   // A hold read released before its run's end lands has no end yet: its age runs to now until it does.
   const end = Date.parse(run.ended_at ?? "");
-  const upTo = isEnded(run) && Number.isFinite(end) ? end : now;
+  const upTo = !starting && isEnded(run) && Number.isFinite(end) ? end : now;
   const seconds = maxSecondsOf(run.labels);
   const gpuMs = (await deps.intervals(run.run_id)).reduce((sum, one) => sum + Math.max(0, (one.endedAt ?? now) - one.startedAt) * (one.gpuCount ?? 0), 0);
   return {
@@ -1134,8 +1135,9 @@ const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, {
   return { id: at.run.run_id, provider: at.provider, kind, until: untilOf(at.run), image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}), and
- *  its name, limits, age and GPU-seconds (jobOf, its first attempt's run's: a computer being made may be paid for). */
-const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, ...(await jobOf(deps, first)), tried: at.tried });
+ *  its name, limits, age and GPU-seconds (jobOf, its first attempt's run's: a computer being made may be paid for), its
+ *  age from the start to now, though that attempt failed and ended. */
+const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, ...(await jobOf(deps, first, true)), tried: at.tried });
 
 /** Steps walk `first` every pollMs until it ends: 201 with its computer up, or its refusal. */
 async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kind: string, whyOf: (provider: string) => Json | string | null, replay: boolean): Promise<HeldAnswer> {
