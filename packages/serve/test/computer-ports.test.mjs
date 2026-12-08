@@ -70,6 +70,20 @@ test("a ports body not right is 422 naming its field, the provider never asked; 
   assert.deepEqual([late.status, late.body.error?.code], [409, "computer_not_live"], JSON.stringify(late.body));
 });
 
+test("a port of a computer past its limits.max_seconds is refused by the route as a call's or an exec's is (409, its cap's words), the provider never asked", { timeout: 240_000 }, async (t) => {
+  const provider = tunnel();
+  const { server } = await heldServer(t, { seam: claimSeam(await scratch(t), { port: provider.port }) });
+  const got = (await server.api("POST", "/computers/held", { kind: "desktop", limits: { max_seconds: 2 } })).body;
+  const startedAt = Date.parse((await server.api("GET", `/runs/${got.id}`)).body.created_at);
+  const before = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.equal(before.status, 200, JSON.stringify(before.body));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, startedAt + 2_500 - Date.now())));
+  const late = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8000 });
+  assert.deepEqual([late.status, late.body.error?.code], [409, "computer_not_live"], JSON.stringify(late.body));
+  assert.match(late.body.error.message, /reached its limits\.max_seconds of 2 s/);
+  assert.deepEqual(provider.asked.map((one) => one.port), [8000], "asked once, before the cap");
+});
+
 test("a computer whose claim opens no port (its provider declares none) is 424 saying so; a run that is no held computer's is 404", { timeout: 240_000 }, async (t) => {
   const { server } = await heldServer(t);
   const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;

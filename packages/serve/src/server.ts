@@ -7278,8 +7278,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "openHeldComputerPort") {
           // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
-          // carries the provider's token: never stored by a cache.
+          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
           const run = await heldRunOf(call, id);
+          refusePastCap(run, Date.now());
           return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
         }
         if (found.name === "callHeldComputer") {
