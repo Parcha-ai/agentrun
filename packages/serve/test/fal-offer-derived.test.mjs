@@ -81,3 +81,17 @@ test("a failed read leaves the model out and the listing answers; the next listi
   for (const q of ["q=a", "q=b"]) assert.deepEqual(ids(await falModelOptions(new URLSearchParams(q), KEY, { fetch: page, lengths: rules })), ["fal-ai/new-image:count"]);
   assert.deepEqual(reads, [FLASH, FLASH]);
 });
+
+test("models whose reads keep failing don't take every listing's reads: a model not yet tried goes first", async () => {
+  forgetFalCatalog();
+  const failing = Array.from({ length: FAL_OFFER_LOOKUPS }, (_, at) => `acme/broken-${at}/text-to-video`);
+  const { reads, rules } = recorded(DOCS);
+  const page = catalog([...failing, FLASH].map((id) => entry(id, "text-to-video")));
+  const first = await falModelOptions(new URLSearchParams("q=a"), KEY, { fetch: page, lengths: rules });
+  assert.deepEqual(first.models, [], "the first listing reads the six that fail");
+  const second = await falModelOptions(new URLSearchParams("q=b"), KEY, { fetch: page, lengths: rules });
+  assert.deepEqual(ids(second), [`${FLASH}:length`], "the next listing reads the model not tried before");
+  assert.equal(reads.slice(FAL_OFFER_LOOKUPS).includes(FLASH), true);
+  // The failed ones stay eligible: each is read again in a later listing.
+  assert.ok(reads.slice(FAL_OFFER_LOOKUPS).some((id) => failing.includes(id)), "failed reads are retried");
+});
