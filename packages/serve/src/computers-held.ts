@@ -1084,19 +1084,23 @@ function untilOf(run: RunRead): string | null {
 }
 
 /** What every answer of computer `run` says of it beside what it got: its name (null for none), its `limits` as its start
- *  gave them (null for none), its age (age_s: whole seconds since its run was made) and its GPU-seconds (gpu_seconds:
+ *  gave them (null for none), its age (age_s: whole seconds from its run's making to now while it is held, to its run's
+ *  end once it ended, so a read a day later says how long it lived) and its GPU-seconds (gpu_seconds:
  *  for each computer its run made, from its provider's create to its proven delete, or to now while none is, times the
  *  GPUs it was made with; whole seconds, 0 for none: live while it is held, final once it was deleted). Read from the
  *  computers' intervals (deps.intervals), the time the provider bills, never the run's own times. */
 async function jobOf(deps: ComputersDeps, run: RunRead): Promise<Json> {
   const now = deps.now().getTime();
   const made = Date.parse(run.created_at ?? "");
+  // A hold read released before its run's end lands has no end yet: its age runs to now until it does.
+  const end = Date.parse(run.ended_at ?? "");
+  const upTo = isEnded(run) && Number.isFinite(end) ? end : now;
   const seconds = maxSecondsOf(run.labels);
   const gpuMs = (await deps.intervals(run.run_id)).reduce((sum, one) => sum + Math.max(0, (one.endedAt ?? now) - one.startedAt) * (one.gpuCount ?? 0), 0);
   return {
     name: run.labels?.[JOB.name] ?? null,
     limits: seconds === undefined ? null : { max_seconds: seconds },
-    age_s: Number.isFinite(made) ? Math.max(0, Math.floor((now - made) / 1000)) : null,
+    age_s: Number.isFinite(made) ? Math.max(0, Math.floor((upTo - made) / 1000)) : null,
     gpu_seconds: Math.round(gpuMs / 1000),
   };
 }

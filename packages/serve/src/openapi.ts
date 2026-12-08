@@ -1601,7 +1601,7 @@ const HELD_ENDED_BY = { type: ["string", "null"], enum: ["itself", "release", "c
 const HELD_JOB = {
   name: { type: ["string", "null"], description: "The name its start gave it (`name`); null for none." },
   limits: { oneOf: [closed({ max_seconds: { type: "integer", minimum: 1 } }), { type: "null" }], description: "The limits its start gave it; null for none." },
-  age_s: { type: ["integer", "null"], minimum: 0, description: "Whole seconds since its start." },
+  age_s: { type: ["integer", "null"], minimum: 0, description: "Whole seconds from its start to now while it is held, to its end once it ended." },
   gpu_seconds: { type: "integer", minimum: 0, description: "Its GPU-seconds: for each computer its run made, the seconds from its provider's create to its proven delete (to now while none is), times the GPUs it was made with. Live while it is held, final once it was deleted; 0 for no GPU (and on a provider whose computers this server keeps no interval of: --faux's, a paired one)." },
 };
 /** Why a held computer was let go. */
