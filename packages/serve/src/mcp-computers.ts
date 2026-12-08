@@ -438,7 +438,14 @@ export const EXEC_TASKS: TaskKind = {
         if (error instanceof ExecError && (error.kind === "gone" || error.kind === "not_found")) return keptRead(context, computerId, processId, error);
         throw error;
       }
-      return live.running ? live : keptRead(context, computerId, processId, new ExecError("failed", `process ${processId} on ${computerId} ended, and its end could not be read`));
+      if (live.running) return live;
+      // The route has no end of it when the computer dropped it since this read (a full process table, a new start):
+      // the end read here is answered, as the route answers one it read and kept none of.
+      const missing = new ExecError("not_found", `process ${processId} on ${computerId} ended, and no end of it is kept`);
+      return keptRead(context, computerId, processId, missing).catch((error: unknown): KeptEnd => {
+        if (error !== missing) throw error;
+        return { read: live, endedBy: "itself", keptUntil: null };
+      });
     });
     const read = "read" in end ? end.read : end;
     // ttlMs counts from the task's creation (its start), as the extension's Task says: to when its kept end goes. While

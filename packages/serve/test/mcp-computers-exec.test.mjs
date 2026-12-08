@@ -274,7 +274,12 @@ function execServer(state) {
     assert.deepEqual([method, path], ["POST", "/computers/held/run-1/call"]);
     calls.push([body.method, body.params]);
     if (status !== 200) return answer(status, { error: { code: "computer_not_live", message: "run run-1's computer was let go" } });
-    if (body.method === "process.list") return answer(200, { ok: true, value: { processes: state.listed ? [{ id: "p1", pid: 9, argv: ["sh", "-c", "build"], running: state.running, exitCode: state.running ? null : 2, signal: null, startedAt: state.startedAt, endedAt: state.running ? null : state.startedAt + 5_000 }] : [], truncated: false, next: 1 } });
+    if (body.method === "process.list") {
+      // A daemon whose table is full drops an ended process once a new command starts: listed this once, then gone.
+      const listed = state.listed;
+      if (state.evictAfterList) state.listed = false;
+      return answer(200, { ok: true, value: { processes: listed ? [{ id: "p1", pid: 9, argv: ["sh", "-c", "build"], running: state.running, exitCode: state.running ? null : 2, signal: null, startedAt: state.startedAt, endedAt: state.running ? null : state.startedAt + 5_000 }] : [], truncated: false, next: 1 } });
+    }
     if (body.method === "process.read") {
       const all = state[body.params.stream];
       const part = all.subarray(body.params.offset, body.params.offset + body.params.maxBytes);
@@ -341,6 +346,18 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   const dropped = (await get()).result;
   assert.equal(dropped?.status, "completed", JSON.stringify(dropped));
   assert.deepEqual([dropped.result.structuredContent.value.signal, dropped.result.structuredContent.value.ended_by, dropped.ttlMs], ["KILL", "release", 6_000 + DAY]);
+});
+
+test("an exec task whose ended process its computer drops between the task's read and the route's (a full process table, a new start) answers the end it read: completed, kept by none", async () => {
+  const state = { listed: true, running: false, evictAfterList: true, startedAt: Date.now() - 10_000, stdout: Buffer.from("built\n"), stderr: Buffer.from("") };
+  const server = execServer(state);
+  const answered = await tasksExtension(new Map([["exec", EXEC_TASKS]])).answer("tasks/get", { taskId: "exec:run-1:p1" }, server.context, DECLARES);
+  assert.equal(answered.error, undefined, JSON.stringify(answered.error));
+  holds("GetTaskResult", { resultType: "complete", ...answered.result });
+  assert.deepEqual(server.calls.at(-1), ["GET", "/computers/held/run-1/exec/p1"], "the route asked, and had none");
+  const { status, ttlMs, result } = answered.result;
+  assert.deepEqual([status, ttlMs], ["completed", null], "kept by none: no ttl");
+  assert.deepEqual(result.structuredContent, { ok: true, value: { process: "p1", exitCode: 2, signal: null, ended_by: "itself", stdout: "built\n", stderr: "", stdout_bytes: 6, stderr_bytes: 0, encoding: "utf8" } });
 });
 
 /** The completed exec task's result for a process that ended with `stdout` and `stderr`, checked whole: structured
