@@ -278,7 +278,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail } = {}) {
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -330,7 +330,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, ...NO_RUNNER_FACTS });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
@@ -368,6 +368,17 @@ test("the walk: a start whose limits.max_seconds pass before its computer is up 
   assert.ok(Date.now() - started < 10_000, "over at the cap, not at the walk's deadline");
   assert.equal(routes.bodies.length, 1, "no next provider made past the cap");
   assert.ok(routes.calls.includes(`POST /runs/${routes.bodies[0].run_id}/cancel`), "the attempt on its way let go");
+});
+
+test("the walk: an attempt whose provider made a computer it never connected to (an interval, no hold up) failed its start: a GET of a 202's id tries the next provider, never reads it ended", async () => {
+  // Every attempt's computer has an interval: made, whatever came of its connect.
+  const routes = fakeRoutes({ script: { "faux-dial": [FAILED], "faux-desktop": [UP] }, intervals: async () => [{ startedAt: Date.now() - 5_000, endedAt: Date.now() - 1_000, gpuCount: null }] });
+  const started = await routes.route("startHeldComputer", { body: { kind: "desktop", wait: false } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  let got;
+  for (let i = 0; i < 20 && (got = await routes.route("getHeldComputer", { id: started.body.id })).status === 202; i++);
+  assert.deepEqual([got.status, got.body.state, got.body.provider], [200, "waiting", "faux-desktop"], JSON.stringify(got.body));
+  assert.equal(routes.bodies.length, 2, "the next provider was made");
 });
 
 test("the walk: a start that fails for any reason before the computer is up tries the next; when every pick failed, computer_unavailable names each", async () => {

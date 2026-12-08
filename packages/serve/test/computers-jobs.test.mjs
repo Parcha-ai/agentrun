@@ -14,6 +14,7 @@ import { scratch } from "./support.mjs";
 
 const { HELD_CAP_WORDS, heldComputersRoute, JOB, MAX_NAME, MAX_SECONDS } = await import("../dist/computers-held.js");
 const { computerTools } = await import("../dist/mcp-computers.js");
+const { heldField } = await import("../dist/computer-held-routes.js");
 
 /** Processes on a fake computer, as process.start, process.list, process.read and process.signal answer them: each
  *  running until a test ends it or a KILL does. `startMs`: how long each process.start takes to answer. */
@@ -111,18 +112,28 @@ test("served: a held computer whose run is cancelled (POST /runs/{id}/cancel) wh
   assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [[id, "ended", "cancel"]], JSON.stringify(listed));
 });
 
-test("a computer that was live stays listed once ended even where its run's hold says no why (its run failed while it held it): its computer's interval says it came up; an attempt with neither never came up and is not listed", async () => {
+test("a run's hold says why it went when its run ended while the hold was up and wrote none: cancel for a cancelled run, lost for a failed one; a hold that never came up says none", async () => {
+  const store = (row) => ({ runs: { launch: async () => ({ body: { input: { content: "x" }, title: "x", place: { mode: "runner" }, hold: { minutes: 1, agent: false } } }), get: async () => row } });
+  const up = { entries: async () => [{ kind: "computer.held", data: { state: "waiting", at: 1, minutes: 1 } }] };
+  const never = { entries: async () => [] };
+  assert.equal((await heldField(store({ state: "stopped", outcome: "cancelled" }), "r", up)).why, "cancel");
+  assert.equal((await heldField(store({ state: "failed", outcome: null }), "r", up)).why, "lost");
+  const notUp = await heldField(store({ state: "failed", outcome: null }), "r", never);
+  assert.deepEqual([notUp.state, notUp.why], ["released", undefined], JSON.stringify(notUp));
+});
+
+test("a computer that was live stays listed once ended, its hold saying why (lost: its run failed while it held it); an attempt whose hold never came up is not listed, though its provider made it a computer (an interval) it never connected to", async () => {
   const now = Date.parse("2026-12-08T12:00:00Z");
-  const runOf = (runId) => ({ run_id: runId, status: "failed", created_at: new Date(now - 60_000).toISOString(), ended_at: new Date(now - 10_000).toISOString(), labels: { "agentrun.mcp": "computer" }, computer: { kind: "sandbox", provider: "modal", held: { state: "released", minutes: 10, agent: false } } });
+  const runOf = (runId) => ({ run_id: runId, status: "failed", created_at: new Date(now - 60_000).toISOString(), ended_at: new Date(now - 10_000).toISOString(), labels: { "agentrun.mcp": "computer" }, computer: { kind: "sandbox", provider: "modal", held: { state: "released", minutes: 10, agent: false, ...(runId === "was-up" ? { why: "lost" } : {}) } } });
   const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
   const call = async ({ method, path }) => {
     if (method === "GET" && path === "/runs") return reply({ runs: [runOf("was-up"), runOf("never-up")], next_cursor: null });
     return reply(runOf(path.split("/").at(-1)));
   };
-  const intervals = async (runId) => (runId === "was-up" ? [{ startedAt: now - 50_000, endedAt: now - 10_000, gpuCount: null }] : []);
+  const intervals = async () => [{ startedAt: now - 50_000, endedAt: now - 10_000, gpuCount: null }];
   const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(now), walks: memoryWalks(), runnerEnds: async () => ({}), intervals };
   const listed = (await heldComputersRoute("listHeldComputers", call, deps, { query: new URLSearchParams() })).body.computers;
-  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [["was-up", "ended", null]], JSON.stringify(listed));
+  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by]), [["was-up", "ended", "lost"]], JSON.stringify(listed));
 });
 
 test("served: an exec racing its computer's cap is refused and its process killed, never answered and then lost; one started before the cap has its end kept as the cap's", { timeout: 120_000 }, async (t) => {
