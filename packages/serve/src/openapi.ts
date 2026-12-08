@@ -1654,10 +1654,10 @@ const HELD_GOT = {
   image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default, and where no image was asked and its size is an exact type's (`size.via` `configuration`), whose pinned image it started from to have that size, said under `size` alone." },
   gpu: { ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
   size: HELD_SIZE,
+  size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
 };
 const HELD_UP = closed({
   id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT,
-  size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written when this start answered it up; commands started with POST /computers/held/{id}/exec get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
   why: { oneOf: [HELD_PICK, { enum: ["named", "replayed"] }], description: "Why this provider: the router's pick, `named` for the provider the start named, `replayed` for a retry under its key." },
   tried: HELD_TRIED,
 }, "The computer, up and held.");

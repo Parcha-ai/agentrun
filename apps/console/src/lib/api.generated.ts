@@ -3384,6 +3384,7 @@ export interface operations {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      size_file: string | null;
       run_status: components["RunStatus"];
       tried?: {
         provider: string;

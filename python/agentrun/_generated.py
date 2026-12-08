@@ -4633,6 +4633,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     image: str | None
     gpu: GetHeldComputerResponseObject1Gpu | None
     size: GetHeldComputerResponseObject1Size | None
+    size_file: str | None
     run_status: RunStatus
 
 

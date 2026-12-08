@@ -286,7 +286,7 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
 }
 
 /** Where a held computer's programs read the size it got: its size as the start answered it (sizeJson's, as JSON),
- *  written there once a start answers it up (sizeFileOf). Inside a computer its own reads can say less (a Modal
+ *  written there once, by the first read that finds it up (sizeFileOnce). Inside a computer its own reads can say less (a Modal
  *  sandbox's nproc counts physical cores, its free a smaller request than its limit; a Daytona sandbox's nproc the
  *  host's), so this is the size to plan by. In the computer's home (WORK), which its programs' user owns: computerd's
  *  calls run as that user, and /etc is root's. */
@@ -314,6 +314,25 @@ async function sizeFileOf(call: Dispatch, run: RunRead): Promise<string | null> 
   const params = { path: SIZE_FILE, data: Buffer.from(`${JSON.stringify(size)}\n`).toString("base64"), parents: true, mode: 0o644 };
   const answer = await call({ method: "POST", path: `/runs/${id(run.run_id)}/computer/call`, body: { method: "files.write", params } });
   return answer.status < 400 && bodyOf(answer).ok === true ? SIZE_FILE : null;
+}
+
+/** Where what came of a computer's size file write is kept (deps.walks), under its run's id. */
+const SIZE_FILE_PREFIX = "computers.size-file.";
+
+/** Computer `run`'s size_file, written once. The first read that finds the computer up writes it (sizeFileOf): a start's
+ *  answer, a retry's under its key, or a GET of a start answered 202. What came of the write is kept (deps.walks, under
+ *  SIZE_FILE_PREFIX and the run), and every read after answers that with no call: each call on the computer keeps it
+ *  held for its minutes again, so a client reading in a loop would hold it on. Two first reads at once both write the
+ *  same bytes, and the one kept first answers both. `write` false: what was kept alone, for a computer not up. Swept
+ *  once its computer has ended (sweepWalks). */
+async function sizeFileOnce(call: Dispatch, deps: ComputersDeps, run: RunRead, write = true): Promise<string | null> {
+  if (sizedOf(run) === null) return null;
+  const key = `${SIZE_FILE_PREFIX}${run.run_id}`;
+  const kept = (row: unknown): string | null | undefined => (isObject(row as Json) ? (typeof (row as Json).file === "string" ? ((row as Json).file as string) : null) : undefined);
+  const had = kept(await deps.walks.get(key));
+  if (had !== undefined || !write) return had ?? null;
+  const file = await sizeFileOf(call, run);
+  return kept(await deps.walks.putIfAbsent(key, { file })) ?? file;
 }
 
 /** A provider's sizes for a computer of `kind` from `image` as a pick shows them (providerSizes): the range it sizes each
@@ -668,12 +687,22 @@ async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | 
 
 /** Every walk record written more than twice its start's deadline ago removed: its start is past its deadline, so any
  *  read finds it over from its runs and the clock, a stop or not. Run before each start, so the records left are those
- *  of the starts of the last two deadlines. */
-async function sweepWalks(deps: ComputersDeps): Promise<void> {
+ *  of the starts of the last two deadlines. A size file's write kept (sizeFileOnce) as old goes once its run has ended. */
+async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   const keep = 2 * walkMsOf(deps);
   const now = Date.now();
   const rows = await deps.walks.all({ prefix: WALK_PREFIX });
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
+  // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
+  // up that long is kept up by calls, and its next read must not write the file again.
+  const files = await deps.walks.all({ prefix: SIZE_FILE_PREFIX });
+  await Promise.all(
+    files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+      // A read refused another way says nothing of the run: kept for the next sweep.
+      const run = await readRun(call, row.key.slice(SIZE_FILE_PREFIX.length)).catch(() => null);
+      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+    }),
+  );
 }
 
 /** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
@@ -805,10 +834,11 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
 
 /** A computer up as a start answers it: its id, provider and kind, when it is let go if no call comes, what it got as its
  *  run reads it (image, gpu: null for the kind's default image, for no GPU), its size and where on it its programs read
- *  that (size_file: SIZE_FILE, written here, sizeFileOf; null for none), why it was picked, and what was tried. */
-const upAnswer = async (call: Dispatch, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
+ *  that (size_file: SIZE_FILE, written by the first read that finds it up, sizeFileOnce; null for none), why it was
+ *  picked, and what was tried. */
+const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOf(call, at.run), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}). */
 const startingAnswer = (first: string, kind: string, at: Extract<Step, { state: "starting" }>): Json => ({ id: first, kind, state: "starting", provider: at.provider, tried: at.tried });
@@ -818,7 +848,7 @@ async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kin
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   for (;;) {
     const at = await stepOf(call, deps, first, replay);
-    if (at.state === "up") return { status: 201, body: await upAnswer(call, at, kind, whyOf(at.provider)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
+    if (at.state === "up") return { status: 201, body: await upAnswer(call, deps, at, kind, whyOf(at.provider)), ...(replay ? { headers: { "idempotent-replayed": "true" } } : {}) };
     if (at.state === "over") throw at.refusal;
     await sleep(pollMs);
   }
@@ -836,7 +866,7 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
   if (!ask.wait) {
     const at = await stepOf(call, deps, made, true);
     if (at.state === "over") throw at.refusal;
-    return at.state === "up" ? { status: 201, body: await upAnswer(call, at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
+    return at.state === "up" ? { status: 201, body: await upAnswer(call, deps, at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
   }
   return untilDone(call, deps, made, ask.kind, () => "replayed", true);
 }
@@ -846,7 +876,7 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
 async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
   const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
-  await sweepWalks(deps);
+  await sweepWalks(call, deps);
 
   // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made.
   const made = key === undefined ? undefined : await madeUnder(call, key);
@@ -893,10 +923,11 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   return untilDone(call, deps, first, ask.kind, whyOf, false);
 }
 
-/** A held computer as GET /computers/held/{id} answers it. */
-const readOf = (run: RunRead): Json => ({
+/** A held computer as GET /computers/held/{id} answers it: its size_file sizeFileOnce's, written by this read when it
+ *  is the first to find the computer up (a start answered 202), never for one not up. */
+const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promise<Json> => ({
   id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null,
-  until: run.computer?.held?.until ?? null, image: imageOf(run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), run_status: run.status,
+  until: run.computer?.held?.until ?? null, image: imageOf(run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), size_file: await sizeFileOnce(call, deps, run, isUp(run)), run_status: run.status,
 });
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
@@ -904,11 +935,11 @@ const readOf = (run: RunRead): Json => ({
  *  its refusal. */
 async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Promise<HeldAnswer> {
   const run = await heldRunOf(call, runId);
-  if (!walkFirst(run)) return { status: 200, body: readOf(run) };
+  if (!walkFirst(run)) return { status: 200, body: await readOf(call, deps, run) };
   const at = await stepOf(call, deps, runId, false);
   if (at.state === "over") throw at.refusal;
   if (at.state === "starting") return { status: 202, body: startingAnswer(runId, String(run.computer?.kind ?? ""), at) };
-  return { status: 200, body: { ...readOf(at.run), tried: at.tried } };
+  return { status: 200, body: { ...(await readOf(call, deps, at.run)), tried: at.tried } };
 }
 
 /** GET /computers/held: the computers these routes started that are still held (GET /runs by their label, then GET
