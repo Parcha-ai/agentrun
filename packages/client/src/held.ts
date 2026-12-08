@@ -577,7 +577,8 @@ export class Computers {
     return new Computer(this, await this.backend.get(id));
   }
 
-  /** The computers held for you now; with `name`, those started under it. */
+  /** The computers held for you now, and those let go in the last day (`info.state` "ended", `info.ended_by`); with
+   *  `name`, those started under it. */
   async list(options: { name?: string } = {}): Promise<Computer[]> {
     return (await this.backend.list()).filter((one) => options.name === undefined || one.name === options.name).map((one) => new Computer(this, one));
   }

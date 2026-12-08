@@ -691,7 +691,8 @@ class Computers:
         return Computer(self, self.backend.get(id))
 
     def list(self, name: Optional[str] = None) -> List[Computer]:
-        """The computers held for you now; with `name`, those started under it."""
+        """The computers held for you now, and those let go in the last day (info["state"] "ended", info["ended_by"]);
+        with `name`, those started under it."""
         return [Computer(self, one) for one in self.backend.list() if name is None or one.get("name") == name]
 
     @staticmethod

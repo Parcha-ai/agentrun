@@ -22,7 +22,8 @@ a stream keeps its last 8 MiB), so the SDK's chunking and waiting run as they do
 The fake keeps the server's rules a launcher's tests rely on: a start under the same idempotency key is the same
 computer; `limits.max_seconds` ends a computer at its cap (fake.advance moves the clock), its commands killed and
 `ended_by` "cap"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or "cap")
-and run_status "cancelled", and refuses every call. `unsupported` plays an older server that refuses some of
+and run_status "cancelled", is listed a day after its end (as the server lists it), and refuses every call.
+`unsupported` plays an older server that refuses some of
 the contract's features ("name", "max_seconds", "volumes", "image", "port"), as NotSupportedYet."""
 
 from __future__ import annotations
@@ -99,6 +100,9 @@ no longer holds (`dropped`), as the computer does."""
 MAX_PUSHES = 8
 """How many uploads (tar.push.begin, not yet ended) the computer keeps open at once."""
 
+ENDED_LISTED_S = 24 * 3600
+"""How long a computer let go is still listed after its end, as the server lists it: a day."""
+
 _SIGNALS = {"TERM": signals.SIGTERM, "INT": signals.SIGINT, "HUP": signals.SIGHUP, "KILL": signals.SIGKILL}
 
 
@@ -168,6 +172,8 @@ class _Machine:
         self.processes: Dict[str, _Process] = {}
         self.pushes: Dict[str, Tuple[str, Path]] = {}
         self.uploads = 0
+        self.ended_at: Optional[float] = None
+        """When it ended, on the fake's clock; None while it is held."""
 
     def path(self, path: str) -> Path:
         clean = posixpath.normpath(posixpath.join("/work", path))
@@ -243,7 +249,9 @@ class _FakeBackend:
         return dict(self._machine(id, route="GET /computers/held/{id}", live=False).info)
 
     def list(self) -> List[JsonObject]:
-        return [dict(self.tick(one).info) for one in list(self.machines.values()) if self.tick(one).info["state"] != "ended"]
+        # As the server lists them: each held, and each let go in the last day (ENDED_LISTED_S), on the fake's clock.
+        listed = [self.tick(one) for one in list(self.machines.values())]
+        return [dict(one.info) for one in listed if one.ended_at is None or self.now() - one.ended_at <= ENDED_LISTED_S]
 
     def release(self, id: str) -> JsonObject:
         machine = self._machine(id, route="DELETE /computers/held/{id}", live=False)
@@ -390,15 +398,16 @@ class _FakeBackend:
         cap = machine.info.get("limits", {}).get("max_seconds")
         if cap is not None and alive >= cap:
             alive = cap
-            self._end(machine, "cap")
+            self._end(machine, "cap", machine.born + cap)
         machine.info["gpu_seconds"] = int(alive) * (machine.info["gpu"] or {"count": 0})["count"]
         return machine
 
-    def _end(self, machine: _Machine, why: str) -> None:
+    def _end(self, machine: _Machine, why: str, at: Optional[float] = None) -> None:
         if machine.info["state"] == "ended":
             return
         for process in machine.processes.values():
             process.stop()
+        machine.ended_at = self.now() if at is None else at
         machine.info.update(state="ended", until=None, run_status="cancelled", ended_by=why)
 
 
