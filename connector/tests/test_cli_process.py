@@ -15,6 +15,7 @@ import termios
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -26,6 +27,20 @@ from websockets.sync.server import unix_serve
 ROOT = Path(__file__).resolve().parents[1]
 # The device login scopes servers granted before the runs:* rename, which the connector still takes.
 LEGACY_DEVICE_SCOPE = "research:read research:write"
+
+
+def root_probe(peer):
+    """Send the two bare requests the host may send to a new loopback listener."""
+    for host in ["127.0.0.1", "localhost"]:
+        connection = HTTPConnection(host, peer.server.server_port, timeout=5)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status != 404:
+                raise AssertionError(f"bare loopback probe answered {response.status}, want 404")
+        finally:
+            connection.close()
 
 
 class TerminalProcess:
@@ -551,6 +566,7 @@ class CliProcessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["error"], "telemetry_unavailable")
                 self.assertEqual(result.stderr, "")
+        root_probe(peer)
         self.assertEqual(len(peer.requests), len(cases))
         self.assertTrue(all(row[1].endswith("/capabilities") and row[2] is None for row in peer.requests))
         self.assertIsNone(peer.connector)
@@ -991,6 +1007,7 @@ class CliProcessTests(unittest.TestCase):
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["error"], "device_invalid_response")
+                root_probe(peer)
                 self.assertEqual(len(peer.requests), 1)
                 self.assertFalse(target.requests)
 
