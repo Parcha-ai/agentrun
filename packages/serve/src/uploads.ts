@@ -584,8 +584,10 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  rejecting with the signal's reason; `again`: a file whose copy failed as `again.after` says is copied again, whole,
  *  after that pause, in a turn of its own (the wait holds none), until it lands, fails otherwise, its next try would
  *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
- *  replaces, so a later one lands the same bytes). */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain } = {}): Promise<void> {
+ *  replaces, so a later one lands the same bytes). `ready`: what the first write waits for (the workspace's `inputs/`
+ *  being made, on a remote disk) while the names are chosen; it rejecting is the copy failing. With it, each folder a
+ *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<void> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
@@ -595,8 +597,19 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   for (const file of files) {
     const segments = file.path.split("/");
     let dir = INPUTS_DIR;
-    for (const segment of segments.slice(0, -1)) dir = `${dir}/${free(await names(dir), segment, "dir")}`;
-    targets.push({ file, to: `${dir}/${free(await names(dir), segments.at(-1)!, "file")}` });
+    // On a remote disk (`ready`), a folder whose name was free where it goes is not there yet, so it is not listed.
+    let isNew = false;
+    for (const segment of segments.slice(0, -1)) {
+      const taken = await names(dir, isNew);
+      const before = taken.size;
+      dir = `${dir}/${free(taken, segment, "dir")}`;
+      isNew = ready !== undefined && taken.size > before;
+    }
+    targets.push({ file, to: `${dir}/${free(await names(dir, isNew), segments.at(-1)!, "file")}` });
+  }
+  if (ready) {
+    await ready;
+    await makeFolders(workspace, targets.map(({ to }) => to), signal);
   }
   let next = 0;
   // One file that fails stops the others before their next file: nothing more is written once the copy has failed.
@@ -650,6 +663,21 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   const settled = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(concurrency, targets.length)) }, worker));
   const first = settled.find((one): one is PromiseRejectedResult => one.status === "rejected");
   if (first) throw first.reason;
+}
+
+/** The folders under `inputs/` that `paths` go in, each made once, a level at a time from the top. Only a head start for
+ *  the files' writes, which make what is missing themselves: one that fails stops here, and nothing is thrown. */
+async function makeFolders(workspace: Workspace, paths: readonly string[], signal: AbortSignal | undefined): Promise<void> {
+  const levels: Set<string>[] = [];
+  for (const path of paths) {
+    const segments = path.split("/");
+    for (let depth = 2; depth < segments.length; depth++) (levels[depth - 2] ??= new Set()).add(segments.slice(0, depth).join("/"));
+  }
+  for (const level of levels) {
+    if (signal?.aborted) return;
+    const made = await Promise.allSettled([...level].map((dir) => workspace.mkdir(dir)));
+    if (made.some((one) => one.status === "rejected")) return;
+  }
 }
 
 /** At most `size` of the calls given to it running at once, the rest waiting in the order they came: a slot a call
@@ -729,13 +757,13 @@ export async function copyRunFiles(data: string, runId: string, workspace: Works
 type Kind = Entry["kind"];
 
 /** The names in each folder of `workspace`, by its path, each read once from its listing (none for a folder not there
- *  yet) and kept up to date with what the copy takes. */
-function takenNames(workspace: Workspace): (dir: string) => Promise<Map<string, Kind>> {
+ *  yet, and for one the caller says is new, which is not listed) and kept up to date with what the copy takes. */
+function takenNames(workspace: Workspace): (dir: string, isNew?: boolean) => Promise<Map<string, Kind>> {
   const folders = new Map<string, Promise<Map<string, Kind>>>();
-  return (dir) => {
+  return (dir, isNew = false) => {
     let names = folders.get(dir);
     if (!names) {
-      names = workspace.list(dir).then(
+      names = isNew ? Promise.resolve(new Map<string, Kind>()) : workspace.list(dir).then(
         (entries) => new Map(entries.map((entry) => [entry.name, entry.kind])),
         (error: unknown) => {
           if (isWorkspaceError(error, "NOT_FOUND")) return new Map<string, Kind>();

@@ -877,8 +877,9 @@ longest its event loop was held that minute).
 
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
-server says `run.create` and `run.queued`; the runner `runner.*`, `claim.*` and `child.spawn`; the run's process
-`child.*` (its imports, `child.import`, and its spec's reads); its computer `computer.*`, the vendor's own create steps as
+server says `run.create` and `run.queued` (and, before them, for a Mode 2 start with files, `run.files.disk`,
+`run.files.ready` and `run.files.copy`, its `count` of files and the longest one `waited` for a copy slot, in ms); the
+runner `runner.*`, `claim.*` and `child.spawn`; the run's process `child.*` (its imports, `child.import`, and its spec's reads); its computer `computer.*`, the vendor's own create steps as
 `computer.vendor.<step>`; and its loop `loop.*`, through `loop.model.first_token` and `loop.model.response`. A line
 carries only run ids, step names, vendor labels, counts and ms, and is said with `AGENTRUN_TELEMETRY=0` too.
 `node scripts/run-steps.mjs [--json] [--run <id>] [log]` reads a log (stdin when none is named) and prints each run's
