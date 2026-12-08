@@ -806,7 +806,8 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  A create or connect whose provider was not reached (launchUnreached) is tried again as `retry` says, each try a new
  *  request (retryRequestId), and only once the failed try left nothing up: after a failed create, every computer the
  *  provider lists under the claim's labels is deleted first if its server marker matches or is absent. A listing that
- *  fails ends the tries; a delete that fails is tried again while the budget has room for a new try, then ends them. A create it never answered that lands later is deleted by the provider as it lands. A
+ *  fails ends the tries; a delete that fails is tried again while the budget has room for a new try, then ends them, and
+ *  a listing or delete still unanswered when no new try could begin ends them too, never waited on past the budget. A create it never answered that lands later is deleted by the provider as it lands. A
  *  computer that was made but did not connect is tried again only once its delete answered ok. A later try's create is
  *  cut where the launch's budget (`retry.totalMs`) ends, and none begins with less than `retry.leastMs` of it left. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
  *  `request`: the first create's request, the claim's own unless given (pushRequestId). */
@@ -835,23 +836,32 @@ async function providerLaunch(
   // What a failed create left under the claim's labels, deleted: "nothing" only once the provider's listing answers and
   // every eligible computer it lists is deleted. A listing failure gives "kept", since a computer it could not list may
   // still be up. A delete that fails (a vendor busy with the sandbox's own state change answers 409 until it ends) is
-  // tried again every clearPauseMs while `room` says a new try could still begin after the wait, then gives "kept". A
-  // create the provider never answered and makes later is deleted by the provider as it lands (the computer package's
-  // hosted adapter).
-  const cleared = async (room: (wait: number) => boolean): Promise<"nothing" | "kept"> => {
+  // tried again every clearPauseMs while a new try could still begin after the wait, then gives "kept". Each listing and
+  // delete is waited on only while a new try could still begin (`roomMs`, the ms left before it no longer could): one
+  // that answers later gives "kept", and the delete goes on unwaited, so the cleanup never holds the start past its
+  // budget. A create the provider never answered and makes later is deleted by the provider as it lands (the computer
+  // package's hosted adapter).
+  const cleared = async (roomMs: (wait: number) => number): Promise<"nothing" | "kept"> => {
     const pauseMs = retry.clearPauseMs ?? CLEAR_PAUSE_MS;
+    const TOO_LATE = Symbol("too late");
+    const inTime = <T>(work: Promise<T>): Promise<T | typeof TOO_LATE> => {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<typeof TOO_LATE>((resolve) => (timer = setTimeout(resolve, Math.max(0, roomMs(0)), TOO_LATE)));
+      return Promise.race([work, late]).finally(() => clearTimeout(timer));
+    };
     try {
       for (;;) {
-        const listed = await provider.list(runLabels(claim.runId, claim.epoch), signal ? { signal } : {});
-        if (!listed.ok) return "kept";
+        const listed = await inTime(provider.list(runLabels(claim.runId, claim.epoch), signal ? { signal } : {}));
+        if (listed === TOO_LATE || !listed.ok) return "kept";
         let left = false;
         for (const one of listed.value) {
           if (!runServerMatches(one.labels, serverId)) continue;
-          const gone = await provider.release(one.ref, "delete");
+          const gone = await inTime(provider.release(one.ref, "delete"));
+          if (gone === TOO_LATE) return "kept";
           if (!gone.ok && gone.error.code !== "not_found" && gone.error.code !== "gone") left = true;
         }
         if (!left) return "nothing";
-        if (aborted() || !room(pauseMs)) return "kept";
+        if (aborted() || roomMs(pauseMs) <= 0) return "kept";
         await launchPause(pauseMs, signal);
       }
     } catch {
@@ -861,12 +871,13 @@ async function providerLaunch(
   for (let times = 0; ; times++) {
     // A failed try's error, tried again where its provider was not reached, there are tries left, the claim still holds
     // and enough of the budget is left; else what the launch throws.
-    const again = async (error: ComputerError, left: (room: (wait: number) => boolean) => Promise<"nothing" | "kept">): Promise<boolean> => {
+    const again = async (error: ComputerError, left: (roomMs: (wait: number) => number) => Promise<"nothing" | "kept">): Promise<boolean> => {
       const pauseMs = retry.pausesMs[times];
       // The budget read before the cleanup and again after it and the pause, so no try begins with less than leastMs left.
-      const inBounds = (wait: number): boolean => budgetLeft() - wait >= Math.max(1, retry.leastMs);
+      const roomMs = (wait: number): number => budgetLeft() - wait - Math.max(1, retry.leastMs);
+      const inBounds = (wait: number): boolean => roomMs(wait) >= 0;
       if (pauseMs === undefined || !launchUnreached(error) || aborted() || !inBounds(pauseMs)) return false;
-      if ((await left((wait) => inBounds(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
+      if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
       log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);

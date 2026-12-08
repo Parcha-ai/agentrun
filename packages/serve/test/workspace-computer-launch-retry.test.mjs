@@ -307,3 +307,14 @@ test("a second hung try is not followed by a third once less than leastMs of the
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"], "no third try with under leastMs left");
 });
+
+test("a leftover's delete that answers past the budget is not waited on: the start fails inside its budget, and never makes a second computer", async () => {
+  const leftover = [{ ref: { id: "late", name: "late" }, labels: {}, state: "starting" }];
+  const began = Date.now();
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: leftover, slowRelease: 5_000 }, { retry: { pausesMs: [1, 1], leastMs: 100, totalMs: 400, clearPauseMs: 20 } });
+  await assert.rejects(made, /couldn't be reached/);
+  const took = Date.now() - began;
+  assert.ok(took < 1_500, `the start ended inside its budget, not after the 5 s delete: ${took} ms`);
+  assert.deepEqual(record.requests, ["run-1#3"], "no create while the leftover may be up");
+  assert.deepEqual(record.released, [["late", "delete"]], "the delete was asked once, and left to finish");
+});
