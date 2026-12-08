@@ -174,6 +174,52 @@ test("served: computers_exec answers a client without tasks the process's id and
   assert.deepEqual((await plainClient.tool("computers_release", { id: third.id })).structuredContent.processes, []);
 });
 
+test("served: a command started while its computer's release reads the ones before it is refused and killed, never answered and then lost: each exec and the release are ordered through one store row per computer", { timeout: 120_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const { server } = await heldServer(t, { seam });
+  const mcp = caller(server);
+  const got = (await mcp.tool("computers_start", { kind: "desktop" })).structuredContent;
+  const box = seam.boxes[0];
+  const procs = new Map();
+  const signals = [];
+  let next = 8;
+  box.overrides["process.start"] = ({ argv }) => {
+    const id = `p${next++}`;
+    procs.set(id, { id, argv, running: true, signal: null, startedAt: Date.now() });
+    return { id, pid: 70 + next };
+  };
+  box.overrides["process.read"] = ({ offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: true, size: 0 });
+  box.overrides["process.signal"] = (params) => {
+    signals.push(params);
+    const one = procs.get(params.id);
+    if (one && params.signal === "KILL") Object.assign(one, { running: false, signal: "KILL" });
+    return {};
+  };
+  // The release's first read of a command exec started: another exec starts on the computer then, and is answered,
+  // before that read is.
+  let armed = false;
+  let late;
+  box.overrides["process.list"] = async () => {
+    if (armed && late === undefined) {
+      late = fetch(`${server.baseUrl}/computers/held/${got.id}/exec`, { method: "POST", headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" }, body: JSON.stringify({ argv: ["sleep", "301"] }) })
+        .then(async (res) => ({ status: res.status, body: await res.json() }));
+      await late;
+    }
+    return { processes: [...procs.values()].map((one) => ({ id: one.id, pid: 77, argv: one.argv, argvClipped: false, pty: false, running: one.running, exitCode: null, signal: one.signal, startedAt: one.startedAt, endedAt: one.running ? null : one.startedAt + 1 })), truncated: false, next: 1 };
+  };
+  const first = await mcp.tool("computers_exec", { id: got.id, argv: ["sleep", "300"] });
+  assert.equal(first.taskId, `exec:${got.id}:p8`, JSON.stringify(first));
+  armed = true;
+  const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
+  assert.ok(late, "the release read the command before it");
+  const lateAnswer = await late;
+  assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], `the exec that started once the release had begun is refused, never answered a process its release then loses: ${JSON.stringify(lateAnswer)}`);
+  assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
+  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
+  const read = await fetch(`${server.baseUrl}/computers/held/${got.id}/exec/p9`, { headers: { authorization: `Bearer ${server.token}` } });
+  assert.equal(read.status, 404, "nothing kept of a command refused");
+});
+
 /** An exec task's computer route, scripted: process.list and process.read answer `state`'s process, and `status`
  *  overrides the call route's answer (a computer let go). GET /computers/held/run-1/exec/{process} answers `state.kept`
  *  (the end its release kept), 404 when there is none. */

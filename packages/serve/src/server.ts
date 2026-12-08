@@ -7222,8 +7222,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           refusePastCap(run, Date.now());
           const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
-          // Kept as started, so the computer's release keeps its end for its task and GET (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") await execStarted(heldComputers, run.run_id, started.process_id);
+          // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
+          // release began first (computers-held.ts execStarted).
+          if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
           return send(res, 200, started, { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;

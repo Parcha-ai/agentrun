@@ -622,12 +622,14 @@ test("a command's kept end goes once its keep is over (EXEC_KEEP_MS, a test's ti
   const key = (processId) => `computers.exec.${got.id}.${processId}`;
   await routes.walks.putIfAbsent(key("p1"), { started_at: 1, end: { exit_code: 0, signal: null, ended_by: "itself" } });
   await routes.walks.putIfAbsent(key("p2"), { started_at: 2 });
-  const execRows = () => [...routes.walks.rows.keys()].filter((one) => one.startsWith("computers.exec.")).sort();
+  // Its commands' rows and its exec gate (computers.execgate.<id>, closed by the release).
+  const execRows = () => [...routes.walks.rows.keys()].filter((one) => one.startsWith("computers.exec")).sort();
   const sweep = () => routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5, execKeepMs: 10 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   await sweep();
   assert.deepEqual(execRows(), [key("p2")], "the end kept past its keep goes; a command with none kept stays while its computer is held");
   await routes.route("releaseHeldComputer", { id: got.id });
+  assert.ok(execRows().includes(`computers.execgate.${got.id}`), JSON.stringify(execRows()));
   await new Promise((resolve) => setTimeout(resolve, 20));
   await sweep();
   assert.deepEqual(execRows(), [], "and goes once its computer's run has ended");
