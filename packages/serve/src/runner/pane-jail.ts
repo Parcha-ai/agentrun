@@ -276,10 +276,13 @@ export async function jailedProcessOf(jail: number, waitMs = CHILD_WAIT_MS): Pro
   const end = Date.now() + waitMs;
   for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
     // Read again each time: a terminal's host may hand over the jail's pid before its exec, while it still runs the
-    // host's own command line.
+    // host's own command line. Read before and after its children, and the look counts only if the two agree: the jail
+    // execs once, so then every child read in between was forked from the jail's own command line or from none.
     const own = await cmdlineOf(jail);
     const children = await childrenOf(jail);
-    const ran = (await Promise.all(children.map(async (pid) => [pid, await cmdlineOf(pid)] as const))).filter(([, line]) => line !== undefined && line !== own).map(([pid]) => pid);
+    const lines = await Promise.all(children.map(async (pid) => [pid, await cmdlineOf(pid)] as const));
+    const same = own !== undefined && (await cmdlineOf(jail)) === own;
+    const ran = same ? lines.filter(([, line]) => line !== undefined && line !== own).map(([pid]) => pid) : [];
     if (ran.length > 0) {
       const started = await Promise.all(ran.map(async (pid) => [pid, (await parentOf(pid))?.start ?? Number.POSITIVE_INFINITY] as const));
       return started.reduce((first, each) => (each[1] < first[1] ? each : first))[0];
