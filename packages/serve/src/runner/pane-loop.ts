@@ -21,7 +21,7 @@
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { SECRET_AUDIT } from "../timeline/index.js";
+import { HOST_PHASE, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -63,7 +63,7 @@ import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
 import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions, type PaneServer, type PaneServerTool } from "./pane-mcp.js";
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
-import { PANE_STATE, PANE_STATE_BUDGET, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
+import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -308,7 +308,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // snapshot of each.
             const stateRecords = previous.filter((entry) => entry.kind === PANE_STATE).map((entry) => (entry.data ?? {}) as Record<string, unknown>);
             const acp = driver.state ? await import("@parcha/agentrun-harness-acp") : undefined;
-            if (driver.state && acp) acp.restoreState(sessionHome, stateRecords);
+            // Past a claim's budget, its files come back as of the last take the journal holds, never none.
+            if (driver.state && acp) acp.restoreState(sessionHome, stateRecords, { lastGood: true });
             // Its real path, taken now, before the CLI starts: the mirror reads beneath it alone (mirrorThreads).
             await mkdir(sessionHome, { recursive: true, mode: 0o700 });
             const sessionHomeReal = await realpath(sessionHome);
@@ -779,9 +780,26 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // stored. A take whose append failed is forgotten (the mirror made again from what was stored), so the next
             // take sends its pieces again.
             const stored = [...stateRecords];
+            // This claim's start: its mirror's budget counts from here (STATE_BASE), so a run woken or moved again and
+            // again keeps its conversation. One that can't be written leaves the budget counting the run's whole journal.
+            if (driver.state && acp) {
+              try {
+                await append(PANE_STATE, acp.STATE_BASE);
+                stored.push(acp.STATE_BASE);
+              } catch (error) {
+                host.log?.(`pane ${claim.runId}: the state's claim base could not be written; this claim's budget counts the run's whole journal: ${(error as Error)?.message ?? error}`);
+              }
+            }
+            // Its log line names the run and the bytes; its words (the budget or the run's ceiling passed) go in the run's
+            // timeline too, once: the mirror stops at either.
+            const stateLog = (message: string, fields?: Record<string, unknown>) => host.log?.(`pane ${claim.runId}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+            const stateSay = (words: string) => {
+              host.log?.(`pane ${claim.runId}: ${words}`);
+              void append(HOST_PHASE, { summary: words, at: Date.now() }).catch(() => undefined);
+            };
             const stateMirror = () =>
               driver.state && acp
-                ? new acp.StateMirror(sessionHomeReal, driver.state.paths, new Set(driver.state.skip ?? []), stored, (message) => host.log?.(`pane ${claim.runId}: ${message}`), (words) => host.log?.(`pane ${claim.runId}: ${words}`), PANE_STATE_BUDGET)
+                ? new acp.StateMirror(sessionHomeReal, driver.state.paths, new Set(driver.state.skip ?? []), stored, stateLog, stateSay, PANE_STATE_BUDGET, PANE_STATE_CEILING)
                 : undefined;
             let snapshot = stateMirror();
             const snap = async () => {

@@ -43,20 +43,6 @@ export function execParams(args: Json): { params: Json } | { issue: ExecIssue } 
   return { params: { argv, ...(cwd === undefined ? {} : { cwd }), ...(env === undefined ? {} : { env }) } };
 }
 
-/** The methods whose params start a program, and so take an env (protocol.ts ExecRunParams, ProcessStartParams). */
-const STARTS = new Set(["exec.run", "process.start"]);
-
-/** POST /computers/held/{id}/call's body, on a computer sized `env` (computers-held.ts sizeEnv): an exec.run or a
- *  process.start gets that env under its own params.env, which wins a name both set, as execRoute's command does. Any
- *  other method, no size, params not an object, or an env not an object goes as sent, the computer refusing what it
- *  refused before. */
-export function sizedCall(body: unknown, env: Readonly<Record<string, string>>): unknown {
-  if (!Object.keys(env).length || !isObject(body) || !STARTS.has(String(body.method)) || !isObject(body.params)) return body;
-  const own = body.params.env;
-  if (own !== undefined && !isObject(own)) return body;
-  return { ...body, params: { ...body.params, env: { ...env, ...(own ?? {}) } } };
-}
-
 /** A call route's answer (`{ok: true, value}` or `{ok: false, error}`, the computer's own) as a ProcessCall's: its
  *  value; the computer's refusal is 424 upstream_failed in its words, its error in details.computer_error. */
 export function valueOf(method: string, answered: unknown): Json {

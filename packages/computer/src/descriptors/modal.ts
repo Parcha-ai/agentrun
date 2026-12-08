@@ -30,10 +30,7 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
-// With no size asked its create sizes the computer at serve's box size, 2 CPUs and 4 GiB (modal.ts create:
-// `req.cpus ?? DEFAULT_CPUS`, `req.memoryMb ?? DEFAULT_MEMORY_MB`, drift.ts; route-size.test.mjs holds the two
-// equal): that is its default. A descriptor imports no adapter module, so the numbers are written here.
-const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } }, default: { name: "default", cpus: 2, memoryGb: 4 } };
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } } };
 
 export const MODAL = defineProvider({
 	id: "modal",
