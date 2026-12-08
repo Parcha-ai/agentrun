@@ -58,7 +58,7 @@ export type { ComputerSettingKind, KindCapabilities, ProviderEntry, ShellPlace }
  *  also gives the run no shell, and leaves the run's folder mounted where the computer mounts it (the mount is serve's
  *  own calls). A desktop's, a phone's or a browser's `record`: the claim
  *  records its screen (computer-for-claim.ts, computer-record.ts). */
-export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
+export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
 
 /** Whether a computer (or its setting) takes its agent's programs away: `exec: false`. Only a desktop or a phone takes
  *  `exec` (computer-setting.ts refuses it on any other kind at save), so a computer without programs is one of those. */
@@ -215,13 +215,13 @@ export type ClaimSide = {
    *  `persistent`: the agent's own computer, which that configuration keeps (and which mounts no run's folder). `lazy`: a
    *  sandbox made at the run's first call of it, not now (LazyStart: no `mount` is given then); the launched one says
    *  so (LaunchedComputer.lazy). */
-  launch(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly mount?: MountSpec; readonly gpu?: GpuSpec; readonly size?: ComputerSize; readonly persistent?: true; readonly lazy?: LazyStart; readonly signal?: AbortSignal }): Promise<LaunchedComputer>;
+  launch(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly mount?: MountSpec; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly lazy?: LazyStart; readonly signal?: AbortSignal }): Promise<LaunchedComputer>;
   /** The computer an earlier claim of the run kept at its park (computer-kept.ts), attached again in place of a launch,
    *  or undefined to launch one. Asked first: a computer attached again mounts what it mounted, so no mount is made for
    *  it, and its mount reads back under `epoch`, the claim epoch its labels carry. `folder`: the kind of the run's folder
    *  in it, where it holds one: only a computer kept holding the folder so is taken back (computer-kept.ts Kept.folder),
    *  and a new one in place of it, once its provider loses it, holds the same. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -606,6 +606,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     if (refused) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: ${refused.words}. Change the GPUs or the provider for this agent's computer in ${SETTINGS}.` };
   }
 
+  // Its named volumes, a sandbox's alone: only where the configuration the setting selected mounts them.
+  const volumes = kind === "sandbox" && setting.volumes ? { ...setting.volumes } : undefined;
+  if (volumes && configuration.volumes === undefined) return { refused: `${aLabel(entry.label, true)} sandbox mounts no named volumes: remove them, or pick a provider that mounts them (GET /v2/computers/providers says which), for this agent's computer in ${SETTINGS}.` };
+
   // Its size, a sandbox's or a desktop's: fitted as the router fits it (offerOf), against the configuration the setting's
   // image and GPUs select: an exact type's own size where its image names one, a GPU's where the provider fixes it, else
   // its catalog's (the range's, or the smallest named size that holds the CPUs and memory). A range's or a named size is
@@ -656,7 +660,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const failure = (error: unknown, lead: string, site: string, provider = entry.label, what: string = kind): Error =>
         unavailable(`${lead}: ${isOwnWords(error) ? error.message : providerFailed(error, { provider, kind: what, site }, told).words}`);
       // A computer kept at the run's park, attached again: it mounts what it mounted, read back under its own epoch.
-      const again = await side.reattach?.(entry, { kind, keys, configuration, ...(folder ? { folder } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
+      const again = await side.reattach?.(entry, { kind, keys, configuration, ...(folder ? { folder } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(volumes ? { volumes } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
       // The run's disk as the claim keeps the folder on it. A synced folder's store: for a new computer, listed and held
       // to the caps before it is rented. Under an Archil mount, its sync.json emptied here and written again at the park
       // and release.
@@ -758,7 +762,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const mount = later ? undefined : await readied();
         try {
           const at = stepNow();
-          launched = await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(later ? { lazy: later } : {}), ...(signal ? { signal } : {}) });
+          launched = await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(volumes ? { volumes } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(later ? { lazy: later } : {}), ...(signal ? { signal } : {}) });
           // The whole launch (image, vendor, connect): its parts are the computer.* marks inside it. A lazy sandbox's
           // launch makes nothing: its parts are marked at the run's first call of it.
           mark("computer.launch", at, { vendor: entry.id, ...(later ? { lazy: 1 } : {}) });

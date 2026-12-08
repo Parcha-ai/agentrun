@@ -134,6 +134,11 @@ export const ERROR_STATUS = {
   computer_unavailable: 409,
   computer_cleanup_unconfirmed: 409,
   computer_not_released: 409,
+  // A named volume's delete (computers-held.ts) while a computer not ended mounts it (details.ids).
+  volume_in_use: 409,
+  // A push (computers-push.ts) the held computer refused to unpack, in its words (details.code, the protocol's): what was
+  // unpacked before it stays.
+  push_refused: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

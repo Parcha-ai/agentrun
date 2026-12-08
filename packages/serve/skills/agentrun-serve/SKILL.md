@@ -365,6 +365,9 @@ levels, default model and console address. The other tools:
 | `computers_start` | Gets a computer (`kind`, and what it needs: `gpu`, `image`, `isolation`, a size) and waits until it is up; answers its `id`. |
 | `computers_call` | Sends the computer one protocol call: `exec.run`, `files.*`, `screen.shot`, `input.*`. |
 | `computers_exec` | Starts a long command in the background (`argv`); the computer stays held while it runs. |
+| `computers_push` | Unpacks a tar of your code into a folder on the computer (`tar_base64`, or an https `url`); the same files again answer `unchanged`. |
+| `computers_volumes` | The named volumes a start's `volumes` made, and which computers mount each. |
+| `computers_volume_delete` | Deletes a named volume and its files, once no computer mounts it. |
 | `computers_list` | The computers you started that are still held. |
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 

@@ -1,0 +1,151 @@
+// POST /v2/computers/held/{id}/push: a folder of code onto a held computer in one request. The body is a tar archive
+// (gzip or not: its first bytes say), unpacked into `to` by the computer's own tar.push (the computer package's
+// pushTar, each write a protocol call on the computer's call route, as computers_call's are). What it holds is read
+// first: files, folders and symbolic links alone, by relative names with no `..` part; the names `ignore` matches left
+// out. Its files_hash is a sha256 over what is pushed (filesHash), so the same tree has the same hash however it was
+// archived (the order of its entries, their times, their owners, gzip or not), and a push whose files_hash is the
+// last one's into the same folder of the same computer answers `unchanged: true` and sends nothing, unless `force`.
+// The files the archive does not name are left as they are in `to`: a push adds and replaces, never deletes.
+import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { type ComputerClient, pushTar, type TarEntry, tarOf, untar, type WholeTarEntry } from "@parcha/agentrun-computer";
+import { ApiError, invalid } from "./errors.js";
+import type { Settings } from "./store/index.js";
+import { isObject, type Json } from "./validate.js";
+
+/** The most bytes a push's body has, and its archive once unzipped: what is read is held in memory whole. */
+export const MAX_PUSH_BYTES = 256 * 1024 * 1024;
+/** The most `ignore` patterns a push takes, and the most characters of one. */
+export const MAX_IGNORE = 100;
+const MAX_PATTERN = 256;
+
+/** One entry of a push, as filesHash reads it: its name relative to `to`, its kind, its permission bits, and a file's
+ *  bytes or a link's target. */
+type Pushed = { name: string; type: "file" | "dir" | "symlink"; mode: number; body?: Uint8Array; link?: string };
+
+/**
+ * A push's files_hash: sha256, hex, over its entries sorted by name (byte order), each written as its kind's letter (f a
+ * file, d a folder, l a symbolic link), a NUL, its name, a NUL, its permission bits in octal, a NUL, and a file's length
+ * in decimal, a NUL and its bytes, or a link's target; then a NUL. Times, owners and the archive's order are no part of it.
+ */
+const LETTER = { file: "f", dir: "d", symlink: "l" } as const;
+export function filesHash(entries: readonly Pushed[]): string {
+  const hash = createHash("sha256");
+  const sorted = [...entries].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+  for (const entry of sorted) {
+    hash.update(`${LETTER[entry.type]}\0${entry.name}\0${entry.mode.toString(8)}\0`);
+    if (entry.type === "file") hash.update(`${entry.body!.length}\0`).update(entry.body!);
+    if (entry.type === "symlink") hash.update(entry.link!);
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Whether `name` (a relative path, `/`-separated) is one `pattern` leaves out: the pattern matches the name or a folder
+ * above it. `*` matches within one part, `**` across parts, `?` one character; a pattern with no `/` matches any one part
+ * (`node_modules`, `*.pyc`), one with a `/` the path from the top (`build/out`, `docs/**`). A trailing `/` is dropped.
+ */
+export function ignored(name: string, patterns: readonly RegExp[]): boolean {
+  const parts = name.split("/");
+  return patterns.some((pattern) => parts.some((_, i) => pattern.test(parts.slice(0, i + 1).join("/")) || pattern.test(parts[i]!)));
+}
+
+/** `ignore`'s patterns as ignored() matches them, each a whole-text match; each one checked (422 on `ignore`). ignored()
+ *  tries each on every path from the top and on every one part, so one with a `/` can only match a path from the top. */
+export function ignorePatterns(given: unknown): RegExp[] {
+  if (given === undefined) return [];
+  const list = typeof given === "string" ? [given] : given;
+  if (!Array.isArray(list) || list.length > MAX_IGNORE || list.some((one) => typeof one !== "string" || one === "" || one.length > MAX_PATTERN || one.includes("\0"))) {
+    throw invalid([{ field: "ignore", reason: "wrong_type", message: `ignore is up to ${MAX_IGNORE} patterns, each 1 to ${MAX_PATTERN} characters: node_modules, *.pyc, build/out, docs/**` }]);
+  }
+  return (list as string[]).map((one) => {
+    const pattern = one.replace(/^\.\//, "").replace(/\/+$/, "");
+    const body = pattern.split("**").map((piece) => piece.split("*").map((bit) => bit.split("?").map((text) => text.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("[^/]")).join("[^/]*")).join(".*");
+    return new RegExp(`^${body}$`);
+  });
+}
+
+/** A body as the archive it holds: gunzipped where it starts as gzip does (1f 8b), at most MAX_PUSH_BYTES. */
+function archiveOf(body: Buffer): Buffer {
+  if (body.length < 2 || body[0] !== 0x1f || body[1] !== 0x8b) return body;
+  try {
+    return gunzipSync(body, { maxOutputLength: MAX_PUSH_BYTES });
+  } catch (error) {
+    const over = (error as { code?: string }).code === "ERR_BUFFER_TOO_LARGE";
+    throw over ? new ApiError("payload_too_large", `the archive unzips past ${MAX_PUSH_BYTES} bytes`, { details: { limit: "max_push_bytes" } }) : new ApiError("bad_request", `the body starts as gzip and does not unzip: ${(error as Error).message}`);
+  }
+}
+
+/** A name as the push keeps it: `./` and trailing `/` dropped; undefined for the top folder itself. One that is absolute
+ *  or has a `..` part is refused, as computerd would refuse it. */
+function nameOf(entry: TarEntry): string | undefined {
+  const name = entry.name.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  if (name === "" || name === ".") return undefined;
+  if (name.startsWith("/") || name.split("/").some((part) => part === ".." || part === "")) throw new ApiError("bad_request", `the archive names ${JSON.stringify(entry.name)}: a push's names are relative, with no .. part`);
+  return name;
+}
+
+/** What a push sends: the body's entries (files, folders and links), those `ignore` matches left out, as one archive,
+ *  and their files_hash, count and bytes. An archive it cannot read, or one with another kind of entry (a hard link, a
+ *  device), is refused (400). */
+export function pushOf(body: Buffer, patterns: readonly RegExp[]): { tar: Buffer; filesHash: string; files: number; bytes: number } {
+  let entries: TarEntry[];
+  try {
+    entries = untar(archiveOf(body));
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError("bad_request", `the body is no tar archive this server reads: ${(error as Error).message}`);
+  }
+  const kept: Pushed[] = [];
+  for (const entry of entries) {
+    const name = nameOf(entry);
+    if (name === undefined || ignored(name, patterns)) continue;
+    if (entry.type === "other") throw new ApiError("bad_request", `the archive holds ${JSON.stringify(entry.name)}, which is no file, folder or symbolic link: a push takes those alone`);
+    kept.push({ name, type: entry.type, mode: entry.mode & 0o7777, ...(entry.type === "file" ? { body: entry.body ?? new Uint8Array() } : {}), ...(entry.type === "symlink" ? { link: entry.link ?? "" } : {}) });
+  }
+  const files = kept.filter((one) => one.type === "file");
+  const tar = tarOf(kept.map((one): WholeTarEntry => ({ ...one, mtime: 0 })));
+  return { tar, filesHash: filesHash(kept), files: files.length, bytes: files.reduce((sum, one) => sum + one.body!.length, 0) };
+}
+
+/** Where the last push into a folder of a computer is kept (deps.walks), under its run and the folder. */
+export const PUSH_PREFIX = "computers.push.";
+const pushKey = (runId: string, to: string): string => `${PUSH_PREFIX}${runId}.${createHash("sha256").update(to).digest("hex").slice(0, 16)}`;
+
+/** What POST /computers/held/{id}/push asks, from its query: `to` (an absolute folder), `ignore` (each one), `force`. */
+export function pushAsk(query: URLSearchParams): { to: string; patterns: RegExp[]; force: boolean } {
+  const to = query.get("to");
+  const force = query.get("force");
+  const issues = [
+    to === null ? { field: "to", reason: "missing", message: "to is the folder on the computer the archive unpacks into: an absolute path, made where missing" } : !to.startsWith("/") || to.includes("\0") || to.split("/").includes("..") ? { field: "to", reason: "invalid", message: "to is an absolute path with no .. part" } : undefined,
+    force === null || force === "true" || force === "false" ? undefined : { field: "force", reason: "wrong_type", message: "force is true (push even when files_hash is the last push's) or false" },
+  ].filter((one) => one !== undefined);
+  if (issues.length) throw invalid(issues);
+  // Patterns comma-separated, the parameter repeated or both (a client that sends one value a parameter sends a list so).
+  const ignore = query.getAll("ignore").flatMap((one) => one.split(",")).filter((one) => one !== "");
+  return { to: to!, patterns: ignorePatterns(ignore.length === 0 ? undefined : ignore), force: force === "true" };
+}
+
+/**
+ * The push of `body` onto computer `runId` (`client`: its protocol calls), as POST /computers/held/{id}/push answers
+ * it: {id, to, files_hash, files, bytes, unchanged, entries}. Unchanged, nothing is sent and entries is 0. The push's
+ * files_hash is kept (deps.walks) once the computer has unpacked it whole; a push that failed keeps none, so the next
+ * one is sent. The computer's refusal is 409 with its words.
+ */
+export async function pushAnswer(client: { call: (method: string, params: Json) => Promise<unknown> }, walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, runId: string, body: Buffer, query: URLSearchParams): Promise<Json> {
+  const ask = pushAsk(query);
+  const push = pushOf(body, ask.patterns);
+  const key = pushKey(runId, ask.to);
+  const had = await walks.get(key);
+  const same = isObject(had as Json) && (had as Json).files_hash === push.filesHash && (had as Json).to === ask.to;
+  const answer = { id: runId, to: ask.to, files_hash: push.filesHash, files: push.files, bytes: push.bytes };
+  if (same && !ask.force) return { ...answer, unchanged: true, entries: 0 };
+  // The call route answers a protocol answer ({ok, value} or {ok: false, error}), the shape a ComputerClient's call has.
+  const pushed = await pushTar(client as unknown as ComputerClient, ask.to, push.tar);
+  if (!pushed.ok) throw new ApiError("push_refused", `the computer did not take the push into ${ask.to}: ${pushed.error.message}`, { details: { id: runId, code: pushed.error.code } });
+  const now = { to: ask.to, files_hash: push.filesHash };
+  if (had === undefined) await walks.putIfAbsent(key, now);
+  else await walks.replaceIf(key, had, now);
+  return { ...answer, unchanged: false, entries: pushed.value.entries };
+}

@@ -66,6 +66,49 @@ export interface ComputerSpec {
 	 * not declare in words before a vendor call; a provider that declares no gpu refuses any.
 	 */
 	gpu?: GpuSpec;
+	/**
+	 * Named volumes of the provider's account, by the absolute path each is mounted at: made where the account has none
+	 * of that name, and kept when the computer ends (deleteVolume deletes one). check() refuses them (checkVolumes) on a
+	 * provider that declares no volumes.
+	 */
+	volumes?: Record<string, string>;
+}
+
+/** A volume's name, as every provider that declares volumes takes it: a letter or digit, then letters, digits, dots,
+ *  underscores and dashes, 63 at most (Modal's object names are under 64 of these). */
+export const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+/** The most volumes one computer mounts. */
+export const MAX_VOLUMES = 8;
+/** Where no volume is mounted: the system's own trees, and the run's folder. */
+const VOLUME_BARRED = ["/proc", "/sys", "/dev", "/boot", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/usr", "/run", "/var/run", "/workspace"];
+
+/**
+ * The one volumes rule every provider's check() shares, with no vendor call: none given is no refusal; given, an object
+ * of at most MAX_VOLUMES absolute, normal paths (no `.` or `..` part, no `//`, not `/`, outside VOLUME_BARRED, and not
+ * `home`, the computer's home, or a folder above it: one inside it is fine) to names VOLUME_NAME takes, no name twice
+ * and no path inside another; a provider that declares no volumes refuses any.
+ */
+export function checkVolumes(volumes: unknown, { volumes: offered }: Pick<ComputerCapabilities, "volumes">, home: string): Refusal[] {
+	if (volumes === undefined) return [];
+	const refuse = (message: string): Refusal[] => [{ field: "volumes", message }];
+	if (offered === undefined) return refuse("this provider keeps no named volumes: ask a provider that declares volumes (capabilities().volumes)");
+	if (typeof volumes !== "object" || volumes === null || Array.isArray(volumes)) return refuse("volumes maps each absolute path to the name of the volume mounted there");
+	const entries = Object.entries(volumes as Record<string, unknown>);
+	if (entries.length === 0 || entries.length > MAX_VOLUMES) return refuse(`volumes mounts 1 to ${MAX_VOLUMES} volumes`);
+	const names = new Set<string>();
+	for (const [path, name] of entries) {
+		const parts = path.split("/").slice(1);
+		if (!path.startsWith("/") || path === "/" || parts.some((part) => part === "" || part === "." || part === "..") || path.includes("\0")) return refuse(`volume path ${JSON.stringify(path)} is not an absolute path with no empty, . or .. part, other than /`);
+		const under = (root: string) => path === root || path.startsWith(`${root}/`);
+		const barred = VOLUME_BARRED.find(under) ?? (path === home || home.startsWith(`${path}/`) ? home : undefined);
+		if (barred !== undefined) return refuse(`volume path ${JSON.stringify(path)} is ${barred === home ? `the computer's home ${home}, or above it` : `under ${barred}`}, where no volume is mounted`);
+		if (typeof name !== "string" || !VOLUME_NAME.test(name)) return refuse(`volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
+		if (names.has(name)) return refuse(`volume ${name} is mounted twice: one path for each volume`);
+		names.add(name);
+		const outer = entries.find(([other]) => other !== path && path.startsWith(`${other}/`));
+		if (outer !== undefined) return refuse(`volume path ${JSON.stringify(path)} is inside ${JSON.stringify(outer[0])}, another volume's`);
+	}
+	return [];
 }
 
 /** A computer's GPUs: one type, and how many of it. */
@@ -227,6 +270,9 @@ export interface ComputerCapabilities {
 	vendorAgentPorts?: number[];
 	/** The GPUs spec.gpu may ask for. Absent: none, and check() refuses any spec.gpu. */
 	gpu?: GpuCapability;
+	/** Present when spec.volumes is taken: the account's named volumes, made when missing and kept past the computer
+	 *  (deleteVolume). `via`: what they are, in words. Absent: check() refuses any spec.volumes. */
+	volumes?: { via: string };
 	/** With kind browser: what its sessions offer beyond the protocol, which spec.browser asks for. */
 	browser?: BrowserFeatures;
 }
@@ -628,4 +674,10 @@ export interface ComputerProvider {
 	 * optional for every other.
 	 */
 	prepareImage?(context?: CallContext & { onWait?: (making: "build" | "pull", tag: string) => void }): Promise<Result<string>>;
+	/**
+	 * Deletes the account's volume `name` (spec.volumes), its files with it: ok with whether there was one (a name the
+	 * account has none of is ok, deleted false). The vendor's refusal of a volume still mounted is an error in words.
+	 * A provider that declares volumes has it.
+	 */
+	deleteVolume?(name: string, context?: CallContext): Promise<Result<{ deleted: boolean }>>;
 }

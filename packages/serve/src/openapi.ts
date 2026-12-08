@@ -105,7 +105,8 @@ import { ARCHIL_S3_URLS } from "./archil-settings.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { LEARNING_CHILD_MS } from "./learning-work.js";
-import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, ISOLATION_NEEDS, MAX_LINE_BYTES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION } from "@parcha/agentrun-computer";
+import { MAX_IGNORE, MAX_PUSH_BYTES } from "./computers-push.js";
+import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_SUBPROTOCOL, ISOLATION_NEEDS, MAX_LINE_BYTES, MAX_VOLUMES, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, PROTOCOL_VERSION, VOLUME_NAME } from "@parcha/agentrun-computer";
 import { MAX_AGE_DAYS, MAX_KEY as MAX_HELD_KEY, MAX_TRIES, PREFERS, RELEASE_MS, START_MS, WALK_MS } from "./computers-held.js";
 import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } from "./computer-attach.js";
 import { serveFile } from "./serve-file.js";
@@ -1525,6 +1526,15 @@ const COMPUTER_CHOICES = closed({
 });
 /** held/1: what POST /runs/{run_id}/start and .../computer/release answer (computer-held-routes.ts heldRoute). */
 const HELD_ANSWER = (state: "started" | "released") => closed({ held: closed({ state: { const: state } }) });
+/** A sandbox's named volumes of its provider's account, by mount path (the computer package's checkVolumes). */
+const VOLUMES = {
+  type: "object",
+  minProperties: 1,
+  maxProperties: MAX_VOLUMES,
+  propertyNames: { pattern: "^/[^\\0]+$" },
+  additionalProperties: { type: "string", pattern: VOLUME_NAME.source },
+  description: `Named volumes of the provider's account, each by the absolute path it is mounted at (\`{"/mnt/models": "my-models"}\`), up to ${MAX_VOLUMES}: a volume the account has none of is made, and it is kept when the computer ends, so the next computer that names it reads what this one wrote. A path is absolute and normal (no \`.\` or \`..\` part, no \`//\`), not \`/\`, not under /proc, /sys, /dev, /boot, /etc, /bin, /sbin, /lib, /lib64, /usr, /run, /var/run or /workspace, and not the computer's home \`/work\` or a folder above it (one inside it is fine); no volume twice, and no path inside another. A name is a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most. Modal and Daytona sandboxes mount them (GET /computers/providers: a pick's \`volumes\`); any other provider is refused. GET /computers/volumes lists the ones computers here mounted, DELETE /computers/volumes/{name} deletes one.`,
+};
 /** A run's computer, on the run read (run-computer.ts runComputerField). */
 const RUN_COMPUTER = {
   ...closedWith({
@@ -1536,6 +1546,7 @@ const RUN_COMPUTER = {
     gpu: { ...closed({ type: { type: "string" }, count: { type: "integer", minimum: 1 } }), description: "A sandbox's GPUs, where its agent's `computer.gpu` asks for them: a computer that came up has that type and count, as its provider's checks hold it to them." },
     cpus: { type: "number", exclusiveMinimum: 0, description: "A sandbox's or a desktop's CPUs at least, where its agent's `computer.cpus` asks for them." },
     memory_mb: { type: "integer", minimum: 1, description: "A sandbox's or a desktop's memory in MiB at least, where its agent's `computer.memory_mb` asks for it." },
+    volumes: { ...VOLUMES, description: "A sandbox's named volumes, by the path each is mounted at, where its agent's `computer.volumes` (or a held computer's `needs.volumes`) names them." },
     why: { type: "string", description: "With `failed`: the server's words, naming the setting to fill." },
     held: {
       ...closedWith({
@@ -1639,6 +1650,7 @@ const HELD_PICK = closed({
   images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
+  volumes: { type: ["string", "null"], description: "The named volumes it mounts (`needs.volumes`), in words: Modal's Volumes, Daytona's volumes. Null: none, and a start that names volumes skips it." },
 });
 const HELD_SKIPPED = closed({ provider: { type: "string" }, reason: { type: "string", description: "Why it is not picked, in plain words: a key not saved, a need it does not give, no recent conformance pass." } });
 const HELD_ROUTED = closed({ kind: HELD_KIND, picks: { type: "array", items: HELD_PICK, description: "The providers to try, best first." }, skipped: { type: "array", items: HELD_SKIPPED, description: "Every other provider of the kind, with why." } });
@@ -1658,7 +1670,7 @@ const HELD_GOT = {
 };
 const HELD_UP = closed({
   id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT,
-  why: { oneOf: [HELD_PICK, { enum: ["named", "replayed"] }], description: "Why this provider: the router's pick, `named` for the provider the start named, `replayed` for a retry under its key." },
+  why: { oneOf: [HELD_PICK, { enum: ["named", "volumes", "replayed"] }], description: "Why this provider: the router's pick, `named` for the provider the start named, `volumes` for the one its `needs.volumes` are on (a computer here mounted them before), `replayed` for a retry under its key." },
   tried: HELD_TRIED,
 }, "The computer, up and held.");
 const HELD_READ = closedWith({
@@ -2859,7 +2871,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Sixteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Nineteen tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_push, computers_volumes, computers_volume_delete, computers_list and computers_release. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -3276,6 +3288,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "size", in: "query", required: false, description: "A sandbox's size by name: only providers that have one of that name are picked.", schema: HELD_SIZE_NAME },
         { name: "cpus", in: "query", required: false, description: "A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives.", schema: HELD_CPUS },
         { name: "memory_gb", in: "query", required: false, description: "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is.", schema: HELD_MEMORY_GB },
+        { name: "volumes", in: "query", required: false, description: "`true`: only providers that mount named volumes (a start's `needs.volumes`) are picked, every other skipped saying so.", schema: { const: "true" } },
       ],
       responses: { "200": json({ oneOf: [HELD_ROUTED, closed({ kinds: { type: "array", items: HELD_ROUTED } })] }, "The picks and the skipped providers: of the kind asked, else under `kinds`, one for each."), ...errors(401, 422, 429, 500) },
       ...HELD_MARK,
@@ -3292,7 +3305,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           "application/json": {
             schema: closedWith({ kind: HELD_KIND }, {
               provider: { type: "string", minLength: 1, description: "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks." },
-              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: { type: "string", minLength: 1, description: "The image to start from: one a pick's `images` lists. Absent: the kind's default." }, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB }, description: "What the computer needs. Absent: any." },
+              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: { type: "string", minLength: 1, description: "The image to start from: one a pick's `images` lists. Absent: the kind's default." }, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB, volumes: { ...VOLUMES, description: `${VOLUMES.description} A sandbox's alone. A start that names a volume a computer here mounted before starts on that volume's provider (a named \`provider\` that is another one, or volumes of two providers, is 422); one that names only new volumes takes the router's first pick alone, with no fallback, as its volumes are made there.` } }, description: "What the computer needs. Absent: any." },
               prefer: { enum: [...PREFERS], default: "fast", description: "How the picks are ranked (GET /computers/providers)." },
               region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
               hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
@@ -3362,6 +3375,52 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         ...errors(401, 404, 409, 422, 429, 500, 503),
         "424": { description: "`upstream_failed`: the computer refused process.start, in its words; its error is in `details.computer_error`. Nothing was started.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/held/{id}/push": {
+    post: {
+      operationId: "pushHeldComputer", tags: ["computers"], summary: "Push a folder of files onto a held computer",
+      description: `Unpacks the body, a tar archive (gzip or not: its first bytes say), into \`to\` on the computer, made where missing, through the computer's own tar.push (protocol calls as the caller's, each one starting the hold's minutes again). Files, folders and symbolic links alone, by relative names with no \`..\` part; another kind of entry (a hard link, a device), an archive this server can't read, or a name past \`to\` is 400, nothing sent. \`ignore\` leaves names out: \`*\` matches within one part of a path, \`**\` across parts, \`?\` one character; a pattern with no \`/\` matches any one part (\`node_modules\`, \`*.pyc\`), one with a \`/\` the path from the top (\`build/out\`, \`docs/**\`), and a folder matched leaves out all that is in it. \`files_hash\` is sha256 (hex) over what is pushed: the entries sorted by name (byte order), each its kind's letter (\`f\`, \`d\`, \`l\`), NUL, its name, NUL, its permission bits in octal, NUL, then a file's length in decimal, NUL and its bytes, or a link's target, then NUL. Times, owners, the archive's order and its gzip are no part of it, so the same tree hashes the same however it was packed. A push whose files_hash is the last one's into the same \`to\` of the same computer answers \`unchanged: true\` and sends nothing (\`entries\` 0), unless \`force\`. A push adds and replaces: files in \`to\` the archive does not name are left as they are. The body is at most ${MAX_PUSH_BYTES} bytes, and so is its archive unzipped (413 payload_too_large). The computer's refusal (a folder its programs' user can't write) is 409 push_refused in its words, what was unpacked before it kept. 404 for any run that is not a computer POST /computers/held started; 409 computer_not_live once it is let go.`,
+      parameters: [
+        HELD_ID,
+        { name: "to", in: "query", required: true, description: "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing.", schema: { type: "string", minLength: 2, pattern: "^/" } },
+        { name: "ignore", in: "query", required: false, description: `Patterns of names to leave out, comma-separated (\`node_modules,*.pyc\`), up to ${MAX_IGNORE}; the parameter may be repeated too.`, schema: { type: "string", minLength: 1 } },
+        { name: "force", in: "query", required: false, description: "`true`: push even when files_hash is the last push's.", schema: { enum: ["true", "false"] } },
+      ],
+      requestBody: { required: true, content: { "application/x-tar": { schema: { type: "string", format: "binary" } }, "application/gzip": { schema: { type: "string", format: "binary" } }, "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+      responses: {
+        "200": json(closed({
+          id: ref("schemas/Id"),
+          to: { type: "string", description: "The folder it unpacked into." },
+          files_hash: { type: "string", pattern: "^[0-9a-f]{64}$", description: "sha256 over the files pushed, as above." },
+          files: { type: "integer", minimum: 0, description: "How many files (not folders or links) it holds." },
+          bytes: { type: "integer", minimum: 0, description: "Their bytes in all." },
+          unchanged: { type: "boolean", description: "True: files_hash is the last push's into `to`, so nothing was sent." },
+          entries: { type: "integer", minimum: 0, description: "How many entries the computer unpacked: 0 when unchanged." },
+        }), "Pushed, or unchanged."),
+        ...errors(400, 401, 404, 409, 413, 415, 422, 429, 500, 503),
+      },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/volumes": {
+    get: {
+      operationId: "listComputerVolumes", tags: ["computers"], summary: "The named volumes computers here mounted",
+      description: "Each named volume a held computer's `needs.volumes` named here, by name: its provider (the one it was made or found on), its size where the provider reads one back (null: Modal and Daytona read none), when a start here first named it, and the computers not ended that mount it now (any run's computer with `volumes`). A volume of the account no computer here named is not listed.",
+      responses: {
+        "200": json(closed({ volumes: { type: "array", items: closed({ name: { type: "string" }, provider: { type: "string" }, size_bytes: { type: ["integer", "null"], minimum: 0 }, created_at: { type: "string", format: "date-time" }, mounted_by: { type: "array", items: ref("schemas/Id"), description: "The computers (runs) not ended that mount it." } }) } }), "The volumes."),
+        ...errors(401, 429, 500),
+      },
+      ...HELD_MARK,
+    },
+  },
+  "/computers/volumes/{name}": {
+    delete: {
+      operationId: "deleteComputerVolume", tags: ["computers"], summary: "Delete a named volume and its files",
+      description: "Deletes the volume on its provider, with this server's keys for it, and every file in it: it can't be undone. 409 volume_in_use while a computer not ended mounts it (`details.ids`): let it go first. `deleted` false where the provider had none of it (a start that named it and never came up). 404 for a name GET /computers/volumes does not list.",
+      parameters: [{ name: "name", in: "path", required: true, description: "The volume's name, as GET /computers/volumes lists it.", schema: { type: "string", pattern: VOLUME_NAME.source } }],
+      responses: { "200": json(closed({ name: { type: "string" }, provider: { type: "string" }, deleted: { type: "boolean", description: "True where the provider had it and deleted it." } }), "Deleted."), ...errors(401, 404, 409, 429, 500, 501, 503), "424": { description: "`upstream_failed`: the provider refused the delete, in its words; the volume stays listed.", content: { "application/json": { schema: ref("schemas/Error") } } } },
       ...HELD_MARK,
     },
   },
@@ -5298,6 +5357,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         persistent: { type: "boolean", description: "Whether the agent keeps its own computer between runs: true makes one at its first run, detaches it (not deletes it) at each run's end, and attaches it again at the next, with what was on it; false or absent, a fresh computer for each run. Only where the provider keeps one for the kind and image (GET /computers: the provider's `persistent`), else 422 not_allowed; never one that mounts the run's folder. One run at a time: a run that finds the computer held by another run still going is refused at its start, naming that run. Archiving the agent, turning this off, or a setting on another provider or image deletes the computer (GET /agents/{agent_id}'s `own_computer` shows it)." },
         surface: { enum: ["code", "tools"], description: "How the agent drives a desktop or a phone. `code`: by `codemode` scripts alone, whose `tools.computer_observe`, `tools.computer_act` and `tools.computer_screenshot` are each a gated, recorded call of its own; the model is offered `codemode` and the hand-over (`computer_request_handoff`), not the step tools (a run whose `codemode` is set to deny, and a harness that runs its own code mode for the run's model (Codex on such a model), are still handed them; Codex on another model is offered `codemode` as every harness is). `tools`: the step tools and the hand-over, listed; a `codemode` script calls them too. Absent, as `tools`. Only a desktop or a phone takes it (422 not_allowed on another kind)." },
         exec: { type: "boolean", description: "`false`: the agent gets no shell and starts no program on its desktop or phone. Its computer's `exec` and `processes` groups are taken out of what its tools and scripts see (no `computer.shell`, no `computer.processes`; a script that reaches for one is refused in words), no folder is mounted in the computer, and the run gets no `bash` or background tool, wherever its folder is. The run's own computer channel (`POST /runs/{run_id}/computer/call`, the owner's) keeps every group. `true` or absent: as the computer offers. Only a desktop or a phone takes it (422 not_allowed on another kind)." },
+        volumes: { ...VOLUMES, description: `${VOLUMES.description} A sandbox's alone; a provider whose sandbox mounts none refuses the run's start in words.` },
         record: { type: "boolean", description: "`true`: each run records a video of its desktop's, phone's or browser's screen (a browser's from each session's page, one file per session; H.264, fragmented MP4, at most 10 frames a second and 1280 pixels on the long side, no audio) into its run folder's `recordings/`, beside `work/`, where the agent can neither read nor change it. The video shows everything on the screen, including whatever a person types while they take over and any secret that appears on screen; pixels can't be redacted the way the run's logs are. It records while the run holds the computer, with or without a viewer, pauses while the run is parked (a resumed run goes on in a new file) and stops at the computer's release, the run's end, or its cap (500 MB across the run's files, or 2 hours from its start or the run's resume), which the run's timeline says. A server without ffmpeg refuses it (422 not_allowed). `false` or absent: nothing is recorded. A sandbox doesn't take it (422 not_allowed)." },
         needs: { ...NEEDS, description: "The programs a sandbox must have on its PATH for the agent's work, such as `[\"chrome\", \"ffmpeg\", \"ffprobe\", \"hyperframes\"]` to render video, or the libraries its code loads: a Python package by the name pip installs it by, which the box's `python3` has installed, or a Node package a script of the box's `node` requires, such as `[\"python-pptx\", \"pptxgenjs\"]` to make decks. It says what the box must hold, never which image it is: a Docker box's image is the server's `AGENTRUN_DOCKER_IMAGE` (else the default recipe's), another provider's its own. Each run's claim asks the box it started (`command -v` of each, else `python3` and `node` for a library, in one `sh`) before the run's first model request; a box that lacks one, or that cannot be asked, is let go and the run ends `failed` (`run_failed`, as a claim's refusal of its computer is), its words naming the programs it lacks and how to give the box an image that has them (on Docker, the media image of the computer package's `media/Dockerfile`, or its documents image, `documents/`). Nothing is installed and nothing falls back. Only a sandbox takes it (422 not_allowed on another kind)." },
       },

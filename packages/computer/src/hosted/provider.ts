@@ -64,6 +64,7 @@ import {
 	type CreateMark,
 	checkGpu,
 	checkTenure,
+	checkVolumes,
 	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
@@ -71,6 +72,7 @@ import {
 	type ReleaseContext,
 	type ReleaseHow,
 	runLifetimeMs,
+	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
 import { type ComputerError, failFor, ok, type Result } from "../result.js";
@@ -411,7 +413,7 @@ const DEFAULT_PROBE_TARGETS = ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1
 /** A probe target: host:port, over TCP, or host:port/udp, a DNS query over UDP. */
 const TARGET = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}(?:\/udp)?$/;
 /** The spec's fields the adapter passes on or holds itself: a size goes in the request, for the host's check to refuse. */
-const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb"]);
+const SPEC_FIELDS = new Set(["image", "lifetimeMs", "network", "labels", "mount", "gpu", "owner", "cpus", "memoryMb", "volumes"]);
 
 const policyWords = (policy: NetworkPolicy) => (typeof policy === "string" ? policy : "other" in policy ? policy.other : JSON.stringify(policy));
 /** What makes a computer's labels smaller, in words: the list only where its network is one. */
@@ -664,7 +666,7 @@ export class HostedProvider implements ComputerProvider {
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
 	capabilities(): ComputerCapabilities {
 		const { facts, descriptor } = this.host;
-		const { gpu } = this.#configuration;
+		const { gpu, volumes } = this.#configuration;
 		return {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
@@ -686,6 +688,8 @@ export class HostedProvider implements ComputerProvider {
 			vendorAgentPorts: [...facts.vendorAgentPorts],
 			...(gpu === undefined ? {} : { gpu: structuredClone(gpu) }),
 			...(facts.user === undefined ? {} : { user: [...facts.user] }),
+			// The account's named volumes, where the configuration declares them and the host can delete one.
+			...(volumes === undefined || this.host.deleteVolume === undefined ? {} : { volumes: { ...volumes } }),
 		};
 	}
 
@@ -737,7 +741,7 @@ export class HostedProvider implements ComputerProvider {
 			const over = this.#labelsOver(given as unknown as ComputerSpec);
 			if (over) refuse(archil && over.bytes ? "mount" : "labels", over.why);
 		}
-		refusals.push(...checkGpu(given.gpu, capabilities, mount));
+		refusals.push(...checkGpu(given.gpu, capabilities, mount), ...checkVolumes(given.volumes, capabilities, WORK));
 		for (const [field, value] of Object.entries(given)) {
 			if (SPEC_FIELDS.has(field) || (field === "user" && this.#takesUser) || value === undefined) continue;
 			if (field === "pids") refuse(field, `${a(label)} computer has the size of its image: name an image of the size you need, not ${field}`);
@@ -1350,6 +1354,7 @@ export class HostedProvider implements ComputerProvider {
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
+			...(spec.volumes === undefined ? {} : { volumes: { ...spec.volumes } }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
 			...(this.#takesUser && spec.user !== undefined ? { user } : {}),
@@ -1388,12 +1393,12 @@ export class HostedProvider implements ComputerProvider {
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
 	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
-	 * seed has no GPU); or where the provider bakes nothing. A build's key holds its entrypoint's sha256 too: another
-	 * baked-start is another image.
+	 * seed has no GPU); one with volumes, which a warm machine made before it was asked for has none of; or where the
+	 * provider bakes nothing. A build's key holds its entrypoint's sha256 too: another baked-start is another image.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
-		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
+		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined || spec.volumes !== undefined) return undefined;
 		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? []), ...(this.#built === undefined ? [] : [`built ${this.#built.sha256}`])]);
 	}
 
@@ -2708,6 +2713,16 @@ export class HostedProvider implements ComputerProvider {
 	 * Settings' test: one list by the adapter's label, its computers counted as the listing reads them (no get of each),
 	 * which makes nothing; a refused key is unauthorized, a vendor not reached unreachable, the message never carrying a key.
 	 */
+	/** The account's volume `name` deleted through the host (MachineHost.deleteVolume), within requestMs: whether there
+	 *  was one. A provider that declares no volumes refuses as unsupported; a name no volume has, as invalid. */
+	async deleteVolume(name: string, { signal }: CallContext = {}): Promise<Result<{ deleted: boolean }>> {
+		const host = this.host;
+		if (this.capabilities().volumes === undefined || host.deleteVolume === undefined) return this.#fail("unsupported", `${a(this.#label)} computer keeps no named volumes`);
+		if (!VOLUME_NAME.test(name)) return this.#fail("invalid", `volume name ${JSON.stringify(name)} is not a name: a letter or digit, then letters, digits, dots, underscores and dashes, 63 at most`);
+		const deleted = await this.#call(`${this.#label}'s delete of volume ${name}`, (ctx) => host.deleteVolume!(name, ctx), this.#timeouts.requestMs, signal);
+		return deleted.ok ? ok({ deleted: deleted.value }) : deleted;
+	}
+
 	async testConnection({ signal }: CallContext = {}): Promise<Result<{ detail: string }>> {
 		const listed = await listedBy(this.host, "the listing", { [COMPUTER_LABEL]: "1" }, this.#timeouts.listMs, signal);
 		const counted = (machine: Machine) => ours(machine.labels) && alive(machine.state);

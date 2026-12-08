@@ -152,6 +152,8 @@ test("capabilities: a linux computer with init a child of Daytona's toolbox, a v
 		// daytona-gpu's one H100 and its limits: its stop deletes it, it runs in region earth, its size is the snapshot's, and
 		// it takes a synced folder alone; it starts from daytona-gpu, asked as its name or "default", alone.
 		gpu: { types: ["H100"], max: 1, images: ["daytona-gpu", "default"], preemptible: true, stopDeletes: true, region: "earth", perGpu: { cpus: 16, memoryMb: 102400, diskMb: 409600 }, mounts: ["sync"], unmounted: { why: "Daytona's GPU runtime gives it no /dev/fuse", yet: false } },
+		// The organization's named volumes, made where missing and kept after the sandbox.
+		volumes: { via: "Daytona volumes (FUSE over object storage)" },
 	});
 	assert.deepEqual(kindRefusals(provider.capabilities()), []);
 	assert.equal(provider.extend, undefined, "no extend(): Daytona's TTL is set once, at create");
@@ -363,6 +365,40 @@ test("create() of a GPU computer asks for the GPU snapshot and no resources, eph
 		assert.equal(body.autoDeleteInterval, 0);
 		for (const field of ["cpu", "gpu", "gpuType", "memory", "disk"]) assert.equal(Object.hasOwn(body, field), false, field);
 	}
+});
+
+test("create() with volumes: one the organization has is mounted by its id; one it lacks is made (POST /volumes), read until ready, then mounted", async () => {
+	const reads = { have: ["ready"], fresh: ["none", "pending_create", "ready"] };
+	const { rec, provider } = setup({
+		"GET /api/sandbox": { body: { items: [] } },
+		"POST /api/sandbox": { status: 400, body: { statusCode: 400, message: "snapshot not found" } },
+		"GET /api/volumes/by-name/have": () => ({ body: { id: "vol-have", name: "have", state: reads.have.shift() ?? "ready" } }),
+		"GET /api/volumes/by-name/fresh": () => {
+			const state = reads.fresh.shift() ?? "ready";
+			return state === "none" ? { status: 404, body: { statusCode: 404, message: "Volume not found" } } : { body: { id: "vol-fresh", name: "fresh", state } };
+		},
+		"POST /api/volumes": { body: { id: "vol-fresh", name: "fresh", state: "pending_create" } },
+	});
+	await provider.create({ ...SPEC, volumes: { "/mnt/have": "have", "/data": "fresh" } }, { requestId: "r-volumes" });
+	assert.deepEqual(posted(rec).volumes, [
+		{ volumeId: "vol-have", mountPath: "/mnt/have" },
+		{ volumeId: "vol-fresh", mountPath: "/data" },
+	]);
+	assert.deepEqual(rec.requests.filter((r) => r.method === "POST" && r.path === "/api/volumes").map((r) => r.body), [{ name: "fresh" }]);
+	assert.equal(provider.capabilities().volumes?.via, "Daytona volumes (FUSE over object storage)");
+});
+
+test("deleteVolume: DELETE /volumes/{id} of the named volume; none of that name, or one already being deleted, is deleted false", async () => {
+	const { rec, provider } = setup({
+		"GET /api/volumes/by-name/have": { body: { id: "vol-have", name: "have", state: "ready" } },
+		"GET /api/volumes/by-name/going": { body: { id: "vol-going", name: "going", state: "pending_delete" } },
+		"GET /api/volumes/by-name/none": { status: 404, body: { statusCode: 404, message: "Volume not found" } },
+		"DELETE /api/volumes/vol-have": { status: 200, body: {} },
+	});
+	assert.deepEqual(await provider.deleteVolume("have"), { ok: true, value: { deleted: true } });
+	assert.deepEqual(await provider.deleteVolume("going"), { ok: true, value: { deleted: false } });
+	assert.deepEqual(await provider.deleteVolume("none"), { ok: true, value: { deleted: false } });
+	assert.deepEqual(rec.requests.filter((r) => r.method === "DELETE").map((r) => r.path), ["/api/volumes/vol-have"]);
 });
 
 test("a name Daytona already holds (409) is exists, and makes and deletes nothing", async () => {

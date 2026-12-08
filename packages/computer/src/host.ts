@@ -61,6 +61,11 @@ export interface MachineHost {
 	 */
 	delete(id: string, ctx: HostCall): Promise<void>;
 	/**
+	 * Deletes the account's named volume (MachineRequest.volumes), its files with it: true where there was one, false
+	 * where the account has none of that name. A host whose configuration declares volumes has it.
+	 */
+	deleteVolume?(name: string, ctx: HostCall): Promise<boolean>;
+	/**
 	 * Starts argv in the machine as root (the vendor's own command user when it is root, else one with passwordless
 	 * sudo), the vendor's agent's own process, outside the computer's tools, and answers once it has started.
 	 *
@@ -284,6 +289,8 @@ export interface MachineRequest {
 	command?: readonly string[];
 	/** A GPU computer's GPUs; the adapter records them in a label too, so no vendor reads them back. */
 	gpu?: GpuSpec;
+	/** The account's named volumes by mount path (ComputerSpec.volumes, checkVolumes): each made where missing, mounted there. */
+	volumes?: Record<string, string>;
 	cpus?: number;
 	memoryMb?: number;
 	/** With facts.user: the spec's user, uid:gid. */

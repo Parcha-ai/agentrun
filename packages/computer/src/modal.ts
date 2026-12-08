@@ -315,8 +315,11 @@ class ModalHost implements MachineHost {
 		const cpus = req.cpus ?? DEFAULT_CPUS;
 		const memoryMb = req.memoryMb ?? DEFAULT_MEMORY_MB;
 		const cpuLimit = cpus / CPUS_PER_CORE;
+		// Each named volume, made where the account has none (v2, Modal's own pick for a new one: guide/volumes), by its path.
+		const volumes = req.volumes === undefined ? undefined : Object.fromEntries(await Promise.all(Object.entries(req.volumes).map(async ([path, name]) => [path, await this.#sdk.volumes.fromName(name, { createIfMissing: true, version: 2 })] as const)));
 		const params: SandboxCreateParams = {
 			...(req.gpu === undefined ? { runtime: "vm" } : { runtime: "gvisor", gpu: modalGpu(req.gpu) }),
+			...(volumes === undefined ? {} : { volumes }),
 			command: [...command],
 			...(req.boot === undefined ? {} : { env: { ...req.boot.env } }),
 			timeoutMs: Math.ceil(req.lifetimeMs / 1000) * 1000,
@@ -402,6 +405,18 @@ class ModalHost implements MachineHost {
 				(polled: unknown) => codeOf(polled) === "not_found",
 			);
 			if (!finished) throw error;
+		}
+	}
+
+	/** volumes.delete of the account's volume: true once deleted, false for a name Modal has no volume of. */
+	async deleteVolume(name: string, ctx: HostCall): Promise<boolean> {
+		void ctx;
+		try {
+			await this.#sdk.volumes.delete(name);
+			return true;
+		} catch (error) {
+			if (codeOf(error) === "not_found") return false;
+			throw error;
 		}
 	}
 

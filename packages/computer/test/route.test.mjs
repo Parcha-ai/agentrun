@@ -27,6 +27,16 @@ const everyone = (providers) => ({ providers, ready: () => undefined });
 const ids = (picks) => picks.map((pick) => pick.provider);
 const reasons = (skipped) => Object.fromEntries(skipped.map((skip) => [skip.provider, skip.reason]));
 
+test("volumes asked: only a configuration that declares volumes is picked, every other skipped saying so; the shipped Modal and Daytona sandboxes declare them", () => {
+	const providers = [entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]), entry("plain", [SANDBOX])];
+	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(ids(asked.picks), ["vols"]);
+	assert.deepEqual(reasons(asked.skipped), { plain: "PLAIN's sandbox mounts no named volumes: it declares none" });
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), [], OPTIONS).picks), ["plain", "vols"]);
+	const shipped = PROVIDERS.filter((one) => one.capabilities.some((configuration) => configuration.volumes !== undefined)).map((one) => one.id);
+	assert.deepEqual(shipped.sort(), ["daytona", "modal"]);
+});
+
 test("a provider that serves no such kind is skipped with why; its unserved words where it has them", () => {
 	const providers = [entry("box", [SANDBOX]), entry("screen", [DESKTOP]), entry("nodesk", [SANDBOX], { unserved: { desktop: "its window manager can't start" } })];
 	const table = [row("box", { kind: "desktop" }), row("screen", { kind: "desktop" }), row("nodesk", { kind: "desktop" })];

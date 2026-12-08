@@ -272,7 +272,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail } = {}) {
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -309,6 +309,8 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
       if (key !== undefined) byKey.set(key, { run_id: body.run_id, body });
       return answer(202, { run_id: body.run_id });
     }
+    // GET /runs?scope=active: every run made, by its status now (a read carries its computer).
+    if (method === "GET" && path === "/runs") return answer(200, { runs: [...runs].map(([runId, run]) => ({ run_id: runId, status: readOf(runId, run, false).status })), next_cursor: null });
     const [, runId, rest] = path.match(/^\/runs\/([^/]+)(.*)$/);
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
@@ -324,7 +326,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
@@ -934,4 +936,64 @@ test("GET /computers/providers on a server whose clock is past the shipped table
   const then = await sandbox(() => new Date("2026-12-06T00:00:00Z"));
   assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
   assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
+});
+
+// ---- Named volumes ----
+
+const VOLUME_PROVIDERS = { kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] };
+
+test("needs.volumes: only providers that keep named volumes are picks, the first alone is tried (no fallback), the volumes go into the run's computer, and the name is kept as that provider's", async () => {
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [FAILED], daytona: [FAILED] } });
+  const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.deepEqual(listed.picks.map((one) => one.provider).sort(), ["daytona", "modal"]);
+  assert.match(listed.skipped.find((one) => one.provider === "e2b").reason, /mounts no named volumes/);
+  assert.match(listed.picks.find((one) => one.provider === "modal").volumes, /Modal Volumes/);
+
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } } }), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 1, "no other provider is tried: a volume made on one is not on the next");
+  const [body] = routes.bodies;
+  assert.deepEqual(body.definition.computer.volumes, { "/data": "cache-1" });
+  assert.equal((await routes.walks.get("computers.volume.cache-1")).provider, body.definition.computer.provider);
+});
+
+test("needs.volumes: a name kept before pins the start to its provider (why volumes); a provider named that is not its, two providers' volumes at once, a path not allowed or a desktop are 422 with no run made", async () => {
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP], daytona: [UP] } });
+  await routes.walks.putIfAbsent("computers.volume.on-daytona", { name: "on-daytona", provider: "daytona", created_at: "2026-12-01T00:00:00.000Z" });
+  await routes.walks.putIfAbsent("computers.volume.on-modal", { name: "on-modal", provider: "modal", created_at: "2026-12-01T00:00:00.000Z" });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "on-daytona", "/cache": "fresh" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  assert.equal(got.body.provider, "daytona");
+  assert.equal(got.body.why, "volumes");
+  assert.equal((await routes.walks.get("computers.volume.fresh")).provider, "daytona", "a new name with it is kept on the same provider");
+  assert.deepEqual(routes.bodies[0].definition.computer.volumes, { "/cache": "fresh", "/data": "on-daytona" });
+
+  const made = routes.bodies.length;
+  const refusal = async (body, field) => {
+    await assert.rejects(routes.route("startHeldComputer", { body }), (error) => (assert.equal(error.code, "input_invalid", error.message), assert.equal(error.extra?.fields?.[0]?.field ?? error.fields?.[0]?.field, field, JSON.stringify(error)), true));
+  };
+  await refusal({ kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "on-daytona" } } }, "provider");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/a": "on-daytona", "/b": "on-modal" } } }, "needs.volumes");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/proc/x": "v" } } }, "needs.volumes");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/data": "../up" } } }, "needs.volumes");
+  await refusal({ kind: "desktop", needs: { volumes: { "/data": "v" } } }, "needs.volumes");
+  assert.equal(routes.bodies.length, made, "no run made for a refusal");
+});
+
+test("GET /computers/volumes lists each kept volume with the computers not ended that mount it; DELETE is 409 volume_in_use while one does, deletes it on its provider once let go, 404 for a name not kept", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP], daytona: [UP] }, deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }) });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  const list = (await routes.route("listComputerVolumes")).body.volumes;
+  assert.deepEqual(list.map(({ created_at, ...rest }) => rest), [{ name: "shared", provider: "modal", size_bytes: null, mounted_by: [got.body.id] }]);
+  assert.ok(!Number.isNaN(Date.parse(list[0].created_at)));
+
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use"), assert.deepEqual(error.extra.details.ids, [got.body.id]), true));
+  assert.deepEqual(deleted, [], "nothing deleted while mounted");
+  await routes.route("releaseHeldComputer", { id: got.body.id });
+  const gone = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.deepEqual(gone.body, { name: "shared", provider: "modal", deleted: true });
+  assert.deepEqual(deleted, [["modal", "shared"]]);
+  assert.deepEqual((await routes.route("listComputerVolumes")).body.volumes, []);
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), refusedWith("not_found"));
 });

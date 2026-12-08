@@ -106,6 +106,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { type ComputersDeps, heldComputersRoute, heldRunOf, sizedOf, sizeEnv } from "./computers-held.js";
+import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, valueOf } from "./computer-exec.js";
 import { agentlessCall, inProcess } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
@@ -914,6 +915,9 @@ export const ROUTES: readonly Route[] = [
   { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
   { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
+  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/push$/, name: "pushHeldComputer" },
+  { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
+  { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
   // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
   // archilRoute): the server switch dispatches them, once the server opens its store.
   { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
@@ -7204,7 +7208,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getHeldComputer":
       case "releaseHeldComputer":
       case "callHeldComputer":
-      case "execHeldComputer": {
+      case "execHeldComputer":
+      case "pushHeldComputer":
+      case "listComputerVolumes":
+      case "deleteComputerVolume": {
         // The held computers (computers-held.ts): each the routes above, called in process as this caller.
         const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
         if (found.name === "callHeldComputer") {
@@ -7218,6 +7225,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const run = await heldRunOf(call, id);
           const onComputer = async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }));
           return send(res, 200, await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run))), { "cache-control": "no-store" });
+        }
+        if (found.name === "pushHeldComputer") {
+          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
+          const run = await heldRunOf(call, id);
+          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
+          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
+          return send(res, 200, await pushAnswer(client,store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
         }
         const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
         const key = req.headers["idempotency-key"];
@@ -8392,7 +8406,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (registryHere, by the runner's keys): an image its operator names here is one they offer and route by.
   // A provider is ready for one as the create of a computer held with no agent checks it (computerReady with noFolder): it
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
-  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings };
+  const heldComputers: ComputersDeps = { providers: async () => (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys())).PROVIDERS, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings, deleteVolume: deleteComputerVolume };
+  /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
+  async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
+    const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
+      throw new ApiError("unavailable", `this server can't reach ${provider} to delete volume ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (typeof made.deleteVolume !== "function") throw new ApiError("unsupported_here", `${provider} keeps no named volumes here`);
+    const done = await made.deleteVolume(name);
+    if (!done.ok) throw new ApiError("upstream_failed", `${provider} did not delete volume ${name}: ${done.error.message}`, { details: { provider, code: done.error.code } });
+    return done.value;
+  }
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });

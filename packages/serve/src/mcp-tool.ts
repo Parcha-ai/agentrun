@@ -10,7 +10,8 @@ export const MAX_TEXT = 64 << 10;
 
 /** One route call in process. `agentless`: a POST /runs that makes a computer held with no agent (in-process.ts
  *  AGENTLESS), which only a route's own call carries (the held computers' start), never an MCP tool's. */
-export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; headers?: Record<string, string>; agentless?: true };
+/** A route's call made in process. `raw`: a body of bytes in place of `body`'s JSON (a push's tar). */
+export type Call = { method: "GET" | "POST" | "PUT" | "DELETE"; path: string; query?: Json; body?: Json; raw?: Buffer; headers?: Record<string, string>; agentless?: true };
 /** A route's answer as it would have gone out. `tooBig`: cut off at the limit, `bytes` holding what came before. */
 export type Answered = { status: number; headers: Record<string, string>; bytes: Buffer; tooBig: boolean };
 /** How long the endpoint lets a call go on, so none stays silent for the 60 s a stock Claude Code cuts a tool call at

@@ -24,7 +24,7 @@ import type { SizeType } from "./sizes.js";
  * ({ os: "windows" }), beside the keys. A configuration with no image is the one a setting that names none gets, as is
  * the one whose image is the kind's defaultImage.
  */
-export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "gpu" | "persistence" | "isolation"> & {
+export type KindCapabilities = Pick<ComputerCapabilities, "kind" | "groups" | "gpu" | "persistence" | "isolation" | "volumes"> & {
 	readonly image?: string;
 	/** Exact type for internal routing. An exact type needs a named image to pin the returned setting. */
 	readonly type?: string;

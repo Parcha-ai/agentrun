@@ -319,6 +319,7 @@ __all__ = [
     "DeleteAgentArchilResponseArchilDisk",
     "DeleteAgentArchilResponseRemoved",
     "DeleteComposioSubscriptionResponse",
+    "DeleteComputerVolumeResponse",
     "DeleteMcpServerResponse",
     "DeleteMcpServerResponseComposio",
     "DeleteModelGatewayResponse",
@@ -819,6 +820,8 @@ __all__ = [
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb",
     "ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem",
     "ListComputerProvidersResponseObject2KindsItemSkippedItem",
+    "ListComputerVolumesResponse",
+    "ListComputerVolumesResponseVolumesItem",
     "ListComputersResponse",
     "ListComputersResponseKindsItem",
     "ListComputersResponseKindsItemProvidersItem",
@@ -1055,6 +1058,7 @@ __all__ = [
     "PullLocalModelResponseOllama",
     "PullLocalModelResponsePull",
     "PullLocalModelResponseRecommended",
+    "PushHeldComputerResponse",
     "PutLearningCorrectionsBody",
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
@@ -1856,6 +1860,7 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
+    volumes: dict[str, str]
     record: bool
     needs: list[str]
 
@@ -2383,6 +2388,7 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
+    volumes: dict[str, str]
     record: bool
     needs: list[str]
 
@@ -3850,6 +3856,7 @@ class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
     gpu: RunSummaryComputerGpu
     cpus: float
     memory_mb: int
+    volumes: dict[str, str]
     why: str
     held: RunSummaryComputerHeld
 
@@ -4607,6 +4614,12 @@ class CallHeldComputerResponseObject2Error(TypedDict):
     message: str
 
 
+class DeleteComputerVolumeResponse(TypedDict):
+    name: str
+    provider: str
+    deleted: bool
+
+
 class _ExecHeldComputerBodyRequired(TypedDict):
     argv: list[str]
 
@@ -4740,6 +4753,7 @@ class ListComputerProvidersResponseObject1PicksItem(TypedDict):
     images: list[str]
     sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
     size: ListComputerProvidersResponseObject1PicksItemSize | None
+    volumes: str | None
 
 
 class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
@@ -4846,6 +4860,7 @@ class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
     images: list[str]
     sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
     size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
+    volumes: str | None
 
 
 class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
@@ -4925,6 +4940,16 @@ class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
     reason: str
 
 
+class PushHeldComputerResponse(TypedDict):
+    id: Id
+    to: str
+    files_hash: str
+    files: int
+    bytes: int
+    unchanged: bool
+    entries: int
+
+
 class ReleaseHeldComputerResponse(TypedDict):
     id: Id
     released: Literal[True]
@@ -4951,6 +4976,7 @@ class StartHeldComputerBodyNeeds(TypedDict, total=False):
     size: str
     cpus: float
     memory_gb: float
+    volumes: dict[str, str]
 
 
 class StartHeldComputerBodyNeedsGpu(TypedDict):
@@ -4970,7 +4996,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     gpu: StartHeldComputerResponseObject1Gpu | None
     size: StartHeldComputerResponseObject1Size | None
     size_file: str | None
-    why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
+    why: StartHeldComputerResponseObject1Why | Literal["named", "volumes", "replayed"]
     tried: list[StartHeldComputerResponseObject1TriedItem]
 
 
@@ -5007,6 +5033,7 @@ class StartHeldComputerResponseObject1Why(TypedDict):
     images: list[str]
     sizes: StartHeldComputerResponseObject1WhySizes | None
     size: StartHeldComputerResponseObject1WhySize | None
+    volumes: str | None
 
 
 class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
@@ -5111,6 +5138,18 @@ class StartHeldComputerResponseObject2TriedItem(_StartHeldComputerResponseObject
     code: str
     reason: str
     left: str
+
+
+class ListComputerVolumesResponse(TypedDict):
+    volumes: list[ListComputerVolumesResponseVolumesItem]
+
+
+class ListComputerVolumesResponseVolumesItem(TypedDict):
+    name: str
+    provider: str
+    size_bytes: int | None
+    created_at: str
+    mounted_by: list[Id]
 
 
 class _CompleteRemoteCommandBodyRequired(TypedDict):
@@ -7200,6 +7239,7 @@ class RunComputer(_RunComputerRequired, total=False):
     gpu: RunComputerGpu
     cpus: float
     memory_mb: int
+    volumes: dict[str, str]
     why: str
     held: RunComputerHeld
 
@@ -14177,12 +14217,15 @@ OPERATIONS: dict[str, Operation] = {
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "deleteComputerVolume": Operation(method="DELETE", path="/computers/volumes/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "pushHeldComputer": Operation(method="POST", path="/computers/held/{id}/push", path_params=("id",), multi_segment=(), query=("to", "ignore", "force"), headers=(), body=OperationBody(required=True, types=("application/x-tar", "application/gzip", "application/octet-stream")), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerVolumes": Operation(method="GET", path="/computers/volumes", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollRemoteConnector": Operation(method="POST", path="/connectors/enrollment", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "grantSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/grant", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -14551,6 +14594,10 @@ class ComputersResource(Group):
         """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
         return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
 
+    def delete_volume(self, name: str, *, timeout: float | None = None) -> DeleteComputerVolumeResponse:
+        """Delete a named volume and its files (DELETE /computers/volumes/{name})."""
+        return self._call("deleteComputerVolume", (name,), None, None, timeout=timeout)
+
     def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
         """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
         return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
@@ -14563,9 +14610,13 @@ class ComputersResource(Group):
         """The computers held for you now (GET /computers/held)."""
         return self._call("listHeldComputers", (), None, None, timeout=timeout)
 
-    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
+    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, volumes: str | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
         """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
-        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb}, timeout=timeout)
+        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb, "volumes": volumes}, timeout=timeout)
+
+    def push(self, id: str, body: RawBody, *, to: str | None = None, ignore: str | None = None, force: Literal["true", "false"] | None = None, body_type: str | None = None, timeout: float | None = None) -> PushHeldComputerResponse:
+        """Push a folder of files onto a held computer (POST /computers/held/{id}/push)."""
+        return self._call("pushHeldComputer", (id,), body, {"to": to, "ignore": ignore, "force": force}, timeout=timeout, body_type=body_type)
 
     def release(self, id: str, *, timeout: float | None = None) -> ReleaseHeldComputerResponse:
         """Let a held computer go (DELETE /computers/held/{id})."""
@@ -14574,6 +14625,10 @@ class ComputersResource(Group):
     def start(self, body: StartHeldComputerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> StartHeldComputerResponse:
         """Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held)."""
         return self._call("startHeldComputer", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+    def volumes(self, *, timeout: float | None = None) -> ListComputerVolumesResponse:
+        """The named volumes computers here mounted (GET /computers/volumes)."""
+        return self._call("listComputerVolumes", (), None, None, timeout=timeout)
 
 
 class ConnectorsResource(Group):

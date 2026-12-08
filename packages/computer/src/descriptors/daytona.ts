@@ -67,6 +67,9 @@ export function daytonaGpuImages(snapshot: string): string[] {
  * mounts through FUSE, so an Archil mount is refused in words. A GPU computer starts from daytona-gpu, asked as its
  * name or "default", alone (daytonaGpuImages): a snapshot the operator names (AGENTRUN_DAYTONA_SNAPSHOT) gives none.
  */
+/** Daytona's volumes: the organization's, FUSE mounts over an S3-compatible store, kept after a sandbox (docs, volumes). */
+const DAYTONA_VOLUMES = Object.freeze({ via: "Daytona volumes (FUSE over object storage)" });
+
 export const DAYTONA_GPU: Readonly<GpuCapability> = Object.freeze({
 	types: [DAYTONA_GPU_SNAPSHOT_GPU.type],
 	max: DAYTONA_GPU_SNAPSHOT_GPU.count,
@@ -160,8 +163,9 @@ export const DAYTONA = defineProvider({
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
 	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
 	capabilities: [
-		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
-		...DAYTONA_SIZED_TYPES.map(({ name, ...size }) => ({ ...SANDBOX, isolation: "container" as const, type: name, image: name, size })),
+		// A sandbox mounts the organization's named volumes (daytona.ts create), each made where missing and kept after it.
+		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU, volumes: DAYTONA_VOLUMES },
+		...DAYTONA_SIZED_TYPES.map(({ name, ...size }) => ({ ...SANDBOX, isolation: "container" as const, type: name, image: name, size, volumes: DAYTONA_VOLUMES })),
 		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
 	],
 	defaultImage: { sandbox: DAYTONA_DEFAULT_SNAPSHOT },

@@ -1183,6 +1183,28 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "delete-volume"
+    ],
+    "operationId": "deleteComputerVolume",
+    "method": "DELETE",
+    "path": "/computers/volumes/{name}",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Delete a named volume and its files"
+  },
+  {
+    "command": [
+      "computers",
       "exec"
     ],
     "operationId": "execHeldComputer",
@@ -1339,6 +1361,12 @@ export const COMMANDS = [
         "type": "number",
         "required": false,
         "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
+      },
+      {
+        "name": "volumes",
+        "type": "string",
+        "required": false,
+        "description": "`true`: only providers that mount named volumes (a start's `needs.volumes`) are picked, every other skipped saying so."
       }
     ],
     "headers": [],
@@ -1349,6 +1377,55 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "push"
+    ],
+    "operationId": "pushHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/push",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "to",
+        "type": "string",
+        "required": true,
+        "description": "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing."
+      },
+      {
+        "name": "ignore",
+        "type": "string",
+        "required": false,
+        "description": "Patterns of names to leave out, comma-separated (`node_modules,*.pyc`), up to 100; the parameter may be repeated too."
+      },
+      {
+        "name": "force",
+        "type": "string",
+        "enum": [
+          "true",
+          "false"
+        ],
+        "required": false,
+        "description": "`true`: push even when files_hash is the last push's."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/x-tar",
+      "application/gzip",
+      "application/octet-stream"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Push a folder of files onto a held computer"
   },
   {
     "command": [
@@ -1446,6 +1523,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
+      "computers",
+      "volumes"
+    ],
+    "operationId": "listComputerVolumes",
+    "method": "GET",
+    "path": "/computers/volumes",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The named volumes computers here mounted"
   },
   {
     "command": [

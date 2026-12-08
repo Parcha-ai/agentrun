@@ -9,7 +9,13 @@
 //   GET    /computers/held/{id}        one; a walk's first run advances its walk one step
 //   POST   /computers/held/{id}/call   a protocol call (server.ts: the handler POST /runs/{id}/computer/call has)
 //   POST   /computers/held/{id}/exec   a command in the background, through that handler (computer-exec.ts execRoute)
+//   POST   /computers/held/{id}/push   a tar unpacked by its tar.push, through that handler (computers-push.ts)
 //   DELETE /computers/held/{id}        let go, and read until its run ended
+//   GET    /computers/volumes          the named volumes a start's needs.volumes kept here, and who mounts each
+//   DELETE /computers/volumes/{name}   one deleted on its provider, refused while a computer not ended mounts it
+//
+// Named volumes (needs.volumes, a sandbox's): a start that names them takes the router's first pick alone (a volume made
+// on one provider is not on the next), and a name a start here kept before pins it to that provider (volumesHome).
 //
 // Each is routes this server has, called in process with the caller's token (in-process.ts), as the MCP tools' calls
 // are. A held computer is an inline run (POST /runs) of a one-line agent whose definition names the computer, started
@@ -53,8 +59,9 @@
 // asks one is refused.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { asksSize, checkVolumes, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
+import { PUSH_PREFIX } from "./computers-push.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { isTerminalStatus } from "./run-status.js";
@@ -70,6 +77,8 @@ registerNotSecretWrite("startHeldComputer", "A held computer's start makes a run
 registerNotSecretWrite("callHeldComputer", "A protocol call goes to the held computer and writes no key.");
 registerNotSecretWrite("execHeldComputer", "A command started on the held computer writes no key.");
 registerNotSecretWrite("releaseHeldComputer", "Letting a held computer go ends its run and writes no key.");
+registerNotSecretWrite("deleteComputerVolume", "A volume's delete goes to its provider and writes no key.");
+registerNotSecretWrite("pushHeldComputer", "A push writes files on the held computer and no key.");
 
 /** What the held computers' routes read beyond the routes: the server's providers (its kind registry's, --faux's under
  *  --faux), each as this server has it now (registryHere: the image its operator names here, namedImage, as a run's
@@ -85,6 +94,9 @@ export interface ComputersDeps {
   /** The store's settings, where a walk's record is (walkKey): read, set and removed by compare-and-set alone, and swept
    *  by age (sweepWalks). */
   readonly walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "all">;
+  /** Deletes `provider`'s volume `name` with this server's keys for it (its provider's deleteVolume): whether it had one.
+   *  A refusal is thrown in words (ApiError). */
+  readonly deleteVolume: (provider: string, name: string) => Promise<{ readonly deleted: boolean }>;
   /** How often a start and a release read the run while they wait, how long an attempt has to come up, a release to
    *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, walkMsOf): a test's. */
   readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number };
@@ -127,8 +139,11 @@ type Prefer = (typeof PREFERS)[number];
 const UP = new Set(["waiting", "started", "ended"]);
 
 /** What a caller needs of a computer (gpu, image, isolation, and a sandbox's or a desktop's size: one of its provider's sizes by name,
- *  or CPUs and memory at least), as the router reads it. */
-export type Needs = Pick<RouteRequest, "gpu" | "image" | "isolation" | "size" | "cpus" | "memoryGb">;
+ *  or CPUs and memory at least), as the router reads it; and a sandbox's named volumes by mount path, which the router
+ *  reads as asked or not (routeAsk; GET /computers/providers?volumes=true asks with none named, `{}`). */
+export type Needs = Pick<RouteRequest, "gpu" | "image" | "isolation" | "size" | "cpus" | "memoryGb"> & { readonly volumes?: Readonly<Record<string, string>> };
+/** Needs as the router takes them: volumes asked or not. */
+const routeAsk = ({ volumes, ...rest }: Needs): Omit<RouteRequest, "kind" | "prefer"> => ({ ...rest, ...(volumes === undefined ? {} : { volumes: true }) });
 /** The most characters of a size's name a caller may ask for: a provider's names are short (`cpu-4x8`, `standard-2`). */
 const MAX_SIZE_NAME = 64;
 /** The most CPUs and GB of memory a caller may ask for: past every provider's catalog, so the router's words say why. */
@@ -142,7 +157,7 @@ type RunRead = {
   created_at?: string;
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
   labels?: Record<string, string>;
-  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
+  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; volumes?: Record<string, string>; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
 };
 
 /** A route's answer passed on as these routes' own (its refusal's envelope as it is), thrown out of the steps below and
@@ -195,10 +210,13 @@ const sizeNeeds = (size: unknown, cpus: unknown, memoryGb: unknown): Pick<Needs,
   ...(size === undefined ? {} : { size: size as string }), ...(cpus === undefined ? {} : { cpus: cpus as number }), ...(memoryGb === undefined ? {} : { memoryGb: memoryGb as number }),
 });
 
+/** Volumes by their paths in order, so one ask reads as one text however its keys came. */
+const sortedVolumes = (volumes: Readonly<Record<string, string>>): Record<string, string> => Object.fromEntries(Object.entries(volumes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
 /** What GET /computers/providers asks: its query, checked (422 by parameter). No kind: each held kind. */
 export function providersAsk(query: URLSearchParams): { kinds: readonly string[]; single: boolean; prefer: Prefer; region?: string; needs: Needs } {
   const get = (name: string): string | undefined => query.get(name) ?? undefined;
-  const [kind, prefer, region, image, isolation, gpuType, gpuCount, size, cpusParam, memoryParam] = ["kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"].map(get);
+  const [kind, prefer, region, image, isolation, gpuType, gpuCount, size, cpusParam, memoryParam, volumes] = ["kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"].map(get);
   const count = gpuCount === undefined ? undefined : /^[1-9][0-9]{0,5}$/.test(gpuCount) ? Number(gpuCount) : Number.NaN;
   const [cpus, memoryGb] = [numberParam(cpusParam), numberParam(memoryParam)];
   const issues = [
@@ -210,15 +228,24 @@ export function providersAsk(query: URLSearchParams): { kinds: readonly string[]
     (gpuType === undefined) !== (gpuCount === undefined) ? issue(gpuType === undefined ? "gpu_type" : "gpu_count", "missing", "gpu_type and gpu_count go together: a GPU type a provider declares and how many") : textIssue("gpu_type", gpuType),
     Number.isNaN(count) ? issue("gpu_count", "wrong_type", "gpu_count is a whole number, 1 or more") : undefined,
     ...sizeIssues("", size, cpus, memoryGb, kind),
+    volumes === undefined || volumes === "true" ? undefined : issue("volumes", "not_an_option", "volumes is true: only providers that mount named volumes (a start's needs.volumes)"),
   ].filter((one): one is InputIssue => one !== undefined);
   if (issues.length) throw invalid(issues);
-  const needs: Needs = { ...(gpuType !== undefined && count !== undefined ? { gpu: { type: gpuType, count } } : {}), ...(image === undefined ? {} : { image }), ...(isolation === undefined ? {} : { isolation: isolation as Needs["isolation"] }), ...sizeNeeds(size, cpus, memoryGb) };
+  const needs: Needs = { ...(gpuType !== undefined && count !== undefined ? { gpu: { type: gpuType, count } } : {}), ...(image === undefined ? {} : { image }), ...(isolation === undefined ? {} : { isolation: isolation as Needs["isolation"] }), ...sizeNeeds(size, cpus, memoryGb), ...(volumes === undefined ? {} : { volumes: {} }) };
   return { kinds: kind ? [kind] : HELD_KINDS, single: kind !== undefined, prefer: (prefer ?? "fast") as Prefer, ...(region === undefined ? {} : { region }), needs };
 }
 
 /** The fields POST /computers/held takes, and its `needs` takes. */
 const START_FIELDS: readonly string[] = BODY_FIELDS.startHeldComputer;
-const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "cpus", "memory_gb"];
+const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "cpus", "memory_gb", "volumes"];
+/** needs.volumes' issue, in the words the computer package's checkVolumes gives (the paths and names a provider takes);
+ *  a sandbox's alone. */
+const volumesIssue = (volumes: unknown, kind: unknown): InputIssue | undefined => {
+  if (volumes === undefined) return undefined;
+  if (kind !== undefined && kind !== "sandbox") return issue("needs.volumes", "not_allowed", `only a sandbox mounts named volumes, not a ${String(kind)}`);
+  const [refused] = checkVolumes(volumes, { volumes: { via: "" } }, WORK);
+  return refused === undefined ? undefined : issue("needs.volumes", "invalid", `needs.volumes maps each absolute path to a volume's name: ${refused.message}`);
+};
 
 /** Why a held computer takes no `max_cost_usd`: a run's cap stops it at its next model request, and a held computer's
  *  run has no agent, so none ever comes, and its time goes on past any cap. Refused, never taken and left not to bite. */
@@ -243,6 +270,7 @@ function startAsk(body: Json): StartAsk {
           textIssue("needs.image", needs.image),
           choiceIssue("needs.isolation", needs.isolation, ISOLATION_NEEDS),
           ...sizeIssues("needs.", needs.size, needs.cpus, needs.memory_gb, typeof body.kind === "string" ? body.kind : undefined),
+          volumesIssue(needs.volumes, body.kind),
         ]
       : [issue("needs", "wrong_type", `needs is an object: {${NEEDS_FIELDS.map((one) => `${one}?`).join(", ")}}`)]),
   ].filter((one): one is InputIssue => one !== undefined);
@@ -252,7 +280,10 @@ function startAsk(body: Json): StartAsk {
   return {
     kind: body.kind as string,
     named: (body.provider as string | undefined) ?? "auto",
-    needs: { ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(given.image === undefined ? {} : { image: given.image as string }), ...(given.isolation === undefined ? {} : { isolation: given.isolation as Needs["isolation"] }), ...sizeNeeds(given.size, given.cpus, given.memory_gb) },
+    needs: {
+      ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(given.image === undefined ? {} : { image: given.image as string }), ...(given.isolation === undefined ? {} : { isolation: given.isolation as Needs["isolation"] }), ...sizeNeeds(given.size, given.cpus, given.memory_gb),
+      ...(given.volumes === undefined ? {} : { volumes: sortedVolumes(given.volumes as Record<string, string>) }),
+    },
     prefer: (body.prefer as Prefer | undefined) ?? "fast",
     ...(body.region === undefined ? {} : { region: body.region as string }),
     ...(body.hold_minutes === undefined ? {} : { minutes: body.hold_minutes as number }),
@@ -276,6 +307,8 @@ function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, n
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
     images: entry ? imageChoicesOf(entry, serving, kind) : [],
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
+    // The account's named volumes it mounts (needs.volumes), in words; null for none.
+    volumes: configuration?.volumes?.via ?? null,
   };
 }
 
@@ -385,14 +418,14 @@ function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fi
  *  (where its provider sizes per call: a range, or named sizes its create picks by them), and the size it gets; or why
  *  it gives none. */
 function attemptOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs): { setting: HeldSetting; got?: SizeFit } | { reason: string } {
-  const offered = offerOf({ kind, ...needs }, entry);
+  const offered = offerOf({ kind, ...routeAsk(needs) }, entry);
   if ("reason" in offered) return offered;
   const { setting, size } = offered;
   const sent = size?.via === "range" || size?.via === "type" ? { ...(size.cpus === undefined ? {} : { cpus: size.cpus }), ...(size.memoryGb === undefined ? {} : { memoryMb: Math.ceil(size.memoryGb * 1024) }) } : {};
   const image = setting?.image ?? needs.image;
   const got = gotOf(entry, kind, needs, size, setting?.type);
   return {
-    setting: { ...(image === undefined ? {} : { image }), ...(needs.gpu === undefined ? {} : { gpu: needs.gpu }), ...(setting === undefined ? {} : { type: setting.type }), ...sent } as HeldSetting,
+    setting: { ...(image === undefined ? {} : { image }), ...(needs.gpu === undefined ? {} : { gpu: needs.gpu }), ...(setting === undefined ? {} : { type: setting.type }), ...sent, ...(needs.volumes === undefined ? {} : { volumes: needs.volumes }) } as HeldSetting,
     ...(got === undefined ? {} : { got }),
   };
 }
@@ -423,7 +456,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
       return [one.id, "refused" in said ? said.refused : undefined];
     })));
     const ready = (provider: string): string | undefined => (reasons.has(provider) ? reasons.get(provider) : `this server does not offer it for a ${kind} computer`);
-    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...needs }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
+    const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick): Json => {
       const entry = providers.find((one) => one.id === pick.provider);
       return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
@@ -443,7 +476,7 @@ async function providersAnswer(call: Dispatch, deps: ComputersDeps, query: URLSe
 
 /** What an attempt's run starts: its image and GPUs, an exact type where one is picked (its pinned image the image),
  *  and the CPUs and memory (MiB) its create is asked for, where its provider sizes per call (attemptOf). */
-type HeldSetting = Pick<Needs, "image" | "gpu"> & ({ readonly type?: never } | RouteSetting) & { readonly cpus?: number; readonly memoryMb?: number };
+type HeldSetting = Pick<Needs, "image" | "gpu" | "volumes"> & ({ readonly type?: never } | RouteSetting) & { readonly cpus?: number; readonly memoryMb?: number };
 
 /** A held attempt's inline run. Its external id identifies the immutable setting. An exact type contributes to that
  *  id alongside its pinned image, and a size asked of the create with its CPUs and memory. The run's existing computer
@@ -452,6 +485,7 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
   const pinned = {
     ...(setting.image === undefined ? {} : { image: setting.image }), ...(setting.gpu === undefined ? {} : { gpu: { type: setting.gpu.type, count: setting.gpu.count } }),
     ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memoryMb === undefined ? {} : { memory_mb: setting.memoryMb }),
+    ...(setting.volumes === undefined ? {} : { volumes: { ...setting.volumes } }),
   };
   const identity = setting.type === undefined ? pinned : { ...pinned, type: setting.type };
   const digest = Object.keys(identity).length === 0 ? "" : `-${createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 12)}`;
@@ -577,7 +611,8 @@ async function letGo(call: Dispatch, runId: string, pollMs: number, endMs = END_
 /** Needs as words, after a computer's: " with 1 H100, image cuda, isolated by microvm or more, at least 8 CPUs and 16 GB". */
 const needsWords = (needs: Needs): string => {
   const least = [needs.cpus === undefined ? "" : `${needs.cpus} CPUs`, needs.memoryGb === undefined ? "" : `${needs.memoryGb} GB`].filter(Boolean).join(" and ");
-  return `${needs.gpu ? ` with ${needs.gpu.count} ${needs.gpu.type}` : ""}${needs.image ? `, image ${needs.image}` : ""}${needs.isolation ? `, isolated by ${needs.isolation} or more` : ""}${needs.size ? `, size ${needs.size}` : ""}${least ? `, at least ${least}` : ""}`;
+  const volumes = Object.entries(needs.volumes ?? {}).map(([path, name]) => `${name} at ${path}`).join(", ");
+  return `${needs.gpu ? ` with ${needs.gpu.count} ${needs.gpu.type}` : ""}${needs.image ? `, image ${needs.image}` : ""}${needs.isolation ? `, isolated by ${needs.isolation} or more` : ""}${needs.size ? `, size ${needs.size}` : ""}${least ? `, at least ${least}` : ""}${needs.volumes === undefined ? "" : `, mounting ${volumes || "named volumes"}`}`;
 };
 /** A computer as words: "a sandbox on modal with 1 H100". */
 const computerWords = (kind: string, provider: string, needs: Needs): string => `a ${kind} on ${provider}${needsWords(needs)}`;
@@ -604,9 +639,11 @@ function needsOf(run: RunRead): Needs {
   const labels = run.labels ?? {};
   const size = labelObject(labels[WALK.size]) ?? {};
   const gpu = run.computer?.gpu;
+  const volumes = run.computer?.volumes;
   return {
     ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(labels[WALK.image] === undefined ? {} : { image: labels[WALK.image] }), ...(labels[WALK.isolation] === undefined ? {} : { isolation: labels[WALK.isolation] as Needs["isolation"] }),
     ...sizeNeeds(typeof size.size === "string" ? size.size : undefined, typeof size.cpus === "number" ? size.cpus : undefined, typeof size.memory_gb === "number" ? size.memory_gb : undefined),
+    ...(volumes === undefined ? {} : { volumes: sortedVolumes(volumes) }),
   };
 }
 
@@ -627,7 +664,7 @@ const imageOf = (run: RunRead): string | null => {
 function differs(run: RunRead, ask: StartAsk): string | undefined {
   const had: NonNullable<RunRead["computer"]> = run.computer ?? {};
   const needs = needsOf(run);
-  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && needs.image === ask.needs.image && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs);
+  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && needs.image === ask.needs.image && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs) && JSON.stringify(needs.volumes ?? null) === JSON.stringify(ask.needs.volumes ?? null);
   return same ? undefined : computerWords(String(had.kind), String(had.provider), needs);
 }
 
@@ -688,22 +725,26 @@ async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | 
 
 /** Every walk record written more than twice its start's deadline ago removed: its start is past its deadline, so any
  *  read finds it over from its runs and the clock, a stop or not. Run before each start, so the records left are those
- *  of the starts of the last two deadlines. A size file's write kept (sizeFileOnce) as old goes once its run has ended. */
+ *  of the starts of the last two deadlines. A size file's write kept (sizeFileOnce) as old goes once its run has ended,
+ *  as does a push's files_hash (computers-push.ts). */
 async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   const keep = 2 * walkMsOf(deps);
   const now = Date.now();
   const rows = await deps.walks.all({ prefix: WALK_PREFIX });
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
-  // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
-  // up that long is kept up by calls, and its next read must not write the file again.
-  const files = await deps.walks.all({ prefix: SIZE_FILE_PREFIX });
-  await Promise.all(
-    files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
-      // A read refused another way says nothing of the run: kept for the next sweep.
-      const run = await readRun(call, row.key.slice(SIZE_FILE_PREFIX.length)).catch(() => null);
-      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
-    }),
-  );
+  // A size file's write, and a push's files_hash (computers-push.ts), kept past the same age go once their computer's
+  // run has ended (or reads as none): a computer up that long is kept up by calls, and its next read must not write the
+  // file again, nor its next push of the same files send them again.
+  for (const prefix of [SIZE_FILE_PREFIX, PUSH_PREFIX]) {
+    const rows = await deps.walks.all({ prefix });
+    await Promise.all(
+      rows.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+        // A read refused another way says nothing of the run: kept for the next sweep.
+        const run = await readRun(call, row.key.slice(prefix.length).split(".")[0]!).catch(() => null);
+        if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+      }),
+    );
+  }
 }
 
 /** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
@@ -883,23 +924,28 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const made = key === undefined ? undefined : await madeUnder(call, key);
   if (made !== undefined) return replayAnswer(call, deps, made, ask);
 
-  let candidates: { provider: string; why: Json | "named" }[];
-  if (ask.named === "auto") {
+  // Volumes a computer here mounted before are on their provider: the start is that provider's alone.
+  const home = ask.needs.volumes === undefined ? undefined : await volumesHome(deps, ask);
+  const named = home ?? ask.named;
+  let candidates: { provider: string; why: Json | "named" | "volumes" }[];
+  if (named === "auto") {
     const [{ picks, skipped }] = (await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs)) as [Routed];
     if (picks.length === 0) throw new ApiError("computer_unavailable", `no provider can give a ${ask.kind} computer${needsWords(ask.needs)} here`, { details: { skipped } });
-    candidates = picks.slice(0, MAX_TRIES).map((one) => ({ provider: String(one.provider), why: one }));
+    // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
+    candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
     // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words.
-    const entry = (await deps.providers()).find((one) => one.id === ask.named);
+    const entry = (await deps.providers()).find((one) => one.id === named);
     const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
-    if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${ask.named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: ask.named, reason: offered.reason } });
-    candidates = [{ provider: ask.named, why: "named" }];
+    if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
+    candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];
   }
+  if (ask.needs.volumes !== undefined) await keepVolumes(deps, ask.needs.volumes, candidates[0]!.provider);
   const first = uuidv7();
   const plan = candidates.map((one) => one.provider);
   const sizeAsk = sizeAskOf(ask.needs);
   const labels: Record<string, string> = {
-    [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: ask.named === "auto" ? ask.prefer : "named",
+    [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: named === "auto" ? ask.prefer : "named",
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
     ...(ask.needs.image === undefined ? {} : { [WALK.image]: ask.needs.image }), ...(sizeAsk === undefined ? {} : { [WALK.size]: sizeAsk }),
   };
@@ -1022,8 +1068,85 @@ async function stopAnswer(call: Dispatch, deps: ComputersDeps, first: string, ru
   return { status: 200, body: { id: runId, released: true, run_status: last?.status ?? null } };
 }
 
+// ---- Volumes ----
+
+/** A named volume a computer here mounted (needs.volumes), as the store keeps it (deps.walks, under volumeKey): its
+ *  provider, and when a start here first asked for it. One per name: a later start that names it starts on its provider. */
+type VolumeRow = { name: string; provider: string; created_at: string };
+const VOLUME_PREFIX = "computers.volume.";
+const volumeKey = (name: string): string => `${VOLUME_PREFIX}${name}`;
+const volumeRowOf = (value: unknown): VolumeRow | undefined => {
+  const row = value as Json;
+  return isObject(row) && typeof row.name === "string" && typeof row.provider === "string" && typeof row.created_at === "string" ? { name: row.name, provider: row.provider, created_at: row.created_at } : undefined;
+};
+
+/** The provider the volumes `ask` names are on, where a start here mounted any of them before; undefined for none. Two
+ *  providers, or a provider named that is not theirs, is refused (422): one computer mounts one provider's volumes. */
+async function volumesHome(deps: ComputersDeps, ask: StartAsk): Promise<string | undefined> {
+  const rows = (await Promise.all(Object.values(ask.needs.volumes ?? {}).map(async (name) => volumeRowOf(await deps.walks.get(volumeKey(name)))))).filter((row): row is VolumeRow => row !== undefined);
+  const homes = [...new Set(rows.map((row) => row.provider))];
+  if (homes.length > 1) throw invalid([issue("needs.volumes", "not_allowed", `these volumes are on ${rows.map((row) => `${row.provider} (${row.name})`).join(", ")}: one computer mounts the volumes of one provider`)]);
+  const [home] = homes;
+  if (home !== undefined && ask.named !== "auto" && ask.named !== home) throw invalid([issue("provider", "not_allowed", `volume ${rows[0]!.name} is on ${home}: start this computer there, or leave provider out`)]);
+  return home;
+}
+
+/** Each of `volumes` kept as `provider`'s (keepVolumes runs before the start's first create, which makes any missing).
+ *  One another start kept on another provider meanwhile is refused (422), nothing made. */
+async function keepVolumes(deps: ComputersDeps, volumes: Readonly<Record<string, string>>, provider: string): Promise<void> {
+  for (const name of Object.values(volumes)) {
+    const kept = volumeRowOf(await deps.walks.putIfAbsent(volumeKey(name), { name, provider, created_at: deps.now().toISOString() }));
+    if (kept !== undefined && kept.provider !== provider) throw invalid([issue("needs.volumes", "not_allowed", `volume ${name} is on ${kept.provider}, not ${provider}: start this computer there`)]);
+  }
+}
+
+/** Each volume name the computers not ended mount (their run's computer.volumes, GET /runs?scope=active), to their ids. */
+async function mountersOf(call: Dispatch): Promise<Map<string, string[]>> {
+  const by = new Map<string, string[]>();
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const answer = await call({ method: "GET", path: "/runs", query: { scope: "active", limit: 100, ...(cursor ? { cursor } : {}) } });
+    if (answer.status >= 400) throw passed(answer);
+    const page = bodyOf(answer) as { runs?: RunRead[]; next_cursor?: string | null };
+    // A run listed carries no computer field: each one not ended is read for its volumes.
+    for (const listed of page.runs ?? []) {
+      if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
+      seen.add(listed.run_id);
+      const run = await readRun(call, listed.run_id).catch(() => undefined);
+      if (!run || isTerminalStatus(run.status)) continue;
+      for (const name of Object.values(run.computer?.volumes ?? {})) by.set(name, [...(by.get(name) ?? []), run.run_id]);
+    }
+    cursor = page.next_cursor ?? undefined;
+  } while (cursor);
+  return by;
+}
+
+/** GET /computers/volumes: each named volume a computer here mounted, by name: its provider, its size (null: neither
+ *  Modal nor Daytona reads one back), when a start here first asked for it, and the computers not ended that mount it. */
+async function volumesAnswer(call: Dispatch, deps: ComputersDeps): Promise<HeldAnswer> {
+  const rows = (await deps.walks.all({ prefix: VOLUME_PREFIX })).map((row) => volumeRowOf(row.value)).filter((row): row is VolumeRow => row !== undefined);
+  const mounters = await mountersOf(call);
+  const volumes = rows.sort((a, b) => (a.name < b.name ? -1 : 1)).map((row) => ({ name: row.name, provider: row.provider, size_bytes: null, created_at: row.created_at, mounted_by: mounters.get(row.name) ?? [] }));
+  return { status: 200, body: { volumes } };
+}
+
+/** DELETE /computers/volumes/{name}: the volume deleted on its provider, its files with it, and dropped here. 404 for a
+ *  name no start here mounted; 409 volume_in_use while a computer not ended mounts it (details.ids). {name, provider,
+ *  deleted}: false where the provider had none of it (a start that never made it). */
+async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: string): Promise<HeldAnswer> {
+  const had = await deps.walks.get(volumeKey(name));
+  const row = volumeRowOf(had);
+  if (row === undefined) throw new ApiError("not_found", `no volume ${name} here: GET /v2/computers/volumes lists the ones computers here mounted`);
+  const ids = (await mountersOf(call)).get(name) ?? [];
+  if (ids.length > 0) throw new ApiError("volume_in_use", `volume ${name} is mounted by ${ids.join(", ")}: let ${ids.length === 1 ? "it" : "them"} go (DELETE /v2/computers/held/{id}) first`, { details: { ids } });
+  const { deleted } = await deps.deleteVolume(row.provider, name);
+  await deps.walks.removeIf(volumeKey(name), had);
+  return { status: 200, body: { name, provider: row.provider, deleted } };
+}
+
 /** The operations served here, by operationId; callHeldComputer is server.ts's (after heldRunOf). */
-export const HELD_OPERATIONS = ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer"] as const;
+export const HELD_OPERATIONS = ["listComputerProviders", "startHeldComputer", "listHeldComputers", "getHeldComputer", "releaseHeldComputer", "listComputerVolumes", "deleteComputerVolume"] as const;
 
 /** One of HELD_OPERATIONS, over `call` (the caller's own routes, in process): its answer, or a refusal thrown (ApiError).
  *  A route's refusal on the way is passed on as it is. */
@@ -1040,6 +1163,10 @@ export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number],
         return await getAnswer(call, deps, request.id!);
       case "releaseHeldComputer":
         return await releaseAnswer(call, deps, request.id!);
+      case "listComputerVolumes":
+        return await volumesAnswer(call, deps);
+      case "deleteComputerVolume":
+        return await deleteVolumeAnswer(call, deps, request.id!);
     }
   } catch (error) {
     if (error instanceof Passed) return error.answer;

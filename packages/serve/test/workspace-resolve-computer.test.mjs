@@ -220,6 +220,15 @@ test("the run's folder comes from the provider and the kind registry alone: a se
   }
 });
 
+test("a sandbox's named volumes go to the launch where its configuration mounts them; a provider that mounts none is refused in words", async () => {
+  const side = claim(scratch(), SAVED);
+  const got = await resolveComputer({ kind: "sandbox", provider: "modal", volumes: { "/data": "cache-1" } }, 2, KINDS, side);
+  assert.equal(got.refused, undefined, JSON.stringify(got));
+  await (await got.start({ workspace: localWorkspace(scratch()), check: { readBackOf } })).release();
+  assert.deepEqual(side.launched[0][1].volumes, { "/data": "cache-1" });
+  assert.match((await resolve({ kind: "sandbox", provider: "e2b", volumes: { "/data": "cache-1" } }, 2, scratch(), SAVED)).refused, /^An E2B sandbox mounts no named volumes: /);
+});
+
 test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's folder as their mount, in checkGpu's words, and handed to the launch", async () => {
   const pick = "Change the GPUs or the provider for this agent's computer in Settings → Computers.";
   assert.deepEqual(await resolve({ kind: "sandbox", provider: "modal", gpu: { type: "V100", count: 1 } }, 2, scratch(), SAVED, GPU_ARCHIL_KINDS), {
