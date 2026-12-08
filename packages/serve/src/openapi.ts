@@ -1535,13 +1535,24 @@ const COMPUTER_CHOICES = closed({
 /** held/1: what POST /runs/{run_id}/start and .../computer/release answer (computer-held-routes.ts heldRoute). */
 const HELD_ANSWER = (state: "started" | "released") => closed({ held: closed({ state: { const: state } }) });
 /** A run's computer, on the run read (run-computer.ts runComputerField). */
+/** A sandbox's image built from a spec (the computer package's image-spec.ts): needs.image's, an agent's computer.image's. */
+const IMAGE_SPEC: Json = {
+  type: "object",
+  additionalProperties: false,
+  required: ["from"],
+  properties: {
+    from: { type: "string", minLength: 1, maxLength: 512, description: "The registry image the build starts FROM (`python:3.12-slim`)." },
+    build: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 8192 }, description: "Shell steps, each one line, run in order as the build's root (`pip install requests`)." },
+    env: { type: "object", maxProperties: 64, additionalProperties: { type: "string", maxLength: 4096 }, description: "Variables set in the image, and in its build steps, as one Dockerfile ENV sets them: `$NAME` and `${NAME}` expand from the base image's env (`PATH: \"/opt/venv/bin:$PATH\"` puts that folder first), and there is no escaped `$`. E2B sets each value as given, so it builds no spec whose env holds a `$`. In the image for anyone who reads it: never a secret." },
+  },
+};
 const RUN_COMPUTER = {
   ...closedWith({
     kind: { enum: ["sandbox", "desktop", "phone", "browser"] },
     provider: { type: "string" },
     state: { enum: ["starting", "ready", "taken_over", "released", "ended", "failed"], description: "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)." },
   }, {
-    image: { type: "string", description: "The image the computer starts from, where its agent's `computer.image` names one: absent, the kind's default." },
+    image: { oneOf: [{ type: "string" }, IMAGE_SPEC], description: "The image the computer starts from, where its agent's `computer.image` names one, as it names it: a name, or a sandbox's spec to build. Absent: the kind's default." },
     gpu: { ...closed({ type: { type: "string" }, count: { type: "integer", minimum: 1 } }), description: "A sandbox's GPUs, where its agent's `computer.gpu` asks for them: a computer that came up has that type and count, as its provider's checks hold it to them." },
     cpus: { type: "number", exclusiveMinimum: 0, description: "A sandbox's or a desktop's CPUs at least, where its agent's `computer.cpus` asks for them." },
     memory_mb: { type: "integer", minimum: 1, description: "A sandbox's or a desktop's memory in MiB at least, where its agent's `computer.memory_mb` asks for it." },
@@ -1637,6 +1648,17 @@ const HELD_RELEASED_PROCESSES = {
   items: closed({ process_id: { type: "string" }, exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY }),
 };
 const HELD_KEY = { name: "Idempotency-Key", in: "header", required: false, description: `Makes a start safe to retry: a retry under the same key answers the computer the first start got (\`why\` \`replayed\`, with \`Idempotent-Replayed: true\`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most ${MAX_HELD_KEY} characters.`, schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } };
+/** needs.image: a name, or a sandbox's spec to build (the computer package's image-spec.ts). */
+const HELD_IMAGE: Json = {
+  oneOf: [
+    { type: "string", minLength: 1, description: "An image by name: one a pick's `images` lists, or for a sandbox one of its own a pick's `own_images` takes (a registry ref, an image id or snapshot name), such as the `image.id` an earlier start answered." },
+    {
+      ...IMAGE_SPEC,
+      description: "A sandbox's image built from a spec, on a provider whose pick says `own_images.builds`: built once for each provider account and spec (its digest names it) and pinned, so the same spec starts from the same image with no build. The first start of a spec builds it, which takes minutes: send `wait: false` and read GET /computers/held/{id}, whose answer says the build. The answer's `image.id` names the built image for later starts.",
+    },
+  ],
+  description: "The image to start from. Absent: the kind's default.",
+};
 const HELD_ISOLATION: Json = { enum: [...ISOLATION_NEEDS], description: "The least isolation the computer needs: only providers whose declared configuration isolates at least this much are picked." };
 const HELD_GPU = { ...closed({ type: { type: "string", minLength: 1 }, count: { type: "integer", minimum: 1 } }), description: "GPUs: a type a provider declares (a pick's `gpu.types`) and how many." };
 const NULLABLE = (schema: Json): Json => ({ oneOf: [schema, { type: "null" }] });
@@ -1679,6 +1701,7 @@ const HELD_PICK = closed({
   isolation: { type: ["string", "null"], description: "How its configuration for these needs isolates a computer (its GPUs' where GPUs are asked)." },
   gpu: { ...NULLABLE(closedWith({ types: { type: "array", items: { type: "string" } }, max: { type: "integer", minimum: 1 } }, { isolation: { type: "string" }, images: { type: "array", items: { type: "string" } } })), description: "The GPUs it declares: their types and the most one computer has, and the images a GPU computer starts from where it takes no other (`images`). Null for none." },
   images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone. A sized exact type (Daytona's `daytona-medium`) is a size, listed under `sizes.types` and asked as `needs.size`, not here." },
+  own_images:{ ...NULLABLE(closed({ names: { type: "string", description: "What a name is there, in words: a registry ref it pulls, an image or snapshot it holds by id or name." }, builds: { type: "boolean", description: "Whether it builds an image from a spec (`needs.image` as `{from, build, env}`)." } })), description: "A sandbox's own images, beyond `images`, where the provider takes them: what `needs.image` may name there, and whether it builds a spec. Null where it takes its own images alone (a spec is skipped there, saying why)." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
   ports: { enum: ["provider_token", null], description: "How a port its computers open (POST /computers/held/{id}/ports) is guarded: `provider_token`, the provider's own token, sent as a header the provider's edge checks. Null for a provider that opens no port, and for a computer of the kind that dials this server (Modal's and Daytona's desktops), which opens none." },
@@ -1691,11 +1714,11 @@ const HELD_TRIED = {
   description: "Each provider the start tried, in turn: `outcome` `up` for the one that came up; for one that did not, why (its run's error, or not up in time), its error's `code` and `reason` where its run failed with one, and what was left of it (`left`: `nothing`, else what was seen).",
   items: closedWith({ provider: { type: "string" }, run_id: ref("schemas/Id"), outcome: { type: "string" } }, { code: { type: "string" }, reason: { type: "string" }, left: { type: "string" } }),
 };
-const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
+const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, image: { ...NULLABLE(closed({ ref: { type: "string" }, id: { type: ["string", "null"] } })), description: "The image asked, as the computer's answer will say it, on the provider trying now: a spec's `id` is null until that try's start has its image (a first build takes minutes). Null where none was asked." }, ...HELD_JOB, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
 const HELD_GOT = {
   until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first, or its `limits.max_seconds` pass, if that is sooner. Null once it was let go." },
-  image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default, and where no image was asked and its size is an exact type's (`size.via` `configuration`), whose pinned image it started from to have that size, said under `size` alone." },
-  gpu: { ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
+  image:{ ...NULLABLE(closed({ ref: { type: "string", description: "What was asked: the image's name, or a spec's `from`." }, id: { type: ["string", "null"], description: "What a later start names as `needs.image` to start from this same image: a name, itself; a spec, the image this computer started from (Modal's `im-` id, the Daytona snapshot's or E2B template's name), null until its start has it. Its own, kept with it: a later build of the same spec for another account, or a rebuild of one the vendor lost, never changes it." } })), description: "The image it started from, as its run reads it: null for the kind's default, and where no image was asked and its size is an exact type's (`size.via` `configuration`), whose pinned image it started from to have that size, said under `size` alone." },
+  gpu:{ ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
   size: HELD_SIZE,
   size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec, and an exec.run or process.start sent to POST /computers/held/{id}/call, get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it, under the caller's own env). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
 };
@@ -3341,7 +3364,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
           "application/json": {
             schema: closedWith({ kind: HELD_KIND }, {
               provider: { type: "string", minLength: 1, description: "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks." },
-              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: { type: "string", minLength: 1, description: "The image to start from: one a pick's `images` lists. Absent: the kind's default." }, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB }, description: "What the computer needs. Absent: any." },
+              needs: { type: "object", additionalProperties: false, properties: { gpu: HELD_GPU, image: HELD_IMAGE, isolation: HELD_ISOLATION, size: HELD_SIZE_NAME, cpus: HELD_CPUS, memory_gb: HELD_MEMORY_GB }, description: "What the computer needs. Absent: any." },
               prefer: { enum: [...PREFERS], default: "fast", description: "How the picks are ranked (GET /computers/providers)." },
               region: { type: "string", minLength: 1, description: "Where the caller is: rows measured there rank first." },
               hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: ${HOLD_MINUTES}.` },
@@ -5421,7 +5444,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       properties: {
         kind: { enum: ["none", "sandbox", "desktop", "phone", "browser"] },
         provider: { type: "string", description: "The provider that serves the kind, from GET /computers. Absent for `none`." },
-        image: { type: "string", minLength: 1, description: "The image the computer starts from: one the provider offers for the kind (GET /computers lists them as the provider's `images`), such as Orgo's `windows` desktop. Absent, the kind's default. One the provider does not offer saves with a warning naming the ones it does, and its runs are refused at their start in the same words. Absent for `none`." },
+        image: { oneOf: [{ type: "string", minLength: 1 }, { ...IMAGE_SPEC, description: "A sandbox's image built from a spec, where its provider builds one (GET /computers/providers: a pick's `own_images.builds`): built at the first run that starts it, once for each provider account and spec, and pinned. Only a sandbox, never one kept between runs (`persistent`)." }], description: "The image the computer starts from: one the provider offers for the kind (GET /computers lists them as the provider's `images`), such as Orgo's `windows` desktop; for a sandbox, also its own image by name where its provider takes one (a registry ref, an image id or a snapshot name), or a spec to build. Absent, the kind's default. A name the provider does not offer, on a kind that takes none of the caller's own, saves with a warning naming the ones it does, and its runs are refused at their start in the same words. A sandbox from the caller's own image holds the run's folder synced, never through an Archil mount. Absent for `none`." },
         gpu: COMPUTER_GPU,
         cpus: { type: "number", exclusiveMinimum: 0, description: "A sandbox's or a desktop's CPUs, at least: its provider sizes each computer as asked (GET /v2/computers/providers: a pick's `sizes.range`) or picks the smallest of its named sizes (`sizes.types`) that holds them and `memory_mb`. A provider whose sizes can't hold them keeps the agent from running, in words naming its sizes. Only a sandbox or a desktop takes it (another kind is 422)." },
         memory_mb: { type: "integer", minimum: 1, description: "A sandbox's or a desktop's memory in MiB, at least, picked as `cpus` is. Only a sandbox or a desktop takes it (another kind is 422)." },

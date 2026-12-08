@@ -191,7 +191,11 @@ export type DefinitionInput = {
   computer?: {
     kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
     provider?: string;
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -401,7 +405,11 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -909,7 +917,11 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     gpu?: {
       type: string;
       count: number;
@@ -2999,7 +3011,10 @@ export type GetHeldComputerResponse = {
   state: "starting" | "waiting" | "ended" | null;
   ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -3038,6 +3053,10 @@ export type GetHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   name: string | null;
   limits: {
     max_seconds: number;
@@ -3159,6 +3178,10 @@ export type ListComputerProvidersResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3227,6 +3250,10 @@ export type ListComputerProvidersResponse = {
         images?: Array<string>;
       } | null;
       images: Array<string>;
+      own_images: {
+        names: string;
+        builds: boolean;
+      } | null;
       sizes: {
         range: {
           cpus: {
@@ -3297,7 +3324,11 @@ export type StartHeldComputerBody = {
       type: string;
       count: number;
     };
-    image?: string;
+    image?: string | {
+      from: string;
+      build?: Array<string>;
+      env?: Record<string, string>;
+    };
     isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
     size?: string;
     cpus?: number;
@@ -3320,7 +3351,10 @@ export type StartHeldComputerResponse = {
   provider: string;
   kind: "sandbox" | "desktop" | "phone";
   until: string | null;
-  image: string | null;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   gpu: {
     type: string;
     count: number;
@@ -3359,6 +3393,10 @@ export type StartHeldComputerResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    own_images: {
+      names: string;
+      builds: boolean;
+    } | null;
     sizes: {
       range: {
         cpus: {
@@ -3413,6 +3451,10 @@ export type StartHeldComputerResponse = {
   kind: "sandbox" | "desktop" | "phone";
   state: "starting";
   provider: string;
+  image: {
+    ref: string;
+    id: string | null;
+  } | null;
   name: string | null;
   limits: {
     max_seconds: number;

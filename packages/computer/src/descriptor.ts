@@ -169,6 +169,15 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly imageEnv?: string;
 	/**
+	 * The images a caller may start its sandboxes from beyond its configurations' (a held computer's needs.image, an
+	 * agent's setting image; kinds.ts imageChoice): `names`, what a name is here, in words (a registry ref, the vendor's
+	 * own image id or name), which its check() judges; `builds`, true where it builds an image from a spec (image-spec.ts:
+	 * FROM a registry ref, build steps, env) at the vendor, its built providers' buildImage(). Absent: its configurations'
+	 * images alone, and a spec is refused in words. `refused`: never a descriptor's; a server whose machines of it dial
+	 * it says why none of them is taken there (dialImages).
+	 */
+	readonly images?: { readonly names: string; readonly builds: boolean; readonly refused?: string };
+	/**
 	 * How the server reaches its machines, where they may dial it (MachineHost facts.connect "dial": every connection goes
 	 * over the socket the machine's computerd dials, which the server's attach hub takes). "dial": always (Fly Machines,
 	 * Cloudflare). "either": its create() option `connect` says, "exec" (the default) or "dial", and a setting of its
@@ -308,6 +317,9 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
 	if (d.secrets !== undefined && (typeof d.secrets?.option !== "string" || d.secrets.option === "")) problems.push("secrets names the option it fills");
 	if (d.imageEnv !== undefined && (typeof d.imageEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(d.imageEnv))) problems.push("imageEnv is an environment variable name (capital letters, digits and underscores)");
+	if (d.images !== undefined && (typeof d.images?.names !== "string" || d.images.names.trim() === "" || typeof d.images.builds !== "boolean")) problems.push("images is { names, builds }: what an image's name is here, in words, and whether it builds a spec");
+	else if (d.images !== undefined && !(Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.kind === "linux"))) problems.push("images is a sandbox's: no configuration is of kind linux");
+	else if (d.images?.refused !== undefined) problems.push("images.refused is a server's (dialImages), never a descriptor's");
 	if (d.hostEnv !== undefined && (!Array.isArray(d.hostEnv) || d.hostEnv.some((name) => typeof name !== "string" || name === ""))) problems.push("hostEnv is a list of environment variable names");
 	if (d.hostCommand !== undefined) {
 		const { command, from, builds } = (d.hostCommand ?? {}) as Partial<HostCommand>;
@@ -371,6 +383,20 @@ export function syncs(descriptor: Pick<ProviderDescriptor, "mounts" | "unmounted
 export function derivedMounts(descriptor: Pick<ProviderDescriptor, "mounts" | "unmounted" | "capabilities">): MountKind[] {
 	const sync = !descriptor.mounts.includes("sync") && descriptor.capabilities.some((one) => syncs(descriptor, one));
 	return [...descriptor.mounts, ...(sync ? (["sync"] as const) : [])];
+}
+
+/**
+ * `descriptor`'s caller images (images) on a server whose machines of it dial the server: each refused, saying why. A
+ * machine that dials runs the box image's agentrun-dial, which no caller's image has, by name, by its vendor id or built
+ * from a spec (a build layers in none: buildImage refuses on dial), so it would end instead of dialing. The words name
+ * the server setting that selects the connect, and exec, on which the same images start. Nothing for a provider that
+ * takes none.
+ */
+export function dialImages(descriptor: Pick<ProviderDescriptor, "label" | "images" | "settings">): { images?: NonNullable<ProviderDescriptor["images"]> } {
+	if (descriptor.images === undefined) return {};
+	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
+	const fix = setting === undefined ? "its machines on exec take them" : `set ${setting} to exec to start one`;
+	return { images: { ...descriptor.images, refused: `${descriptor.label}'s machines here dial this server, which starts them with the box image's agentrun-dial: a caller's own image, by name, by id or built from a spec, has none, so its machine would end instead of dialing. Start from ${descriptor.label}'s own image, or ${fix}` } };
 }
 
 /**
