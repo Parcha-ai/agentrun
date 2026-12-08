@@ -186,6 +186,23 @@ test("the fake says a let-go computer as the server does, state ended with ended
   assert.deepEqual(f.left(), []);
 });
 
+test("the fake lists a computer let go for a day after it ended, as the server does (by name too), its state ended and why; left() says only the live ones", async (t) => {
+  const f = fake(t);
+  const released = await f.start({ name: "job" });
+  const capped = await f.start({ name: "other", maxSeconds: 10 });
+  const live = await f.start({ name: "job" });
+  await released.release();
+  f.advance(20);
+  const listed = (await f.list()).map((one) => [one.id, one.info.state, one.info.ended_by ?? null]);
+  assert.deepEqual(listed, [[released.id, "ended", "release"], [capped.id, "ended", "cap"], [live.id, "started", null]], JSON.stringify(listed));
+  assert.deepEqual((await f.list({ name: "job" })).map((one) => one.id), [released.id, live.id]);
+  assert.deepEqual(f.left(), [live.id]);
+  // A day after each ended, it is listed no more.
+  f.advance(24 * 3600);
+  assert.deepEqual((await f.list()).map((one) => one.id), [live.id]);
+  await live.release();
+});
+
 test("maxSeconds ends the computer, its commands with it", async (t) => {
   const f = fake(t);
   f.on(["train"], () => ({ hang: true }));

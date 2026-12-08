@@ -101,9 +101,11 @@ class StartTest(FakeTest):
     def test_the_module_functions_use_the_fake_inside_its_block_and_list_by_name(self) -> None:
         with FakeComputers() as fake:
             a = computers.start(name="arm-a")
-            computers.start(name="arm-b").release()
+            b = computers.start(name="arm-b")
+            b.release()
             self.assertEqual([one.id for one in computers.list(name="arm-a")], [a.id])
-            self.assertEqual([one.id for one in computers.list()], [a.id])
+            # A released one is listed a day after, ended, as the server lists it.
+            self.assertEqual([(one.id, one.info["state"]) for one in computers.list()], [(a.id, "started"), (b.id, "ended")])
             self.assertEqual(computers.get(a.id).name, "arm-a")
             a.release()
             self.assertEqual(fake.left(), [])
@@ -499,6 +501,22 @@ class CapTest(FakeTest):
             fake.start(max_seconds=5)
         self.assertEqual((raised.exception.id, raised.exception.ended_by), ("fake-2", "cap"))
         self.assertEqual(fake.left(), [])
+
+    def test_the_fake_lists_a_computer_let_go_for_a_day_by_name_too_and_left_says_only_live_ones(self) -> None:
+        fake = self.fake()
+        released = fake.start(name="job")
+        capped = fake.start(name="other", max_seconds=10)
+        live = fake.start(name="job")
+        released.release()
+        fake.advance(20)
+        listed = [(one.id, one.info["state"], one.info.get("ended_by")) for one in fake.list()]
+        self.assertEqual(listed, [(released.id, "ended", "release"), (capped.id, "ended", "cap"), (live.id, "started", None)])
+        self.assertEqual([one.id for one in fake.list(name="job")], [released.id, live.id])
+        self.assertEqual(fake.left(), [live.id])
+        # A day after each ended, it is listed no more.
+        fake.advance(24 * 3600)
+        self.assertEqual([one.id for one in fake.list()], [live.id])
+        live.release()
 
     def test_max_seconds_ends_the_computer_its_commands_with_it(self) -> None:
         fake = self.fake()
