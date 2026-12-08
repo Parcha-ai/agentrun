@@ -1454,6 +1454,18 @@ export interface components {
     next_cursor: string | null;
     scope?: "active" | "review";
     observed_at?: string;
+    working?: {
+      run_id: string;
+      agent_id: string;
+      status: "working";
+      state: string;
+      cost: {
+        usd: number | null;
+        cap_usd: number | null;
+      };
+      behind: boolean;
+      held: boolean;
+    }[];
   };
   RunResult: {
     output: unknown;

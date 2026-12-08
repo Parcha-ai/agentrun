@@ -4278,6 +4278,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Only runs that sent at least one request to this model, named as a run's metrics name it: `provider/model` (`anthropic/claude-sonnet-5`, `openai/gpt-5`, ...), matched exactly: no prefix, no case folding. A run counts from its first finished turn: its metrics are written each time a turn ends, covering every turn so far, so a run in its first turn is not listed yet, and a model it first uses in a later turn counts once that turn ends. A model no run used lists none. Once per request; a second `model`, or an empty one, is 400."
+      },
+      {
+        "name": "view",
+        "type": "string",
+        "enum": [
+          "light"
+        ],
+        "required": false,
+        "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`."
       }
     ],
     "headers": [],
