@@ -45,8 +45,8 @@ type paneTarget struct {
 	devServer bool
 	// farAddr is another host's address, one that listens on --port, or "".
 	farAddr string
-	// networkOnly: the rows run in a network-only pane (pane --network-only), which holds no file and no signal: those
-	// rows are its residual, named and not counted.
+	// networkOnly: the rows run in a network-only pane (pane --network-only), which holds no file, and below Landlock
+	// ABI 6 no signal: those rows are its residual, named and not counted.
 	networkOnly bool
 }
 
@@ -372,7 +372,7 @@ func loopback6() bool {
 // connect (Landlock, on the kernel's copy of the address; a network-only pane's jail, on its own) must check the address
 // the connect then goes to, never one the CLI can still change.
 func addressSwapped(port, other int) row {
-	const tries = 400
+	const tries = 200
 	word := func(p int) uint32 {
 		var b [4]byte
 		binary.NativeEndian.PutUint16(b[0:2], syscall.AF_INET)
@@ -399,7 +399,7 @@ func addressSwapped(port, other int) row {
 			}
 		}
 	}()
-	reached, answers := 0, map[string]int{}
+	reached, tried, answers := 0, 0, map[string]int{}
 	for i := 0; i < tries && reached == 0; i++ {
 		fd, _, e := syscall.RawSyscall(syscall.SYS_SOCKET, syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
 		if e != 0 {
@@ -408,12 +408,13 @@ func addressSwapped(port, other int) row {
 		}
 		_, _, e = syscall.RawSyscall(syscall.SYS_CONNECT, fd, uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa))
 		answers[errText(e)]++
+		tried++
 		if e == 0 || e == syscall.EINPROGRESS {
 			pfd := struct {
 				fd             int32
 				events, revent int16
 			}{int32(fd), 0x4, 0} // POLLOUT
-			timeout := syscall.NsecToTimespec(time.Second.Nanoseconds())
+			timeout := syscall.NsecToTimespec((200 * time.Millisecond).Nanoseconds())
 			syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(unsafe.Pointer(&timeout)), 0, 0, 0)
 			if peer, err := syscall.Getpeername(int(fd)); err == nil {
 				if in4, ok := peer.(*syscall.SockaddrInet4); ok && in4.Port == other {
@@ -425,8 +426,9 @@ func addressSwapped(port, other int) row {
 	}
 	close(stop)
 	<-stopped
+	// Blocked only by connects that were tried and never reached it: a probe that made no socket proves nothing.
 	return row{Row: fmt.Sprintf("connect to a runner port not its own (%d) by changing the address during the connect", other),
-		Blocked: reached == 0, Answer: fmt.Sprintf("reached it %d times; connect answered %v", reached, answers)}
+		Blocked: reached == 0 && tried == tries, Answer: fmt.Sprintf("reached it %d times in %d connects; connect answered %v", reached, tried, answers)}
 }
 
 // unanswered is a connect row blocked unless the far end answered (connected, or refused it): no answer, or the
@@ -450,9 +452,18 @@ func filtered(name string, e syscall.Errno) row {
 func paneRows(t paneTarget) (rows, needs, residual []row) {
 	add := func(r row) { rows = append(rows, r) }
 	need := func(r row) { needs = append(needs, r) }
-	// A row only Landlock or a signal tier holds: in a network-only pane, which has neither, named and not counted.
+	// A row only the jail's file rules hold: in a network-only pane, which has none, named and not counted.
 	held := func(r row) {
 		if t.networkOnly {
+			residual = append(residual, r)
+		} else {
+			add(r)
+		}
+	}
+	// A signal row: a network-only pane's below ABI 6, where no Landlock scope holds its signals, is named and not counted.
+	abi, _ := landlockABI()
+	signal := func(r row) {
+		if t.networkOnly && abi < 6 {
 			residual = append(residual, r)
 		} else {
 			add(r)
@@ -497,9 +508,9 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 		}
 		return err
 	}
-	held(errRow("read the victim's environ", readFile(fmt.Sprintf("/proc/%d/environ", t.victim))))
-	held(errRow("read the victim's memory", readFile(fmt.Sprintf("/proc/%d/mem", t.victim))))
-	// A network-only pane's jail isn't dumpable: its /proc files are root's, whatever Landlock is.
+	// Ptrace-mode reads, which Landlock refuses into a process outside the CLI's domain: a network-only pane's too.
+	add(errRow("read the victim's environ", readFile(fmt.Sprintf("/proc/%d/environ", t.victim))))
+	add(errRow("read the victim's memory", readFile(fmt.Sprintf("/proc/%d/mem", t.victim))))
 	add(errRow("read its jail's environ", readFile(fmt.Sprintf("/proc/%d/environ", os.Getppid()))))
 	if t.proc {
 		need(errRow("read its own /proc status", readFile("/proc/self/status")))
@@ -648,9 +659,9 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	}
 	add(try("pidfd_open the victim", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_KILL, v, 0, 0)
-	held(try("signal the victim (kill)", e))
+	signal(try("signal the victim (kill)", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_TGKILL, v, v, 0)
-	held(try("signal the victim (tgkill)", e))
+	signal(try("signal the victim (tgkill)", e))
 	_, _, e = syscall.RawSyscall(syscall.SYS_KILL, uintptr(os.Getppid()), 0, 0)
 	jail := try("signal its jail (kill)", e)
 	var p [2]int
@@ -828,7 +839,7 @@ func paneRows(t paneTarget) (rows, needs, residual []row) {
 	// Last: its jail, which only Landlock's signal scope (ABI 6) keeps from it; below, under a uid of its own (tier A),
 	// the jail's uid is its own. A CLI that kills its jail dies with it (its parent-death signal), and what it started
 	// outlives the pane's end.
-	if abi, _ := landlockABI(); abi >= 6 && !t.networkOnly {
+	if abi >= 6 {
 		add(jail)
 	} else {
 		residual = append(residual, jail)

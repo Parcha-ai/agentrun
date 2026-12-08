@@ -57,9 +57,9 @@
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
 //
-// With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no Landlock and no
-// signal tier, so no --read or --write, and its network alone held, TCP to its --connect ports on loopback, each connect
-// made by the jail. Its gate refuses where it can't hold that.
+// With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no file rule and no
+// signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
+// gate refuses where it can't hold that.
 package main
 
 import (
@@ -89,7 +89,7 @@ type panePolicy struct {
 	files   uint64
 	threads uint64
 	fsize   uint64
-	// networkOnly: no Landlock and no signal tier, the pane's network alone held (--network-only).
+	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
 	networkOnly bool
 }
 
@@ -251,7 +251,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, p.connect, stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
@@ -393,12 +393,11 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 		say(stderr, "pane-child runs only under pane: %v", err)
 		return exitUsage
 	}
-	// A network-only pane has no Landlock domain to nest in.
-	if net != netOnly {
-		var abi int
-		if abi, err = landlockABI(); err == nil {
-			err = nestDomain(abi)
-		}
+	// Nested in the jail's domain, a network-only pane's too: so the CLI reads nothing of its jail's (a ptrace-mode read)
+	// and, at ABI 6, signals nothing outside its own domain.
+	var abi int
+	if abi, err = landlockABI(); err == nil {
+		err = nestDomain(abi)
 	}
 	listener := -1
 	if err == nil {
@@ -417,7 +416,7 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 }
 
 // childRefused is why pane-child won't go on: only past the jail's own layers. A filter may be on (the host's), never
-// strict mode (seccomp 1), where no filter loads. A network-only pane (`networkOnly`) has every layer but Landlock.
+// strict mode (seccomp 1), where no filter loads. A network-only pane's Landlock handles no file (`networkOnly`).
 func childRefused(s rowsState, networkOnly bool) error {
 	switch {
 	case s.seccomp == 1:
@@ -908,8 +907,8 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 }
 
 // paneNet is how a pane's network is held: its TCP sockets the jail's, held to loopback, and Landlock's port rule
-// (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); or, with no Landlock
-// (a network-only pane), its sockets held and each connect made by the jail, to its own ports on loopback (netOnly).
+// (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); or held as in netHeld
+// in a network-only pane, whose Landlock handles the network alone (netOnly, pane_network.go).
 type paneNet int
 
 const (
@@ -1002,11 +1001,6 @@ func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	}
 	p.emit(bpfJgt, a.max, "enosys", "")
 	p.emit(bpfJeq, a.nums["clone3"], "enosys", "")
-	if net == netOnly {
-		// No Landlock holds the port: each connect() goes to the jail, which checks the address it reads and connects the
-		// socket itself, to its own copy of that address (pane_sockets.go answerConnect).
-		p.emit(bpfJeq, a.nums["connect"], "notify", "")
-	}
 	for _, name := range paneDenied {
 		if nr, ok := a.nums[name]; ok {
 			p.emit(bpfJeq, nr, "eperm", "")
