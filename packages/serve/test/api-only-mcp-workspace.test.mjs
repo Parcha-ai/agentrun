@@ -556,6 +556,12 @@ test("a workspace's Composio save is its own server, its key the install's (api_
   assert.ok([200, 204].includes(deleted.status), JSON.stringify(deleted.body));
   assert.equal(await server.store.mcp.server(mcpRowKey("mail", W2)), undefined);
   assert.ok(await server.store.mcp.server(mcpRowKey("mail", W1)), "W2's delete of its own left W1's");
+  await ownersServer(s, "mail", "ac_owners_own");
+  const shared = await server.store.mcp.server("mail");
+  assert.deepEqual((await w1("GET", "/settings/mcp-servers/mail/composio-id")).body,
+    { name: "mail", composio_server_id: composioServerId(own.url) }, "W1's own server takes precedence over the shared one");
+  assert.deepEqual((await w2("GET", "/settings/mcp-servers/mail/composio-id")).body,
+    { name: "mail", composio_server_id: composioServerId(shared.url) }, "W2 reads the shared server its runs use");
 });
 
 test("a workspace's delete removes at Composio only what no workspace's server stands on: W1's save makes the toolkit's managed auth config, W2's save stands on it, W1's delete leaves it for W2 and never names W2's server; W2's delete, the last, removes it", async (t) => {

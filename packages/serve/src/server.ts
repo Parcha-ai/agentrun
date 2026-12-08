@@ -7725,9 +7725,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { names: [...names].sort() });
       }
       case "getMcpServerComposioId": {
-        const saved = await getMcpServer(mcpStore, id);
-        if (!saved) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
-        const { source } = await mcpServers.sourceOf(saved);
+        // A workspace's own server takes precedence over a shared server of the same name, as it does for runs.
+        const own = await getMcpServer(mcpStore, id);
+        const found = own
+          ? { saved: own, source: (await mcpServers.sourceOf(own)).source }
+          : await outsideWorkspace(async () => {
+              const saved = await getMcpServer(mcpStore, id);
+              return saved ? { saved, source: (await mcpServers.sourceOf(saved)).source } : null;
+            });
+        if (!found) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
+        const { saved, source } = found;
         return send(res, 200, {
           name: saved.name,
           composio_server_id: source === "composio" ? composioServerId(saved.url) ?? null : null,
