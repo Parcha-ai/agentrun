@@ -4,9 +4,9 @@ commands, read results back, release it, with a launcher's tests run on testing.
     from agentrun import computers
 
     with computers.start(gpu="H100!", cpus=8, memory_gb=32, image="im-...", volumes={"/mnt/cache": "my-cache"},
-                         name="soup-s2", max_seconds=3600) as c:
-        c.push("recipe/soup", "/work/soup", ignore=["__pycache__"])
-        p = c.run(["python3", "/work/soup/worker.py"], cwd="/work", timeout=3300, check=True)
+                         name="eval-variant", max_seconds=3600) as c:
+        c.push("recipe/eval", "/work/eval", ignore=["__pycache__"])
+        p = c.run(["python3", "/work/eval/worker.py"], cwd="/work", timeout=3300, check=True)
         receipt = c.read("/work/out/receipt.json")
 
 The module's functions use one Computers on AgentRun() (AGENTRUN_BASE_URL and AGENTRUN_API_KEY), made on first use;

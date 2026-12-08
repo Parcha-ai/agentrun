@@ -15,4 +15,4 @@ Waits of any length go out as waits of at most 50 seconds. A server without a fe
 - the lifetime cap is enforced on a clock the test moves;
 - `left()` lists anything the launcher forgot to release.
 
-`examples/computers/soup_job.py` is a whole GPU launcher with its tests on the fake.
+`examples/computers/eval_job.py` is a whole GPU launcher with its tests on the fake.

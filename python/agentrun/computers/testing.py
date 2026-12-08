@@ -5,7 +5,7 @@
 
     def test_launch_writes_the_receipt(tmp_path):
         with FakeComputers() as fake:
-            fake.on(["python3", "/work/soup/worker.py"], lambda call: call.write("/work/out/letters.jsonl", b"{}\\n"))
+            fake.on(["python3", "/work/eval/worker.py"], lambda call: call.write("/work/out/answers.jsonl", b"{}\\n"))
             launch(out=tmp_path)                       # calls computers.start(...) as it does for real
             assert fake.starts[0]["needs"]["gpu"] == {"type": "H100", "count": 1}
             assert fake.left() == []                   # every computer it started was released

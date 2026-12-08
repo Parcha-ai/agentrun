@@ -32,11 +32,11 @@ class StartTest(FakeTest):
     def test_a_start_sends_the_contracts_body_and_the_handle_reads_its_answer(self) -> None:
         fake = self.fake()
         c = fake.start(gpu="H100!", cpus=8, memory_gb=32, image=Image("python:3.12-slim", build=["pip install uv"], env={"A": "1"}),
-                       volumes={"/mnt/halo": "halo-cache"}, name="soup-s2", max_seconds=3380)
+                       volumes={"/mnt/cache": "model-cache"}, name="eval-variant", max_seconds=1800)
         self.assertEqual(fake.starts, [{"kind": "sandbox", "wait": False, "needs": {"gpu": {"type": "H100", "count": 1}, "cpus": 8, "memory_gb": 32,
-                                        "image": {"from": "python:3.12-slim", "build": ["pip install uv"], "env": {"A": "1"}}, "volumes": {"/mnt/halo": "halo-cache"}},
-                                        "name": "soup-s2", "limits": {"max_seconds": 3380}}])
-        self.assertEqual((c.provider, c.name, c.gpu), ("fake", "soup-s2", {"type": "H100", "count": 1}))
+                                        "image": {"from": "python:3.12-slim", "build": ["pip install uv"], "env": {"A": "1"}}, "volumes": {"/mnt/cache": "model-cache"}},
+                                        "name": "eval-variant", "limits": {"max_seconds": 1800}}])
+        self.assertEqual((c.provider, c.name, c.gpu), ("fake", "eval-variant", {"type": "H100", "count": 1}))
         self.assertEqual(c.image["ref"], "python:3.12-slim")
         self.assertTrue(c.image["id"].startswith("fake-im-"), "a built image answers an id a later start can name")
         c.release()
@@ -103,15 +103,15 @@ class RunTest(FakeTest):
         fake = self.fake()
 
         def worker(call: FakeCall) -> FakeResult:
-            call.write("/work/out/letters.jsonl", b'{"a": 1}\n')
+            call.write("/work/out/answers.jsonl", b'{"a": 1}\n')
             return FakeResult(exit_code=0, stdout=f"ran {call.argv[1]} in {call.cwd}")
 
         fake.on(["python3", "/opt/w.py"], worker)
         with fake.start() as c:
-            p = c.run(["python3", "/opt/w.py", "s2"], cwd="/work")
+            p = c.run(["python3", "/opt/w.py", "variant"], cwd="/work")
             self.assertEqual(p.stdout, "ran /opt/w.py in /work")
-            self.assertEqual(c.read("/work/out/letters.jsonl"), b'{"a": 1}\n')
-        self.assertEqual(fake.execs[0]["argv"], ["python3", "/opt/w.py", "s2"])
+            self.assertEqual(c.read("/work/out/answers.jsonl"), b'{"a": 1}\n')
+        self.assertEqual(fake.execs[0]["argv"], ["python3", "/opt/w.py", "variant"])
 
     def test_a_wait_past_its_timeout_raises_and_run_kills_it(self) -> None:
         fake = self.fake()
@@ -195,8 +195,8 @@ class FilesTest(FakeTest):
 
     def test_a_volume_outlives_its_computer_and_the_next_one_reads_it(self) -> None:
         fake = self.fake()
-        with fake.start(volumes={"/mnt/halo": "cache"}) as a:
-            a.write("/mnt/halo/weights/w.bin", b"w")
+        with fake.start(volumes={"/mnt/models": "cache"}) as a:
+            a.write("/mnt/models/weights/w.bin", b"w")
         with fake.start(volumes={"/mnt/cache": "cache"}) as b:
             self.assertEqual(b.read("/mnt/cache/weights/w.bin"), b"w")
         self.assertEqual((fake.volume("cache") / "weights" / "w.bin").read_bytes(), b"w")

@@ -22,9 +22,9 @@ function fake(t, options) {
 
 test("a start sends the contract's body and the handle reads its answer", async (t) => {
   const f = fake(t);
-  const c = await f.start({ gpu: "H100!", cpus: 8, memoryGb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/halo": "halo-cache" }, name: "soup-s2", maxSeconds: 3380 });
-  assert.deepEqual(f.starts, [{ kind: "sandbox", needs: { gpu: { type: "H100", count: 1 }, cpus: 8, memory_gb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/halo": "halo-cache" } }, name: "soup-s2", limits: { max_seconds: 3380 } }]);
-  assert.deepEqual([c.provider, c.name, c.gpu, c.image.ref], ["fake", "soup-s2", { type: "H100", count: 1 }, "python:3.12-slim"]);
+  const c = await f.start({ gpu: "H100!", cpus: 8, memoryGb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/cache": "model-cache" }, name: "eval-variant", maxSeconds: 1800 });
+  assert.deepEqual(f.starts, [{ kind: "sandbox", needs: { gpu: { type: "H100", count: 1 }, cpus: 8, memory_gb: 32, image: { from: "python:3.12-slim", build: ["pip install uv"], env: { A: "1" } }, volumes: { "/mnt/cache": "model-cache" } }, name: "eval-variant", limits: { max_seconds: 1800 } }]);
+  assert.deepEqual([c.provider, c.name, c.gpu, c.image.ref], ["fake", "eval-variant", { type: "H100", count: 1 }, "python:3.12-slim"]);
   assert.match(c.image.id, /^fake-im-/);
   await c.release();
   assert.deepEqual(f.left(), []);
@@ -70,13 +70,13 @@ test("run gives the exit code and both streams, check throws, env and cwd reach 
 test("a responder answers a command and writes its computer's files", async (t) => {
   const f = fake(t);
   f.on(["python3", "/opt/w.py"], (call) => {
-    call.write("/work/out/letters.jsonl", '{"a": 1}\n');
+    call.write("/work/out/answers.jsonl", '{"a": 1}\n');
     return { stdout: `ran ${call.argv[1]} in ${call.cwd}` };
   });
   await using c = await f.start();
-  assert.equal((await c.run(["python3", "/opt/w.py", "s2"], { cwd: "/work" })).stdout, "ran /opt/w.py in /work");
-  assert.equal((await c.read("/work/out/letters.jsonl")).toString(), '{"a": 1}\n');
-  assert.deepEqual(f.execs[0].argv, ["python3", "/opt/w.py", "s2"]);
+  assert.equal((await c.run(["python3", "/opt/w.py", "variant"], { cwd: "/work" })).stdout, "ran /opt/w.py in /work");
+  assert.equal((await c.read("/work/out/answers.jsonl")).toString(), '{"a": 1}\n');
+  assert.deepEqual(f.execs[0].argv, ["python3", "/opt/w.py", "variant"]);
 });
 
 test("a wait past its timeout throws, and run kills the command", async (t) => {
@@ -150,8 +150,8 @@ test("push copies a tree, leaves out what ignore names, keeps a symlink, and ski
 test("a volume outlives its computer and the next one reads it", async (t) => {
   const f = fake(t);
   {
-    await using a = await f.start({ volumes: { "/mnt/halo": "cache" } });
-    await a.write("/mnt/halo/weights/w.bin", "w");
+    await using a = await f.start({ volumes: { "/mnt/models": "cache" } });
+    await a.write("/mnt/models/weights/w.bin", "w");
   }
   await using b = await f.start({ volumes: { "/mnt/cache": "cache" } });
   assert.equal((await b.read("/mnt/cache/weights/w.bin")).toString(), "w");

@@ -107,7 +107,7 @@ commands, read results back and release it:
 from agentrun import computers
 
 with computers.start(gpu="H100!", cpus=8, memory_gb=32, image="registry.example/train:1",
-                     volumes={"/mnt/cache": "model-cache"}, name="train-s2", max_seconds=3600) as c:
+                     volumes={"/mnt/cache": "model-cache"}, name="train-variant", max_seconds=3600) as c:
     c.push("recipe", "/work/recipe", ignore=["__pycache__", "*.pyc"])
     p = c.run(["python3", "train.py"], cwd="/work/recipe", timeout=3300, check=True)
     receipt = c.read("/work/out/receipt.json")
@@ -127,7 +127,7 @@ A launcher's tests run on `agentrun.computers.testing.FakeComputers`, with no ne
 - commands run as local subprocesses, or are answered by a responder you register with `fake.on(argv_prefix, fn)`;
 - `fake.left()` lists what a launcher forgot to release.
 
-[examples/computers/soup_job.py](../examples/computers/soup_job.py) is a whole launcher with its tests.
+[examples/computers/eval_job.py](../examples/computers/eval_job.py) is a whole launcher with its tests.
 
 ## Errors
 
