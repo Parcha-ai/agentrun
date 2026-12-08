@@ -371,7 +371,8 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
 /** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else the
  *  size of the exact type its image selected (`type`, the router's setting), where it declares one; else its provider's
  *  own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider fixes that
- *  (perGpu), else none known; any other's, the catalog's default size. */
+ *  (perGpu), else the catalog's default size where its range sizes GPU computers too, else none known; any other's, the
+ *  catalog's default size. */
 function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined, type: string | undefined): SizeFit | undefined {
   if (fit !== undefined || asksSize(needs) || !isSized(kind)) return fit;
   const typed = type === undefined ? undefined : entry.capabilities.find((one) => one.type === type)?.size;
@@ -380,7 +381,9 @@ function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fi
   const { gpu } = needs;
   if (gpu === undefined) return catalog.types.find((one) => one.via === "default");
   const per = catalog.gpus?.find((one) => one.type === gpu.type)?.perGpu;
-  return per === undefined ? undefined : { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  if (per !== undefined) return { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  // A provider whose range sizes its GPU computers too (Modal) makes one asked no size at its default, as any other.
+  return catalog.range === undefined ? undefined : catalog.types.find((one) => one.via === "default");
 }
 
 /** What an attempt on `entry` starts, for `needs` (offerOf, as the router read it): the image and GPUs its run names (an
