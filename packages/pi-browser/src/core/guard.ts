@@ -40,6 +40,10 @@ export function createRepeatGuard(redact: (text: string) => string = (text) => t
     looked() { holds.clear(); },
     moved() { for (const [key, strike] of [...strikes]) if (strike.ofPage) strikes.delete(key); },
     note(tool, args, failure) {
+      // A run that may have acted may have added to the tab's history, at an address that looks the same once scrubbed.
+      if (tool === "run" && (!failure || (failure.effect !== "none" && !isBack(args)))) {
+        for (const [key, strike] of [...strikes]) if (strike.ofPage && key.startsWith("run:")) strikes.delete(key);
+      }
       if (failure?.code === "aborted") return;
       const key = keyOf(tool, args);
       if (!failure) { strikes.delete(key); return; }

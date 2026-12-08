@@ -137,6 +137,19 @@ test("a stop during a back that does not commit drops the navigation", async (t)
   assert.equal(await driver.url(), "https://example.test/next");
 });
 
+test("a back whose page never moves is a timeout, never a success, whatever the tab's history says", async (t) => {
+  const { page, run, sent } = await open(t);
+  await run({ op: "goto", url: "https://example.test/next" });
+  // Back's 30 seconds, in a fraction of one.
+  const real = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => real(fn, ms > 20_000 ? 500 : ms, ...args));
+  page.state.history.commits = false;
+  await assert.rejects(run({ op: "back" }), { name: "TimeoutError", message: "back: https://example.test/form did not load within 30 s, so the page is where it was." });
+  page.state.history.commits = "index";
+  await assert.rejects(run({ op: "back" }), { name: "TimeoutError", message: "back: https://example.test/form did not load within 30 s, and the tab may show either page: take a snapshot before you act." });
+  assert.equal(sent("Page.stopLoading").length, 2);
+});
+
 test("a back refused twice may be tried again once the page has moved; another action's refusals stand", () => {
   const guard = createRepeatGuard();
   const failure = { ok: false, code: "refused", retryable: false, effect: "none", message: "no" };
@@ -145,6 +158,14 @@ test("a back refused twice may be tried again once the page has moved; another a
   assert.ok(guard.check("run", back));
   guard.moved();
   assert.equal(guard.check("run", back), null);
+  assert.ok(guard.check("run", click));
+  // A run that may have acted counts as a move: its page's address can look the same once its query is scrubbed.
+  const goto = { actions: [{ op: "goto", url: "https://example.test/list?page=2" }] };
+  for (const [acted, clears] of [[null, true], [{ ...failure, code: "command_failed", effect: "partial" }, true], [failure, false]]) {
+    for (const args of [back, back]) guard.note("run", args, failure);
+    guard.note("run", goto, acted);
+    assert.equal(guard.check("run", back) === null, clears, JSON.stringify(acted));
+  }
   assert.ok(guard.check("run", click));
 });
 

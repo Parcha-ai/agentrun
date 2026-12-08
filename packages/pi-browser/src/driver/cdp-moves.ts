@@ -252,9 +252,12 @@ export async function back({ cdp, page, ax, signal }: Driven, openerUrl: () => P
     if (!arrived) await soon(page.cdp("Page.stopLoading"), PROBE_MS, undefined).catch(() => undefined);
   }
   if (!arrived) {
-    const now = await history();
-    if (now.entries[now.currentIndex]?.id === from.id) throw Object.assign(new Error(`back: ${to.url} did not load within ${BACK_MS / 1000} s, so the page is where it was.`), { name: "TimeoutError" });
-  } else if (!arrived.shown) {
+    // The history can name the earlier entry while the page still shows the later one, so it never makes this a success.
+    const now = await soon(history(), PROBE_MS, signal);
+    const where = now?.entries[now.currentIndex]?.id === from.id ? "so the page is where it was" : "and the tab may show either page: take a snapshot before you act";
+    throw Object.assign(new Error(`back: ${to.url} did not load within ${BACK_MS / 1000} s, ${where}.`), { name: "TimeoutError" });
+  }
+  if (!arrived.shown) {
     throw new BrowserFailureError(browserFailure("command_failed", `back reached ${to.url}, but the browser could not show it. If it was the result of a submitted form, the form was not sent again, and reloading this page would send it: open the page you need with a goto action instead.`, { effect: "possibly_effected" }));
   }
 

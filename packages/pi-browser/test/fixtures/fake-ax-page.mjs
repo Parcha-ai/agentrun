@@ -51,7 +51,8 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
   const state = { url, title, doc: 1, n: 0, nodes: form(), added: [], focused: null, selectAll: false, scrolled: new Set(), tabs: [], pageOpen: true,
     // `grows`: how much taller the page gets once it is scrolled; `panel`: the words of an inner panel, null for the page.
     scroll: { top: 0, height: 3000, view: 800, grows: 0, panel: null },
-    // `commits` false: a move through the history is answered, and its navigation never commits.
+    // `commits` false: a move through the history is answered, and its navigation never commits; "index": the history
+    // alone names the earlier entry.
     history: { at: 0, entries: [{ id: 1, url }], commits: true } };
   const sockets = new Set();
 
@@ -99,7 +100,8 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
         // Answered first, committed a moment later, as Chrome may.
         reply();
         const to = state.history.entries.findIndex((entry) => entry.id === params.entryId);
-        if (state.history.commits) setTimeout(() => { state.history.at = to; navigate(state.history.entries[to].url); event("Page.frameNavigated", { frame: { id: "MAIN", url: state.url } }); }, 50);
+        if (state.history.commits === "index") state.history.at = to;
+        else if (state.history.commits) setTimeout(() => { state.history.at = to; navigate(state.history.entries[to].url); event("Page.frameNavigated", { frame: { id: "MAIN", url: state.url } }); }, 50);
         return undefined;
       }
       case "Page.navigate": navigate(params.url); opened(params.url); return reply({ frameId: "MAIN", loaderId: `L${state.doc}` });
