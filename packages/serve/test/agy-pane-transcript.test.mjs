@@ -16,7 +16,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { AGY_STATE_PATHS, PANE_STATE } = await import("../dist/runner/pane-drivers.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { agyTurns, protoFields } = await import("../dist/store-reads/agy-conversation.js");
-const { mcpCallKeyOf, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
+const { agyCallKey, mcpCallKeyOf, ownTurns, paneTranscriptsKept } = await import("../dist/store-reads/pane-transcript.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
 const T0 = Date.UTC(2026, 0, 1);
@@ -162,11 +162,18 @@ test("an agy store that is no SQLite agy wrote, or a pane that copied none, show
   assert.deepEqual(said(await timeline(webFetch(100, 5))), ["tool_use agentrun.web_fetch", "tool_result agentrun.web_fetch"]);
 });
 
-test("agy's name of an MCP server's tool, mcp_<server>_<tool>, keys as the runner's server.tool does", () => {
-  assert.equal(mcpCallKeyOf("mcp_agentrun_web_fetch"), mcpCallKeyOf("agentrun.web_fetch"));
-  assert.equal(mcpCallKeyOf("mcp_github-tools_create_issue"), mcpCallKeyOf("github-tools.create_issue"));
-  assert.equal(mcpCallKeyOf("mcp__agentrun__web_fetch"), "agentrun_web_fetch");
-  assert.equal(mcpCallKeyOf("read_file"), undefined);
+test("agy's name of an MCP server's tool, mcp_<server>_<tool>, keys as the runner's server.tool does, a tool's own __ too", () => {
+  assert.equal(agyCallKey("mcp_agentrun_web_fetch"), mcpCallKeyOf("agentrun.web_fetch"));
+  assert.equal(agyCallKey("mcp_github-tools_create_issue"), mcpCallKeyOf("github-tools.create_issue"));
+  assert.equal(agyCallKey("mcp_github_find__issue"), mcpCallKeyOf("github.find__issue"));
+  assert.equal(agyCallKey("read_file"), undefined);
+  // The call and its result are the runner's: dropped, where the other CLIs' reading would keep them.
+  const turns = [
+    { role: "assistant", text: "", calls: [{ type: "toolCall", id: "c1", name: "mcp_github_find__issue", arguments: {} }], at: 1 },
+    { role: "toolResult", callId: "c1", name: "mcp_github_find__issue", text: "#1", isError: false, at: 2 },
+  ];
+  assert.deepEqual(ownTurns(turns, new Set(["github.find__issue"]), agyCallKey), []);
+  assert.equal(ownTurns(turns, new Set(["github.find__issue"])).length, 2);
 });
 
 test("a step's protobuf that runs past its end reads as none, never a turn of other bytes", () => {

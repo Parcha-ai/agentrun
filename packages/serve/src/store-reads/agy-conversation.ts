@@ -8,7 +8,9 @@
 // `metadata` (4.1 its id, 4.2 its name), its output at 140.2.1, a failure's words at 31.2. Every other step (a task's note, a
 // checkpoint) is left out. Read from agy 1.5.14 to 1.5.25; a store of another shape shows nothing of itself.
 //
-// The store is opened in memory (node:sqlite's deserialize, read only): nothing is written to a disk.
+// The store is read from its bytes in memory (node:sqlite's deserialize into a connection of no file), with SELECTs alone:
+// nothing is opened or written on a disk, and the image is dropped when it is read (scripts/store-sql-guard.test.mjs
+// IMAGES).
 import type { Session, Turn } from "@parcha/agentrun-import";
 
 /** What the timeline reads of a conversation: its turns, and the model its requests named. */
@@ -167,10 +169,9 @@ type Deserializes = { deserialize(bytes: Uint8Array): void };
  *  no image in memory). */
 export async function agyConversation(bytes: Buffer): Promise<Conversation | null> {
   const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(":memory:");
+  const db = new DatabaseSync(":memory:", { readOnly: true });
   try {
     (db as unknown as Deserializes).deserialize(asRollback(bytes));
-    db.exec("PRAGMA query_only = ON");
     const turns = agyTurns(db.prepare("SELECT step_type, step_payload, metadata FROM steps ORDER BY idx").iterate() as Iterable<Row>);
     let model: string | undefined;
     try {

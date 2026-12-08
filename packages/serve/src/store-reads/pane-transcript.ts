@@ -46,20 +46,25 @@ export function mcpCallName(name: string): string | undefined {
  *  runner journaled compare alike. */
 export const mcpCallKey = (name: string): string => name.replace(/[^A-Za-z0-9]/g, "_");
 
-/** The key (mcpCallKey) of the `server.tool` a transcript's call names: as mcpCallName reads it, or agy's
- *  `mcp_<server>_<tool>`, whose server and tool it joins with `_` and so compare alike only as keys. undefined for a
- *  name of neither shape. */
-export function mcpCallKeyOf(name: string): string | undefined {
+/** The key (mcpCallKey) of the `server.tool` a transcript's call names, as mcpCallName reads it; undefined for a name of
+ *  no such shape. */
+export const mcpCallKeyOf = (name: string): string | undefined => {
   const named = mcpCallName(name);
-  if (named !== undefined) return mcpCallKey(named);
+  return named === undefined ? undefined : mcpCallKey(named);
+};
+
+/** The key of the `server.tool` an agy call names: agy names a server's tool `mcp_<server>_<tool>`, its server and tool
+ *  joined with `_`, so it compares with the runner's only as a key. Read as agy's alone: a tool's own `__`
+ *  (`mcp_github_find__issue`) is no Codex `server__tool`. undefined for a name of no such shape. */
+export const agyCallKey = (name: string): string | undefined => {
   const agy = /^mcp_([A-Za-z0-9].*)$/.exec(name);
   return agy ? mcpCallKey(agy[1]!) : undefined;
-}
+};
 
-/** `turns` without the calls the runner journaled itself (`journaled`, by `server.tool`, compared as mcpCallKey), their
- *  results, and an answer left with nothing to show. (A request's cost is never read from here: a pane's run reads its
- *  booking, journal.ts.) */
-export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>): Turn[] {
+/** `turns` without the calls the runner journaled itself (`journaled`, by `server.tool`, compared as mcpCallKey, each
+ *  call's key as `keyOf` reads its name: its CLI's way of naming them), their results, and an answer left with nothing to
+ *  show. (A request's cost is never read from here: a pane's run reads its booking, journal.ts.) */
+export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>, keyOf: (name: string) => string | undefined = mcpCallKeyOf): Turn[] {
   const keys = new Set([...journaled].map(mcpCallKey));
   const dropped = new Set<string>();
   const out: Turn[] = [];
@@ -73,7 +78,7 @@ export function ownTurns(turns: readonly Turn[], journaled: ReadonlySet<string>)
       continue;
     }
     const calls = turn.calls.filter((call) => {
-      const key = mcpCallKeyOf(call.name);
+      const key = keyOf(call.name);
       if (key === undefined || !keys.has(key)) return true;
       dropped.add(call.id);
       return false;
@@ -216,7 +221,7 @@ export async function withPaneTranscripts(store: Store, runId: string, entries: 
   for (const session of sessions.files) {
     const base = ID_BASE + file++ * PER_FILE;
     if (!session) continue;
-    entriesOf({ ...session, turns: ownTurns(session.turns, journaled) }).forEach((entry, i) => said.push({ ...entry, id: base + i, ...(conversationId !== undefined ? { conversationId } : {}) }));
+    entriesOf({ ...session, turns: ownTurns(session.turns, journaled, String(cli) === AGY_CLI ? agyCallKey : mcpCallKeyOf) }).forEach((entry, i) => said.push({ ...entry, id: base + i, ...(conversationId !== undefined ? { conversationId } : {}) }));
   }
   if (said.length === 0) return entries;
   // By time, each file's in its own order where two say the same time.
