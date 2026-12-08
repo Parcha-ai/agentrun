@@ -306,8 +306,8 @@ const VOLUMES_SCRIPT = [
 	"u=$1; shift",
 	'for v in "$@"; do',
 	'\t[ -d "$v" ] || { echo "the volume at $v is not a folder"; exit 6; }',
-	`\t$p setpriv --reuid="\${u%%:*}" --regid="\${u##*:}" --clear-groups -- sh -c 'f="$1/.agentrun-write-check.$$" && : > "$f" && rm -f -- "$f"' sh "$v" 2>/dev/null && continue`,
-	'\t$p chown "$u" "$v" || { echo "the volume at $v is not the computer user\'s to write ($(ls -ldn "$v" 2>&1)), and was not made so"; exit 5; }',
+	`\tw=$($p setpriv --reuid="\${u%%:*}" --regid="\${u##*:}" --clear-groups -- sh -c 'f="$1/.agentrun-write-check.$$" && : > "$f" && rm -f -- "$f"' sh "$v" 2>&1) && continue`,
+	'\t$p chown "$u" "$v" || { echo "the volume at $v is not the computer user\'s to write ($(ls -ldn "$v" 2>&1); as that user: $w), and was not made so"; exit 5; }',
 	"done",
 ].join("\n");
 

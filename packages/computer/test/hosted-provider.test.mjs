@@ -378,7 +378,7 @@ test("the volumes script, run by sh: each mount chowned to the user as root (sud
 		writeFileSync(join(bin, "chown"), "#!/bin/sh\necho \"chown: changing ownership of '$2': Operation not permitted\" >&2\nexit 1\n", { mode: 0o755 });
 		const shut = run(join(root, "shut"));
 		assert.equal(shut.status, 5);
-		assert.match(shut.stdout, /the volume at .*shut is not the computer user's to write \(dr-x.* \d+ \d+ .*shut\), and was not made so/, "with its owner by number");
+		assert.match(shut.stdout, /the volume at .*shut is not the computer user's to write \(dr-x.* \d+ \d+ .*shut; as that user: .*Permission denied\), and was not made so/, "with its owner by number, and why that user's write failed");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
