@@ -221,8 +221,22 @@ test('required, a code-mode model\'s session opens only with the wrapper in plac
   assert.equal(misset.refused, words('AGENTRUN_SCRIPT_JAIL is "on", which is neither off nor required'));
 });
 
-// Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under /opt): the session
-// opens, the wrapper told the jail.
+// A refusal ends the session there and then: the caller hears it from open, never waits on a turn that can't start.
+test('required and refused, a code-mode session ends at once in its words: open rejects within 2 s, and no process of it is left', { skip, timeout: 30_000 }, async () => {
+  const codex = realPackage();
+  const jail = fakeJail();
+  const children = () => spawnSync('ps', ['--ppid', String(process.pid), '-o', 'args='], { encoding: 'utf8' }).stdout.split('\n').filter((line) => line.includes(dirname(dirname(codex))));
+  const started = performance.now();
+  const r = await openWith(codex, { mode: 'required', binary: jail });
+  const took = performance.now() - started;
+  assert.ok(r.refused?.startsWith("agentrun-harness-codex: codex-code-mode-host can't run here: this runner can't jail it (the run user could change Codex after its check: "), r.refused);
+  assert.ok(took < 2000, `refused after ${Math.round(took)} ms`);
+  assert.equal(r.asked, 0);
+  assert.deepEqual(children(), [], 'no Codex, host or jail of the refused session is running');
+});
+
+// Codex, its wrapper, its real host and the jail laid out as root lays them out (CI's runas job, under
+// /agentrun-codex): the session opens, the wrapper told the jail.
 const trusted = found && process.env.AGENTRUN_SCRIPT_JAIL_PATH ? trustedCodex(found.path, process.env.AGENTRUN_SCRIPT_JAIL_PATH) : { why: 'no AGENTRUN_SCRIPT_JAIL_PATH' };
 test('required, with Codex, its wrapper, its real host and the jail beyond the run user\'s reach, a code-mode model\'s session opens', { skip: skip || (trusted.why && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? trusted.why : false), timeout: 120_000 }, async () => {
   assert.equal(trusted.why, undefined);
@@ -243,7 +257,7 @@ test('replaceableBy: a file of the run user\'s, or in a folder of its, can be ch
 
 // CI's runas job lays out, as root, a folder anyone may write (0777) and a sticky one (1777), each with a file of
 // root's, and a file of root's anyone may write (0666).
-const ROWS = '/opt/agentrun-trust-rows';
+const ROWS = '/agentrun-trust-rows';
 test('replaceableBy: root\'s file in a folder the run user may write can be changed; in a sticky one, not; root\'s file it may write, can', { skip: !existsSync(ROWS) && process.env.AGENTRUN_CODEX_REQUIRE_JAIL !== '1' ? `no ${ROWS}: CI lays it out as root` : false }, () => {
   const uid = process.getuid();
   assert.equal(replaceableBy(`${ROWS}/open/file`, uid), `${ROWS}/open is writable by the run user (uid ${uid})`);

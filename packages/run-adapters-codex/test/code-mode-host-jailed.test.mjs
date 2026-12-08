@@ -9,7 +9,7 @@
 // family, no connect, no input pushed into a terminal, RLIMIT_DATA binding.
 //
 // It needs the jail's binary (AGENTRUN_SCRIPT_JAIL_PATH) and a Codex with the wrapper in its package, each beyond the run
-// user's reach (trusted-codex.mjs: CI's runas job lays them out as root under /opt, CODEX_BIN). Without them it skips;
+// user's reach (trusted-codex.mjs: CI's runas job lays them out as root under /agentrun-codex, CODEX_BIN). Without them it skips;
 // with AGENTRUN_CODEX_REQUIRE_JAIL=1 (CI) it fails. Then, as the run user, it tries to change the wrapper and the real
 // host (write, chmod, remove, rename away, put another file beside them) and is refused each time. Without the pinned binary it skips; with
 // AGENTRUN_CODEX_REQUIRE_BINARY=1 a missing one fails. Run it as an ordinary user, never root: the jail refuses root.

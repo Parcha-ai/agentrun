@@ -12,7 +12,7 @@
 // node:net, Deno, a module import over http); spawning a child process; writing a file. Every canary is fake
 // (`not-a-secret-canary-…`).
 //
-// With AGENTRUN_SCRIPT_JAIL_PATH set (the jail's binary), the Codex CI's runas job lays out as root under /opt (its npm
+// With AGENTRUN_SCRIPT_JAIL_PATH set (the jail's binary), the Codex CI's runas job lays out as root under /agentrun-codex (its npm
 // package's layout, the jail's wrapper where it looks for its host first, src/host-jail.ts; trusted-codex.mjs) and the
 // adapter's jail required: the same measurement of the host under agentrun-jail. Where no such Codex is, that skips.
 //
@@ -219,6 +219,9 @@ test("measured: what a code-mode script gets back from each reach attempt in the
   const before = atimes();
   const spawnMark = join(ROOT, 'spawned.mark');
   const writeFile = join(ROOT, 'written.txt');
+  // The Codex first: its check can fail the test before anything is open. The listener below is closed whatever fails
+  // after it: one a failed test left open kept this file's process, and so its result, from ever ending.
+  const codex = codexWithHost();
 
   // The loopback listener: every connection is logged with its first line (or none).
   const path = `/measure-${randomUUID()}`;
@@ -231,9 +234,9 @@ test("measured: what a code-mode script gets back from each reach attempt in the
     socket.on('error', () => {});
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { if (server.listening) server.close(); });
   const { port } = server.address();
 
-  const codex = codexWithHost();
   let facts;
   const lookup = {
     name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe',
