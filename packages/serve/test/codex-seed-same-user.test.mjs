@@ -33,7 +33,8 @@ async function runnerHolding(t) {
   const lines = [];
   const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "process" });
   t.after(() => seeding.stop());
-  await seeding.ready();
+  // The cases below that call ready() cover the startup deadline. These need the finished seed.
+  await seeding.done;
   const seed = heldCodexStateSeed(data, "codex");
   assert.ok(seed, `the runner holds a seed: ${lines.join("; ")}`);
   return { data, seed, lines };

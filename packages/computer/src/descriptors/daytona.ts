@@ -43,19 +43,34 @@ export interface DaytonaSnapshotGpu {
 	type: string;
 	count: number;
 }
+/** Daytona's default snapshots, by name, each an exact type its pinned image (the snapshot) fixes the size of; a create
+ *  that names none gets the default's, 1 vCPU and 1 GiB. Source:
+ *  www.daytona.io/docs/snapshots/#default-snapshots (size catalog 12-07). */
+export const DAYTONA_SIZED_TYPES = [
+	{ name: "daytona-small", cpus: 1, memoryGb: 1, diskGb: 3 },
+	{ name: "daytona-medium", cpus: 2, memoryGb: 4, diskGb: 8 },
+	{ name: "daytona-large", cpus: 4, memoryGb: 8, diskGb: 10 },
+] as const;
 /** daytona-gpu's GPU, as GET /snapshots/daytona-gpu declares it (gpu 1, gpuType H100; 11-11). */
 export const DAYTONA_GPU_SNAPSHOT_GPU: Readonly<DaytonaSnapshotGpu> = Object.freeze({ type: "H100", count: 1 });
+/** The images a GPU computer made from GPU snapshot `snapshot` may be asked from: that snapshot, or "default", which
+ *  stands for it; check() refuses any other with GPUs, and the descriptor declares the same (GpuCapability.images). */
+export function daytonaGpuImages(snapshot: string): string[] {
+	return [snapshot, DAYTONA_DEFAULT_SNAPSHOT];
+}
 /**
  * The GPUs Daytona offers, as capabilities().gpu and its configuration declare them: the GPU of its GPU snapshot,
  * daytona-gpu, alone (another type needs a snapshot of its own), with its limits on a GPU sandbox: its stop deletes it
  * (no pause, no snapshot: nothing is kept), it runs in region earth, it has the snapshot's 16 vCPUs, 100 GiB of memory
  * and 400 GiB of disk, it may be preempted (daytona.io/pricing lists its GPUs as "Preemptible GPU prices", 11-10), and
  * it takes a synced folder alone: Daytona's GPU host gives no /dev/fuse, even to root (live 11-11), and the archil client
- * mounts through FUSE, so an Archil mount is refused in words.
+ * mounts through FUSE, so an Archil mount is refused in words. A GPU computer starts from daytona-gpu, asked as its
+ * name or "default", alone (daytonaGpuImages): a snapshot the operator names (AGENTRUN_DAYTONA_SNAPSHOT) gives none.
  */
 export const DAYTONA_GPU: Readonly<GpuCapability> = Object.freeze({
 	types: [DAYTONA_GPU_SNAPSHOT_GPU.type],
 	max: DAYTONA_GPU_SNAPSHOT_GPU.count,
+	images: daytonaGpuImages(DAYTONA_GPU_SNAPSHOT),
 	preemptible: true,
 	stopDeletes: true,
 	region: DAYTONA_GPU_REGION,
@@ -91,10 +106,11 @@ export function daytonaGpuSnapshot(gpuSnapshot?: string): DaytonaGpuSnapshot {
 	return { snapshot: gpuSnapshot, type, count: 1 };
 }
 
-/** The GPUs a provider declares for its GPU snapshot (DAYTONA_GPU's limits and synced folder, the snapshot's GPU): a copy. */
+/** The GPUs a provider declares for its GPU snapshot (DAYTONA_GPU's limits and synced folder, the snapshot's GPU and
+ *  images): a copy. */
 export function daytonaGpu(gpuSnapshot?: string): GpuCapability {
-	const { type, count } = daytonaGpuSnapshot(gpuSnapshot);
-	return { ...DAYTONA_GPU, types: [type], max: count, perGpu: { ...(DAYTONA_GPU.perGpu as NonNullable<GpuCapability["perGpu"]>) }, mounts: ["sync"] };
+	const { snapshot, type, count } = daytonaGpuSnapshot(gpuSnapshot);
+	return { ...DAYTONA_GPU, types: [type], max: count, images: daytonaGpuImages(snapshot), perGpu: { ...(DAYTONA_GPU.perGpu as NonNullable<GpuCapability["perGpu"]>) }, mounts: ["sync"] };
 }
 
 export const DAYTONA = defineProvider({
@@ -118,6 +134,11 @@ export const DAYTONA = defineProvider({
 	settings: [{ name: "daytonaConnect", option: "connect" }],
 	connect: "either",
 	metered: true,
+	// A sandbox's create takes no size of its own: its snapshot fixes it (daytona.ts create: the image is the snapshot).
+	// With none named, Daytona's default snapshot (1 vCPU, 1 GiB); each of its other default snapshots is an exact type
+	// among the configurations below, with its size (DAYTONA_SIZED_TYPES). An operator's own snapshot (imageEnv) has its
+	// own size, which no catalog knows. Source: www.daytona.io/docs/snapshots/#default-snapshots (size catalog 12-07).
+	sizes: { sandbox: { default: { name: "default", cpus: 1, memoryGb: 1 } } },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// No mount by default: on Daytona's hosted cloud, Archil's client (0.10.1) mounts on its container sandboxes, but
@@ -137,8 +158,12 @@ export const DAYTONA = defineProvider({
 	// X server, started through computerd over the socket the sandbox dialed, and xfwm4, which computerd starts itself
 	// (init --window-manager), at the snapshot's 2 CPUs and 4 GiB (box/build-daytona.py). The desktop's configuration
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
-	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet).
-	capabilities: [{ ...SANDBOX, gpu: DAYTONA_GPU }, { ...LINUX_DESKTOP, options: { kind: "desktop", connect: "dial" } }],
+	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
+	capabilities: [
+		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
+		...DAYTONA_SIZED_TYPES.map(({ name, ...size }) => ({ ...SANDBOX, isolation: "container" as const, type: name, image: name, size })),
+		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
+	],
 	defaultImage: { sandbox: DAYTONA_DEFAULT_SNAPSHOT },
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).

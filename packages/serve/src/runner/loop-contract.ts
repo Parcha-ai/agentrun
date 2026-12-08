@@ -5,10 +5,11 @@
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
-import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
+import type { AlsoRow, AttemptDeath, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
+import type { FailureCause } from "./failure-cause.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
@@ -48,6 +49,12 @@ export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d
 /** Whether a failed run's summary says its answer was cut (cutAtLimit or cutByCap): the run ended on text the model wrote
  *  and never finished, which its read serves as the answer, cut as it came. */
 export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
+
+/** A run's failed end when its turn gave no answer and no error of its own (pi's, whose model error is its journal's
+ *  alone): it says nothing of why, so the run's read serves the model error the run ended on (store-view.ts). */
+export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the run gave no answer (${status})`;
+const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
+export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -102,9 +109,16 @@ export type EndOfRunTurn = (input: {
 /** How a loop's start() ended. The run's own outcome (state, cost) is already in the journal's last commit. */
 export type LoopEnd =
   | { readonly state: "ended" | "stopped" }
-  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. */
-  | { readonly state: "interrupted" }
-  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string } }
+  /** Stopped on claim-lost or shutdown with no end written: the run stays running, and the next claim resumes it. `died`:
+   *  ended so because the run's own process died (run-child-host.ts), which its release says on the claim's attempt
+   *  (store AttemptDeath), so the next claim counts it. `byStop`: that death is one a machine's stop makes (run-death.ts
+   *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
+   *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
+   *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
+   *  selfClosed). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
+  /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
+  | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause } }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
    *  the epoch) makes the run claimable again, and the next claim's start() resumes it from the journal. `again`: parked
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
@@ -124,6 +138,13 @@ export type StopReason =
  *  that can't be made): the loop ends the run failed in these words, with nothing sent. Its message names no secret. */
 export class ClaimRefused extends Error {
   override name = "ClaimRefused";
+  /** The failure's class (failure-cause.ts): `harness_signin` for a sign-in the run's harness needs that is not there or
+   *  will not read back, else `refused`. */
+  readonly failure: "refused" | "harness_signin";
+  constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.failure = options.failure ?? "refused";
+  }
 }
 
 /** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
@@ -131,6 +152,30 @@ export class ClaimRefused extends Error {
  *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
 export class PlatformEnded extends Error {
   override name = "PlatformEnded";
+}
+
+/** A run whose process died once more than its runner resumes it (run-death.ts RUN_DEATH_RESUMES: killed, crashed or
+ *  hung): its loop throws this, and the run ends failed for good in its words, which name the cause, never a parked run's
+ *  resume to try again. An OOM kill past that budget ends as PlatformEnded instead, in the machine's words
+ *  (run-child-host.ts OOM_KILLED). `byStop`: its last death is one a machine's stop makes (run-death.ts stopDeath), which
+ *  the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder). */
+export class RunProcessDied extends Error {
+  override name = "RunProcessDied";
+  constructor(message: string, readonly byStop: boolean = false) {
+    super(message);
+  }
+}
+
+/** A run whose process is gone before its loop ended (it exited, or broke its channel), with no end of its own written:
+ *  its loop throws this, in the process's words. The runner ends the run failed in them, unless the runner is closing:
+ *  a machine that stops may signal every process in it, the run's beside its runner's, and then the run is handed back
+ *  for the next claim to resume, as a run its close stopped is (runner.ts). */
+export class RunProcessGone extends Error {
+  override name = "RunProcessGone";
+  /** `died`: the process exited (its class is child_exit); else it broke its channel or closed it alive (protocol). */
+  constructor(message: string, readonly died: boolean = false) {
+    super(message);
+  }
 }
 
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
@@ -183,10 +228,18 @@ export interface Loop {
   /** Ends the run for a cause of the machine's (`cause`, its timeline's words): its processes killed, and its start()
    *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `processes` is. */
   endFor?(cause: string): Promise<void>;
+  /** The run's own process's pid while it runs, whatever its isolation (run-child-host.ts): the tree the run grows in, which
+   *  its runner's claim reserve reads as it starts (memory-pressure.ts claimReserve). Undefined while it has none (not
+   *  started, or exited). Absent from a loop that runs in the runner's own process. */
+  processRoot?(): number | undefined;
   /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */
   closing?(): void;
+  /** The runner's close reached the end of its window with this loop not ended (its process stopped, hung, or its stop's
+   *  kill still under way): every process of the run is sent SIGKILL now, synchronously where the runner can, so nothing
+   *  of it outlives the runner. Absent from a loop with no processes of its own. */
+  killNow?(): void;
 }
 
 /** What a claim's tool hosts get beyond a provider's own cleanup bound to let the run go, and what a cut's booking gets,
@@ -251,6 +304,10 @@ export interface LoopDeps {
    *  The ticker writes it to the run's run_live row, one store transaction per tick for all its loops, never into the
    *  journal. Absent: not reported. */
   live?: (read: () => HeldState | undefined) => void;
+  /** Told as the run's session sends its first model request of the claim (adapter-loop.ts; from a run's own process,
+   *  through its runner's host, run-child-host.ts): its process, its CLI and its session are up, so its runner's claim
+   *  reserve lets go of it (memory-pressure.ts claimReserve). Absent: not told. */
+  modelAsked?: () => void;
   /** The runner's one redactor (redact.ts), the same instance for every loop: an error's text the loop writes to its run's
    *  end goes through it, so no secret the runner holds is stored, its values cut the run's live view (live-ticker.ts),
    *  and a claim carries the run's own tool keys into it (claim-secrets.ts). */
@@ -274,8 +331,8 @@ export interface LoopDeps {
   releaseBy?: () => number | undefined;
 }
 
-/** A run's held state: what pi shows before it stores it. The live view (live/stream.ts) streams it beside the stored
- *  commits' events, in the door's vocabulary (a running tool's tool_execution_start, a partial's message_update). */
+/** A run's in-flight tool state and partial answer. The ticker writes this state to run_live, where the timeline wake
+ *  (live/timeline-wake.ts) can detect changes. */
 export interface HeldState {
   readonly tools: readonly { readonly callId: string; readonly name: string; readonly args?: unknown; readonly output?: string }[];
   readonly partial?: { readonly text: string };

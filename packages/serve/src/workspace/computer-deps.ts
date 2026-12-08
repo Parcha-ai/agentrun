@@ -19,7 +19,6 @@ import { posix } from "node:path";
 import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, type HostedDial, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
 // The local container engine's provider, for its check() of the operator's size settings at the start (dockerLimitsOf).
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
-import { DOCKER_IMAGE_ENV } from "../box-image.js";
 import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
@@ -27,7 +26,7 @@ import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
-import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV } from "../start-switches.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV } from "../start-switches.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
@@ -37,6 +36,7 @@ import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefu
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
+import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -148,6 +148,9 @@ export interface ComputerDepsOptions {
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
   readonly env: KeyEnv;
+  /** What the runner knows of whom its server serves (serves-others.ts): a claim's end names the operator's fix only
+   *  where it serves its owner alone (ComputerForClaimDeps.servesOwner). None: it serves others. */
+  readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
   readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
@@ -442,6 +445,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),
     ...(options.answers ? { answers: options.answers } : {}),
+    ...(options.serverFacts ? { servesOwner: async () => !(await servesOthers(options.serverFacts!())) } : {}),
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),
     ...(options.openComputerView ? { openComputerView: options.openComputerView } : {}),

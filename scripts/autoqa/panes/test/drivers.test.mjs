@@ -23,7 +23,7 @@ import { cleanUp, cleanupChecks, sandboxCheck } from "../lib/cleanup.mjs";
 import { matchProvider, owner, pack, unpack } from "../lib/labels.mjs";
 import { createReport } from "../lib/report.mjs";
 import { LIMITS, mcpName, paneRefusal, SCENARIOS, searchUnjudged } from "../lib/scenarios.mjs";
-import { tuiKit } from "../lib/tui.mjs";
+import { RECALL_QUESTION, recallAnswer, tuiKit } from "../lib/tui.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
@@ -765,4 +765,19 @@ test("pty: prompt, tool, abort, shell and ping against the fake CLI", { skip: !T
     const code = await s.shell("printf 'x'; false");
     assert.deepEqual([code.exitCode, code.output], [1, "x"], "$? is still the command's");
   } finally { cli?.kill(); s.close(); }
+});
+
+// The join check asks A for its earlier token and waits for the answer. The question itself ends "or NONE.", so a wait
+// that reads the whole screen sees NONE (and stops) as soon as the question is typed, before any answer is drawn: the
+// check then read a screen with no answer and called the context lost. Only what comes after the question is the answer.
+test("the join check's answer is read after its question: the question alone is no answer, then the token is kept and NONE is lost", () => {
+  const mark = "tui-agy-oo8e";
+  const before = `> Reply with exactly: ${mark}\n  ${mark}\n\n> Use the bash tool to run exactly: sleep 40; echo late\n  Interrupted\n`;
+  const asked = `${before}> ${RECALL_QUESTION}\n\n  Thinking...\n`;
+  assert.equal(recallAnswer(asked, mark), undefined, "the question typed, no answer drawn yet");
+  assert.equal(recallAnswer(`${asked}  ${mark}\n`, mark), "kept", "A answers its earlier token");
+  assert.equal(recallAnswer(`${asked}  NONE\n`, mark), "lost", "A answers NONE");
+  assert.equal(recallAnswer(before, mark), undefined, "no question on the screen: nothing to read, though the token is there twice");
+  const again = `${before}> ${RECALL_QUESTION}\n  ${mark}\n> ${RECALL_QUESTION}\n`;
+  assert.equal(recallAnswer(again, mark), undefined, "asked a second time: only the last question's answer counts");
 });

@@ -1,0 +1,48 @@
+// EXPERIMENTAL: the files of a workspace's own disk (workspace/workspace-disk.ts) as GET and PUT
+// /v2/workspace/disk/files[/{path}] take them. Anything on the disk is read, so a person or a pane's owner sees every
+// pane's folder live; only what people write is written here:
+//   desk/...               the workspace's instructions and notes (desk/AGENTS.md)
+//   agents/<agent>/...     each agent's folder (agents/<agent>/AGENTS.md)
+// and never
+//   wt/...                 each pane's folder is written by its own pane alone (its box holds the only write)
+//   repos/...              the server's bare mirrors, which only the server updates
+//   anything at the root   the disk's root holds its four folders only
+// A path is checked as an agent home's is (home-path.ts): percent-decoded, plain segments, no dot segment, at most 1024
+// characters with no segment over 255 bytes, and a write no deeper than the list goes.
+import { checkedPath, decodedPath } from "./home-path.js";
+import { ApiError } from "./errors.js";
+import { WALK_DEPTH } from "./workspace.js";
+import { WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
+
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
+const plain = (segment: string): boolean => segment === segment.normalize("NFC") && !IGNORABLE.test(segment);
+
+/** The folders a list with no `under` walks: what people write. */
+export const LISTED_BY_DEFAULT = ["desk", "agents"] as const;
+
+/** Why `rel` is not written through the API, or undefined when it may be. */
+export function diskWriteRefusal(rel: string): string | undefined {
+  const parts = rel.split("/");
+  if (parts[0] === "desk" && parts.length >= 2) return undefined;
+  if (parts[0] === "agents" && parts.length >= 3) return undefined;
+  if (parts[0] === "wt") return "wt/ holds one folder per pane, and each is written by its own pane alone";
+  if (parts[0] === "repos") return "repos/ holds the server's mirrors of the workspace's repositories, which only the server updates";
+  if (parts[0] === "agents") return "a file of agents/ is in an agent's folder: agents/<agent>/<file>";
+  if (parts[0] === "desk") return "desk/ is a folder: name a file in it, such as desk/AGENTS.md";
+  return `the disk's root holds its folders only (${WORKSPACE_FOLDERS.map((folder) => `${folder}/`).join(", ")}): people write under desk/ and agents/<agent>/`;
+}
+
+/** A path on the workspace disk as its file routes take it (this module's header): refused in words when it is not one,
+ *  or, for a write, when it is not under desk/ or an agent's folder. `raw` is a URL path's, each segment percent-encoded;
+ *  `decoded`: it was decoded already (a query value), and is checked as it is, never decoded again. */
+export function diskFilePath(raw: string, write: boolean, { decoded = false }: { decoded?: boolean } = {}): string {
+  const rel = decoded ? raw : decodedPath(raw);
+  if (!rel.split("/").every(plain)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
+  checkedPath(rel, "not served here: a dot-name on the workspace disk is its owner's");
+  if (rel.length > 1024 || rel.split("/").some((part) => Buffer.byteLength(part) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");
+  if (!write) return rel;
+  const refusal = diskWriteRefusal(rel);
+  if (refusal !== undefined) throw new ApiError("system_file_forbidden", `${rel} is not written through the API: ${refusal}`, { details: { reason: "not_written_here" } });
+  if (rel.split("/").length - 1 > WALK_DEPTH) throw new ApiError("invalid_file_path", `a file is written at most ${WALK_DEPTH} directories deep, as deep as the list goes`);
+  return rel;
+}

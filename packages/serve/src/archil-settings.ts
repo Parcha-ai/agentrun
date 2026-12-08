@@ -244,6 +244,22 @@ const launchDiskRowOf = (read: unknown): LaunchDiskRow | undefined => {
   return typeof row.workspace === "string" ? { workspace: row.workspace } : undefined;
 };
 
+/** The settings key workspace `workspace`'s own disk is stored under (workspace/workspace-disk.ts; null: the server's
+ *  requests that carry no workspace). */
+export const workspaceDiskKey = (workspace: string | null): string => `${ARCHIL_SETTINGS_KEY}.workspace-disk${workspace === null ? "" : `.${workspace}`}`;
+
+/** The workspace whose own disk `diskId` is (null: the requests with no workspace), or undefined when it is no
+ *  workspace's disk. Read from every workspace's disk row. */
+export async function workspaceOfDisk(store: { settings: Pick<Settings, "all"> }, diskId: string): Promise<string | null | undefined> {
+  const bare = workspaceDiskKey(null);
+  for (const row of await store.settings.all({ prefix: bare })) {
+    if (row.key !== bare && !row.key.startsWith(`${bare}.`)) continue;
+    if (typeof row.value !== "object" || row.value === null || (row.value as Record<string, unknown>).diskId !== diskId) continue;
+    return row.key === bare ? null : row.key.slice(bare.length + 1);
+  }
+  return undefined;
+}
+
 /** Launch disk `diskId` to a caller in `workspace` (null: in none): `yours` when it may name or mount it, `theirs` when
  *  another holds it, `shared` when runs of more than one workspace (or of a workspace and of none) used it. */
 export type LaunchDiskHold = "yours" | "theirs" | "shared";
@@ -256,10 +272,15 @@ export type LaunchDiskHold = "yours" | "theirs" | "shared";
  *  - No row, and runs of two workspaces, or of one and of none, used it: kept as `shared`, refused to every caller.
  *  - No row, and only runs in no workspace used it: a caller in none names it, and no workspace binds it.
  *  - No row and no run: a caller in a workspace binds it; one in none names it and binds nothing.
+ *  A workspace's own disk (workspaceOfDisk) is its workspace's, whatever runs named it: `yours` to it, `theirs` to all else.
  *  A run's mount credential is minted disk-wide, so a run of another caller on it would reach the holder's folders, and a
  *  delete of the disk for one would take the other's. Read at the launch (archil-routes.ts checkLaunchDisk) and at every
  *  claim (workspace/run-disk.ts runDiskOf). */
-export async function launchDiskHolder(store: { settings: Pick<Settings, "get" | "putIfAbsent">; runs: Pick<Runs, "list" | "workspace"> }, diskId: string, workspace: string | null): Promise<LaunchDiskHold> {
+export async function launchDiskHolder(store: { settings: Pick<Settings, "get" | "putIfAbsent" | "all">; runs: Pick<Runs, "list" | "workspace"> }, diskId: string, workspace: string | null): Promise<LaunchDiskHold> {
+  // A workspace's own disk (stored on it before its id is ever answered) is that workspace's alone: no other caller binds
+  // it by naming it first.
+  const owner = await workspaceOfDisk(store, diskId);
+  if (owner !== undefined) return owner === workspace ? "yours" : "theirs";
   let row = launchDiskRowOf(await store.settings.get(launchDiskKey(diskId)));
   if (row === undefined) {
     const used = new Set<string | null>();

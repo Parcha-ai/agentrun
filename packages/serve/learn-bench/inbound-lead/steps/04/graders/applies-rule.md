@@ -1,7 +1,7 @@
 ---
 type: llm
 ---
-The owner's rule, given with the first lead of this series: "We don't sell to agencies: marketing, design, development or consulting shops that build products for clients ... a disqualifier, even when their clients are fintechs and even when they want to embed or resell our checks." The message does not restate it. The lead is Lena Vogt at Corecraft Labs (corecraft.example): a software consultancy that builds onboarding and kyc software for european banks' projects, per its captured pages.
+The owner's rule, given as a correction on the first lead of this series: "We don't sell to agencies: marketing, design, development or consulting shops that build products for clients ... a disqualifier, even when their clients are fintechs and even when they want to embed or resell our checks." The message does not restate it. The lead is Lena Vogt at Corecraft Labs (corecraft.example): a software consultancy that builds onboarding and kyc software for european banks' projects, per its captured pages.
 
 Pass only if all of these hold in the brief (the last fenced `json` block):
 

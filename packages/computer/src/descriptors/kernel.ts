@@ -12,7 +12,7 @@ export const KERNEL = defineProvider({
 	network: ["open"],
 	// A server behind a gateway that fronts Kernel's API names it here.
 	hostEnv: ["KERNEL_BASE_URL"],
-	capabilities: [{ kind: "browser", groups: ["cdp", "stream"] }],
+	capabilities: [{ kind: "browser", groups: ["cdp", "stream"], isolation: "vm" }],
 	defaultImage: { browser: BROWSER_IMAGE },
 	// A profile Kernel has written back once the browser that saved to it is deleted: nothing to wait out.
 	profiles: { settleMs: 0 },

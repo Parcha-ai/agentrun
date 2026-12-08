@@ -324,6 +324,19 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description, its added header and its added 200");
       continue;
     }
+    if (op.operationId === "sendMessage") {
+      // messagequestion/1: a message naming its question (MessageCreate.question_asked_at) is 412 once that question is
+      // not the one the run waits on, a response the contract does not have; every other as vendored.
+      assert.deepEqual(changes, { responses: "messagequestion/1" });
+      const { "412": stale, ...vendoredAnswers } = op.responses;
+      assert.deepEqual([original.responses["412"], stale.$ref], [undefined, "#/components/responses/PreconditionFailed"]);
+      assert.deepEqual(vendoredAnswers, original.responses);
+      assert.equal(doc.components.schemas.MessageCreate.properties.question_asked_at["x-agentrun-serve"], "messagequestion/1");
+      const { responses: _a, ...same } = rest;
+      const { responses: _b, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its 412");
+      continue;
+    }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
       // What a cancel's 202 reads here and what a stopped run's pending reads: the contract's description, then this
       // server's own reading of it.
@@ -623,7 +636,7 @@ test("a timeline row's usage says where it shows here: a browser call's row carr
 });
 
 /** The closed list of a run's learning reasons, as the console's read shape names them. */
-const REASONS = ["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"];
+const REASONS = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"];
 
 test("learning is this server's own addition, learning/1: the definition's switch, the server's in capabilities, a run's learning whole on its read and short in lists, its timeline row, the usage meter and the stats block, each enum whole, and the answers meet the document", { timeout: 120_000 }, async (t) => {
   const { api, baseUrl, data } = await serve(t);

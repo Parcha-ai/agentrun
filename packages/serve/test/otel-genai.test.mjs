@@ -1946,9 +1946,13 @@ test("pi with content on: the turn's answer is the run's output message, a nativ
     return (now.state === "ended" || now.state === "failed") && now.runner === null && now;
   }, "the run ended and released", 60_000);
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  // The run can release its claim before the trace ends and the exporter receives its root span.
+  const agent = await until(
+    () => exporter.getFinishedSpans().find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent"),
+    "the run's invoke_agent span was exported",
+  );
   const spans = exporter.getFinishedSpans();
   assert.ok(!JSON.stringify(spans.map((span) => span.attributes)).includes(HELD_CONTENT), "every value went through the runner's redactor");
-  const [agent] = spans.filter((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
   assert.deepEqual(JSON.parse(agent.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Follow the script; keep [redacted] out." }]);
   const given = JSON.parse(agent.attributes["gen_ai.input.messages"]);
   assert.equal(given.length, 1, "one input");

@@ -135,6 +135,24 @@ test("a hex id sent uppercased with one letter percent-encoded is sent as [redac
   for (const text of [oneLetter, `https://h.invalid/ctx/${oneLetter}`, oneLetter.replace(/-/g, ""), `id=${oneLetter.replace(/-/g, ":")}`]) assert.equal(cut(text), "[redacted]", text);
 });
 
+test("binary bytes holding the base64 of a held value of the shortest length (8 characters: 12 of base64) between unprintable bytes are not sent", () => {
+  // MUTATION: decoded binary read only for printable runs of 16 bytes or more (whatever the held values' length) sends
+  // these: the 12 characters of base64 stand alone, short of the floor, and the base64 of the bytes is sent as it came.
+  const short = "ns-a1b2c"; // 8 characters, the shortest value a redactor holds
+  const cut = requestCut(heldRedactor(secretRedactor([short])));
+  for (const at of [0, 1, 2, 4097]) {
+    const bytes = Buffer.alloc(8 * 1024, 0xff);
+    Buffer.from(`\0${b64(short)}\0`).copy(bytes, at);
+    const text = bytes.toString("base64");
+    assert.equal(cut(text), "[redacted]", `the 8 KiB of bytes with the base64 at ${at}`);
+    assert.equal(cut(`{"data":"${text}"}`), "[redacted]", `the same in JSON, at ${at}`);
+  }
+  // Values whose every form is 16 characters or more keep that floor: a 12-character printable run is not read.
+  const clean = Buffer.alloc(8 * 1024, 0xff);
+  Buffer.from(`\0${b64("abcdefgh")}\0`).copy(clean, 100);
+  assert.equal(requestCut(heldRedactor(secretRedactor([C])))(clean.toString("base64")), clean.toString("base64"));
+});
+
 test("text whose decodings hold nothing held is sent as it came", () => {
   const cut = requestCut(heldRedactor(secretRedactor(VALUES)));
   for (const text of [

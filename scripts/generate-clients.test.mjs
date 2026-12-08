@@ -83,3 +83,16 @@ test('the map emits operations by the audience the document gives each, keeps th
   assert.match(problemsOf(ops, { ...emits, emit: ['customer', 'admin'] }).join('\n'), /emits admin, which is no audience/);
   assert.match(problemsOf(ops, { ...emits, omit: { pollThings: 'why' } }).join('\n'), /omits pollThings, which its audience \(machine\) leaves out already/);
 });
+
+test("the map's summaries give a command the CLI's own help line, the contract's summary kept for every other one and for the clients", () => {
+  const ops = operationsOf({ paths: {
+    '/things/{id}/stop': { post: { operationId: 'stopThing', tags: ['things'], summary: 'End the current turn', parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }], responses: {} } },
+    '/things': { get: { operationId: 'listThings', tags: ['things'], summary: 'List things', responses: {} } },
+  } });
+  const summaries = { ...map, summaries: { stopThing: "End the current turn; a pane's run ends for good" } };
+  const rows = Object.fromEntries(commandsOf(ops, summaries).map((row) => [row.operationId, row.summary]));
+  assert.deepEqual(rows, { stopThing: "End the current turn; a pane's run ends for good", listThings: 'List things' });
+  assert.equal(ops.find((op) => op.operationId === 'stopThing').summary, 'End the current turn', "the clients read the operation's own summary");
+  assert.deepEqual(problemsOf(ops, summaries), []);
+  assert.match(problemsOf(ops, { ...map, summaries: { goneThing: 'x' } }).join('\n'), /names goneThing, which the document has no operation for/);
+});

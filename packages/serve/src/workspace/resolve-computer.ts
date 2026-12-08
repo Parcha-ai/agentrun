@@ -16,6 +16,10 @@
 // provider its declared keys alone. A sandbox's GPUs are held to what its provider declares, with the mode's folder as their mount (the kind its GPU computers take, where the
 // provider takes more than one), in the computer package's checkGpu words, and go into the computer's spec.
 //
+// A computer held with no agent (noFolder: POST /v2/computers/held, run-launch.ts hold.agent false) holds no run's
+// folder in either mode, Docker's included: nothing of this machine is in it, so any sandbox, desktop or phone whose
+// keys and daemon are ready serves one, and its GPUs are checked for themselves alone.
+//
 // Where the run's shell is follows the mount (shellPlaceOf): in the computer that mounts the folder; with none, Archil's
 // serverless exec in Mode 2 (bash only), where the server's Archil region has it; in Mode 1 none at all, since the folder
 // is one of this server's own and a command there would run on the server itself, and none in Mode 2 on a region with no
@@ -24,8 +28,12 @@
 import { noExecWords } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imagesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, selectingImage, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+
+/** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
+export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
+import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
 import { recordedClient, TripwireRefused } from "../computer-calls.js";
@@ -50,7 +58,7 @@ export type { ComputerSettingKind, KindCapabilities, ProviderEntry, ShellPlace }
  *  also gives the run no shell, and leaves the run's folder mounted where the computer mounts it (the mount is serve's
  *  own calls). A desktop's, a phone's or a browser's `record`: the claim
  *  records its screen (computer-for-claim.ts, computer-record.ts). */
-export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
+export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: string; readonly gpu?: GpuSpec; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
 
 /** Whether a computer (or its setting) takes its agent's programs away: `exec: false`. Only a desktop or a phone takes
  *  `exec` (computer-setting.ts refuses it on any other kind at save), so a computer without programs is one of those. */
@@ -60,7 +68,7 @@ export const noPrograms = <C extends { readonly kind: string; readonly exec?: bo
  *  one (servingRefusals, whose words a refusal here carries), and the providers. */
 export type KindRegistry = {
   readonly SETTING_KINDS: Readonly<Record<ComputerSettingKind, SettingKindSpec>>;
-  servingRefusals(capabilities: KindCapabilities, kind: ComputerSettingKind): string[];
+  servingRefusals(capabilities: Pick<KindCapabilities, "kind" | "groups">, kind: ComputerSettingKind): string[];
   readonly PROVIDERS: readonly ProviderEntry[];
 };
 
@@ -86,6 +94,15 @@ export type LaunchedComputer = {
   readonly lazy?: LazySandbox;
   release(): Promise<void>;
 };
+
+/** The starts that failed because their computer stopped answering while the run's folder was pushed into it: no answer
+ *  in time, or its stream lost. Nothing of the run's ran there, so another computer may be pushed the folder instead
+ *  (computer-for-claim.ts lazyLaunch). */
+const unansweredPushes = new WeakSet<object>();
+export const pushUnanswered = (error: unknown): boolean => typeof error === "object" && error !== null && unansweredPushes.has(error);
+/** The codes such a push fails with: a call past its bound, and every call of a stream that failed (DaemonClient). An
+ *  abort, a refusal (a tripwire's, a cap's, the daemon's own) and a source that failed have other codes. */
+const UNANSWERED: ReadonlySet<unknown> = new Set(["gone", "timeout", "unreachable"]);
 
 /** What a sandbox made at the run's first call of it runs then, of the start's own steps (ResolvedComputer.start), in a
  *  start's order: the run's folder made ready for it (`mount`: a synced folder's disk read whole, an Archil mount's
@@ -198,13 +215,13 @@ export type ClaimSide = {
    *  `persistent`: the agent's own computer, which that configuration keeps (and which mounts no run's folder). `lazy`: a
    *  sandbox made at the run's first call of it, not now (LazyStart: no `mount` is given then); the launched one says
    *  so (LaunchedComputer.lazy). */
-  launch(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly mount?: MountSpec; readonly gpu?: GpuSpec; readonly persistent?: true; readonly lazy?: LazyStart; readonly signal?: AbortSignal }): Promise<LaunchedComputer>;
+  launch(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly mount?: MountSpec; readonly gpu?: GpuSpec; readonly size?: ComputerSize; readonly persistent?: true; readonly lazy?: LazyStart; readonly signal?: AbortSignal }): Promise<LaunchedComputer>;
   /** The computer an earlier claim of the run kept at its park (computer-kept.ts), attached again in place of a launch,
    *  or undefined to launch one. Asked first: a computer attached again mounts what it mounted, so no mount is made for
    *  it, and its mount reads back under `epoch`, the claim epoch its labels carry. `folder`: the kind of the run's folder
    *  in it, where it holds one: only a computer kept holding the folder so is taken back (computer-kept.ts Kept.folder),
    *  and a new one in place of it, once its provider loses it, holds the same. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -290,12 +307,6 @@ export async function registryHere<Registry extends { readonly PROVIDERS: readon
  *  its provider prepares it (prepareImage), or the operator names it here (imageNamed, entryHere). */
 const archilImageHere = (entry: HereFields): boolean => entry.prepareImage === true || entry.imageNamed === true;
 
-/** The image a setting's configuration is selected by on `entry` (configurationOf): none where the setting names the
- *  image the operator names here (namedImage), which every computer of the provider starts from; else the setting's. */
-const selectingImage = (entry: HereFields, image: string | undefined): string | undefined => (image !== undefined && image === entry.namedImage ? undefined : image);
-/** The operator's image here (namedImage), as a list of none or one. */
-const namedImages = (entry: HereFields): string[] => (entry.namedImage === undefined ? [] : [entry.namedImage]);
-
 /** The kind of the run's folder a sandbox or a desktop of `entry` with files and exec holds in `mode`, or undefined for
  *  none. Mode 1: a bind of this machine. Mode 2: an Archil mount where the provider takes one and Archil's image is here
  *  (archilImageHere), else a synced folder where it takes one (the runner keeps the folder on the disk: no Archil image
@@ -350,8 +361,10 @@ export const noNetworkRefusal = (label: string, kind: string): string =>
  *  hostCommandRefusals, read at the server's start: the phone's adb not on PATH), or undefined. Absent: not asked.
  *
  *  `settings`: the server's settings that are no key (ClaimSide.settings: Archil's region in Mode 2), as the claim is
- *  given them. Absent: none named. */
-export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined, settings?: ProviderSettings): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
+ *  given them. Absent: none named.
+ *
+ *  `noFolder`: resolveComputer's, a computer held with no agent. */
+export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined, settings?: ProviderSettings, { noFolder = false }: { readonly noFolder?: boolean } = {}): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
   // Each provider as this server has it: the mounts its keys turn on, and whether the operator names its image.
   const registry = await registryHere(given, keyOf);
   const resolved = await resolveComputer(setting, mode, registry, {
@@ -360,13 +373,13 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
     // A setting is given, so the Mode 1 default (the only asker) is never read; and nothing is launched.
     answers: async () => false,
     launch: async () => { throw new Error("a readiness check starts no computer"); },
-  });
+  }, { noFolder });
   if ("refused" in resolved) return { refused: resolved.refused };
   const entry = registry.PROVIDERS.find((one) => one.id === resolved.provider);
   if (entry && entry.mounts.includes("bind") && answers) {
     const said = await answers(entry.id);
     // It names the box whose probe said no (a refusal's details.box), as the box check did.
-    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode), box: entry.id };
+    if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode, { noFolder }), box: entry.id };
     if (!said.up) return { refused: `This agent's computer is ${aLabel(entry.label)} ${resolved.kind}, and this server cannot run it: ${said.reason.replace(/[.!?]+$/, "")}.`, box: entry.id };
   }
   const host = entry ? hostWhy?.(entry.id) : undefined;
@@ -530,8 +543,10 @@ async function defaultSetting(mode: 1 | 2, registry: KindRegistry, side: ClaimSi
 }
 
 /** The setting resolved for `mode` (none given: the server's default), or a refusal in words that name the setting. A
- *  workflow runs with no computer: its caller gives kind none. */
-export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide): Promise<ResolvedComputer | { readonly refused: string }> {
+ *  workflow runs with no computer: its caller gives kind none. `noFolder`: a computer held with no agent (run-launch.ts
+ *  hold.agent false), which holds no run's folder in either mode on any provider, so no sandbox is refused for the
+ *  folder and its GPUs are checked for themselves alone. */
+export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { noFolder = false, servesOwner }: { readonly noFolder?: boolean; readonly servesOwner?: () => Promise<boolean> } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
   const setting = given ?? (await defaultSetting(mode, registry, side));
   const kind = setting.kind as ComputerSettingKind;
   if (!Object.hasOwn(registry.SETTING_KINDS, kind)) {
@@ -560,7 +575,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   // it does, the operator's image here first (namedImage: one that names it selects as one that names none).
   const configuration = configurationOf(serving, selectingImage(entry, setting.image), entry.defaultImage?.[kind]);
   if (!configuration) {
-    const images = [...namedImages(entry), ...imagesOf(serving, entry.defaultImage?.[kind])];
+    const images = imageChoicesOf(entry, serving, kind);
     const offers = images.length === 0 ? `offers no ${kind} image to choose: remove the image` : `offers the ${kind} image${images.length === 1 ? "" : "s"} ${images.join(", ")}: pick one`;
     // A configuration its descriptor parks (built, not offered yet): refused saying so, never as an unknown image.
     const parked = entry.parked?.find((one) => one.image === setting.image);
@@ -570,11 +585,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
 
   // The run's folder: held where the selected configuration has files and exec and the provider takes the mode's folder
   // (of the kinds its GPU computers take, where the setting asks for GPUs), whatever its agent may run there: a desktop
-  // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files.
+  // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files. None at all where it is
+  // held with no agent (noFolder).
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
-  const folder = settingFolderOf(setting, kind, entry, configuration, mode);
+  const folder = noFolder ? undefined : settingFolderOf(setting, kind, entry, configuration, mode);
   const mounts = folder !== undefined;
-  if (kind === "sandbox" && folder === undefined) {
+  if (kind === "sandbox" && folder === undefined && !noFolder) {
     if (mode === 1) return { refused: `Mode 1 runs a sandbox only on Docker: ${aLabel(entry.label)} sandbox can't reach the run's folder on this machine. Pick Docker for this agent's computer in ${SETTINGS}, or another kind of computer.` };
     if (entry.mounts.includes("bind")) return { refused: `Mode 2 keeps workspaces on Archil; a local Docker computer can't mount them. Pick a remote sandbox for this agent's computer in ${SETTINGS}, or no computer.` };
     const why = unmountedWhy(entry);
@@ -582,12 +598,28 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   }
 
   // Its GPUs, a sandbox's alone: in gpuRefused's words, against what the configuration the setting selected declares,
-  // with the run's folder as the mount it takes (a sandbox here always holds it). A GPU computer that can't take the
-  // folder is told so, and what to use instead.
-  if (gpu && folder) {
-    const refused = gpuRefused(gpu, configuration.gpu, { kind: folder }, entry.label);
+  // with the run's folder as the mount it takes (a sandbox here holds it, unless it is held with no agent: then the GPU
+  // itself alone). A GPU computer that can't take the folder is told so, and what to use instead.
+  if (gpu) {
+    const refused = gpuRefused(gpu, configuration.gpu, folder ? { kind: folder } : undefined, entry.label);
     if (refused?.folder) return { refused: refused.words };
     if (refused) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: ${refused.words}. Change the GPUs or the provider for this agent's computer in ${SETTINGS}.` };
+  }
+
+  // Its size, a sandbox's or a desktop's: fitted as the router fits it (offerOf), against the configuration the setting's
+  // image and GPUs select: an exact type's own size where its image names one, a GPU's where the provider fixes it, else
+  // its catalog's (the range's, or the smallest named size that holds the CPUs and memory). A range's or a named size is
+  // sent to its create; one the provider fixes (its default, an exact type's snapshot, a GPU's) is sent no size: it has
+  // it already. One that can't be had is refused in the router's words. An exact type's size comes with its own image
+  // alone: a fit that is another type than the one the setting selected is refused, naming the image to set.
+  const asked = setting.kind === "sandbox" || setting.kind === "desktop" ? { ...(setting.cpus === undefined ? {} : { cpus: setting.cpus }), ...(setting.memory_mb === undefined ? {} : { memoryGb: setting.memory_mb / 1024 }) } : {};
+  let size: ComputerSize | undefined;
+  if (asksSize(asked)) {
+    const offered = offerOf({ kind, ...(setting.image === undefined ? {} : { image: setting.image }), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...asked }, entry);
+    if ("reason" in offered) return { refused: `${aLabel(entry.label, true)} ${kind} can't have this agent's size: ${offered.reason}. Change the size or the provider for this agent's computer in ${SETTINGS}.` };
+    const { setting: typed, size: fit } = offered;
+    if (typed?.type !== undefined && typed.type !== configuration.type) return { refused: `${aLabel(entry.label, true)} ${kind} of this agent's size is its ${typed.type} type, which starts from its own image: set image ${JSON.stringify(typed.image)}, or change the size, for this agent's computer in ${SETTINGS}.` };
+    if (fit?.via === "range" || fit?.via === "type") size = { ...(fit.cpus === undefined ? {} : { cpus: fit.cpus }), ...(fit.memoryGb === undefined ? {} : { memoryMb: Math.ceil(fit.memoryGb * 1024) }) };
   }
 
   // The agent's own computer, kept between its runs: only where the configuration keeps one, and never one that mounts
@@ -624,7 +656,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const failure = (error: unknown, lead: string, site: string, provider = entry.label, what: string = kind): Error =>
         unavailable(`${lead}: ${isOwnWords(error) ? error.message : providerFailed(error, { provider, kind: what, site }, told).words}`);
       // A computer kept at the run's park, attached again: it mounts what it mounted, read back under its own epoch.
-      const again = await side.reattach?.(entry, { kind, keys, configuration, ...(folder ? { folder } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
+      const again = await side.reattach?.(entry, { kind, keys, configuration, ...(folder ? { folder } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(signal ? { signal } : {}) });
       // The run's disk as the claim keeps the folder on it. A synced folder's store: for a new computer, listed and held
       // to the caps before it is rented. Under an Archil mount, its sync.json emptied here and written again at the park
       // and release.
@@ -680,11 +712,17 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
         // to the server's log where it was thrown).
         if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // A computer this server can't offer (its machines' dial it can't take): the fact, and its fix only where every
+        // reader is the server's owner (computer-unoffered.ts); the fix went to the runner's log either way.
+        if (error instanceof ServerCantDial) {
+          const owner = (await servesOwner?.().catch(() => false)) === true;
+          return unavailable(unofferedEnd(entry.label, kind, owner ? error.fix : undefined));
+        }
         // Its tripwire's failure (network none's) under the start: the tripwire's words as they are, the run's end already.
         if (error instanceof TripwireRefused) return error;
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
-        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode));
+        if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
         return failure(error, `${entry.label} could not start a ${kind} computer`, "claim");
       };
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose
@@ -700,11 +738,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           mark("computer.folder", at, { vendor: entry.id });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
-          throw diskSaid === undefined ? failure(error, lead, "claim-sync") : unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
+          const thrown = failure(error, lead, "claim-sync");
+          if (!again && !isOwnWords(error) && UNANSWERED.has((error as { code?: unknown } | null)?.code)) unansweredPushes.add(thrown);
+          throw thrown;
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
-      const later: LazyStart | undefined = lazy && !again && kind === "sandbox"
+      // One that holds no run's folder is made now: nothing of a folder waits for its first call.
+      const later: LazyStart | undefined = lazy && !again && kind === "sandbox" && folder !== undefined
         ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (store) await holds(store, own); } }
         : undefined;
       let launched: LaunchedComputer;
@@ -716,7 +758,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const mount = later ? undefined : await readied();
         try {
           const at = stepNow();
-          launched = await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(later ? { lazy: later } : {}), ...(signal ? { signal } : {}) });
+          launched = await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(size ? { size } : {}), ...(persistent ? { persistent: true as const } : {}), ...(later ? { lazy: later } : {}), ...(signal ? { signal } : {}) });
           // The whole launch (image, vendor, connect): its parts are the computer.* marks inside it. A lazy sandbox's
           // launch makes nothing: its parts are marked at the run's first call of it.
           mark("computer.launch", at, { vendor: entry.id, ...(later ? { lazy: 1 } : {}) });
@@ -807,6 +849,8 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   const readBack = launched.readBack ? (options?: ReadBackOptions) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   // A sandbox made at the run's first call of it has its id from then: read when asked.
   const computer = launched.lazy ? { get id() { return launched.id; }, client, readBack } : { id: launched.id, client, readBack };
-  if (kind === "sandbox") return check ? { kind, computer, check, ...(launched.lazy ? { lazy: launched.lazy } : {}) } : "a sandbox mounts the run's folder";
+  // A sandbox with no check holds no run's folder: only a computer held with no agent (resolveComputer's noFolder) is
+  // one, since resolveComputer refuses every other sandbox that holds none.
+  if (kind === "sandbox") return { kind, computer, ...(check ? { check } : {}), ...(launched.lazy ? { lazy: launched.lazy } : {}) };
   return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...agent } : "it gave no hello";
 }

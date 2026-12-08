@@ -2,7 +2,7 @@
 // same bin and Node as the server, its secrets over the launcher's pipe. Each case spawns the launcher as a real child
 // (no test runner context in its environment) and drives it by its own lines, never a sleep:
 //   - one ready line once it can claim: `Runner <name> ready: store sqlite schema v<N>, <N> loops`, then its memory
-//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness`; before them,
+//     budget on a line of its own: `Runner <name> memory: <N> MiB for runs, each weighed by its harness; memory.oom.group <0|1|unknown>`; before them,
 //     what its cgroup allows (an `event=runner_cgroup` line, runner/cgroup-report.ts);
 //   - exit 2 on bad arguments (runnerArgs' words), 3 on a store the server has not set up or has yet to upgrade, 0 on
 //     SIGTERM after closing;
@@ -43,6 +43,7 @@ const main = await import("../dist/runner/main.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { hostMemory, runsMemoryMib } = await import("../dist/host.js");
 const { cgroupFields, cgroupReport } = await import("../dist/runner/cgroup-report.js");
+const { oomGroup } = await import("../dist/runner/memory-pressure.js");
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const MODEL = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
@@ -255,7 +256,10 @@ test("on the server's store the runner says what its cgroup allows, that it is r
   // What its runs may hold: this host's memory (its container's limit, where it has one; the child shares this process's
   // cgroup) less the server's own, as memory-claim.ts budgets it. The line after the ready line, never in it.
   const memory = await child.line(/^Runner runner-solo memory: /);
-  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness`);
+  // And whether its container's OOM kill takes every process in it at once (memory.oom.group): the child's cgroup is this
+  // process's.
+  const group = oomGroup();
+  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness; memory.oom.group ${group === undefined ? "unknown" : group ? 1 : 0}`);
   assert.equal(child.out.indexOf(memory), child.out.findIndex((line) => READY.test(line)) + 1, "right after the ready line");
   // What its cgroup allows, said once before the ready line: the child shares this process's cgroup, so the same facts.
   const said = child.out.filter((line) => / event=runner_cgroup /.test(line));
@@ -329,18 +333,23 @@ test("--check: a running runner's heartbeat passes; a name that never ran fails 
 });
 
 test("a SIGTERM during the runner's start (it already claims runs) is its own stop: it closes once the start is done and exits 0, never ended by the signal itself", { timeout: 60_000 }, async (t) => {
-  // One run queued, so the runner holds a claim when the stop comes.
+  // One run queued, so the runner holds a claim when the stop comes. Its model request is held open and never answered,
+  // so the run can't end on its own before the stop hands it back: with no model to reach, it failed at its first request,
+  // sometimes before the signal landed, and the runner had no run to drain.
+  const fake = await fakeAnthropic({ reply: () => ({ hold: new Promise(() => {}), then: { text: "never" } }) });
+  t.after(() => fake.close());
   const dir = await serverData(t, ["run-held"]);
   // A child that runs runnerMain with a start hook: once the runner holds the run, before its stop handlers take over, it
-  // sends itself SIGTERM and waits for the signal to land. Ended by the signal, the child never says its code.
+  // sends itself SIGTERM and waits for the signal to land (a listener of its own hears it beside the runner's), no longer.
+  // Ended by the signal, the child never says its code.
   const script = [
     `const { runnerMain } = await import(${JSON.stringify(new URL("../dist/runner/main.js", import.meta.url).href)});`,
     `const held = async (process) => { for (let i = 0; i < 1000 && process.runner.held().length === 0; i++) await new Promise((r) => setTimeout(r, 10)); console.log("held " + process.runner.held().map((c) => c.runId).join(",")); };`,
-    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); process.kill(process.pid, "SIGTERM"); await new Promise((r) => setTimeout(r, 500)); } });`,
+    `const code = await runnerMain(["--data", ${JSON.stringify(dir)}, "--name", "runner-early", "--drain-timeout", "2s"], process.env, { started: async (started) => { await held(started); await new Promise((r) => { process.once("SIGTERM", r); process.kill(process.pid, "SIGTERM"); }); } });`,
     `console.log("exit " + code);`,
     `process.exit(code);`,
   ].join("\n");
-  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: scratch(t, "agentrun-runner-config-"), TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL };
+  const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: scratch(t, "agentrun-runner-config-"), TMPDIR: process.env.TMPDIR ?? tmpdir(), AGENTRUN_SEAL_KEY: SEAL, ANTHROPIC_BASE_URL: fake.url, ANTHROPIC_API_KEY: PLANT.ANTHROPIC_API_KEY };
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exiting = new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
   // A child a regression keeps alive is ended with the test, its pipes closed.

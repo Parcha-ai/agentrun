@@ -26,14 +26,14 @@ export const MACOS_GROUPS: readonly Group[] = ["exec", "screen", "input.pointer"
  */
 export const ORGO_CONFIGURATIONS = [
 	// Orgo's suspend keeps a Linux desktop's memory and disk: an agent's own computer resumes where it was.
-	{ ...LINUX_DESKTOP, image: ORGO_BASE_IMAGE, options: {}, persistence: { keepsState: true, resume: true } },
+	{ ...LINUX_DESKTOP, isolation: "vm", image: ORGO_BASE_IMAGE, options: {}, persistence: { keepsState: true, resume: true } },
 ] as const satisfies readonly KindCapabilities[];
 
 /** Orgo's desktops not offered yet, each as its module builds it (create()'s os), and why, in the words a setting naming
  *  one is refused in. */
 export const ORGO_PARKED = [
-	{ kind: "desktop", groups: [...WINDOWS_GROUPS], image: ORGO_WINDOWS_IMAGE, options: { os: "windows" }, why: "Orgo's Windows desktops are parked for now: Orgo offers Linux desktops" },
-	{ kind: "desktop", groups: [...MACOS_GROUPS], image: ORGO_MACOS_IMAGE, options: { os: "macos" }, why: "Orgo's macOS desktops are parked for now: Orgo offers Linux desktops" },
+	{ kind: "desktop", groups: [...WINDOWS_GROUPS], isolation: "vm", image: ORGO_WINDOWS_IMAGE, options: { os: "windows" }, why: "Orgo's Windows desktops are parked for now: Orgo offers Linux desktops" },
+	{ kind: "desktop", groups: [...MACOS_GROUPS], isolation: "vm", image: ORGO_MACOS_IMAGE, options: { os: "macos" }, why: "Orgo's macOS desktops are parked for now: Orgo offers Linux desktops" },
 ] as const satisfies readonly ParkedConfiguration[];
 
 export const ORGO = defineProvider({
@@ -46,6 +46,19 @@ export const ORGO = defineProvider({
 		{ name: "ORGO_WORKSPACE_ID", option: "workspaceId", required: false, picked: true },
 	],
 	metered: true,
+	// The Linux desktop's sizes, its create's cpu and ram (orgo.ts create; check takes 0.5, 1, 2, 4 or 6 CPUs and 4, 8, 16
+	// or 32 GB). Source: docs.orgo.ai (size catalog 12-07, which cites orgo-desktop.ts: the parked desktops' adapter).
+	sizes: {
+		desktop: {
+			types: [
+				{ name: "small", cpus: 0.5, memoryGb: 4 },
+				{ name: "cpu-1x4", cpus: 1, memoryGb: 4 },
+				{ name: "medium", cpus: 2, memoryGb: 8, diskGb: 40 },
+				{ name: "large", cpus: 4, memoryGb: 16 },
+				{ name: "xl", cpus: 6, memoryGb: 32 },
+			],
+		},
+	},
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// None yet: an Archil mount needs an Orgo template that bakes the helper, and a synced folder a /workspace its create

@@ -38,7 +38,8 @@ export default async function reply(context, faux) {
   const waiting = page.in_flight.find((f) => f.kind === "model");
   assert.ok(waiting, `the page names the request: ${JSON.stringify(page.in_flight)}`);
   assert.equal(waiting.name, "faux-1", "the model, by the id its request names (the server default faux/faux-1)");
-  assert.ok(waiting.input_tokens_max > 0, "with the input it was admitted with");
+  // A run with no spend cap holds nothing, so its request is not measured (ModelProxyHooks.measures): no input bound.
+  assert.equal(waiting.input_tokens_max, undefined, "an uncapped run's request carries no input bound");
   const sent = Date.parse(waiting.started_at);
   assert.ok(sent >= before - 1_000 && sent <= Date.now(), `sent while the test watched: ${waiting.started_at}`);
   assert.ok(!existsSync(gate));

@@ -74,7 +74,7 @@ test("Orgo: the provider takes its key and workspace as options, reads no enviro
 	assert.deepEqual(ORGO.mounts, []);
 	assert.deepEqual(
 		ORGO.capabilities,
-		[{ kind: "desktop", groups: ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"], image: "linux", options: {}, persistence: { keepsState: true, resume: true } }],
+		[{ kind: "desktop", groups: ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"], isolation: "vm", image: "linux", options: {}, persistence: { keepsState: true, resume: true } }],
 		"what a built provider declares, known without building one: the Linux desktop alone, by its image, keeping an agent's own computer; Windows and macOS are parked",
 	);
 	assert.equal(orgo.ENV, undefined, "the library names no environment variable");

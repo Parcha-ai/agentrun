@@ -19,6 +19,12 @@
 //    booked the same way, at the meter's quote. A call it cannot price is refused unsent under a spend cap, and with
 //    none runs booked as an unknown charge. A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
 //    scoped to the run on every call of its server as it leaves, and read back as the agent's own in what the model reads.
+//  - A call leaves only once its server's host has room in the per-host budget web_fetch counts on (`admit`,
+//    fetch-budget.ts runnerWait: the run's, and its workspace's or fetch group's runs' together). One over a minute's
+//    budget waits for room, up to ADMIT_WAIT_MS taken out of its bound; one whose room comes later (a spent hour) is
+//    refused unsent, nothing booked. One that waited is checked again as it was before its wait (the claim's
+//    beforeCall, then what refuses a call unsent) before its approval is spent: an App disconnected, a server removed or
+//    a credential dropped meanwhile refuses it unsent, and its count is given back.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -30,6 +36,7 @@ import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
 import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
+import { budgetHost } from "./fetch-budget.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./learn/secrets.js";
@@ -44,6 +51,9 @@ export const MCP_CLIP = 60_000;
 /** The longest one upstream call may take, and its first connection. */
 export const CALL_MS = 120_000;
 export const CONNECT_MS = 30_000;
+/** The longest a call waits for room in its host's budget (`admit`) before it leaves: inside its bound, which the wait
+ *  is taken out of (at most half of it, under a shorter bound a test gives). */
+export const ADMIT_WAIT_MS = 60_000;
 
 /** Each pinned server: its URL then, the granted tools as it listed them, the prices its owner declared for them, and
  *  the meter that prices its other calls (`fal`: fal-price.ts). */
@@ -190,7 +200,9 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
 }
 
 /** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */
-type Answered = { last?: number; retryAfter?: number };
+/** What a call's own requests met: the last one's status and wait, and whether any of them left (`left`: past its
+ *  address check, sent, whatever came back). */
+type Answered = { last?: number; retryAfter?: number; left?: true };
 
 /** A request's address refused by the guarded fetch below, before anything left: thrown only there, and told apart by
  *  its class, never by its words. A server's error answer can carry the same words after it ran the call (the SDK puts
@@ -257,6 +269,14 @@ export interface McpGatewayOptions {
    *  throws (a store read failed, the call was stopped) refuses the call unsent too, in words, and the run goes on. Only
    *  the runner's MCP claim step passes it: a github_app token whose App was disconnected or replaced. */
   beforeCall?: (server: string, signal: AbortSignal) => Promise<void>;
+  /** Each call's admission to its server's host (its pinned URL's, fetch-budget.ts budgetHost), right before it leaves
+   *  (in `sending`, before the person's approval is spent): the runner's MCP claim passes the per-host budget web_fetch
+   *  counts on (fetch-budget.ts runnerWait). It may wait for room, up to `mostMs` (ADMIT_WAIT_MS, inside the call's bound),
+   *  and answers how long it waited, or words that refuse the call unsent, nothing booked. A stop throws; any other
+   *  throw refuses the call unsent, in words. None: every call leaves at once. A meter's own read of its prices is not
+   *  admitted here, nor a server's listing. A call that waited is checked again (beforeCall, then what refuses a call
+   *  unsent) before it leaves: one refused then gives its count back (`release`). */
+  admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }>;
   /** Whether the run has a spend cap: under one, a metered call that cannot be priced is refused unsent. None: it has. */
   capped?: boolean;
   /** Reads a metered job's input media, for one priced by its length. None: such a job cannot be priced. */
@@ -402,6 +422,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       }
       if (at.send) through = at.send;
     }
+    // A request of a call's own leaves now (answeredBy): the call is not unsent after this, whatever a later request of it meets.
+    const leaving = answeredBy.getStore();
+    if (leaving) leaving.left = true;
     const sent = new Headers(init.headers);
     // Live credentials: the server's headers as they are at this request, held for the scrub before they leave.
     for (const [name, value] of Object.entries(hold(server, typeof headers === "function" ? headers() : headers))) sent.set(name, value);
@@ -559,8 +582,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  it, in `call` below: the one place every harness's call passes before anything is sent. */
   /** `sending`, when given, runs once the server is connected and right before the call leaves: its refusal (a text)
    *  keeps the call from leaving. A call that never got that far (a failed connect, a stop) never ran it. `outcome`
-   *  takes the server's raw result, when one came back. */
-  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true } = {}, back?: McpKeys["back"]): Promise<McpCallResult> => {
+   *  takes the server's raw result, when one came back; `sending` sets its `waitedMs`, the time the call waited for its
+   *  host's room, which the call's own bound is cut by (a resource operation's bound started before it). */
+  const forward = async (server: string, url: string, headers: Record<string, string>, tool: McpTool, args: Record<string, unknown>, signal: AbortSignal, sending?: () => Promise<string | undefined>, outcome: { unsent?: true; raw?: Record<string, unknown>; quiet?: true; waitedMs?: number } = {}, back?: McpKeys["back"]): Promise<McpCallResult> => {
     let connected = false;
     const operation = resourceToolOperation(tool);
     const boundedSignal = operation ? AbortSignal.any([signal, AbortSignal.timeout(options.bounds?.callMs ?? CALL_MS)]) : signal;
@@ -587,7 +611,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // server, as its own listing would have it do.
       const result = await answeredBy.run(answered, async () => operation
         ? await resourceResult(upstream, operation, args, boundedSignal, options.bounds?.callMs ?? CALL_MS, scrubbed)
-        : (await upstream.callTool({ name: tool.name, arguments: args }, { signal, timeout: options.bounds?.callMs ?? CALL_MS, toolDefinition: { name: tool.name, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
+        : (await upstream.callTool({ name: tool.name, arguments: args }, { signal, timeout: (options.bounds?.callMs ?? CALL_MS) - (outcome.waitedMs ?? 0), toolDefinition: { name: tool.name, inputSchema: tool.inputSchema } })) as Record<string, unknown>);
       outcome.raw = result;
       // A meter's own read (`quiet`): its raw result is all that is wanted, nothing filed for a model to read.
       if (outcome.quiet) return said("", result.isError === true);
@@ -612,6 +636,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       // from the server's shared state: another call's refusal says nothing of whether this one was sent.
       const refused = addressRefusal(error);
       if (refused !== undefined) {
+        // An operation of several requests (a resource listing's pages) that sent some: it went, and is booked and counted.
+        if (answered.left) return said(`The MCP server ${server}'s address is refused here: ${refused}. Its earlier requests were sent; this one was not.`, true);
         // `sending` may have run already (the connection was open): the request's own address check refused it, so the call
         // never left and `outcome` says so, for the caller that books a price only for a call that went.
         outcome.unsent = true;
@@ -714,18 +740,39 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     await settleStep(step);
   };
 
-  /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
-  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
-    // The credential's custody checked first: one the claim drops now is refused below, unsent. A check that could not
-    // be made (a store read failed, the call was stopped) refuses this call unsent too, in words: never sent unchecked.
+  /** Whether a call to `url` may leave now (`admit`): after waiting for its host's room, or refused in words. Its wait is
+   *  at most ADMIT_WAIT_MS, and at most half the call's bound. */
+  const admittedTo = async (url: string, signal: AbortSignal): Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }> => {
+    if (!options.admit) return { waitedMs: 0 };
+    const host = budgetHost(url);
+    const mostMs = Math.min(ADMIT_WAIT_MS, Math.floor((options.bounds?.callMs ?? CALL_MS) / 2));
+    try {
+      if (host === undefined) throw new Error("no host");
+      return await options.admit(host, { mostMs, signal });
+    } catch (error) {
+      // A stop is the call's stop (forward says so); anything else refuses it unsent, never sent unchecked.
+      if (signal.aborted) throw error;
+      return { waitedMs: 0, refused: `The call was not sent: the limit on requests to ${host ?? "its server's host"} that MCP tool calls share with web_fetch could not be checked just now. Nothing was sent; try again.` };
+    }
+  };
+
+  /** Why `tool` of `server` cannot be sent now (unsendable), its credential's custody checked first: one the claim drops
+   *  now (beforeCall) is refused, unsent. A check that could not be made (a store read failed, the call was stopped)
+   *  refuses it too, in words: never sent unchecked. */
+  const unsendableNow = async (server: string, tool: string, signal: AbortSignal): Promise<string | undefined> => {
     if (options.beforeCall) {
       try {
         await options.beforeCall(server, signal);
       } catch {
-        return said(`The MCP server ${server}'s credential can't be used right now: it could not be checked just now. Nothing was sent.`, true);
+        return `The MCP server ${server}'s credential can't be used right now: it could not be checked just now. Nothing was sent.`;
       }
     }
-    const why = unsendable(server, tool);
+    return unsendable(server, tool);
+  };
+
+  /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
+  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
+    const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
     const keys = meters.get(server)?.keys;
@@ -740,14 +787,37 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // the agent made it. A meter's quote can name the arguments that leave (McpQuote.args); the keys are scoped after.
     let leaving = args;
     const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
-      const outcome: { unsent?: true; raw?: Record<string, unknown> } = {};
+      const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
+      // Gives back the count its host's room took, for a call admitted that never left.
+      let release: (() => void) | undefined;
       const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, leaving) : leaving, signal, async () => {
+        // Its host's room first, so a call the budget refuses spends no approval; it is never booked.
+        const admitted = await admittedTo(url, signal);
+        if (admitted.refused !== undefined) return admitted.refused;
+        release = admitted.release;
+        // One that waited is checked again, as before its wait, since its wait let the owner disconnect or replace a
+        // github_app server's App, remove the server, or a credential end: refused then, unsent, its approval unspent,
+        // and the count it took given back.
+        if (admitted.waitedMs > 0) {
+          const again = await unsendableNow(server, tool, signal);
+          if (again) {
+            release?.();
+            return again;
+          }
+        }
+        outcome.waitedMs = admitted.waitedMs;
+        // Refused here (its approval not given, or not saved): unsent, and the count it took given back.
         const refused = await mark();
         went = refused === undefined;
+        if (!went) release?.();
         return refused;
       }, outcome, keys?.back);
-      // The request's own address check refused it after the mark: it never left, so nothing is booked.
-      if (outcome.unsent) went = false;
+      // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
+      // given back.
+      if (outcome.unsent) {
+        went = false;
+        release?.();
+      }
       raw = outcome.raw;
       return result;
     };

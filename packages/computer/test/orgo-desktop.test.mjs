@@ -71,9 +71,9 @@ test("Orgo desktops: create({ os }) builds the Windows or the macOS provider, da
 	assert.throws(() => create({ os: "windows", workspaceId: WORKSPACE }), /apiKey/);
 	assert.deepEqual(descriptor.ORGO.capabilities.slice(1), [], "Orgo offers its Linux desktop alone: Windows and macOS are parked");
 	assert.deepEqual(descriptor.ORGO.parked.map(({ why: _why, ...configuration }) => configuration), [
-		{ kind: "desktop", groups: ["exec", "files", "screen", "input.pointer", "input.keys"], image: "windows", options: { os: "windows" } },
-		{ kind: "desktop", groups: ["exec", "screen", "input.pointer", "input.keys"], image: "macos", options: { os: "macos" } },
-	], "each parked configuration names its image and the os create() still builds it with, as its built provider declares");
+		{ kind: "desktop", groups: ["exec", "files", "screen", "input.pointer", "input.keys"], isolation: "vm", image: "windows", options: { os: "windows" } },
+		{ kind: "desktop", groups: ["exec", "screen", "input.pointer", "input.keys"], isolation: "vm", image: "macos", options: { os: "macos" } },
+	], "each parked configuration names its image, isolation and the os create() still builds it with, as its built provider declares");
 	assert.deepEqual([windows.capabilities().groups, mac.capabilities().groups], descriptor.ORGO.parked.map((one) => one.groups));
 	assert.equal(descriptor.ORGO_WINDOWS_IMAGE, "windows");
 	assert.equal(descriptor.ORGO_MACOS_IMAGE, "macos");

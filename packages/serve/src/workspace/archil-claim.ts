@@ -21,6 +21,7 @@
 import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys, Settings } from "../store/store.js";
+import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilApiKey } from "./archil-key.js";
@@ -92,6 +93,14 @@ export interface ArchilClaim {
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
   token(): Promise<string>;
+  /** EXPERIMENTAL. The workspace view's credential (a pane's /ws, the whole disk read-only): a read-only token user of
+   *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
+   *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
+  viewToken(): Promise<string>;
+  /** EXPERIMENTAL. A pane's folder on this disk (wt/<pane>) handed over from a dead box (folder-takeover.ts): FolderHeld
+   *  when its holder is live or its box is not confirmed gone, and nothing is revoked. Optional: a claim of another
+   *  making has none. */
+  takeOverFolder?(folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal): Promise<FolderTakeover>;
   /** Removes the run's mount credential at Archil by its identifier (the computer's release, the run's end). Idempotent:
    *  none minted, or removed already, is nothing to do. */
   revoke(): Promise<void>;
@@ -196,6 +205,11 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   let inherited = false;
   /** The identifier and token of the credential minted, until it is removed. */
   let live: MountCredential | undefined;
+  /** The view's read-only credential: its mint, and the credential until it is removed. */
+  let mintedView: Promise<MountCredential> | undefined;
+  let liveView: MountCredential | undefined;
+  /** A view mint was asked for since the last revoke: its user may stand at Archil though no answer said so. */
+  let askedView = false;
   /** The last revoke failed: a credential of this claim may stand at Archil, its remove owed. */
   let owed = false;
   /** The remove left for the janitor, once written (or being written): at most one per claim. A write that failed is
@@ -239,6 +253,15 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     }
   };
   const removeOwn = async (): Promise<void> => {
+    const view = liveView ?? (await mintedView?.catch(() => undefined));
+    const viewUnheard = askedView && view === undefined;
+    askedView = false;
+    if (view !== undefined) {
+      await removeMountToken(credentialOptions, view.identifier, { token: view.token });
+      if (liveView === view) liveView = undefined;
+      mintedView = undefined;
+      held.delete(view.token);
+    }
     const credential = live ?? (await minted?.catch(() => undefined));
     if (credential !== undefined) {
       await removeMountToken(credentialOptions, credential.identifier, { token: credential.token });
@@ -258,12 +281,13 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     let failed = await removed();
     // A mint never heard of: its user may not be in the list yet, whatever this read found (another epoch's user it
     // removed is not this mint's), so the list is read once more past Archil's lag, and every match then removed too.
-    if (credential === undefined && minting) {
+    if ((credential === undefined || viewUnheard) && minting) {
       await new Promise((done) => setTimeout(done, LOST_MINT_REREAD_MS));
       failed = await removed();
     }
     if (failed !== undefined) {
       asked ||= minting;
+      askedView ||= viewUnheard;
       inherited ||= taken;
       throw failed.error;
     }
@@ -277,7 +301,13 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();
+  // The takeover's calls ask for the key as every other call does: none once the claim's keys are released.
+  const takeOverControl = { ...control, key: () => {
+    if (released) throw new Error(RELEASED);
+    return apiKey;
+  } };
   return {
+    takeOverFolder: (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) }),
     disk,
     diskKind: chosen.kind,
     region: settings.region,
@@ -304,6 +334,27 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       // A refused mint is not kept: the next mount asks again.
       minted.catch(() => { minted = undefined; });
       const credential = await minted;
+      if (released) throw new Error(RELEASED);
+      return credential.token;
+    },
+    viewToken: async () => {
+      if (released) throw new Error(RELEASED);
+      const mount = options.mount;
+      if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount the workspace view.");
+      asked = true;
+      askedView = true;
+      mintedView ??= mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch, true), ttlMs: mount.ttlMs, readOnly: true, signal: options.signal }).then(
+        (credential) => {
+          held.add(credential.token);
+          liveView = credential;
+          return credential;
+        },
+        (error: unknown) => {
+          throw new ArchilClaimRefused(`This run's workspace view can't be mounted in its computer: ${(error as Error).message}`, { cause: error });
+        },
+      );
+      mintedView.catch(() => { mintedView = undefined; });
+      const credential = await mintedView;
       if (released) throw new Error(RELEASED);
       return credential.token;
     },

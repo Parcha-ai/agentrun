@@ -1,15 +1,16 @@
 // The one matcher served text is redacted with (learn/secrets.ts redactSecrets and redactLearned run on it): the secret
 // and bank shapes as scanners, the held values' forms found as they stand, and the whole-text check over the views a
-// value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Nothing here reads attacker text with a
-// backtracking regex: each shape is a prefix found with indexOf, then runs of a character class read forward, and a
-// start inside a run already read is not read again. So a text costs time in proportion to its length, whatever it
-// repeats. The few bank shapes that stay regexes are tried only at their words, each reading a bounded head and one
-// run of digits.
+// value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Shape scans start
+// at known prefixes. A scan of an unbounded run advances past it. A format regex reads only a bounded run of that
+// format's characters. The money regexes only start at their named words, each reading a bounded head and one run of
+// digits. The work grows in proportion to the length of the text.
 //
 // The whole-text check reads the text as it came, never the text after its cut: a cut can hide part of a held value
 // (a credential parameter's value cut in place, the rest of the held value past a line break), and the rest would then
 // read as no value at all. A held value found in a view is cut only when every character the view read of it comes
 // from text a cut covers; otherwise the text is withheld whole.
+
+import { CREDENTIAL_FORMATS, literalPrefixes, type NamedFormat, type ShapeRow, SHAPE_ROWS } from "./shapes.js";
 
 export type Span = [start: number, end: number];
 
@@ -109,6 +110,7 @@ export type Shape = {
   readonly kind: string;
   readonly prefixes: readonly string[];
   readonly ci?: boolean;
+  readonly credential?: string;
   readonly scan: (text: string, at: number, prefix: string) => Found;
 };
 
@@ -325,9 +327,7 @@ function keyBodyLines(text: string, header: number): number {
  *  A block read whole or through its lines reads on from its end: a "-----BEGIN" inside it can only stand in a header
  *  line's text, already cut. Each part is bounded, a line break's spellings try the line after it at most three times,
  *  and the search for the END line stops at the next "-----": the reading stays linear. */
-const PRIVATE_KEY: Shape = {
-  kind: "private key block",
-  prefixes: ["-----BEGIN"],
+const PRIVATE_KEY: Pick<Shape, "scan"> = {
   scan(text, at) {
     const header = armorEnd(text, at, 10);
     if (header < 0) return none(at + 1);
@@ -358,9 +358,7 @@ export function privateKeyEnd(text: string, at: number): number {
  *  before it or the run's start, so the reads back add up to one pass. A scan that fails reads on past the part it
  *  failed in: a start in an earlier part reads the same parts and fails there too. One that matched reads on from its
  *  second part, as a match starting there can run past this one into a fourth. */
-const JWT: Shape = {
-  kind: "JWT",
-  prefixes: ["eyJ"],
+const JWT: Pick<Shape, "scan"> = {
   scan(text, at) {
     let back = at - 1;
     while (back >= 0 && PART(text.charCodeAt(back))) {
@@ -385,9 +383,7 @@ const JWT: Shape = {
 const WEBHOOK_BODY = only(`${ALNUM}+/`);
 /** A Standard Webhooks signing secret: `whsec_` and base64, this server's or any other's. Its run's class has no "_",
  *  so the run can take the next secret's "whsec" and stop at its "_": that secret starts in this run's last characters. */
-const WEBHOOK_SECRET: Shape = {
-  kind: "webhook signing secret",
-  prefixes: ["whsec_"],
+const WEBHOOK_SECRET: Pick<Shape, "scan"> = {
   scan(text, at) {
     const from = at + 6;
     const body = run(text, from, WEBHOOK_BODY);
@@ -437,9 +433,7 @@ function inSedCapture(text: string, at: number, end: number): boolean {
 
 /** A URL with a user and password: "://", a user, ":", a password, then "@". An authority that stops at a "/" may stop
  *  at the next URL's "://", so a failed scan reads on from two characters before where it stopped. */
-const URL_PASSWORD: Shape = {
-  kind: "URL with a password",
-  prefixes: ["://"],
+const URL_PASSWORD: Pick<Shape, "scan"> = {
   scan(text, at) {
     const user = run(text, at + 3, URL_USER);
     if (user === at + 3 || text[user] !== ":") return none(user - 2);
@@ -456,10 +450,7 @@ const BEARER_TOKEN_CLASS = only(`${ALNUM}._~+/-`);
  *  before it stays, so a reader still sees a header was there. The scheme is at most three blanks before the token. A
  *  token can hold the word "bearer" and then a blank and another token, so the next scheme is looked for from this
  *  token's start: each token is still read once. */
-const BEARER_TOKEN: Shape = {
-  kind: "bearer token",
-  prefixes: ["bearer"],
-  ci: true,
+const BEARER_TOKEN: Pick<Shape, "scan"> = {
   scan(text, at) {
     if (at > 0 && WORD(text.charCodeAt(at - 1))) return none(at + 1);
     let token = at + 6;
@@ -499,9 +490,7 @@ const URL_VALUE = allBut("&#\"'`<>\\[]");
  *  character (a URL writes one percent-encoded), so a value already cut to "[redacted]" is never read as one. A value
  *  may hold "?" and "=", so a parameter of the same name inside it ends where it ends: the next start is looked for past
  *  it. */
-const URL_CREDENTIAL: Shape = {
-  kind: "URL parameter named like a credential",
-  prefixes: ["?", "&"],
+const URL_CREDENTIAL: Pick<Shape, "scan"> = {
   scan(text, at) {
     let name = at + 1;
     while (name < text.length && name - at <= 21 && NAME_CHAR(text.charCodeAt(name))) name++;
@@ -520,9 +509,7 @@ const isUpper = (code: number) => code >= 65 && code <= 90;
  *  glued to it). What tells a key from a long name that only holds the prefix's letters (`similar_key_for_the_...`) is
  *  in the run itself: a capital or a digit, which 32 random bytes all but always hold and a snake_case name does not.
  *  A start inside a run already read ends where that run ends and holds no more of it, so it is not read again. */
-const AGENTRUN_API_KEY: Shape = {
-  kind: "AgentRun API key",
-  prefixes: ["ar_key_"],
+const AGENTRUN_API_KEY: Pick<Shape, "scan"> = {
   scan(text, at, prefix) {
     const from = at + prefix.length;
     let end = from;
@@ -538,22 +525,100 @@ const AGENTRUN_API_KEY: Shape = {
   },
 };
 
+const NAMED_FORMATS = {
+  "private-key-block": PRIVATE_KEY,
+  "agentrun-api-key": AGENTRUN_API_KEY,
+  jwt: JWT,
+  "webhook-secret": WEBHOOK_SECRET,
+  "url-password": URL_PASSWORD,
+  "bearer-token": BEARER_TOKEN,
+  "url-credential": URL_CREDENTIAL,
+} satisfies Record<NamedFormat, Pick<Shape, "scan">>;
+
+const FORMAT_CHARS = {
+  "upper-digit": only(UPPER + DIGIT),
+  alnum: ALNUM_CLASS,
+  word: WORD,
+  part: PART,
+  "alnum-dash": only(`${ALNUM}-`),
+};
+
+type RuntimeFormat = Extract<ShapeRow, { scan: "fixed" | "run" | "named" }>;
+
+function formatShape(row: RuntimeFormat): Shape {
+  if (row.scan === "named") {
+    return { kind: row.name, prefixes: row.prefixes, ...(row.ci ? { ci: true } : {}), scan: NAMED_FORMATS[row.id].scan };
+  }
+  const chars = FORMAT_CHARS[row.chars];
+  if (row.scan === "fixed") return prefixFixed(row.name, row.prefixes, chars, row.count);
+  const guard = row.nonAlnumStart ? (text: string, at: number) => at === 0 || !ALNUM_CLASS(text.charCodeAt(at - 1)) : undefined;
+  return prefixRun(row.name, row.prefixes, chars, row.min, guard);
+}
+
+export const FORMAT_SHAPES = SHAPE_ROWS
+  .filter((row): row is RuntimeFormat => row.scan === "fixed" || row.scan === "run" || row.scan === "named")
+  .map((row) => ({ id: row.id, cut: row.scan === "named" && row.cut === "label" ? "label" : "format", shape: formatShape(row) } as const));
+
+const CREDENTIAL_BODY = {
+  alnum: ALNUM_CLASS,
+  base64: only(`${ALNUM}+/=`),
+  dotted: only(`${ALNUM}_-.`),
+  signed: only(`${ALNUM}_-+/=`),
+};
+const credentialShapes: readonly Shape[] = CREDENTIAL_FORMATS.map((row) => {
+  const chars = row.body ? CREDENTIAL_BODY[row.body] : PART;
+  return {
+    kind: row.name,
+    credential: row.id,
+    prefixes: row.prefixes,
+    scan(text, at, prefix) {
+      scanned.chars += 3;
+      const previous = text.charCodeAt(at - 1);
+      if (ALNUM_CLASS(previous) && !(text[at - 2] === "\\" && "nrt".includes(text[at - 1]!))) return none(at + 1);
+      const from = at + prefix.length;
+      const limit = Math.min(text.length, from + row.look);
+      let stop = from;
+      while (stop < limit && chars(text.charCodeAt(stop))) stop++;
+      const tail = text.slice(from, stop);
+      scanned.chars += 2 * tail.length + 1;
+      const match = row.tail.exec(tail);
+      if (!match) return none(at + 1);
+      const to = from + match[0].length;
+      const end = row.extend ? run(text, to, PART) : to;
+      return { start: at, end, next: row.extend ? end : at + 1 };
+    },
+  };
+});
+
+const credentialByPrefix = new Map(credentialShapes.flatMap((shape) => shape.prefixes.map((prefix) => [prefix, shape] as const)));
+const credentialPrefixes = new RegExp(literalPrefixes([...credentialByPrefix.keys()].sort((a, b) => b.length - a.length)), "g");
+
+/** Read the added literal prefixes together so adding a format does not add a full pass over ordinary text. */
+export function credentialSpans(text: string): ReadonlyMap<string, Span[]> {
+  const byId = new Map<string, Span[]>();
+  const extendedTo = new Map<Shape, number>();
+  let from = 0;
+  for (const match of text.matchAll(credentialPrefixes)) {
+    const prefix = match[0];
+    const at = match.index;
+    scanned.chars += at + prefix.length - from;
+    from = at + prefix.length;
+    const shape = credentialByPrefix.get(prefix)!;
+    if (at < (extendedTo.get(shape) ?? 0)) continue;
+    const found = shape.scan(text, at, prefix);
+    if (found.start < 0) continue;
+    const id = shape.credential!;
+    if (found.next > at + prefix.length) extendedTo.set(shape, found.next);
+    const spans = byId.get(id);
+    if (spans) spans.push([found.start, found.end]);
+    else byId.set(id, [[found.start, found.end]]);
+  }
+  scanned.chars += text.length - from;
+  return byId;
+}
+
 /** Text shaped like a secret, by kind. The same shapes the Pi learning loop's guard refuses. */
-export const SECRET_SHAPES: readonly Shape[] = [
-  prefixFixed("AWS access key id", ["AKIA", "ASIA"], only(UPPER + DIGIT), 16),
-  prefixFixed("Google API key", ["AIza"], only(`${ALNUM}_-`), 35),
-  PRIVATE_KEY,
-  prefixRun("GitHub token", ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], ALNUM_CLASS, 30),
-  prefixRun("GitHub token", ["github_pat_"], WORD, 20),
-  prefixRun("sk- key", ["sk-"], PART, 20, (text, at) => at === 0 || !ALNUM_CLASS(text.charCodeAt(at - 1))),
-  AGENTRUN_API_KEY,
-  prefixRun("Slack token", [..."abposre"].map((kind) => `xox${kind}-`).concat("xapp-"), only(`${ALNUM}-`), 10),
-  JWT,
-  WEBHOOK_SECRET,
-  URL_PASSWORD,
-  BEARER_TOKEN,
-  URL_CREDENTIAL,
-];
+export const SECRET_SHAPES: readonly Shape[] = [...FORMAT_SHAPES.map(({ shape }) => shape), ...credentialShapes];
 
 /** A bank's number beside its word, tried as `pattern` at each of its words only. Each try reads its word's bounded
  *  head (`head` characters), and ACCOUNT_NUMBER's digits, single dashes or spaces between them, to their end: what the
@@ -575,29 +640,10 @@ const besideWord = (kind: string, words: readonly string[], pattern: RegExp, hea
   };
 };
 
-/** A bank account number beside its word: "account", "acct", "a/c" or "bank account", maybe "number", "no.", "#", ":"
- *  or "is" after it, then six digits or more, single dashes or spaces between them. A count before the word ("4
- *  accounts"), a date (YYYY-MM-DD), a year or a card's last four is none: the word must come first, the digits right
- *  after it, and there must be six. Every gap is at most three whitespace characters. */
-const ACCOUNT_NUMBER = /\b(?:bank\s{1,3})?(?:account|acct|a\/c)(?:\s{1,3}(?:number|no\.?|num))?\s{0,3}(?:#|:|\bis\b)?\s{0,3}(?!\d{4}-\d{2}-\d{2}\b)\d(?:[ -]?\d){5,}/;
-/** An IBAN beside its word: two letters, two check digits, then ten to thirty letters or digits, spaces between. */
-const IBAN = /\bIBAN\s{0,3}(?:#|:|\bis\b)?\s{0,3}[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){10,30}/;
-/** A US routing (ABA) number beside its word: nine digits. The word ends at a word end, so an id or hash whose hex
- *  holds "aba" glued to nine digits (a UUID's last group, a sha cut to twelve) is none. The other words hold a letter
- *  no hex does, so no id spells them. */
-const ROUTING_NUMBER = /\b(?:routing|ABA)\b(?:\s{1,3}(?:number|no\.?|num))?\s{0,3}(?:#|:|\bis\b)?\s{0,3}\d{9}\b/;
-/** A UK sort code beside its word: three pairs of digits. */
-const SORT_CODE = /\bsort\s{1,3}code\s{0,3}(?:#|:|\bis\b)?\s{0,3}\d{2}[- ]?\d{2}[- ]?\d{2}\b/;
-
-/** A bank's numbers beside their words, which learning never keeps: an account, IBAN, routing or sort-code number. Not
- *  one of SECRET_SHAPES: a run may show its user an account number (a finance job's answer), and those shapes cut every
- *  run's view; only what learning keeps refuses them. */
-export const MONEY_SHAPES: readonly Shape[] = [
-  besideWord("bank account number", ["bank", "account", "acct", "a/c"], ACCOUNT_NUMBER, 40, true),
-  besideWord("IBAN", ["iban"], IBAN, 80),
-  besideWord("routing number", ["routing", "aba"], ROUTING_NUMBER, 40),
-  besideWord("sort code", ["sort"], SORT_CODE, 40),
-];
+/** A bank's numbers beside their words, which learning never keeps. Served text can still show a finance job's answer. */
+export const MONEY_SHAPES: readonly Shape[] = SHAPE_ROWS
+  .filter((row) => row.kind === "money")
+  .map((row) => besideWord(row.name, row.prefixes, row.pattern, row.head, row.digits));
 
 /** Every span `shape` matches in `text` (only the first with `first`). `lower`: the text lowered (asciiLower), for a
  *  shape found in any case. */
@@ -649,7 +695,12 @@ export function shapeSpans(text: string, shape: Shape): Span[] {
 export function shapeKinds(text: string, shapes: readonly Shape[]): string[] {
   const lower = lowered(text);
   const kinds: string[] = [];
-  for (const shape of shapes) if (!kinds.includes(shape.kind) && spansOf(text, lower, shape, true).length > 0) kinds.push(shape.kind);
+  let credentials: ReturnType<typeof credentialSpans> | undefined;
+  for (const shape of shapes) {
+    if (kinds.includes(shape.kind)) continue;
+    const has = shape.credential ? (credentials ??= credentialSpans(text)).has(shape.credential) : spansOf(text, lower, shape, true).length > 0;
+    if (has) kinds.push(shape.kind);
+  }
   return kinds;
 }
 
@@ -1223,7 +1274,7 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
  *  string is covered there too. The cuts' cursor only goes forward within a pass: each cut is passed once a pass. A
  *  join is the same for every view that reads it: holds builds each kind once per text. With `main`, its parts are read
  *  as main's reading reads them (partsOf); its `differs`, how main's reading reads the text otherwise. */
-function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false): Join {
+function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly Span[], main = false, propertyNamesOnly = false): Join {
   const parts: Part[] = [];
   let differs: number;
   if (kind === "again") {
@@ -1239,8 +1290,9 @@ function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly S
   // them reads whole; the pass over all of them reads them as they stand. Where it left one out and main's reading
   // pairs the quotes as this one does, a fourth pass reads the values as main's does, with the operators: all main's
   // reading reads, without a second join (holds).
-  const passes: ((part: Part) => boolean)[] = [(part) => !part.name && !part.joins, (part) => part.name, () => true];
-  if (differs === OPERATES) passes.push((part) => !part.name);
+  const names = (part: Part) => part.name;
+  const passes = propertyNamesOnly ? [names] : [(part: Part) => !part.name && !part.joins, names, () => true];
+  if (!propertyNamesOnly && differs === OPERATES) passes.push((part) => !part.name);
   for (const pass of passes) {
     let cut = 0;
     for (const part of parts) {
@@ -2194,9 +2246,10 @@ function holdsIn(view: string, covered: readonly Span[] | undefined, needles: re
  *  form encoded, an NFKC variant, its hex in any case, a hex identifier folded (`fold`), split across two strings of a
  *  JSON text (joinOf; a "+" after its head or a quote of its own in it too), or split there at its own "," or ":"
  *  (`joined`). With `cuts`, a value whose every character the view read comes from inside the cuts is not held: it is
- *  cut in place. A U+FFFF in `text` is nothing to the views (SEPARATOR); with `separated`, each one is the caller's
+ *  cut in place. `propertyNamesOnly` reads the property-name pass of each join. A U+FFFF in `text` is nothing to the
+ *  views (SEPARATOR); with `separated`, each one is the caller's
  *  mark and separates there in every view. */
-export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean } = {}): boolean {
+export function holds(text: string, needles: Needles, { fold = true, cuts, separated = false, propertyNamesOnly = false }: { fold?: boolean; cuts?: readonly Span[]; separated?: boolean; propertyNamesOnly?: boolean } = {}): boolean {
   const folds = fold ? needles.folds : [];
   if (!needles.plain.length && !needles.hexes.length && !folds.length) return false;
   const has = familiesOf(text, needles);
@@ -2214,11 +2267,11 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
   const joinFor = (kind: JoinKind, main = false): Join => {
     const key = main ? `${kind} main` : kind;
     let join = joins.get(key);
-    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main)));
+    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(joinText(), kind, cuts, main, propertyNamesOnly)));
     return join;
   };
   for (const spec of VIEWS) {
-    if (!spec.when(has)) continue;
+    if ((propertyNamesOnly && !spec.join) || !spec.when(has)) continue;
     // A join is read as this reading reads it and, where main's reading pairs its quotes otherwise (PAIRS), as main's
     // reads it too, each of the two joins of `both` alone: what either reading finds is held. Where they differ only
     // in an operator, the join's fourth pass is main's (joinOf).
@@ -2248,7 +2301,11 @@ export function cutSpans(text: string, needles: Needles, shapes: readonly Shape[
   for (const form of needles.forms) places(text, form, found);
   for (const hex of needles.hexes) places(lower(), hex, found);
   // One by one: a text of very many finds would overflow the stack as one call's arguments.
-  for (const shape of shapes) for (const span of spansOf(text, lower, shape)) found.push(span);
+  let credentials: ReturnType<typeof credentialSpans> | undefined;
+  for (const shape of shapes) {
+    const spans = shape.credential ? (credentials ??= credentialSpans(text)).get(shape.credential) ?? [] : spansOf(text, lower, shape);
+    for (const span of spans) found.push(span);
+  }
   if (needles.folds.length) foldSpans(text, needles.folds, found);
   return merged(found);
 }

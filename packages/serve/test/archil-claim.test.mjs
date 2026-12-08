@@ -15,6 +15,8 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 const { ARCHIL_API_KEY_ROW: SETTINGS_API_ROW, DEFAULT_ARCHIL_EXEC_IMAGE, loadArchilSettings, saveArchilSettings } = archilSettings;
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const KEY = randomBytes(32);
 const API = "fake-test-key-api-0001";
@@ -100,7 +102,7 @@ test("archil claim: with no image saved, a run's exec runs in serve's default im
   const execImages = async (settings) => {
     const disk = new FakeArchilDisk();
     const { claim } = await claimOf({ settings, disk });
-    const { workspace, end } = await openRunWorkspace({ mode: 2, agentId: "acme-0123456789abcdef", runId: "r1", log: () => {}, archil: claim });
+    const { workspace, end } = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "acme-0123456789abcdef", runId: "r1", log: () => {}, archil: claim });
     await workspace.exec(["true"], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, timeoutMs: 10_000 });
     await end();
     return disk.calls.filter((call) => call.op === "exec").map((call) => call.image);
@@ -214,6 +216,54 @@ test("archil claim: a reclaim removes the run's token users of an earlier epoch 
     ["POST", "agentrun:run-1:3"],
   ], "the earlier claims' removed first, then this claim's minted");
   assert.deepEqual([...fake.users.keys()].sort(), ["tok-1", "tok-other-run", "tok-person"]);
+});
+
+test("archil claim: the workspace view mounts with a read-only disk user of its own: minted read-only with the run's ttl, never the run's token, refused a checkout by Archil, and removed at the revoke", async (t) => {
+  const { fake, mount } = await controlOn(t);
+  const { claim } = await claimOf({ mount });
+  const token = await claim.token();
+  const view = await claim.viewToken();
+  assert.equal(await claim.viewToken(), view, "minted once per claim");
+  assert.notEqual(view, token, "the view never mounts with the run's own token");
+  const mints = fake.requests.filter((one) => one.method === "POST");
+  assert.deepEqual(mints.map((one) => one.body), [
+    { type: "token", nickname: "agentrun:run-1:3", ttl: "86400s" },
+    { type: "token", nickname: "agentrun:run-1:3:view", ttl: "86400s", readOnly: true },
+  ], "the view's user is read-only, named for the run and its epoch, with the run's lifetime bound");
+  assert.equal(fake.checkout(DISK, view), "refused", "Archil refuses a read-only user's client a write delegation: the holder keeps its folder");
+  assert.equal(fake.checkout(DISK, token), "taken", "the fake tells the two apart: the run's own token would take it");
+  assert.ok(claim.secrets.has(view), "the view's token is in the redaction set");
+  await claim.revoke();
+  assert.equal(fake.users.size, 0, "both users removed at the revoke");
+  assert.ok(!claim.secrets.has(view));
+});
+
+test("archil claim: an Archil that answers the view's mint without readOnly: the view is refused in words and that user removed", async (t) => {
+  const { fake, mount } = await controlOn(t, { ignoreReadOnly: true });
+  const { claim } = await claimOf({ mount });
+  await assert.rejects(claim.viewToken(), (error) => error instanceof ArchilClaimRefused && /read-only disk user without readOnly set/.test(error.message) && !error.message.includes("fake-minted-token"));
+  assert.equal(fake.users.size, 0, "the writable user it got was removed");
+});
+
+test("archil claim: a view mint whose reply was lost, after the folder's was heard: the revoke reads the users list again past Archil's lag and removes the view's user too", async (t) => {
+  const { fake, mount } = await controlOn(t, { lagging: 1, loseReply: (body) => typeof body?.nickname === "string" && body.nickname.endsWith(":view") });
+  const { claim } = await claimOf({ mount });
+  await claim.token();
+  await assert.rejects(claim.viewToken(), ArchilClaimRefused);
+  assert.deepEqual([...fake.users.values()].map((one) => one.nickname).sort(), ["agentrun:run-1:3", "agentrun:run-1:3:view"], "Archil made the view's user though its reply was lost");
+  await claim.revoke();
+  assert.deepEqual([...fake.users.keys()], [], "the view's user, missed by the first list, is removed by the read after the lag");
+});
+
+test("archil claim: a reclaim removes an earlier epoch's view user too; another run's view user is left", async (t) => {
+  const existing = [
+    { identifier: "tok-old-view", nickname: "agentrun:run-1:2:view" },
+    { identifier: "tok-other-view", nickname: "agentrun:run-2:2:view" },
+  ];
+  const { fake, mount } = await controlOn(t, { existing });
+  const { claim } = await claimOf({ mount });
+  await claim.token();
+  assert.deepEqual([...fake.users.keys()].sort(), ["tok-1", "tok-other-view"]);
 });
 
 test("archil claim: a reclaim whose list lags the earlier epoch's mint misses its user; the newer claim's revoke removes it with its own", async (t) => {

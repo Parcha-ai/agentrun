@@ -7,7 +7,7 @@
 // a stand-in in the agreed shape (workspace-kinds-fixture.mjs); every computer is a loopback fake. Where the run's shell
 // is, read off the setting (runShellOf), is what the claim's runHands gives over the computer started, for every kind.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -249,6 +249,110 @@ test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's fol
   const plain = claim(root);
   await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, plain)).start({ workspace: localWorkspace(root), check: { readBackOf } });
   assert.equal("gpu" in plain.launched[0][1], false, "no GPUs asked, none handed");
+});
+
+test("a sandbox's size (cpus, memory_mb): held to its provider's sizes in their words, and handed to the launch as its fit; none asked, none handed", async () => {
+  const pick = "Change the size or the provider for this agent's computer in Settings → Computers.";
+  assert.deepEqual(await resolve({ kind: "sandbox", provider: "e2b", cpus: 1 }, 2, scratch(), SAVED, KINDS), {
+    refused: `An E2B sandbox can't have this agent's size: E2B gives each computer the size it makes: an E2B sandbox has the size its template was built with, and its create takes no other. ${pick}`,
+  });
+  assert.match((await resolve({ kind: "sandbox", provider: "docker", cpus: 2 }, 1, scratch(), SAVED, KINDS)).refused, /^A Docker sandbox can't have this agent's size: Docker gives each computer the size it makes: .*AGENTRUN_BOX_CPUS/);
+  assert.deepEqual(await resolve({ kind: "sandbox", provider: "daytona", cpus: 2 }, 2, scratch(), SAVED, KINDS), {
+    refused: 'A Daytona sandbox of this agent\'s size is its daytona-medium type, which starts from its own image: set image "daytona-medium", or change the size, for this agent\'s computer in Settings → Computers.',
+  });
+  const root = scratch();
+  const side = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal", cpus: 8, memory_mb: 16384 }, 2, KINDS, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.deepEqual(side.launched[0][1].size, { cpus: 8, memoryMb: 16384 }, "a range gives the size asked");
+  const fixed = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal", cpus: 0.1 }, 2, KINDS, fixed)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.deepEqual(fixed.launched[0][1].size, { cpus: 0.25 }, "raised to the least the range gives");
+  const plain = claim(root);
+  await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, plain)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  assert.equal("size" in plain.launched[0][1], false, "no size asked, none handed");
+});
+
+test("an agent's size is fitted to the configuration its image and GPUs select, as the router fits it: a bigger exact type, or a GPU's own size, holds a smaller ask", async () => {
+  const held = (setting) => resolveComputer(setting, 2, KINDS, claim(scratch()), { noFolder: true });
+  const large = await held({ kind: "sandbox", provider: "daytona", image: "daytona-large", cpus: 2 });
+  assert.equal(large.refused, undefined, JSON.stringify(large.refused));
+  const h100 = await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 8 });
+  assert.equal(h100.refused, undefined, JSON.stringify(h100.refused));
+  assert.match((await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 }, cpus: 32 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona gives no computer of 32 CPUs or more: its sizes are 1xH100 \(16 CPUs, 100 GB, 400 GB disk\)/);
+  assert.match((await held({ kind: "sandbox", provider: "daytona", image: "daytona-small", cpus: 2 })).refused ?? "", /^A Daytona sandbox can't have this agent's size: Daytona's sandbox image "daytona-small" is its "daytona-small" type, which is not the size asked/);
+});
+
+test("noFolder (a computer held with no agent): no run's folder in either mode on any provider, Docker included; a vendor's sandbox resolves in Mode 1, Docker's in Mode 2; its GPUs are checked for themselves alone; its start mints no mount and launches with none", async () => {
+  const held = (setting, mode, kinds = KINDS, saved = SAVED) => resolveComputer(setting, mode, kinds, claim(scratch(), saved), { noFolder: true });
+  const SANDBOX = { mounts: false, ports: ["files", "exec", "processes"] };
+  for (const provider of ["e2b", "modal", "daytona"]) {
+    assert.deepEqual(shape(await held({ kind: "sandbox", provider }, 1)), { kind: "sandbox", provider, ...SANDBOX }, `${provider} in Mode 1`);
+    assert.match((await resolve({ kind: "sandbox", provider }, 1)).refused, /^Mode 1 runs a sandbox only on Docker: /, `${provider}: an agent's run keeps the folder rule`);
+  }
+  for (const provider of ["modal", "daytona"]) assert.deepEqual(shape(await held({ kind: "sandbox", provider }, 2)), { kind: "sandbox", provider, ...SANDBOX }, `${provider} in Mode 2: no Archil mount, no synced folder`);
+  assert.deepEqual(shape(await held({ kind: "sandbox", provider: "docker" }, 2)), { kind: "sandbox", provider: "docker", ...SANDBOX }, "Docker in Mode 2");
+  assert.deepEqual(shape(await held({ kind: "sandbox", provider: "docker" }, 1)), { kind: "sandbox", provider: "docker", ...SANDBOX }, "Docker in Mode 1 binds nothing");
+  assert.deepEqual(shape(await held({ kind: "desktop", provider: "docker" }, 1)), { kind: "desktop", provider: "docker", mounts: false, ports: ["screen", "input"] }, "a desktop holds none either");
+  // Its keys are still the provider's own to have.
+  assert.deepEqual(await held({ kind: "sandbox", provider: "modal" }, 1, KINDS, {}), { refused: "Modal needs its keys MODAL_TOKEN_ID, MODAL_TOKEN_SECRET saved: add them in Settings → Computers." });
+
+  // GPUs: the GPU itself, in checkGpu's words; never the folder's mount (a GPU computer that takes no folder is fine).
+  const pick = "Change the GPUs or the provider for this agent's computer in Settings → Computers.";
+  assert.deepEqual(shape(await held({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, 1)), { kind: "sandbox", provider: "modal", ...SANDBOX }, "a Modal H100 in Mode 1");
+  assert.deepEqual(shape(await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 1 } }, 1)), { kind: "sandbox", provider: "daytona", ...SANDBOX });
+  assert.deepEqual(await held({ kind: "sandbox", provider: "modal", gpu: { type: "V100", count: 1 } }, 1), {
+    refused: `A Modal sandbox can't have this agent's GPUs: gpu.type "V100" is not one this provider offers: T4, L4, A10, L40S, A100, A100-40GB, A100-80GB, RTX-PRO-6000, H100, H200, B200, B300. ${pick}`,
+  });
+  assert.match((await held({ kind: "sandbox", provider: "daytona", gpu: { type: "H100", count: 2 } }, 1)).refused, /^A Daytona sandbox can't have this agent's GPUs: /);
+  assert.match((await held({ kind: "sandbox", provider: "docker", gpu: { type: "T4", count: 1 } }, 2)).refused, /^A Docker sandbox can't have this agent's GPUs: this provider offers no GPU/);
+  const NO_GPU_FOLDER = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "modal" ? { ...one, capabilities: one.capabilities.map((c) => (c.gpu ? { ...c, gpu: { ...c.gpu, mounts: [] } } : c)) } : one)) };
+  assert.match((await resolve({ kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }, 2, scratch(), SAVED, NO_GPU_FOLDER)).refused, /^A Modal GPU computer can't mount this run's folder/, "an agent's run is told its GPU computer can't take the folder");
+  assert.deepEqual(shape(await held({ kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }, 2, NO_GPU_FOLDER)), { kind: "sandbox", provider: "modal", ...SANDBOX }, "a held one takes none");
+
+  // The start: no mount spec minted, none launched with, its GPUs handed on; Docker's too. Asked to start later (lazy),
+  // it is made now all the same: no folder waits for its first call. The run's tools over it attach nothing, give no
+  // shell, and write nothing in the run's folder.
+  for (const [setting, mode] of [[{ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, 1], [{ kind: "sandbox", provider: "docker" }, 2], [{ kind: "sandbox", provider: "docker" }, 1]]) {
+    const root = scratch();
+    const minted = [];
+    const local = localWorkspace(root);
+    const refusing = new Proxy(local, { get: (target, key) => {
+      if (key === "mountSpec") minted.push("mountSpec");
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const side = claim(scratch());
+    const resolved = await resolveComputer(setting, mode, KINDS, side, { noFolder: true });
+    const started = await resolved.start({ workspace: refusing, check: { readBackOf }, lazy: true });
+    assert.deepEqual(minted, [], `${setting.provider} in Mode ${mode}: no mount minted at the start`);
+    assert.equal("mount" in side.launched[0][1], false, `${setting.provider} in Mode ${mode}: launched with no mount`);
+    assert.equal("lazy" in side.launched[0][1], false, "made now");
+    assert.equal(started.computer.kind, "sandbox");
+    assert.equal(started.computer.check, undefined, "no mount check");
+    if (setting.gpu) assert.deepEqual(side.launched[0][1].gpu, setting.gpu);
+    const run = await runTools(local, started.computer, { mode: 1, context: ctx, agentless: true });
+    assert.equal(run.shell, "none", "no shell");
+    assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit"], "no bash family");
+    await run.end();
+    assert.deepEqual(readdirSync(root), [], "nothing written in the run's folder");
+    await started.release();
+  }
+  // A desktop and a phone held with no agent: no mount, and the run's tools write nothing in the run's folder either (no
+  // scratch folder), in either mode; Docker's desktop, which mounts the folder for an agent, too.
+  for (const [setting, mode] of [[{ kind: "desktop", provider: "docker" }, 1], [{ kind: "desktop", provider: "e2b" }, 2], [{ kind: "phone", provider: "phone-harness" }, 1], [{ kind: "phone", provider: "phone-harness" }, 2]]) {
+    const root = scratch();
+    const local = localWorkspace(root);
+    const side = claim(scratch());
+    const resolved = await resolveComputer(setting, mode, KINDS, side, { noFolder: true });
+    assert.equal(resolved.folder, undefined, `${setting.kind} on ${setting.provider} in Mode ${mode}: no folder`);
+    const started = await resolved.start({ workspace: local, check: { readBackOf } });
+    assert.equal("mount" in side.launched[0][1], false, `${setting.kind} on ${setting.provider} in Mode ${mode}: launched with no mount`);
+    const run = await runTools(local, started.computer, { mode, context: ctx, agentless: true });
+    assert.equal(run.shell, "none", `${setting.kind} on ${setting.provider} in Mode ${mode}: no shell`);
+    await run.end();
+    assert.deepEqual(readdirSync(root), [], `${setting.kind} on ${setting.provider} in Mode ${mode}: nothing written in the run's folder`);
+    await started.release();
+  }
 });
 
 test("start: an unmounted desktop, a phone and a browser launch with no mount; their runs keep the runner's folder, with no shell in Mode 1 and Archil's exec in Mode 2", async () => {

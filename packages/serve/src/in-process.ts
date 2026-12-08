@@ -1,0 +1,104 @@
+// A route of this server called in process, as the caller's own request would call it: the MCP endpoint's tools
+// (mcp.ts) and the held computers' routes (computers-held.ts) each call the /v2 routes this way, with the caller's
+// Authorization, Host and scheme, so a route checks and answers exactly as it does over HTTP and its refusal is theirs.
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { Readable, Writable } from "node:stream";
+import { answerOf, logged } from "./agents.js";
+import { captureFault, routeTag } from "./sentry.js";
+import { type Answered, type Call, MAX_ANSWER } from "./mcp-tool.js";
+
+/** On a request made here, never one off the wire: its POST /runs makes a computer held with no agent (runs-over-store.ts
+ *  StartOptions.agentless). A symbol, so no client's header or body can say it; set only on a route's own call that asks
+ *  for it (Call.agentless: the held computers' start, computers-held.ts), never on an MCP tool's. */
+export const AGENTLESS: unique symbol = Symbol("agentrun.agentless");
+
+/** Whether `req` is one of this process's own calls that makes a computer held with no agent (AGENTLESS). */
+export const agentlessCall = (req: IncomingMessage): boolean => (req as IncomingMessage & { [AGENTLESS]?: true })[AGENTLESS] === true;
+
+/** A route of this server: server.ts's `route`, which throws ApiError for a refusal. */
+export type Route = (req: IncomingMessage, res: ServerResponse, url: URL, path: string) => Promise<void>;
+/** One route call in process, its answer captured up to `limit` bytes. */
+export type Dispatch = (call: Call, limit?: number) => Promise<Answered>;
+
+/** A route's answer, captured: its status, headers and bytes up to `limit`. A route that writes past it is cut off
+ *  there (`tooBig`): a file stream stops. */
+class Answer extends Writable {
+  status = 200;
+  headers: Record<string, string> = {};
+  headersSent = false;
+  private tooBig = false;
+  private size = 0;
+  private readonly chunks: Buffer[] = [];
+  readonly settled: Promise<void>;
+  constructor(private readonly limit: number, private readonly requestId: string) {
+    super();
+    this.settled = new Promise((done) => (this.once("finish", done), this.once("close", done)));
+    // The cut-off is this stream's own error: whoever pipes into it sees it, and nothing else is told.
+    this.on("error", () => undefined);
+  }
+  writeHead(status: number, headers: Record<string, string | number> = {}): this {
+    this.status = status;
+    this.headers = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+    this.headersSent = true;
+    return this;
+  }
+  override _write(chunk: Buffer, _encoding: BufferEncoding, next: (error?: Error | null) => void): void {
+    const room = this.limit - this.size;
+    this.size += chunk.length;
+    if (chunk.length > room) {
+      this.chunks.push(chunk.subarray(0, Math.max(0, room)));
+      this.tooBig = true;
+      return next(new Error("over the answer limit"));
+    }
+    this.chunks.push(chunk);
+    next();
+  }
+  /** A header of the answer; X-Request-Id is the caller's, so a route that calls others in process (computers-held.ts)
+   *  answers their refusals under it. */
+  getHeader(name: string): string | undefined {
+    return name.toLowerCase() === "x-request-id" ? this.requestId : this.headers[name.toLowerCase()];
+  }
+  answered(): Answered {
+    return { status: this.status, headers: this.headers, bytes: Buffer.concat(this.chunks), tooBig: this.tooBig };
+  }
+}
+
+/** The caller's headers each call carries: its credential, and its Host and scheme (so a link in the answer is at the
+ *  address the caller reached). An MCP tool's calls carry its token alone, as /mcp takes no session; a route's own
+ *  carry the owner's session too (its cookie, and the Origin and Sec-Fetch-Site the page's requests are checked by), so
+ *  a route the console calls calls the others as the console. */
+const CARRIED = {
+  mcp: ["authorization", "host", "x-forwarded-proto"],
+  request: ["authorization", "cookie", "origin", "sec-fetch-site", "host", "x-forwarded-proto"],
+} as const;
+
+/** Calls of `route` made as `caller`: each a synthetic request with the caller's own credential (CARRIED) into a
+ *  response that captures what the route writes. A refusal is the route's error envelope, as it would have gone out,
+ *  under the caller's `requestId`. `where` names the caller in a fault's log line and its Sentry issue: "mcp" for a
+ *  tool's call, "request" for a route's own. */
+export function inProcess(route: Route, caller: IncomingMessage, requestId: string, where: "mcp" | "request"): Dispatch {
+  const from = Object.fromEntries(CARRIED[where].flatMap((name) => (caller.headers[name] === undefined ? [] : [[name, String(caller.headers[name])]])));
+  return async (call, limit = MAX_ANSWER) => {
+    const search = new URLSearchParams(Object.entries(call.query ?? {}).map(([k, v]) => [k, String(v)]));
+    const target = `/v2${call.path}${search.size ? `?${search}` : ""}`;
+    const body = call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
+    const headers = { ...from, accept: "application/json", ...(call.body === undefined ? {} : { "content-type": "application/json" }), ...call.headers };
+    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(call.agentless && where === "request" ? { [AGENTLESS]: true } : {}) }) as unknown as IncomingMessage;
+    const res = new Answer(limit, requestId);
+    try {
+      await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);
+      if (!res.writableEnded && !res.destroyed) throw new Error(`${call.method} ${target} gave no answer`);
+      await res.settled;
+    } catch (error) {
+      // The same answer the HTTP route gives (answerOf): a store busy or past a write's deadline is home_busy, never 500.
+      const known = answerOf(error);
+      if (logged(error)) {
+        process.stderr.write(`agentrun-serve: ${where}: ${(error as Error)?.stack ?? String(error)}\n`);
+        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx, as the HTTP route's.
+        if (known.status >= 500) void captureFault(error, { where, tags: { method: call.method, route: routeTag(target), request_id: requestId } });
+      }
+      return { status: known.status, headers: { "content-type": "application/json" }, bytes: Buffer.from(JSON.stringify(known.body(requestId))), tooBig: false };
+    }
+    return res.answered();
+  };
+}

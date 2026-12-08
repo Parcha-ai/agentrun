@@ -4,7 +4,8 @@
 // in the agent's sandbox, through the session's MCP server, and its web tools run on the server. What the command does is
 // every terminal-UI pane's (pty-cli.mjs).
 //
-// As `agy` on this machine: each `agentrun agy` is a new conversation, `-c` goes on with the last one, and
+// Coming back is the conversation left: `agentrun agy` joining the agent's live pane, or `--run`, shows its last
+// terminal, as `-c` does. A pane it starts opens a new conversation, `--new` opens one beside the others, and
 // `agentrun agy resume ID` resumes one by its id. agy has no flag for its own list: `resume` alone opens a new
 // conversation, where agy's /resume lists the pane's.
 import { ptyCommand, ptyHello, ptyPane } from "./pty-cli.mjs";

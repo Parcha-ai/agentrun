@@ -24,6 +24,9 @@ export const E2B = defineProvider({
 	settings: [{ name: "e2bConnect", option: "connect" }],
 	connect: "either",
 	metered: true,
+	// Its create passes the template alone (e2b.ts create), whose build fixes the size: box/build-e2b.mjs's is 2 vCPUs and
+	// 4096 MiB. No size is selected per computer (size catalog 12-07: not honored by the adapter).
+	unsized: "an E2B sandbox has the size its template was built with, and its create takes no other",
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: ["archil"],
@@ -31,7 +34,10 @@ export const E2B = defineProvider({
 	// no internet access. Open and a list: the sandbox gets internet access, and its programs' one way out is init's egress
 	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX, LINUX_DESKTOP],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm" },
+	],
 	// No default image: every computer, sandbox or desktop, starts from the template its prepareImage() answers, the box
 	// one or the operator's.
 	prepareImage: true,

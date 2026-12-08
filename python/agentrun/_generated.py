@@ -54,6 +54,11 @@ __all__ = [
     "BindSourceToolResponseProjectIssuesItem2",
     "BindSourceToolResponseToolConnectionsItem",
     "BindSourceToolResponseToolConnectionsItemCandidatesItem",
+    "CallHeldComputerBody",
+    "CallHeldComputerResponse",
+    "CallHeldComputerResponseObject1",
+    "CallHeldComputerResponseObject2",
+    "CallHeldComputerResponseObject2Error",
     "CallMcpBody",
     "CallMcpResponse",
     "CallMcpResponseError",
@@ -112,6 +117,7 @@ __all__ = [
     "CompleteSdkRunBodyUsage",
     "CompleteSdkRunResponse",
     "ComposioRunBinding",
+    "ComputersResource",
     "ConnectGitHubBody",
     "ConnectGitHubResponse",
     "ConnectNativeBody",
@@ -125,6 +131,8 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostLearningSpend",
+    "CostLearningSpendLinesItem",
     "CostLimits",
     "CostLimitsAllowancesItem",
     "CostPlan",
@@ -352,6 +360,11 @@ __all__ = [
     "EnrollRemoteConnectorBody",
     "EnrollRemoteConnectorBodyCapabilities",
     "EnrollRemoteConnectorResponse",
+    "EnsureWorkspaceDiskResponse",
+    "EnsureWorkspaceDiskResponseWorkspaceDisk",
+    "EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem",
+    "ExecHeldComputerBody",
+    "ExecHeldComputerResponse",
     "ExternalRef",
     "Features",
     "FeaturesAgents",
@@ -387,6 +400,7 @@ __all__ = [
     "FireTriggerResponseError",
     "ForgetSignInResponse",
     "ForgetSignInResponseRemovedItem",
+    "FsResource",
     "GetAgentArchilResponse",
     "GetAgentArchilResponseArchilDisk",
     "GetAgentLearningResponse",
@@ -447,6 +461,16 @@ __all__ = [
     "GetHealthResponse",
     "GetHealthResponseChecks",
     "GetHealthResponseReadAhead",
+    "GetHeldComputerExecResponse",
+    "GetHeldComputerExecResponseStderr",
+    "GetHeldComputerExecResponseStdout",
+    "GetHeldComputerResponse",
+    "GetHeldComputerResponseObject1",
+    "GetHeldComputerResponseObject1Gpu",
+    "GetHeldComputerResponseObject1Size",
+    "GetHeldComputerResponseObject1TriedItem",
+    "GetHeldComputerResponseObject2",
+    "GetHeldComputerResponseObject2TriedItem",
     "GetLearnedWorkflowReplayResponse",
     "GetLearnedWorkflowReplayResponseOutcomes",
     "GetLearnedWorkflowReplayResponseScore",
@@ -482,6 +506,7 @@ __all__ = [
     "GetLocalModelResponsePull",
     "GetLocalModelResponseRecommended",
     "GetMcpPrivateHostsResponse",
+    "GetMcpServerComposioIdResponse",
     "GetMcpServerResponse",
     "GetMcpServerResponseAuth",
     "GetMcpServerResponseComposioAccount",
@@ -540,6 +565,11 @@ __all__ = [
     "GetRunLearningDiffResponseFilesItem",
     "GetRunLearningResponse",
     "GetRunLearningResponseObject",
+    "GetRunLearningResponseObjectCompile1",
+    "GetRunLearningResponseObjectCompile2",
+    "GetRunLearningResponseObjectCompile3",
+    "GetRunLearningResponseObjectCompile4",
+    "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
     "GetRunLearningResponseObjectGraded",
@@ -561,6 +591,8 @@ __all__ = [
     "GetRunUsageResponseLinesItemTokens",
     "GetRunUsageResponseTotal",
     "GetSdkRunResponse",
+    "GetSecretGrantsResponse",
+    "GetSecretGrantsResponseGrantsItem",
     "GetSlackResponse",
     "GetSlackResponseObject1",
     "GetSlackResponseObject1Events",
@@ -678,6 +710,9 @@ __all__ = [
     "GetWebhookResponseObject2Disabled",
     "GetWorkspaceArchilResponse",
     "GetWorkspaceArchilResponseSecret",
+    "GetWorkspaceDiskResponse",
+    "GetWorkspaceDiskResponseWorkspaceDisk",
+    "GetWorkspaceDiskResponseWorkspaceDiskAgentsItem",
     "GetWrappedResponse",
     "GetWrappedResponseCache",
     "GetWrappedResponseCacheBreaks",
@@ -763,6 +798,32 @@ __all__ = [
     "ListComputerChoicesResponseChoicesItem1",
     "ListComputerChoicesResponseChoicesItem1OptionsItem",
     "ListComputerChoicesResponseChoicesItem2",
+    "ListComputerProvidersResponse",
+    "ListComputerProvidersResponseObject1",
+    "ListComputerProvidersResponseObject1PicksItem",
+    "ListComputerProvidersResponseObject1PicksItemGpu",
+    "ListComputerProvidersResponseObject1PicksItemSize",
+    "ListComputerProvidersResponseObject1PicksItemSizes",
+    "ListComputerProvidersResponseObject1PicksItemSizesGpusItem",
+    "ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu",
+    "ListComputerProvidersResponseObject1PicksItemSizesRange",
+    "ListComputerProvidersResponseObject1PicksItemSizesRangeCpus",
+    "ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb",
+    "ListComputerProvidersResponseObject1PicksItemSizesTypesItem",
+    "ListComputerProvidersResponseObject1SkippedItem",
+    "ListComputerProvidersResponseObject2",
+    "ListComputerProvidersResponseObject2KindsItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSize",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizes",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb",
+    "ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem",
+    "ListComputerProvidersResponseObject2KindsItemSkippedItem",
     "ListComputersResponse",
     "ListComputersResponseKindsItem",
     "ListComputersResponseKindsItemProvidersItem",
@@ -776,6 +837,8 @@ __all__ = [
     "ListComputersResponsePairedItemDevice",
     "ListComputersResponsePairedItemFeaturesValue",
     "ListComputersResponsePairedItemScreen",
+    "ListFalModelsResponse",
+    "ListFalModelsResponseModelsItem",
     "ListFilesResponse",
     "ListGitHubRepositoriesResponse",
     "ListGitHubRepositoriesResponseRepositoriesItem",
@@ -783,6 +846,9 @@ __all__ = [
     "ListHarnessKeysResponse",
     "ListHarnessKeysResponseHarnessesItem",
     "ListHarnessKeysResponseHarnessesItemReenterItem",
+    "ListHeldComputersResponse",
+    "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
     "ListHomeFilesResponseFilesItem1",
     "ListHomeFilesResponseFilesItem2",
@@ -816,6 +882,7 @@ __all__ = [
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueAgent",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueGrade",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsOutcomes",
+    "ListLearningPromotionsResponsePromotionsItemStepDown",
     "ListLearningPromotionsResponseServingItem",
     "ListLearningPromotionsResponseServingItemAudit",
     "ListLearningPromotionsResponseServingItemChampion",
@@ -949,6 +1016,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemTarget2Input",
     "ListWebhookDeliveriesResponse",
     "ListWebhookDeliveriesResponseAttemptsItem",
+    "ListWorkspaceDiskFilesResponse",
+    "ListWorkspaceDiskFilesResponseFilesItem",
     "LocalResource",
     "McpOAuthClientResponse",
     "McpServersResource",
@@ -995,6 +1064,10 @@ __all__ = [
     "PutLearningCorrectionsResponse",
     "PutMcpPrivateHostsBody",
     "PutMcpPrivateHostsResponse",
+    "PutSecretGrantsBody",
+    "PutSecretGrantsBodyGrantsItem",
+    "PutSecretGrantsResponse",
+    "PutSecretGrantsResponseGrantsItem",
     "PutToolSettingsBody",
     "PutToolSettingsBodyAskPerson",
     "PutToolSettingsBodyBash",
@@ -1059,6 +1132,8 @@ __all__ = [
     "RegisterRemoteConnectorResponse",
     "RegisterRemoteConnectorResponseConnector",
     "RegisterRemoteConnectorResponseConnectorCapabilities",
+    "ReleaseHeldComputerResponse",
+    "ReleaseHeldComputerResponseProcessesItem",
     "ReleaseRunComputerBody",
     "ReleaseRunComputerResponse",
     "ReleaseRunComputerResponseHeld",
@@ -1114,6 +1189,7 @@ __all__ = [
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
+    "RunComputerGpu",
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
@@ -1142,10 +1218,32 @@ __all__ = [
     "RunFileList",
     "RunImportedFrom",
     "RunLearning",
+    "RunLearningReceipt",
+    "RunLearningReceiptItemsItem1",
+    "RunLearningReceiptItemsItem10",
+    "RunLearningReceiptItemsItem11",
+    "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem13",
+    "RunLearningReceiptItemsItem14",
+    "RunLearningReceiptItemsItem15",
+    "RunLearningReceiptItemsItem16",
+    "RunLearningReceiptItemsItem17",
+    "RunLearningReceiptItemsItem18",
+    "RunLearningReceiptItemsItem2",
+    "RunLearningReceiptItemsItem3",
+    "RunLearningReceiptItemsItem4",
+    "RunLearningReceiptItemsItem5",
+    "RunLearningReceiptItemsItem6",
+    "RunLearningReceiptItemsItem7",
+    "RunLearningReceiptItemsItem8",
+    "RunLearningReceiptItemsItem9",
     "RunLearningWork",
     "RunLearningWorkDroppedItem",
+    "RunLearningWorkShadow",
     "RunLearningWorkflowsItem",
     "RunList",
+    "RunListWorkingItem",
+    "RunListWorkingItemCost",
     "RunNative",
     "RunNativeSelector",
     "RunNativeUsage",
@@ -1174,6 +1272,7 @@ __all__ = [
     "RunSummaryCliLearning",
     "RunSummaryCliLearningUsage",
     "RunSummaryComputer",
+    "RunSummaryComputerGpu",
     "RunSummaryComputerHeld",
     "RunSummaryFactory",
     "RunSummaryFactoryChildrenItem",
@@ -1313,6 +1412,26 @@ __all__ = [
     "StartCliLearningRunResponseLearningCheck",
     "StartCliLearningRunResponseLearningCheckWorkflow",
     "StartCliLearningRunResponseLearningWorkflowsItem",
+    "StartHeldComputerBody",
+    "StartHeldComputerBodyNeeds",
+    "StartHeldComputerBodyNeedsGpu",
+    "StartHeldComputerResponse",
+    "StartHeldComputerResponseObject1",
+    "StartHeldComputerResponseObject1Gpu",
+    "StartHeldComputerResponseObject1Size",
+    "StartHeldComputerResponseObject1TriedItem",
+    "StartHeldComputerResponseObject1Why",
+    "StartHeldComputerResponseObject1WhyGpu",
+    "StartHeldComputerResponseObject1WhySize",
+    "StartHeldComputerResponseObject1WhySizes",
+    "StartHeldComputerResponseObject1WhySizesGpusItem",
+    "StartHeldComputerResponseObject1WhySizesGpusItemPerGpu",
+    "StartHeldComputerResponseObject1WhySizesRange",
+    "StartHeldComputerResponseObject1WhySizesRangeCpus",
+    "StartHeldComputerResponseObject1WhySizesRangeMemoryGb",
+    "StartHeldComputerResponseObject1WhySizesTypesItem",
+    "StartHeldComputerResponseObject2",
+    "StartHeldComputerResponseObject2TriedItem",
     "StartLearnedWorkflowReplayBody",
     "StartLearnedWorkflowReplayResponse",
     "StartMcpOAuthBody",
@@ -1475,6 +1594,8 @@ __all__ = [
     "WebhookResource",
     "WorkflowsResource",
     "WriteHomeFileResponse",
+    "WriteWorkspaceDiskFileBody",
+    "WriteWorkspaceDiskFileResponse",
 ]
 
 
@@ -1740,6 +1861,8 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     provider: str
     image: str
     gpu: DefinitionComputerGpu
+    cpus: float
+    memory_mb: int
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
@@ -1818,7 +1941,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -1886,6 +2009,8 @@ class DefinitionToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -1898,6 +2023,7 @@ class DefinitionLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class Source(TypedDict):
@@ -2262,6 +2388,8 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     provider: str
     image: str
     gpu: DefinitionInputComputerGpu
+    cpus: float
+    memory_mb: int
     persistent: bool
     surface: Literal["code", "tools"]
     exec: bool
@@ -2340,7 +2468,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -2408,6 +2536,8 @@ class DefinitionInputToolSettingsOpenrouter(TypedDict, total=False):
 
 
 class DefinitionInputLearning(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -2420,6 +2550,7 @@ class DefinitionInputLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -2906,7 +3037,7 @@ class _ListLearningAuditsResponseAuditsItemRequired(TypedDict):
 
 class ListLearningAuditsResponseAuditsItem(_ListLearningAuditsResponseAuditsItemRequired, total=False):
     turn: str
-    skipped: Literal["no allowance"]
+    skipped: Literal["learning_bound", "no allowance"]
     parked: Literal[True]
 
 
@@ -2931,6 +3062,7 @@ class ListLearningPromotionsResponsePromotionsItem(_ListLearningPromotionsRespon
     replay_id: str
     commit: str
     via: Literal["sdk"]
+    step_down: ListLearningPromotionsResponsePromotionsItemStepDown
     audit: ListLearningPromotionsResponsePromotionsItemAudit
 
 
@@ -3090,6 +3222,9 @@ class _ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemEx
 
 class ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItem(_ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItemRequired, total=False):
     value: str
+
+
+ListLearningPromotionsResponsePromotionsItemStepDown = TypedDict("ListLearningPromotionsResponsePromotionsItemStepDown", {"from": "str"})
 
 
 class _ListLearningPromotionsResponsePromotionsItemAuditRequired(TypedDict):
@@ -3604,6 +3739,7 @@ class _RunListRequired(TypedDict):
 class RunList(_RunListRequired, total=False):
     scope: Literal["active", "review"]
     observed_at: str
+    working: list[RunListWorkingItem]
 
 
 class _RunSummaryRequired(TypedDict):
@@ -3667,6 +3803,7 @@ class Cost(_CostRequired, total=False):
     credits_held: int
     limits: CostLimits
     unknown: Literal["booking_unread"]
+    cut_at_end: int
     tokens: CostTokens
     learning_usd: float | None
     tools_usd: float | None
@@ -3677,6 +3814,7 @@ class Cost(_CostRequired, total=False):
     shadow_usd: float | None
     check_usd: float | None
     share_usd: float | None
+    learning_spend: CostLearningSpend
     plan: CostPlan
 
 
@@ -3707,6 +3845,21 @@ class CostTokens(_CostTokensRequired, total=False):
     unmetered: int
 
 
+class CostLearningSpend(TypedDict):
+    room_usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
+    bill_usd: float | None
+    lines: list[CostLearningSpendLinesItem]
+
+
+class CostLearningSpendLinesItem(TypedDict):
+    kind: Literal["compile", "followup", "check", "shadow"]
+    usd: float | None
+    billable_usd: float | None
+    absorbed_usd: float | None
+
+
 class CostPlan(TypedDict):
     requests: int
     tokens: int
@@ -3720,8 +3873,17 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    image: str
+    gpu: RunSummaryComputerGpu
+    cpus: float
+    memory_mb: int
     why: str
     held: RunSummaryComputerHeld
+
+
+class RunSummaryComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunSummaryComputerHeldRequired(TypedDict):
@@ -3732,6 +3894,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class RunSummarySdk(TypedDict):
@@ -3908,12 +4071,12 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 
@@ -4023,12 +4186,31 @@ class RunSummaryWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunSummaryWorkflowCallsItem(TypedDict):
+class _RunSummaryWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunSummaryWorkflowCallsItem(_RunSummaryWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
+
+
+class RunListWorkingItem(TypedDict):
+    run_id: str
+    agent_id: str
+    status: Literal["working"]
+    state: str
+    cost: RunListWorkingItemCost
+    behind: bool
+    held: bool
+
+
+class RunListWorkingItemCost(TypedDict):
+    usd: float | None
+    cap_usd: float | None
 
 
 class SetSourceSyncBody(TypedDict):
@@ -4441,6 +4623,566 @@ class StartCliLearningRunResponseLearningCheckWorkflow(TypedDict):
     description: str
 
 
+class _CallHeldComputerBodyRequired(TypedDict):
+    method: Literal["apps.install", "apps.launch", "apps.list", "apps.terminate", "deadline.extend", "exec.run", "files.list", "files.mkdir", "files.move", "files.read", "files.remove", "files.stat", "files.write", "hello", "input.actions", "mount.sync", "ping", "process.list", "process.read", "process.resize", "process.signal", "process.start", "process.wait", "process.write", "screen.read", "screen.shot", "screen.watch", "tar.pull.begin", "tar.pull.end", "tar.pull.read", "tar.push.begin", "tar.push.end", "tar.push.write", "ui.act", "ui.observe"]
+
+
+class CallHeldComputerBody(_CallHeldComputerBodyRequired, total=False):
+    params: dict[str, Any]
+
+
+CallHeldComputerResponse: TypeAlias = "CallHeldComputerResponseObject1 | CallHeldComputerResponseObject2"
+
+
+class CallHeldComputerResponseObject1(TypedDict):
+    ok: Literal[True]
+    value: Any
+
+
+class CallHeldComputerResponseObject2(TypedDict):
+    ok: Literal[False]
+    error: CallHeldComputerResponseObject2Error
+
+
+class CallHeldComputerResponseObject2Error(TypedDict):
+    code: str
+    message: str
+
+
+class _ExecHeldComputerBodyRequired(TypedDict):
+    argv: list[str]
+
+
+class ExecHeldComputerBody(_ExecHeldComputerBodyRequired, total=False):
+    cwd: str
+    env: dict[str, str]
+
+
+class ExecHeldComputerResponse(TypedDict):
+    id: Id
+    process_id: str
+    pid: int | None
+
+
+GetHeldComputerResponse: TypeAlias = "GetHeldComputerResponseObject1 | GetHeldComputerResponseObject2"
+
+
+class _GetHeldComputerResponseObject1Required(TypedDict):
+    id: Id
+    provider: str | None
+    kind: str | None
+    state: Literal["starting", "waiting", "started", "ended", "released"] | None
+    until: str | None
+    image: str | None
+    gpu: GetHeldComputerResponseObject1Gpu | None
+    size: GetHeldComputerResponseObject1Size | None
+    size_file: str | None
+    run_status: RunStatus
+
+
+class GetHeldComputerResponseObject1(_GetHeldComputerResponseObject1Required, total=False):
+    tried: list[GetHeldComputerResponseObject1TriedItem]
+
+
+class GetHeldComputerResponseObject1Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _GetHeldComputerResponseObject1SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class GetHeldComputerResponseObject1Size(_GetHeldComputerResponseObject1SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _GetHeldComputerResponseObject1TriedItemRequired(TypedDict):
+    provider: str
+    run_id: Id
+    outcome: str
+
+
+class GetHeldComputerResponseObject1TriedItem(_GetHeldComputerResponseObject1TriedItemRequired, total=False):
+    code: str
+    reason: str
+    left: str
+
+
+class GetHeldComputerResponseObject2(TypedDict):
+    id: Id
+    kind: Literal["sandbox", "desktop", "phone"]
+    state: Literal["starting"]
+    provider: str
+    tried: list[GetHeldComputerResponseObject2TriedItem]
+
+
+class _GetHeldComputerResponseObject2TriedItemRequired(TypedDict):
+    provider: str
+    run_id: Id
+    outcome: str
+
+
+class GetHeldComputerResponseObject2TriedItem(_GetHeldComputerResponseObject2TriedItemRequired, total=False):
+    code: str
+    reason: str
+    left: str
+
+
+class GetHeldComputerExecResponse(TypedDict):
+    id: Id
+    process_id: str
+    running: bool
+    argv: list[str]
+    started_at: float
+    ended_at: float | None
+    exit_code: int | None
+    signal: str | None
+    ended_by: Literal["itself", "release"] | None
+    stdout: GetHeldComputerExecResponseStdout
+    stderr: GetHeldComputerExecResponseStderr
+
+
+GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str"})
+
+
+GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str"})
+
+
+class ListHeldComputersResponse(TypedDict):
+    computers: list[ListHeldComputersResponseComputersItem]
+
+
+class ListHeldComputersResponseComputersItem(TypedDict):
+    id: Id
+    provider: str | None
+    kind: str | None
+    state: str
+    until: str | None
+    size: ListHeldComputersResponseComputersItemSize | None
+
+
+class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListHeldComputersResponseComputersItemSize(_ListHeldComputersResponseComputersItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+ListComputerProvidersResponse: TypeAlias = "ListComputerProvidersResponseObject1 | ListComputerProvidersResponseObject2"
+
+
+class ListComputerProvidersResponseObject1(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone"]
+    picks: list[ListComputerProvidersResponseObject1PicksItem]
+    skipped: list[ListComputerProvidersResponseObject1SkippedItem]
+
+
+class ListComputerProvidersResponseObject1PicksItem(TypedDict):
+    provider: str
+    unmeasured: bool
+    in_region: bool
+    boot_ms: float | None
+    rtt_ms: float | None
+    usd_per_hour: float | None
+    measured_from: str | None
+    measured_at: str | None
+    age_days: int | None
+    conformance_passed_at: str | None
+    demoted: str | None
+    isolation: str | None
+    gpu: ListComputerProvidersResponseObject1PicksItemGpu | None
+    images: list[str]
+    sizes: ListComputerProvidersResponseObject1PicksItemSizes | None
+    size: ListComputerProvidersResponseObject1PicksItemSize | None
+
+
+class _ListComputerProvidersResponseObject1PicksItemGpuRequired(TypedDict):
+    types: list[str]
+    max: int
+
+
+class ListComputerProvidersResponseObject1PicksItemGpu(_ListComputerProvidersResponseObject1PicksItemGpuRequired, total=False):
+    isolation: str
+    images: list[str]
+
+
+class ListComputerProvidersResponseObject1PicksItemSizes(TypedDict):
+    range: ListComputerProvidersResponseObject1PicksItemSizesRange | None
+    types: list[ListComputerProvidersResponseObject1PicksItemSizesTypesItem]
+    gpus: list[ListComputerProvidersResponseObject1PicksItemSizesGpusItem]
+    unsized: str | None
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizesRangeRequired(TypedDict):
+    cpus: ListComputerProvidersResponseObject1PicksItemSizesRangeCpus
+    memory_gb: ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRange(_ListComputerProvidersResponseObject1PicksItemSizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesTypesItem(_ListComputerProvidersResponseObject1PicksItemSizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu | None
+
+
+class ListComputerProvidersResponseObject1PicksItemSizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _ListComputerProvidersResponseObject1PicksItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListComputerProvidersResponseObject1PicksItemSize(_ListComputerProvidersResponseObject1PicksItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject1SkippedItem(TypedDict):
+    provider: str
+    reason: str
+
+
+class ListComputerProvidersResponseObject2(TypedDict):
+    kinds: list[ListComputerProvidersResponseObject2KindsItem]
+
+
+class ListComputerProvidersResponseObject2KindsItem(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone"]
+    picks: list[ListComputerProvidersResponseObject2KindsItemPicksItem]
+    skipped: list[ListComputerProvidersResponseObject2KindsItemSkippedItem]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItem(TypedDict):
+    provider: str
+    unmeasured: bool
+    in_region: bool
+    boot_ms: float | None
+    rtt_ms: float | None
+    usd_per_hour: float | None
+    measured_from: str | None
+    measured_at: str | None
+    age_days: int | None
+    conformance_passed_at: str | None
+    demoted: str | None
+    isolation: str | None
+    gpu: ListComputerProvidersResponseObject2KindsItemPicksItemGpu | None
+    images: list[str]
+    sizes: ListComputerProvidersResponseObject2KindsItemPicksItemSizes | None
+    size: ListComputerProvidersResponseObject2KindsItemPicksItemSize | None
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired(TypedDict):
+    types: list[str]
+    max: int
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemGpu(_ListComputerProvidersResponseObject2KindsItemPicksItemGpuRequired, total=False):
+    isolation: str
+    images: list[str]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizes(TypedDict):
+    range: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange | None
+    types: list[ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem]
+    gpus: list[ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem]
+    unsized: str | None
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeRequired(TypedDict):
+    cpus: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus
+    memory_gb: ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRange(_ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItem(_ListComputerProvidersResponseObject2KindsItemPicksItemSizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu | None
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _ListComputerProvidersResponseObject2KindsItemPicksItemSizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class ListComputerProvidersResponseObject2KindsItemPicksItemSize(_ListComputerProvidersResponseObject2KindsItemPicksItemSizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class ListComputerProvidersResponseObject2KindsItemSkippedItem(TypedDict):
+    provider: str
+    reason: str
+
+
+class ReleaseHeldComputerResponse(TypedDict):
+    id: Id
+    released: Literal[True]
+    run_status: RunStatus
+    processes: list[ReleaseHeldComputerResponseProcessesItem]
+
+
+class ReleaseHeldComputerResponseProcessesItem(TypedDict):
+    process_id: str
+    exit_code: int | None
+    signal: str | None
+    ended_by: Literal["itself", "release"] | None
+
+
+class _StartHeldComputerBodyRequired(TypedDict):
+    kind: Literal["sandbox", "desktop", "phone"]
+
+
+class StartHeldComputerBody(_StartHeldComputerBodyRequired, total=False):
+    provider: str
+    needs: StartHeldComputerBodyNeeds
+    prefer: Literal["fast", "cheap"]
+    region: str
+    hold_minutes: int
+    wait: bool
+
+
+class StartHeldComputerBodyNeeds(TypedDict, total=False):
+    gpu: StartHeldComputerBodyNeedsGpu
+    image: str
+    isolation: Literal["container", "gvisor", "microvm", "vm", "machine"]
+    size: str
+    cpus: float
+    memory_gb: float
+
+
+class StartHeldComputerBodyNeedsGpu(TypedDict):
+    type: str
+    count: int
+
+
+StartHeldComputerResponse: TypeAlias = "StartHeldComputerResponseObject1 | StartHeldComputerResponseObject2"
+
+
+class StartHeldComputerResponseObject1(TypedDict):
+    id: Id
+    provider: str
+    kind: Literal["sandbox", "desktop", "phone"]
+    until: str | None
+    image: str | None
+    gpu: StartHeldComputerResponseObject1Gpu | None
+    size: StartHeldComputerResponseObject1Size | None
+    size_file: str | None
+    why: StartHeldComputerResponseObject1Why | Literal["named", "replayed"]
+    tried: list[StartHeldComputerResponseObject1TriedItem]
+
+
+class StartHeldComputerResponseObject1Gpu(TypedDict):
+    type: str
+    count: int
+
+
+class _StartHeldComputerResponseObject1SizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject1Size(_StartHeldComputerResponseObject1SizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class StartHeldComputerResponseObject1Why(TypedDict):
+    provider: str
+    unmeasured: bool
+    in_region: bool
+    boot_ms: float | None
+    rtt_ms: float | None
+    usd_per_hour: float | None
+    measured_from: str | None
+    measured_at: str | None
+    age_days: int | None
+    conformance_passed_at: str | None
+    demoted: str | None
+    isolation: str | None
+    gpu: StartHeldComputerResponseObject1WhyGpu | None
+    images: list[str]
+    sizes: StartHeldComputerResponseObject1WhySizes | None
+    size: StartHeldComputerResponseObject1WhySize | None
+
+
+class _StartHeldComputerResponseObject1WhyGpuRequired(TypedDict):
+    types: list[str]
+    max: int
+
+
+class StartHeldComputerResponseObject1WhyGpu(_StartHeldComputerResponseObject1WhyGpuRequired, total=False):
+    isolation: str
+    images: list[str]
+
+
+class StartHeldComputerResponseObject1WhySizes(TypedDict):
+    range: StartHeldComputerResponseObject1WhySizesRange | None
+    types: list[StartHeldComputerResponseObject1WhySizesTypesItem]
+    gpus: list[StartHeldComputerResponseObject1WhySizesGpusItem]
+    unsized: str | None
+
+
+class _StartHeldComputerResponseObject1WhySizesRangeRequired(TypedDict):
+    cpus: StartHeldComputerResponseObject1WhySizesRangeCpus
+    memory_gb: StartHeldComputerResponseObject1WhySizesRangeMemoryGb
+
+
+class StartHeldComputerResponseObject1WhySizesRange(_StartHeldComputerResponseObject1WhySizesRangeRequired, total=False):
+    memory_gb_per_cpu: float
+
+
+class StartHeldComputerResponseObject1WhySizesRangeCpus(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class StartHeldComputerResponseObject1WhySizesRangeMemoryGb(TypedDict):
+    least: float
+    most: float
+    whole: bool
+
+
+class _StartHeldComputerResponseObject1WhySizesTypesItemRequired(TypedDict):
+    name: str
+    via: Literal["type", "configuration", "default"]
+    cpus: float
+    memory_gb: float
+
+
+class StartHeldComputerResponseObject1WhySizesTypesItem(_StartHeldComputerResponseObject1WhySizesTypesItemRequired, total=False):
+    disk_gb: float
+
+
+class StartHeldComputerResponseObject1WhySizesGpusItem(TypedDict):
+    type: str
+    max: int
+    per_gpu: StartHeldComputerResponseObject1WhySizesGpusItemPerGpu | None
+
+
+class StartHeldComputerResponseObject1WhySizesGpusItemPerGpu(TypedDict):
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _StartHeldComputerResponseObject1WhySizeRequired(TypedDict):
+    via: Literal["range", "type", "configuration", "default"]
+
+
+class StartHeldComputerResponseObject1WhySize(_StartHeldComputerResponseObject1WhySizeRequired, total=False):
+    name: str
+    cpus: float
+    memory_gb: float
+    disk_gb: float
+
+
+class _StartHeldComputerResponseObject1TriedItemRequired(TypedDict):
+    provider: str
+    run_id: Id
+    outcome: str
+
+
+class StartHeldComputerResponseObject1TriedItem(_StartHeldComputerResponseObject1TriedItemRequired, total=False):
+    code: str
+    reason: str
+    left: str
+
+
+class StartHeldComputerResponseObject2(TypedDict):
+    id: Id
+    kind: Literal["sandbox", "desktop", "phone"]
+    state: Literal["starting"]
+    provider: str
+    tried: list[StartHeldComputerResponseObject2TriedItem]
+
+
+class _StartHeldComputerResponseObject2TriedItemRequired(TypedDict):
+    provider: str
+    run_id: Id
+    outcome: str
+
+
+class StartHeldComputerResponseObject2TriedItem(_StartHeldComputerResponseObject2TriedItemRequired, total=False):
+    code: str
+    reason: str
+    left: str
+
+
 class _CompleteRemoteCommandBodyRequired(TypedDict):
     lease_token: str
 
@@ -4804,6 +5546,78 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class GetWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
+
+
+class GetWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[GetWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class GetWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class ListWorkspaceDiskFilesResponse(TypedDict):
+    files: list[ListWorkspaceDiskFilesResponseFilesItem]
+    complete: bool
+    truncated: bool
+
+
+class _ListWorkspaceDiskFilesResponseFilesItemRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class ListWorkspaceDiskFilesResponseFilesItem(_ListWorkspaceDiskFilesResponseFilesItemRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
+class EnsureWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: EnsureWorkspaceDiskResponseWorkspaceDisk | None
+    made: bool
+    created: list[str]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDisk(TypedDict):
+    disk_id: str
+    pending: bool
+    folders: list[str]
+    desk: str
+    agents: list[EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem]
+
+
+class EnsureWorkspaceDiskResponseWorkspaceDiskAgentsItem(TypedDict):
+    agent_id: str
+    folder: str
+    instructions: str
+
+
+class WriteWorkspaceDiskFileBody(TypedDict):
+    content: str
+
+
+class _WriteWorkspaceDiskFileResponseRequired(TypedDict):
+    path: str
+    size_bytes: int
+    modified_at: Timestamp
+
+
+class WriteWorkspaceDiskFileResponse(_WriteWorkspaceDiskFileResponseRequired, total=False):
+    content_type: str | None
+    unreadable: Literal[True]
+
+
 class ListHarnessKeysResponse(TypedDict):
     harnesses: list[ListHarnessKeysResponseHarnessesItem]
 
@@ -5043,6 +5857,7 @@ class _GetAgentLearningResponseWorkflowsItemRequired(TypedDict):
 class GetAgentLearningResponseWorkflowsItem(_GetAgentLearningResponseWorkflowsItemRequired, total=False):
     retired: GetAgentLearningResponseWorkflowsItemRetired
     last_change: GetAgentLearningResponseWorkflowsItemLastChange
+    needs_runs: int
 
 
 _GetAgentLearningResponseWorkflowsItemRetiredRequired = TypedDict("_GetAgentLearningResponseWorkflowsItemRetiredRequired", {"at": "str", "by": "Literal[\"person\", \"run\", \"host\"]"})
@@ -5657,6 +6472,11 @@ class GetLocalModelResponsePull(_GetLocalModelResponsePullRequired, total=False)
     error: str
 
 
+class GetMcpServerComposioIdResponse(TypedDict):
+    name: str
+    composio_server_id: str | None
+
+
 class GetModelGatewayResponse(TypedDict):
     source: Literal["env", "console"] | None
     base_url: str | None
@@ -5700,6 +6520,16 @@ class GetPricesResponseBrowserItem(TypedDict):
     usd: str | None
     minimum_s: int
     source: Literal["setting", "list", "unpriced"]
+
+
+class GetSecretGrantsResponse(TypedDict):
+    grants: list[GetSecretGrantsResponseGrantsItem]
+
+
+class GetSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
 
 
 class GetSuggestionResponse(TypedDict):
@@ -6087,6 +6917,7 @@ class ListComputersResponseKindsItemProvidersItemGpu(_ListComputersResponseKinds
     region: str
     perGpu: ListComputersResponseKindsItemProvidersItemGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -6099,6 +6930,31 @@ class ListComputersResponseKindsItemProvidersItemGpuPerGpu(TypedDict):
 
 class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=False):
     images: list[str]
+
+
+class _ListFalModelsResponseRequired(TypedDict):
+    route: Literal["gateway", "direct", "none"]
+    models: list[ListFalModelsResponseModelsItem]
+
+
+class ListFalModelsResponse(_ListFalModelsResponseRequired, total=False):
+    pricing: str
+    next_cursor: str
+    note: str
+
+
+class _ListFalModelsResponseModelsItemRequired(TypedDict):
+    id: str
+
+
+class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
+    price_usd: float
+    name: str
+    priced_by: Literal["length", "count"]
+    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
+    featured: Literal[True]
+    retires_at: str
+    replacement: str
 
 
 class ListGitHubRepositoriesResponse(TypedDict):
@@ -6210,6 +7066,7 @@ class Run(_RunRequired, total=False):
     imported_from: RunImportedFrom | None
     trigger: RunTrigger | None
     audit_of: str | None
+    learning_receipt: RunLearningReceipt | None
     path: Literal["agent", "handed_back", "workflow", "replay", "audit"] | None
     workflow: RunWorkflow | None
     workflow_calls: list[RunWorkflowCallsItem] | None
@@ -6410,8 +7267,17 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    image: str
+    gpu: RunComputerGpu
+    cpus: float
+    memory_mb: int
     why: str
     held: RunComputerHeld
+
+
+class RunComputerGpu(TypedDict):
+    type: str
+    count: int
 
 
 class _RunComputerHeldRequired(TypedDict):
@@ -6422,11 +7288,12 @@ class _RunComputerHeldRequired(TypedDict):
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
     why: Literal["timeout", "lost"]
+    agent: Literal[False]
 
 
 class _RunLearningRequired(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
 
@@ -6540,13 +7407,149 @@ class _RunLearningWorkRequired(TypedDict):
 
 class RunLearningWork(_RunLearningWorkRequired, total=False):
     dropped: list[RunLearningWorkDroppedItem]
+    shadow: RunLearningWorkShadow
 
 
 class RunLearningWorkDroppedItem(TypedDict):
     kind: Literal["replay", "shadow"]
-    reason: Literal["no_budget"]
+    reason: Literal["learning_bound", "no_budget"]
     at: str
     detail: str
+
+
+class RunLearningWorkShadow(TypedDict):
+    run_id: str
+    state: Literal["running", "completed", "failed", "cancelled", "lost"]
+    agreed: bool | None
+    cost_usd: float | None
+
+
+class RunLearningReceipt(TypedDict):
+    text: str
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17 | RunLearningReceiptItemsItem18]
+
+
+class RunLearningReceiptItemsItem1(TypedDict):
+    kind: Literal["off"]
+    why: Literal["agent", "server", "use", "other_disk"]
+
+
+class RunLearningReceiptItemsItem2(TypedDict):
+    kind: Literal["dropped"]
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "crashed", "reflect_failed", "checker", "reset", "purged_since_seed"]
+
+
+class RunLearningReceiptItemsItem3(TypedDict):
+    kind: Literal["corrections_added"]
+    count: int
+
+
+class _RunLearningReceiptItemsItem4Required(TypedDict):
+    kind: Literal["workflow_compiled"]
+    workflow: str | None
+    kept: bool
+
+
+class RunLearningReceiptItemsItem4(_RunLearningReceiptItemsItem4Required, total=False):
+    draft: Literal[True]
+    check: Literal["started"]
+
+
+class RunLearningReceiptItemsItem5(TypedDict):
+    kind: Literal["workflow_served"]
+    workflow: str
+    served_usd: float | None
+    by_hand_usd: float | None
+
+
+class RunLearningReceiptItemsItem6(TypedDict):
+    kind: Literal["workflow_handed_back"]
+    workflow: str
+
+
+class RunLearningReceiptItemsItem7(TypedDict):
+    kind: Literal["workflow_audited"]
+    workflow: str
+    ended: bool
+    agreed: bool | None
+
+
+class RunLearningReceiptItemsItem8(TypedDict):
+    kind: Literal["workflow_called"]
+    workflow: str
+    checked: bool
+
+
+class RunLearningReceiptItemsItem9(TypedDict):
+    kind: Literal["workflow_checking"]
+    workflow: str
+
+
+class _RunLearningReceiptItemsItem10Required(TypedDict):
+    kind: Literal["workflow_held"]
+    workflow: str
+    reason: Literal["audits", "check", "correction", "draft_failed", "unchecked", "cost", "no_by_hand_cost"]
+    recompiling: bool
+
+
+class RunLearningReceiptItemsItem10(_RunLearningReceiptItemsItem10Required, total=False):
+    agreed: int
+    disagreed: int
+    of: int
+    served_usd: float
+    by_hand_usd: float
+
+
+class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["runs_until"]
+    what: Literal["compile", "draft", "check"]
+    n: int
+
+
+class RunLearningReceiptItemsItem12(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class RunLearningReceiptItemsItem13(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept_nothing"]
+    drafts: int
+
+
+class RunLearningReceiptItemsItem14(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["refused"]
+    reason: Literal["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
+
+
+class RunLearningReceiptItemsItem15(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["errored"]
+
+
+class _RunLearningReceiptItemsItem16Required(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["not_due"]
+
+
+class RunLearningReceiptItemsItem16(_RunLearningReceiptItemsItem16Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
+
+
+class RunLearningReceiptItemsItem17(TypedDict):
+    kind: Literal["learning_cost_usd"]
+    usd: float | None
+
+
+class RunLearningReceiptItemsItem18(TypedDict):
+    kind: Literal["answer_step_down"]
+    workflow: str
+    state: Literal["served", "checking", "fell_back"]
 
 
 class RunWorkflow(TypedDict):
@@ -6555,12 +7558,16 @@ class RunWorkflow(TypedDict):
     repick: Literal["found", "missed"] | None
 
 
-class RunWorkflowCallsItem(TypedDict):
+class _RunWorkflowCallsItemRequired(TypedDict):
     workflow: str
     digest: str
     caller: Literal["platform", "agent"]
     outcome: Literal["answered", "handed_back", "failed", "refused"]
     usd: float | None
+
+
+class RunWorkflowCallsItem(_RunWorkflowCallsItemRequired, total=False):
+    draft: Literal[True]
 
 
 class ListSuggestionsResponse(TypedDict):
@@ -6757,6 +7764,26 @@ class PutMcpPrivateHostsBody(TypedDict):
 
 class PutMcpPrivateHostsResponse(TypedDict):
     hosts: list[str]
+
+
+class PutSecretGrantsBody(TypedDict):
+    grants: list[PutSecretGrantsBodyGrantsItem]
+
+
+class PutSecretGrantsBodyGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
+
+
+class PutSecretGrantsResponse(TypedDict):
+    grants: list[PutSecretGrantsResponseGrantsItem]
+
+
+class PutSecretGrantsResponseGrantsItem(TypedDict):
+    agent: str
+    name: str
+    reference: str
 
 
 class _PutWorkspaceArchilBodyRequired(TypedDict):
@@ -7114,6 +8141,7 @@ class SaveComputerKeysResponseGpu(_SaveComputerKeysResponseGpuRequired, total=Fa
     region: str
     perGpu: SaveComputerKeysResponseGpuPerGpu
     mounts: list[str]
+    images: list[str]
     fence: Literal["netns", "userns-netns"]
     why: str
 
@@ -8586,7 +9614,7 @@ GetRunLearningResponse: TypeAlias = "GetRunLearningResponseObject | None"
 class _GetRunLearningResponseObjectRequired(TypedDict):
     run: str
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
     at: str
     seed: str | None
@@ -8602,6 +9630,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
+    compile: GetRunLearningResponseObjectCompile1 | GetRunLearningResponseObjectCompile2 | GetRunLearningResponseObjectCompile3 | GetRunLearningResponseObjectCompile4 | GetRunLearningResponseObjectCompile5 | None
     used: GetRunLearningResponseObjectUsed
 
 
@@ -8632,16 +9661,52 @@ class GetRunLearningResponseObjectProblemsItem(_GetRunLearningResponseObjectProb
     path: str
 
 
-class GetRunLearningResponseObjectCompiled(TypedDict):
+class _GetRunLearningResponseObjectCompiledRequired(TypedDict):
     workflow: str
     attempts: list[GetRunLearningResponseObjectCompiledAttemptsItem]
     digest: str | None
     promoted: bool | None
 
 
+class GetRunLearningResponseObjectCompiled(_GetRunLearningResponseObjectCompiledRequired, total=False):
+    stopped: Literal["learning_bound"]
+
+
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class GetRunLearningResponseObjectCompile1(TypedDict):
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class GetRunLearningResponseObjectCompile2(TypedDict):
+    outcome: Literal["kept_nothing"]
+    drafts: int
+    first_error: str | None
+
+
+class GetRunLearningResponseObjectCompile3(TypedDict):
+    outcome: Literal["refused"]
+    reason: Literal["learning_bound", "no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld"]
+
+
+class GetRunLearningResponseObjectCompile4(TypedDict):
+    outcome: Literal["errored"]
+    reason: str
+
+
+class _GetRunLearningResponseObjectCompile5Required(TypedDict):
+    outcome: Literal["not_due"]
+
+
+class GetRunLearningResponseObjectCompile5(_GetRunLearningResponseObjectCompile5Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
 
 
 class GetRunLearningResponseObjectUsed(TypedDict):
@@ -8693,6 +9758,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    question_asked_at: str
     said: str
     learn: bool
     model_key: str
@@ -8837,6 +9903,8 @@ class RunCreateLearning(TypedDict, total=False):
 
 
 class RunCreateLearningSettings(TypedDict, total=False):
+    draft_after: int
+    serve_after: int
     compile_after: int
     agree_min: float
     alone_min: float
@@ -8849,6 +9917,7 @@ class RunCreateLearningSettings(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -9040,7 +10109,7 @@ class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemSteps
 
 class TimelineRowLearning(TypedDict):
     state: Literal["seeded", "reflecting", "merged", "dropped"]
-    reason: Literal["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
+    reason: Literal["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"] | None
     detail: str | None
 
 
@@ -9577,6 +10646,7 @@ class _FeaturesMcpClientRequired(TypedDict):
 
 class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
+    composio_max_tools: int
 
 
 class FeaturesWebhooks(TypedDict):
@@ -9815,7 +10885,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -10408,7 +11478,7 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -10591,7 +11661,7 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -10754,7 +11824,7 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
 
 
 class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
@@ -10835,8 +11905,8 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
-    kind: Literal["tool", "model"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
+    kind: Literal["tool", "model", "vault"]
     label: str
     unlocks: list[str]
     harnesses: list[str]
@@ -13197,6 +14267,14 @@ OPERATIONS: dict[str, Operation] = {
     "listCliLearning": Operation(method="GET", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "revokeCliLearning": Operation(method="DELETE", path="/cli-learning/connections/{connection_id}", path_params=("connection_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "startCliLearningRun": Operation(method="POST", path="/cli-learning/connections/{connection_id}/runs", path_params=("connection_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "callHeldComputer": Operation(method="POST", path="/computers/held/{id}/call", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "gpu_type", "gpu_count", "size", "cpus", "memory_gb"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "releaseHeldComputer": Operation(method="DELETE", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "startHeldComputer": Operation(method="POST", path="/computers/held", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "completeRemoteCommand": Operation(method="POST", path="/connectors/{connector_id}/commands/{command_id}/complete", path_params=("connector_id", "command_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollRemoteConnector": Operation(method="POST", path="/connectors/enrollment", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "grantSourceSync": Operation(method="POST", path="/connectors/{connector_id}/targets/{target_id}/sync/grant", path_params=("connector_id", "target_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13214,6 +14292,11 @@ OPERATIONS: dict[str, Operation] = {
     "getFile": Operation(method="GET", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "ensureWorkspaceDisk": Operation(method="POST", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "writeWorkspaceDiskFile": Operation(method="PUT", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=OperationBody(required=True, types=("application/json", "application/octet-stream", "*/*")), answer="json", secret=False, public_fields=(), tagged=False),
     "listHarnessKeys": Operation(method="GET", path="/settings/harness-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteHomeFile": Operation(method="DELETE", path="/agents/{agent_id}/home/files/{path}", path_params=("agent_id", "path"), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "listHomeFiles": Operation(method="GET", path="/agents/{agent_id}/home/files", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13250,8 +14333,10 @@ OPERATIONS: dict[str, Operation] = {
     "getEmailAccount": Operation(method="GET", path="/settings/email", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getGitHubConnection": Operation(method="GET", path="/integrations/github", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getLocalModel": Operation(method="GET", path="/settings/local-model", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getMcpServerComposioId": Operation(method="GET", path="/settings/mcp-servers/{name}/composio-id", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getModelGateway": Operation(method="GET", path="/settings/model-gateway", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getPrices": Operation(method="GET", path="/settings/prices", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getSecretGrants": Operation(method="GET", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getSuggestion": Operation(method="GET", path="/suggestions/{suggestion_id}", path_params=("suggestion_id",), multi_segment=(), query=("name",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getTemplateSample": Operation(method="GET", path="/templates/{template}/samples/{file}", path_params=("template", "file"), multi_segment=(), query=(), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "getTriggerConversation": Operation(method="GET", path="/triggers/{trigger_id}/conversations/{key}", path_params=("trigger_id", "key"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13265,6 +14350,7 @@ OPERATIONS: dict[str, Operation] = {
     "listComposioTriggers": Operation(method="GET", path="/settings/mcp-servers/{name}/composio/triggers", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerChoices": Operation(method="GET", path="/computers/{provider}/choices", path_params=("provider",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listComputers": Operation(method="GET", path="/computers", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listFalModels": Operation(method="GET", path="/settings/fal/models", path_params=(), multi_segment=(), query=("q", "category", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listGitHubRepositories": Operation(method="GET", path="/integrations/github/repositories", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMarketplaceTemplates": Operation(method="GET", path="/marketplace/templates", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMcpServerNames": Operation(method="GET", path="/settings/mcp-server-names", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13272,6 +14358,7 @@ OPERATIONS: dict[str, Operation] = {
     "listSuggestions": Operation(method="GET", path="/suggestions", path_params=(), multi_segment=(), query=("repo", "status"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "pullLocalModel": Operation(method="POST", path="/settings/local-model/pull", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putMcpPrivateHosts": Operation(method="PUT", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "putSecretGrants": Operation(method="PUT", path="/settings/secret-grants", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "putWorkspaceArchil": Operation(method="PUT", path="/workspace/archil", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "receiveHook_composio": Operation(method="POST", path="/hooks/composio/{hook}", path_params=("hook",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("*/*",)), answer="json", secret=False, public_fields=(), tagged=False),
     "restoreSuggestion": Operation(method="POST", path="/suggestions/{suggestion_id}/restore", path_params=("suggestion_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -13327,7 +14414,7 @@ OPERATIONS: dict[str, Operation] = {
     "handBackRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/hand-back", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearning": Operation(method="GET", path="/runs/{run_id}/learning", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunLearningDiff": Operation(method="GET", path="/runs/{run_id}/learning/diff", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listAllRuns": Operation(method="GET", path="/runs", path_params=(), multi_segment=(), query=("limit", "cursor", "agent", "revision", "status", "scope", "archived", "label", "source", "from", "to", "model", "view"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "sendMessage": Operation(method="POST", path="/runs/{run_id}/messages", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "pauseRun": Operation(method="POST", path="/runs/{run_id}/pause", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13549,6 +14636,42 @@ class CliLearningResource(Group):
         return self._call("startCliLearningRun", (connection_id,), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
 
+class ComputersResource(Group):
+    """client.computers: one method per operation."""
+
+    def call(self, id: str, body: CallHeldComputerBody, *, timeout: float | None = None) -> CallHeldComputerResponse:
+        """Send a held computer one protocol call (POST /computers/held/{id}/call)."""
+        return self._call("callHeldComputer", (id,), body, None, timeout=timeout)
+
+    def exec(self, id: str, body: ExecHeldComputerBody, *, timeout: float | None = None) -> ExecHeldComputerResponse:
+        """Start a command in the background on a held computer (POST /computers/held/{id}/exec)."""
+        return self._call("execHeldComputer", (id,), body, None, timeout=timeout)
+
+    def get(self, id: str, *, timeout: float | None = None) -> GetHeldComputerResponse:
+        """A held computer: where its start is, or the computer (GET /computers/held/{id})."""
+        return self._call("getHeldComputer", (id,), None, None, timeout=timeout)
+
+    def get_held_computer_exec(self, id: str, process_id: str, *, timeout: float | None = None) -> GetHeldComputerExecResponse:
+        """A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id})."""
+        return self._call("getHeldComputerExec", (id, process_id), None, None, timeout=timeout)
+
+    def list(self, *, timeout: float | None = None) -> ListHeldComputersResponse:
+        """The computers held for you now (GET /computers/held)."""
+        return self._call("listHeldComputers", (), None, None, timeout=timeout)
+
+    def providers(self, *, kind: Literal["sandbox", "desktop", "phone"] | None = None, prefer: Literal["fast", "cheap"] | None = None, region: str | None = None, image: str | None = None, isolation: Literal["container", "gvisor", "microvm", "vm", "machine"] | None = None, gpu_type: str | None = None, gpu_count: int | None = None, size: str | None = None, cpus: float | None = None, memory_gb: float | None = None, timeout: float | None = None) -> ListComputerProvidersResponse:
+        """The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers)."""
+        return self._call("listComputerProviders", (), None, {"kind": kind, "prefer": prefer, "region": region, "image": image, "isolation": isolation, "gpu_type": gpu_type, "gpu_count": gpu_count, "size": size, "cpus": cpus, "memory_gb": memory_gb}, timeout=timeout)
+
+    def release(self, id: str, *, timeout: float | None = None) -> ReleaseHeldComputerResponse:
+        """Let a held computer go (DELETE /computers/held/{id})."""
+        return self._call("releaseHeldComputer", (id,), None, None, timeout=timeout)
+
+    def start(self, body: StartHeldComputerBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> StartHeldComputerResponse:
+        """Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held)."""
+        return self._call("startHeldComputer", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
+
+
 class ConnectorsResource(Group):
     """client.connectors: one method per operation."""
 
@@ -13623,6 +14746,34 @@ class FilesResource(Group):
     def upload(self, file_id: str, body: RawBody, *, body_type: str | None = None, timeout: float | None = None) -> UploadFileResponse:
         """Send a reserved file's bytes (PUT /files/{file_id})."""
         return self._call("uploadFile", (file_id,), body, None, timeout=timeout, body_type=body_type)
+
+
+class FsResource(Group):
+    """client.fs: one method per operation."""
+
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[False] = False, timeout: float | None = None) -> bytes: ...
+    @overload
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: Literal[True], timeout: float | None = None) -> StreamedResponse: ...
+    def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
+        """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
+        return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
+        """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
+        return self._call("getWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def ls(self, *, under: str | None = None, timeout: float | None = None) -> ListWorkspaceDiskFilesResponse:
+        """EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files)."""
+        return self._call("listWorkspaceDiskFiles", (), None, {"under": under}, timeout=timeout)
+
+    def setup(self, *, timeout: float | None = None) -> EnsureWorkspaceDiskResponse:
+        """EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk)."""
+        return self._call("ensureWorkspaceDisk", (), None, None, timeout=timeout)
+
+    def write(self, path: str, body: WriteWorkspaceDiskFileBody | RawBody, *, body_type: str | None = None, timeout: float | None = None) -> WriteWorkspaceDiskFileResponse:
+        """EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path})."""
+        return self._call("writeWorkspaceDiskFile", (path,), body, None, timeout=timeout, body_type=body_type)
 
 
 class HarnessKeysResource(Group):
@@ -13780,6 +14931,10 @@ class LocalResource(Group):
         """This machine, its Ollama, the free local model recommended for them, and the pull here (GET /settings/local-model)."""
         return self._call("getLocalModel", (), None, None, timeout=timeout)
 
+    def get_mcp_server_composio_id(self, name: str, *, timeout: float | None = None) -> GetMcpServerComposioIdResponse:
+        """The Composio identity of one saved MCP server (GET /settings/mcp-servers/{name}/composio-id)."""
+        return self._call("getMcpServerComposioId", (name,), None, None, timeout=timeout)
+
     def get_model_gateway(self, *, timeout: float | None = None) -> GetModelGatewayResponse:
         """The model gateway in force: the environment's, the one saved here, or none (GET /settings/model-gateway)."""
         return self._call("getModelGateway", (), None, None, timeout=timeout)
@@ -13787,6 +14942,10 @@ class LocalResource(Group):
     def get_prices(self, *, timeout: float | None = None) -> GetPricesResponse:
         """The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices)."""
         return self._call("getPrices", (), None, None, timeout=timeout)
+
+    def get_secret_grants(self, *, timeout: float | None = None) -> GetSecretGrantsResponse:
+        """The keys granted to agents' panes from 1Password: names and references, never a value (GET /settings/secret-grants)."""
+        return self._call("getSecretGrants", (), None, None, timeout=timeout)
 
     def get_suggestion(self, suggestion_id: str, *, name: str | None = None, timeout: float | None = None) -> GetSuggestionResponse:
         """One suggested agent whole: its instructions, the files a create adds, and whether GitHub lets it (GET /suggestions/{suggestion_id})."""
@@ -13835,6 +14994,10 @@ class LocalResource(Group):
     def list_computers(self, *, timeout: float | None = None) -> ListComputersResponse:
         """Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers)."""
         return self._call("listComputers", (), None, None, timeout=timeout)
+
+    def list_fal_models(self, *, q: str | None = None, category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] | None = None, cursor: str | None = None, timeout: float | None = None) -> ListFalModelsResponse:
+        """The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models)."""
+        return self._call("listFalModels", (), None, {"q": q, "category": category, "cursor": cursor}, timeout=timeout)
 
     def list_git_hub_repositories(self, *, timeout: float | None = None) -> ListGitHubRepositoriesResponse:
         """The repositories this server's GitHub App is installed on (GET /integrations/github/repositories)."""
@@ -14076,9 +15239,9 @@ class RunsResource(Group):
         """What the run proposed, file by file (GET /runs/{run_id}/learning/diff)."""
         return self._call("getRunLearningDiff", (run_id,), None, None, timeout=timeout)
 
-    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, timeout: float | None = None) -> ListAllRunsResponse:
+    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
         """Every agent's runs, newest first (GET /runs)."""
-        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model}, timeout=timeout)
+        return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view}, timeout=timeout)
 
     def message(self, run_id: str, body: SendMessageBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> SendMessageResponse:
         """Send the run a message (POST /runs/{run_id}/messages)."""
@@ -14348,8 +15511,10 @@ class Resources:
     api_keys: ApiKeysResource
     capabilities: CapabilitiesResource
     cli_learning: CliLearningResource
+    computers: ComputersResource
     connectors: ConnectorsResource
     files: FilesResource
+    fs: FsResource
     harness_keys: HarnessKeysResource
     home: HomeResource
     learning: LearningResource
@@ -14373,8 +15538,10 @@ class Resources:
         self.api_keys = ApiKeysResource(call)
         self.capabilities = CapabilitiesResource(call)
         self.cli_learning = CliLearningResource(call)
+        self.computers = ComputersResource(call)
         self.connectors = ConnectorsResource(call)
         self.files = FilesResource(call)
+        self.fs = FsResource(call)
         self.harness_keys = HarnessKeysResource(call)
         self.home = HomeResource(call)
         self.learning = LearningResource(call)

@@ -182,6 +182,12 @@ export interface SessionSpec {
    *  judges it at each claim. A harness that would resend an earlier launch's system prompt on a resume sends this
    *  claim's instead (claude-agent's `systemSnapshot: false`). */
   systemEachClaim?: boolean;
+  /** Digests of the parts of `system` that a later claim may withdraw: what a learning run is given of its learned
+   *  corrections, which the launch hook's host judges at each claim. Absent when nothing in `system` can be withdrawn.
+   *  Some harnesses keep the system text a thread started with in the thread itself: Codex, and an ACP agent with no
+   *  system prompt of its own. Such a harness records these digests when it starts a thread, and starts a new thread
+   *  (`withdrawnSince`) when one of them is missing from this list. */
+  withdrawable?: readonly string[];
   /** Exactly these tools (a run's remote MCP tools among them, as host tools); the harness's own stay off. */
   tools: HostTool[];
   context: "fresh" | "fork";
@@ -202,8 +208,11 @@ export interface SessionSpec {
 /** A harness's output share (a model proxy's ProviderPolicy.outputShare): how many of a turn's requests on its session's
  *  model it may have in flight at once (`inFlight`), the least output each is sent with so a turn can still finish
  *  (`least`), and the most (`most`: its own clamp, which stands for its model's ceiling where the host lists a lower
- *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput). */
-export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number };
+ *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput).
+ *  `beside`: the output tokens a request keeps back, when it is the session's only request in flight, for one side
+ *  request its harness may send while it runs (agy's title, held at its own least): priced at the request's output
+ *  price, so the side request still fits under the cap after it. Absent: none kept back. */
+export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
 export interface ModelRequest {
   model: string;
@@ -261,6 +270,10 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
+   *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
+   *  the refusal names the cap that sends that next request, not this one. */
+  inputTokensAgain?: number;
   /** A request the host sent beside the harness's own, on the session's own route (its model proxy, under a side key
    *  the proxy minted for this label: ModelProxy.sideKey): a learned workflow's model node, say. The harness's own
    *  requests carry none, and it cannot send one that does: it holds only the session's key. */
@@ -350,6 +363,9 @@ export interface ModelPort {
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
+  /** Whether the host judges this session's requests against a spend cap (ModelProxyHooks.measures): false, its model
+   *  proxy measures none of them. Absent: measured. */
+  measures?(): boolean;
   /** The host's cut of what its session's model requests carry (ModelProxyHooks.cutRequest): each string of every request
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
@@ -365,6 +381,12 @@ export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number;
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
 export type CapCut = { capUsd: number; raiseToUsd: number };
 
+/** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
+ *  cut answer whole in its history, and its person sends the prompt again): the same figure before its rounding up to
+ *  the cent, the step priced at that input. Undefined when it cannot be priced. Held with the cut on its admission
+ *  (ModelTicket.capCut), never recorded. */
+export type CapCutAgain = (tokens: number) => number | undefined;
+
 /** A paid request's admission: the turn it was admitted as, which its answer is booked under. */
 export interface ModelTicket {
   turn: number;
@@ -375,8 +397,9 @@ export interface ModelTicket {
    *  request goes as its client sent it, and the note waits for another request. */
   noteDropped?: true;
   /** Limited below the output it asked (`outputTokensMax`) by what is left of its host's spend cap: an answer the provider
-   *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. */
-  capCut?: CapCut;
+   *  cuts at that limit is the cap's cut, said with these figures (turn_end's capCut), never a normal answer. `again`:
+   *  what its figure grows by when the step is asked again with more input (CapCutAgain). */
+  capCut?: CapCut & { again?: CapCutAgain };
 }
 
 /** What the host lends a session. */
@@ -431,6 +454,14 @@ export interface OwnCalls {
 }
 
 /** `tool`, a tool the adapter adds of its own, made the host's (SessionIO.hostTool). */
+/** Whether a thread started with the `withdrawable` digests `started` holds text this claim withdrew (`now`, this claim's
+ *  SessionSpec.withdrawable). A session with nothing to withdraw (`now` absent) never does. A thread with no record of its
+ *  digests (started by an earlier build) may hold any of them: it does when this claim offers none. */
+export function withdrawnSince(started: readonly string[] | undefined, now: readonly string[] | undefined): boolean {
+  if (now === undefined) return false;
+  return started === undefined ? now.length === 0 : started.some((digest) => !now.includes(digest));
+}
+
 export const hostedTool = (io: Pick<SessionIO, "hostTool">, tool: HostTool): HostTool => (io.hostTool ? io.hostTool(tool) : tool);
 
 /** A call as the host's gate is asked about it. */
@@ -567,6 +598,9 @@ export interface AdapterFacts {
    *  input read at an allowance); `live`, the harness's own live search, booked per call. None: it has no search of
    *  its own. */
   readonly webSearch?: "native" | "live";
+  /** Why its own search (`webSearch`) is not offered to `model` (the run's model as the host names it), in a sentence;
+   *  undefined where it is. A host never picks that search for such a model. Absent: offered on every model. */
+  readonly webSearchOff?: (model: string) => string | undefined;
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no

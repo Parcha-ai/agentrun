@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import v8 from "node:v8";
 import vm from "node:vm";
+import { secretShapes } from "../dist/learn/secrets.js";
 import * as secretCut from "../dist/secret-cut.js";
 import { SECRET_SHAPES, shapeSpans } from "../dist/redact/match.js";
 
@@ -52,6 +53,10 @@ test("SCRUB_RULES: unique ids, a known kind each, restorable fixed by kind", () 
   for (const id of ["sk-key", "github-token", "aws-access-key", "jwt", "private-key-block", "bearer-token", "url-password", "url-credential", "secretlint", "held-value", "env-dump", "env-file", "ssh-file", "secret-assign", "sshpass", "mysql-password", "password-flag", "auth-header", "curl-user", "home-path", "email", "private-ip"]) {
     assert.ok(ids.includes(id), `rule ${id}`);
   }
+});
+
+test("known format names follow the matcher order", () => {
+  assert.deepEqual(secretShapes(`${GHP}\n${AKIA}`), ["AWS access key id", "GitHub token"]);
 });
 
 test("format: a known key is cut whole, not restorable, its shape a public prefix and a length", async () => {
@@ -391,6 +396,32 @@ test("SCRUB_RULES: each rule's kind is what anchors its match (a format names it
     "digitalocean-token": "format",
     "pypi-token": "format",
     "sendgrid-key": "format",
+    "age-key": "format",
+    "databricks-token": "format",
+    "doppler-token": "format",
+    "figma-token": "format",
+    "gitlab-token": "format",
+    "grafana-cloud-token": "format",
+    "grafana-service-token": "format",
+    "groq-key": "format",
+    "linear-token": "format",
+    "notion-token": "format",
+    "npm-token": "format",
+    "onepassword-token": "format",
+    "postman-key": "format",
+    "replicate-token": "format",
+    "rubygems-token": "format",
+    "sentry-organization-token": "format",
+    "sentry-user-token": "format",
+    "shopify-token": "format",
+    "stripe-key": "format",
+    "supabase-access-token": "format",
+    "supabase-secret-key": "format",
+    "tailscale-key": "format",
+    "vault-batch-token": "format",
+    "vault-recovery-token": "format",
+    "vault-service-token": "format",
+    "vercel-token": "format",
     // Ruling LXII a: a PEM block's base64 names itself.
     "base64-pem": "format",
     secretlint: "format",

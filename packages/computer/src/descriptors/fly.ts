@@ -5,6 +5,16 @@
 import { defineProvider } from "../descriptor.js";
 import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 
+const FLY_SIZES = {
+	types: [
+		{ name: "shared-cpu-1x2", cpus: 1, memoryGb: 2 },
+		{ name: "shared-cpu-2x4", cpus: 2, memoryGb: 4 },
+		{ name: "shared-cpu-4x8", cpus: 4, memoryGb: 8 },
+		{ name: "shared-cpu-6x12", cpus: 6, memoryGb: 12 },
+		{ name: "shared-cpu-8x16", cpus: 8, memoryGb: 16 },
+	],
+};
+
 export const FLY = defineProvider({
 	id: "fly",
 	label: "Fly Machines",
@@ -15,6 +25,11 @@ export const FLY = defineProvider({
 		{ name: "FLY_APP", option: "app", required: true },
 	],
 	metered: true,
+	// Its shared-CPU guests, as its create sends them (fly.ts create: cpus and memory_mb), a sandbox's and a desktop's
+	// alike. Fly takes 1, 2, 4, 6 or 8 shared CPUs with 256 to 2048 MiB each (fly.ts check), so each is a size here at
+	// its most memory: the smallest that holds an ask. Source: fly.io/docs/machines/api/machines-resource (size catalog
+	// 12-07, which reads it as a range).
+	sizes: { sandbox: FLY_SIZES, desktop: FLY_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// Its machines dial the server: Fly's exec answers only once the command ends, so nothing reaches into one.
@@ -27,7 +42,10 @@ export const FLY = defineProvider({
 	network: ["none", "open", "allow"],
 	// A linux computer, or a desktop: the box image's X server and xfwm4, started through computerd over the socket the
 	// machine dialed. A desktop's size is the sandbox's, the adapter's default of 2 shared CPUs and 4 GiB (fly.ts).
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
 	load: () => import("../fly.js"),

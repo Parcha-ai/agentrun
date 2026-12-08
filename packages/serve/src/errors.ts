@@ -106,7 +106,8 @@ export const ERROR_STATUS = {
   // model (run-model-key.ts): nothing to spend, so refused before any model call.
   model_key_required: 422,
   // POST /agents/{agent_id}/runs with `learning: { settings? }` but no model_key or no max_cost_usd of its own: all of a
-  // run's learning work spends its own key inside its own cap, so nothing starts and nothing is stored.
+  // run's learning work spends its own key, bounded by its own cap and learning's runaway bound past it
+  // (learning-work.ts learningCeilingOf), so nothing starts and nothing is stored.
   learning_needs_cap: 400,
   // POST /agents/{agent_id}/runs with `learning: { settings? }` on a server whose learning is off (`--learning off`): the
   // run could learn nothing here, so it is refused in words, never started given nothing; nothing is stored.
@@ -127,6 +128,13 @@ export const ERROR_STATUS = {
   // or a firing of a run on it: nothing is made or queued. Not retryable. A run whose runner refused its claim for it fails
   // with the same code.
   harness_not_allowed: 409,
+  // A held computer (computers-held.ts): no provider here gives what a start asks, or none it tried came up
+  // (details.skipped, details.tried); a start's attempt whose end was not seen, so no other provider was tried
+  // (details.id, details.tried); a release whose hold never read released. 409, not 503: a client's retry of the same
+  // start would walk the same providers again.
+  computer_unavailable: 409,
+  computer_cleanup_unconfirmed: 409,
+  computer_not_released: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

@@ -431,19 +431,19 @@ test("a machine that never dials: the timeout leads with the host's dialLog, its
 const CURL_35 = "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading";
 const FETCH_FAILED = `${CURL_35}\nagentrun-dial: fetching the daemon from http://127.0.0.1:8080/v2/computers/daemon?arch=amd64 failed: curl exit 35, after 4 tries\n`;
 
-test("a dial host whose agentrun-dial exits before attaching fails create within a poll, not at createMs, carrying its exit and log; a sha256 refusal (4) and a server refusal (7) are never started again", { timeout: 30_000 }, async () => {
-	for (const [exit, log] of [
-		[4, "agentrun-dial: the daemon from http://127.0.0.1:8080/v2/computers/daemon?arch=amd64 reads sha256 ab, not cd, so nothing runs\n"],
-		[7, "agentrun-dial: fetching the daemon from http://127.0.0.1:8080/v2/computers/daemon?arch=amd64 failed: the server answered HTTP 401\n"],
+test("a dial host whose agentrun-dial exits before attaching fails create within a poll, not at createMs, carrying its exit and log; a daemon whose sha256 is not this release's (4) fails daemon_mismatch and a server refusal (7) refused, and neither is started again", { timeout: 30_000 }, async () => {
+	for (const [exit, log, code, needs] of [
+		[4, "agentrun-dial: the daemon from http://127.0.0.1:8080/v2/computers/daemon?arch=amd64 reads sha256 ab, not cd, so nothing runs\n", "daemon_mismatch", "this runner and the server the daemon is fetched from must run the same release"],
+		[7, "agentrun-dial: fetching the daemon from http://127.0.0.1:8080/v2/computers/daemon?arch=amd64 failed: the server answered HTTP 401\n", "refused", "the machine must reach that address"],
 	]) {
 		const { fake, provider, tokens } = setup({ starts: [{ exit, log }] }, { timeouts: { ...TIMEOUTS, createMs: 10_000, pollMs: 10 } });
 		const began = Date.now();
 		const failed = await create(provider);
 		assert.equal(failed.ok, false);
 		assert.ok(Date.now() - began < 1_000, `failed in ${Date.now() - began} ms, not at createMs`);
-		assert.equal(failed.error.code, "refused");
+		assert.equal(failed.error.code, code, `exit ${exit}`);
 		assert.ok(failed.error.message.includes(`agentrun-dial said: ${log.trim()}; `), failed.error.message);
-		assert.match(failed.error.message, new RegExp(`computer-[0-9a-f]{12} did not dial ws://127\\.0\\.0\\.1:8080/v2/computers/attach: agentrun-dial exited ${exit}: the machine must reach that address`));
+		assert.match(failed.error.message, new RegExp(`computer-[0-9a-f]{12} did not dial ws://127\\.0\\.0\\.1:8080/v2/computers/attach: agentrun-dial exited ${exit}: ${needs}`));
 		assert.deepEqual(fake.redials, [], `exit ${exit} is not started again`);
 		const [, request] = fake.calls.find(([what]) => what === "create");
 		assert.equal(tokens.check(request.boot.env.AGENTRUN_ATTACH_TOKEN), undefined, "its token is revoked");

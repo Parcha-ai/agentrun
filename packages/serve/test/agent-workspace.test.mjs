@@ -94,7 +94,7 @@ test("a pane on an inline agent's run (POST /runs), Codex's or pi's, is refused,
   const inline = (pane) => server.api("POST", "/runs", {
     external: { source: "src", kind: "coder", id: "7", version: 1 },
     definition: { name: "Coder 7", instructions: "Code.", skills: [], tools: [], computer: { kind: "sandbox", provider: "docker" } },
-    input: { content: "" },
+    input: { content: pane ? "" : "Fix the failing test." },
     ...(pane ? { pane } : {}),
   });
   for (const cli of ["codex", "pi"]) {

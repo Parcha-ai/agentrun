@@ -456,6 +456,11 @@ export class Uploads {
 export interface UploadStore {
   get(id: string): Promise<UploadedFile | null>;
   ids(): Promise<string[]>;
+  /** Every file's id in `workspace`'s index, newest first; undefined where there is no index yet, when a scoped list
+   *  reads every record (Mode 2's WorkspaceUploads keeps one; Mode 1's records are read from the local disk). */
+  idsIn?(workspace: string): Promise<string[] | undefined>;
+  /** Makes the index idsIn reads whole: run once, as no request's, when idsIn finds none. */
+  index?(): Promise<void>;
   remove(id: string): Promise<void>;
   take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received>;
   reserve(body: Json): Promise<FileUploadAnswer>;

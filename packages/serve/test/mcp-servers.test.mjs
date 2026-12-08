@@ -120,7 +120,7 @@ test("preview agrees the protocol with a 2026-07-28 server and with a 2025 one, 
   assert.ok(legacy.log.some((entry) => entry.method === "initialize"), "the 2025 server was met with initialize");
   assert.deepEqual((await api("GET", "/settings/mcp-servers")).body, { servers: [] }, "a preview stores nothing");
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.features.mcp_client, { transports: ["streamable-http"], auth: ["none", "bearer", "headers", "oauth", "github_app", "per_run"], at_rest: "sealed", harnesses: ["pi", "claude-agent", "codex", "opencode"], composio_per_run: true, composio_key_envs: ["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"] });
+  assert.deepEqual(caps.features.mcp_client, { transports: ["streamable-http"], auth: ["none", "bearer", "headers", "oauth", "github_app", "per_run"], at_rest: "sealed", harnesses: ["pi", "claude-agent", "codex", "opencode"], composio_per_run: true, composio_key_envs: ["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"], composio_max_tools: 2000 });
 });
 
 test("preview tells a server that wants a credential (bearer or OAuth), one that is not MCP, one that is down, and one that redirects apart", async (t) => {
@@ -329,25 +329,25 @@ test("what is refused before any connection: a bad name, OAuth (not yet), plain 
   assert.equal((await api("PUT", "/settings/mcp-servers/guarded", { url: server.url, auth: { type: "bearer", token } })).body.credential, "sealed");
 });
 
-test("a server's tool snapshot is capped at 500 tools and 1 MiB: past either, 422 in plain words, the listing stops early, and nothing is kept", async (t) => {
+test("a server's tool snapshot is capped at 2000 tools and 4 MiB (a whole Composio toolkit fits): past either, 422 in plain words, the listing stops early, and nothing is kept", async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: sealKey() });
   const { api } = await serve(t, { runner: false });
-  const many = await paged(t, { pages: 10, perPage: 100 });
+  const many = await paged(t, { pages: 25, perPage: 100 });
   const tooMany = await api("PUT", "/settings/mcp-servers/many", { url: many.url });
   assert.equal(tooMany.status, 422, JSON.stringify(tooMany.body));
   assert.equal(tooMany.body.error.fields[0].reason, "too_many_tools");
-  assert.match(tooMany.body.error.message, /more than 500 tools/);
-  assert.ok(many.asked.pages < 10, `stopped after ${many.asked.pages} of 10 pages`);
-  const big = await paged(t, { pages: 6, perPage: 3, bytes: 100_000 });
+  assert.match(tooMany.body.error.message, /more than 2000 tools/);
+  assert.ok(many.asked.pages < 25, `stopped after ${many.asked.pages} of 25 pages`);
+  const big = await paged(t, { pages: 16, perPage: 3, bytes: 100_000 });
   const tooBig = await api("POST", "/settings/mcp-servers/preview", { url: big.url });
   assert.equal(tooBig.status, 422, JSON.stringify(tooBig.body).slice(0, 500));
   assert.equal(tooBig.body.error.fields[0].reason, "tools_too_large");
-  assert.match(tooBig.body.error.message, /more than 1 MiB/);
-  assert.ok(big.asked.pages < 6, `stopped after ${big.asked.pages} of 6 pages`);
-  const fits = await paged(t, { pages: 5, perPage: 100 });
+  assert.match(tooBig.body.error.message, /more than 4 MiB/);
+  assert.ok(big.asked.pages < 16, `stopped after ${big.asked.pages} of 16 pages`);
+  const fits = await paged(t, { pages: 20, perPage: 100 });
   const kept = await api("PUT", "/settings/mcp-servers/fits", { url: fits.url });
-  assert.equal(kept.status, 200, "500 tools across pages fit");
-  assert.equal(kept.body.tools.length, 500);
+  assert.equal(kept.status, 200, "2000 tools across pages fit");
+  assert.equal(kept.body.tools.length, 2000);
   assert.deepEqual((await api("GET", "/settings/mcp-servers")).body.servers.map((s) => s.name), ["fits"], "neither refused server was kept");
 });
 

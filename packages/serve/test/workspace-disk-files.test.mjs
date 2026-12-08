@@ -1,0 +1,110 @@
+// The workspace disk's files through the server (GET and PUT /v2/workspace/disk/files[/{path}], workspace-disk-files.ts):
+// read anywhere on the disk, every pane's folder too; written under desk/ and agents/<agent>/ alone; and GET
+// /v2/workspace/disk naming each agent's folder. Over the fake control plane and fake disks; nothing leaves this process.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { saveArchilSettings } from "../dist/archil-settings.js";
+import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { serve, withEnv } from "./support.mjs";
+
+const KEY = "fake-archil-account-key-0004";
+
+async function setup(t) {
+  withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
+  const disks = new Map();
+  const makeDisk = (options) => {
+    if (!disks.has(options.disk)) disks.set(options.disk, Object.assign(new FakeArchilDisk(), { id: options.disk }));
+    return disks.get(options.disk);
+  };
+  const server = await serve(t, { runner: false, archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
+  await saveArchilSettings(server.store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  /** A raw request: its status, text and parsed JSON (when it is). */
+  const raw = async (method, path, body) => {
+    const res = await fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(body === undefined ? {} : { "content-type": "text/markdown" }) }, ...(body === undefined ? {} : { body }) });
+    const text = await res.text();
+    let json;
+    try { json = JSON.parse(text); } catch { json = undefined; }
+    return { status: res.status, text, json };
+  };
+  return { ...server, control, disks, raw };
+}
+
+test("files of a workspace's disk: none before it is made; then people's files are read, listed and written, and every pane's folder is read", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  assert.equal((await env.raw("GET", "/workspace/disk/files")).status, 404, "no disk yet");
+  assert.match((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, /POST \/v2\/workspace\/disk/);
+
+  const agent = await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(agent.status, 201, JSON.stringify(agent.body));
+  const agentId = agent.body.agent_id;
+  const made = await env.api("POST", "/workspace/disk");
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const view = await env.api("GET", "/workspace/disk");
+  assert.deepEqual(view.body.workspace_disk.agents, [{ agent_id: agentId, folder: agentInstructionsKey(agentId).replace(/AGENTS\.md$/, ""), instructions: agentInstructionsKey(agentId) }]);
+
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, DESK_SEED);
+  const wrote = await env.raw("PUT", "/workspace/disk/files/desk/AGENTS.md", "Use pnpm.\n");
+  assert.equal(wrote.status, 200, wrote.text);
+  assert.equal(wrote.json.path, "desk/AGENTS.md");
+  assert.equal(wrote.json.size_bytes, 10);
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "Use pnpm.\n");
+  const agentFile = `/workspace/disk/files/${agentInstructionsKey(agentId)}`;
+  assert.equal((await env.raw("PUT", agentFile, "You own billing.\n")).status, 200);
+  assert.equal((await env.raw("PUT", "/workspace/disk/files/desk/notes/plan.md", "# Plan\n")).status, 200, "a deeper file under desk/");
+  // A JSON body is {content}, as the console sends its writes; anything else in it is refused.
+  const fromConsole = await env.api("PUT", "/workspace/disk/files/desk/AGENTS.md", { content: "From the console.\n" });
+  assert.equal(fromConsole.status, 200, JSON.stringify(fromConsole.body));
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "From the console.\n");
+  for (const body of [{ content: 5 }, { content: "x", mode: "append" }, {}]) assert.equal((await env.api("PUT", "/workspace/disk/files/desk/AGENTS.md", body)).status, 422, JSON.stringify(body));
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "From the console.\n", "a refused body writes nothing");
+  // A media type's case is no part of it (RFC 9110): Application/JSON is a JSON body too, never its wrapper as the file.
+  const cased = await fetch(`${env.baseUrl}/workspace/disk/files/desk/AGENTS.md`, { method: "PUT", headers: { authorization: `Bearer ${env.token}`, "content-type": "Application/JSON; charset=UTF-8" }, body: JSON.stringify({ content: "Cased.\n" }) });
+  assert.equal(cased.status, 200, await cased.text());
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).text, "Cased.\n");
+
+  const listed = await env.api("GET", "/workspace/disk/files");
+  assert.deepEqual(listed.body.files.map((file) => file.path), ["agents/" + agentInstructionsKey(agentId).slice("agents/".length), "desk/AGENTS.md", "desk/notes/plan.md"].sort((a, b) => a.localeCompare(b)));
+  assert.equal(listed.body.truncated, false);
+
+  // A pane's folder, as its box wrote it: read and listed, never written here.
+  const disk = env.disks.get(made.body.workspace_disk.disk_id);
+  await disk.putObject("wt/pane-a/src/app.ts", Buffer.from("export {};\n"));
+  assert.equal((await env.raw("GET", "/workspace/disk/files/wt/pane-a/src/app.ts")).text, "export {};\n");
+  assert.deepEqual((await env.api("GET", "/workspace/disk/files?under=wt/pane-a")).body.files.map((file) => file.path), ["wt/pane-a/src/app.ts"]);
+  // A query value is decoded once, by the URL: a folder whose name holds a % is listed as itself.
+  await disk.putObject("desk/100%/note.md", Buffer.from("n\n"));
+  await disk.putObject("desk/100/note.md", Buffer.from("m\n"));
+  assert.deepEqual((await env.api("GET", `/workspace/disk/files?under=${encodeURIComponent("desk/100%")}`)).body.files.map((file) => file.path), ["desk/100%/note.md"]);
+  assert.deepEqual((await env.api("GET", `/workspace/disk/files?under=${encodeURIComponent("desk/100%25")}`)).body.files, [], "a literal %25 names its own folder (none here), never desk/100%");
+  assert.ok(!(await env.api("GET", "/workspace/disk/files")).body.files.some((file) => file.path.startsWith("wt/")), "the default list is people's files");
+});
+
+test("a write outside desk/ and an agent's folder is refused in words, and nothing is written", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  const made = await env.api("POST", "/workspace/disk");
+  const disk = env.disks.get(made.body.workspace_disk.disk_id);
+  const before = new Set(disk.files.keys());
+  const refusals = {
+    "wt/pane-a/x.txt": /written by its own pane alone/,
+    "repos/next/HEAD": /only the server updates/,
+    "AGENTS.md": /the disk's root holds its folders only/,
+    "agents/AGENTS.md": /agents\/<agent>\/<file>/,
+  };
+  for (const [path, words] of Object.entries(refusals)) {
+    const answer = await env.raw("PUT", `/workspace/disk/files/${path}`, "x");
+    assert.equal(answer.status, 403, `${path}: ${answer.text}`);
+    assert.equal(answer.json.error.code, "system_file_forbidden");
+    assert.equal(answer.json.error.details.reason, "not_written_here");
+    assert.match(answer.json.error.message, words, path);
+  }
+  for (const path of ["desk/../wt/a", "desk/.git/config"]) {
+    const answer = await env.raw("PUT", `/workspace/disk/files/${path}`, "x");
+    assert.ok([400, 403].includes(answer.status), `${path}: ${answer.status} ${answer.text}`);
+  }
+  assert.deepEqual(new Set(disk.files.keys()), before, "nothing written");
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/.hidden")).status, 403, "a dot-name is not served");
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/none.md")).status, 404);
+});

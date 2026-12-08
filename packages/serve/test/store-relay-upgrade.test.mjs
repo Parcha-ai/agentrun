@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { loadPostgresFixture } from "./store-fixtures/load-release-store.mjs";
 import { client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, sqliteOnly } from "./store-target.mjs";
 
 const { migrate, migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION } = await import("../dist/store/index.js");
@@ -85,7 +86,7 @@ test("SQLite: a version 13 store keeping runner_relays rows opens at its server 
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-runners-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "store.sqlite");
-  // Version 13 as the release before runners left it: runner_relays with a live and a stale runner's rows, and no runners.
+  // No release paired the current schema version with runner_relays, which this open must still repair.
   await (await openSqliteStore({ file })).close();
   const old = new DatabaseSync(file);
   try {
@@ -138,8 +139,7 @@ test("SQLite: a version 12 store comes to this version at its server's open (13 
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-relay-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "store.sqlite");
-  // Version 12's shape: this version's store with the runners and the minting runner taken out, and a token the earlier
-  // release minted.
+  // SQLite 12 was an intermediate version without a published release.
   await (await openSqliteStore({ file })).close();
   const old = new DatabaseSync(file);
   try {
@@ -194,6 +194,7 @@ test("Postgres: a store at 0018 takes 0019, its minted rows the server's own", p
       await dropSchema(schema);
     }
   });
+  // No published Postgres store stopped at migration 0018.
   const earlier = migrationsIn().filter((m) => m.version <= 18);
   assert.equal(earlier.at(-1).version, 18, "the earlier release's last migration");
   await migrate(sql, schema, T, earlier);
@@ -233,12 +234,8 @@ test("Postgres: a store at 0019 holding runner_relays rows takes 0020 in place: 
   });
   const earlier = migrationsIn().filter((m) => m.version <= 19);
   assert.equal(earlier.at(-1).version, 19, "the earlier release's last migration");
-  await migrate(sql, schema, T, earlier);
-  // A live runner's relay (seen 5 s before the store's clock) and a stale one's (seen 60 s before), each with where it answers.
-  await sql.query("INSERT INTO runner_relays (runner, incarnation, host, port, seen_at) VALUES ($1, $2, $3, $4, $5), ($6, $7, $8, $9, $10)", [
-    "runner-live", "inc-live", "127.0.0.1", 40_000, T - 5_000,
-    "runner-stale", "inc-stale", "runner-stale.example", 40_001, T - 60_000,
-  ]);
+  await loadPostgresFixture(sql, schema, "store-postgres-v0.1.0-beta.45.sql");
+  assert.equal(Number((await sql.query("SELECT schema_version FROM store_meta")).rows[0].schema_version), 19);
   assert.deepEqual(await pgRelayTables(sql, schema), ["runner_relays"]);
   store = await openPostgresStore({ url: PG_URL, schema, testClock: () => T });
   assert.equal(Number((await sql.query("SELECT schema_version FROM store_meta")).rows[0].schema_version), migrationsIn().at(-1).version);

@@ -14,6 +14,8 @@ import { capped, MAX_RESPONSE, mcpClient, scrub } from "./mcp-wire.js";
 import { reservedResourceName, resourceTools, type ResourceOperation } from "./mcp-resources.js";
 import { MCP_SERVER_NAME } from "./tool-names.js";
 import { isObject, unknownFields } from "./validate.js";
+import { parseRef } from "./onepassword/refs.js";
+import { refIn } from "./onepassword/resolve.js";
 
 /** The names AgentRun's own tools are called by, which no MCP server takes: claude-agent calls the kernel's host tools
  *  as `mcp__hands__<tool>` (tool-gate.ts settingsKeyOf reads it as AgentRun's). */
@@ -68,9 +70,13 @@ const PREVIEW_MS = 30_000;
 const MAX_URL = 2048;
 const MAX_VALUE_BYTES = 8192;
 const MAX_HEADERS = 8;
-/** What one server's snapshot may hold: every list and get reads it back whole. */
-const MAX_TOOLS = 500;
-const MAX_SNAPSHOT_BYTES = 2 ** 20;
+/** What one server's snapshot may hold: every list and get reads it back whole. Sized for a whole Composio toolkit on one
+ *  server (GitHub lists 1,332 actions at its latest version, 2.03 MiB of names, descriptions and schemas, 12-06), so an
+ *  action the console offers is never one its server can't hold. */
+export const MCP_MAX_TOOLS = 2000;
+const MAX_TOOLS = MCP_MAX_TOOLS;
+export const MCP_MAX_SNAPSHOT_BYTES = 4 * 2 ** 20;
+const MAX_SNAPSHOT_BYTES = MCP_MAX_SNAPSHOT_BYTES;
 const MAX_PAGES = 64;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
@@ -219,6 +225,22 @@ export function authOf(value: unknown, issues: InputIssue[]): Auth | undefined {
   return issues.length > before ? undefined : { type: type as AuthType, ...(headers ? { headers } : {}) };
 }
 
+/** Where 1Password references may stand in a body's credential (onepassword/resolve.ts refIn): only a `headers` or
+ *  `bearer` server's, saved by the server's owner (not the API token, not in a workspace), whose references the server
+ *  resolves for its own listing and for each run. `owner`: whether the request is the owner's. Each reference stays as
+ *  its text in the sealed row; one in the wrong place is refused here, never sent as it is. */
+export function vaultRefIssues(auth: Auth, owner: boolean): InputIssue[] {
+  const held = Object.entries(auth.headers ?? {}).filter(([, text]) => refIn(text) !== undefined);
+  if (!held.length) return [];
+  const field = (name: string) => (auth.type === "bearer" ? "auth.token" : `auth.headers.${name}`);
+  if (auth.type !== "headers" && auth.type !== "bearer") return held.map(([name]) => ({ field: field(name), reason: "not_allowed", message: `auth.type ${auth.type} takes no 1Password reference: save the server with auth.type headers or bearer to send one.` }));
+  if (!owner) return held.map(([name]) => ({ field: field(name), reason: "not_allowed", message: "Only the server's owner saves a 1Password reference, in the console: the API token sends the value itself." }));
+  return held.flatMap(([name, text]) => {
+    const parsed = parseRef(refIn(text)!.ref);
+    return "error" in parsed ? [{ field: field(name), reason: "invalid", message: `${field(name)} is not a 1Password reference: ${parsed.error}.` }] : [];
+  });
+}
+
 /** A credential's named headers at `field`: 1 to MAX_HEADERS, each a header a credential may be sent in, its value text
  *  with no control character, within MAX_VALUE_BYTES. `noAuthorization`: why Authorization is refused, when it is. */
 function headersOf(field: string, value: unknown, issues: InputIssue[], noAuthorization?: string): HeaderMap {
@@ -269,7 +291,10 @@ export function mcpAuthOf(value: unknown, issues: InputIssue[]): Record<string, 
       continue;
     }
     issues.push(...unknownFields(entry, ["headers"]).map((issue) => ({ ...issue, field: `${field}.${issue.field}` })));
-    out[server] = { headers: headersOf(`${field}.headers`, entry.headers, issues) };
+    const headers = headersOf(`${field}.headers`, entry.headers, issues);
+    // A run's own credential is a value: 1Password references are resolved only from a server's saved headers.
+    for (const [name, text] of Object.entries(headers)) if (refIn(text)) issues.push({ field: `${field}.headers.${name}`, reason: "not_allowed", message: "mcp_auth sends values: a 1Password reference is resolved only from a server's saved headers." });
+    out[server] = { headers };
   }
   return issues.length > before ? undefined : out;
 }

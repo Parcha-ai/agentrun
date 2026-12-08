@@ -33,6 +33,8 @@ function server(views: (Archil | Response)[], write: (call: Call) => Response | 
   let read = 0;
   const fetch = (async (url: string, init?: RequestInit) => {
     const call = { method: init?.method ?? "GET", path: String(url), type: new Headers(init?.headers).get("content-type"), body: init?.body ? JSON.parse(String(init.body)) : undefined };
+    // The workspace disk's own section (WorkspaceDisk.test.tsx) reads its route apart: none made, here.
+    if (call.path.includes("/workspace/disk")) return json(200, { on: true, workspace_disk: null });
     calls.push(call);
     if (call.method === "GET") { const v = views[Math.min(read++, views.length - 1)]!; return v instanceof Response ? v : json(200, v); }
     return write(call);

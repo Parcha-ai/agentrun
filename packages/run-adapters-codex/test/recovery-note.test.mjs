@@ -7,7 +7,7 @@ import { INTERRUPTED_TEXT, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { placeSubmissions, recoveryNote, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { repairOutput } from '../dist/harness.js';
-import { codeMode } from '../dist/code-mode.js';
+import { codeMode, SHOWN_STREAM } from '../dist/code-mode.js';
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hang = () => new Promise(() => {});
@@ -88,4 +88,65 @@ test("a call still running in the drive that holds the session is never told it 
   assert.deepEqual([state.effects.get('tool:c3')?.status, state.effects.get('tool:c3')?.replay], ['running', 'safe']);
   assert.equal(recoveryNote(state).calls.find((c) => c.callId === 'c3')?.status, 'running');
   assert.equal(repairOutput(state, call('c3', 'read_page')), 'Interrupted: the session stopped while this call ran. It may have taken effect: check before repeating it.');
+});
+
+test("a turn's recovery note is injected once on each thread: a resume of the thread told is not told again, a new thread in its place (a restart) is", async () => {
+  // A turn cut off, recovered, cut off again, and then resumed on a thread started in place of the one the note went to
+  // (harness.ts CONVERSATION_RESTARTED): that thread holds none of what the first was told.
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('twice'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Pay the invoice.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  void toolBridge(first, [tool('pay', 'never', hang)], { live: false }).call('pay', {}, 'c5').catch(() => {});
+  await pause(30);
+  const next = await openDrive({ writer: await store.open('twice'), signal: new AbortController().signal });
+  const streams = new Map();
+  const journal = {
+    append(stream, data) { streams.set(stream, [...(streams.get(stream) ?? []), { data }]); },
+    flush: async () => {},
+    read: async (stream) => streams.get(stream) ?? [],
+  };
+  const told = [];
+  const rpc = () => ({ request: async (method, params) => { if (method === 'thread/inject_items') told.push([params.threadId, params.items[0].content[0].text]); return {}; } });
+  let thread = 't1';
+  const mode = codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc, guard: (p) => p, threadId: () => thread, tries: 1 });
+  const note = recoveryNote(next.state());
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1'], 'the thread is told once');
+  assert.match(told[0][1], /pay, call c5/);
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1'], 'a resume of the same thread is not told again');
+  thread = 't2';
+  await mode.resumeTurn(note, []);
+  assert.deepEqual(told.map(([id]) => id), ['t1', 't2'], 'a new thread in its place is told');
+  assert.match(told[1][1], /pay, call c5/);
+});
+
+test("a turn's recovery note says a call's result is in a recovered script's output only on the thread that output went to: a new thread in its place is told it is not shown", async () => {
+  // A turn with a call that completed and one cut off; an earlier recovery's script output on thread t1 told the completed
+  // one's result (SHOWN_STREAM). A thread started in place of t1 holds none of that output.
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('shown'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Read the page, then pay.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  const bridge = toolBridge(first, [tool('read_page', 'safe', async () => ({ text: 'The page.' })), tool('pay', 'never', hang)], { live: false, serial: false });
+  await bridge.call('read_page', {}, 'c6');
+  void bridge.call('pay', {}, 'c7').catch(() => {});
+  await pause(30);
+  const next = await openDrive({ writer: await store.open('shown'), signal: new AbortController().signal });
+  const note = recoveryNote(next.state());
+  const told = async (thread, records) => {
+    const streams = new Map([[SHOWN_STREAM, records.map((data) => ({ data }))]]);
+    const journal = { append(stream, data) { streams.set(stream, [...(streams.get(stream) ?? []), { data }]); }, flush: async () => {}, read: async (stream) => streams.get(stream) ?? [] };
+    let text;
+    const rpc = () => ({ request: async (method, params) => { if (method === 'thread/inject_items') text = params.items[0].content[0].text; return {}; } });
+    await codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc, guard: (p) => p, threadId: () => thread, tries: 1 }).resumeTurn(note, []);
+    return text;
+  };
+  const shownOn = (threadId) => [{ since: note.turn.since, callIds: ['c6'], ...(threadId ? { threadId } : {}) }];
+  assert.match(await told('t1', shownOn('t1')), /read_page, call c6: completed\. Its result is in the output of the script that made the call, above\./, 'on the thread the output went to');
+  const fresh = await told('t2', shownOn('t1'));
+  assert.doesNotMatch(fresh, /above/, `a new thread is not pointed at output it does not hold: ${fresh}`);
+  assert.match(fresh, /read_page, call c6: completed/);
+  assert.doesNotMatch(await told('t1', shownOn(undefined)), /above/, 'a record that names no thread counts for none');
 });

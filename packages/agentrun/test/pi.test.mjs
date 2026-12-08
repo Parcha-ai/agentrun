@@ -17,7 +17,7 @@ import { paneUp } from "../lib/pane.mjs";
 import { PI, piPane } from "../lib/pi.mjs";
 import { applyAssistantEvent, commandFor, DIALOG_CLOSED, PiScreen, runPiTui, SESSION_STATUS, usageLine } from "../lib/pi-tui.mjs";
 import { cli, scratch } from "./support.mjs";
-import { checkout, paneOf, projectServer as projectServerOf } from "./pane-support.mjs";
+import { checkout, paneOf, projectServer as projectServerOf, silentServer } from "./pane-support.mjs";
 
 const TOKEN = "pi-test-token-0123456789";
 const PI_CLI = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
@@ -142,10 +142,10 @@ async function pane(t, dir, { extensions = [] } = {}) {
   mkdirSync(agent, { recursive: true });
   mkdirSync(work, { recursive: true });
   writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { agentrun: { baseUrl: `${origin}/v1`, api: "openai-responses", apiKey: "k", models: [{ id: "fake-model", name: "Fake", reasoning: true, contextWindow: 100_000, maxTokens: 4_000, cost: { input: 1, output: 4, cacheRead: 0, cacheWrite: 0 } }] } } }));
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true, enableInstallTelemetry: false }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "agentrun", defaultModel: "fake-model", quietStartup: true }));
   const extension = join(dir, "pick.mjs");
   writeFileSync(extension, PICK_EXTENSION);
-  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, ...extensions.flatMap((one) => ["-e", one]), "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_TELEMETRY: "0" }, stdio: ["pipe", "pipe", "pipe"] });
+  const pi = spawn(process.execPath, [PI_CLI, "--mode", "rpc", "-ne", "-e", extension, ...extensions.flatMap((one) => ["-e", one]), "--no-mcp", "--no-skills", "-np", "--no-themes", "-nc", "--offline", "--no-session"], { cwd: work, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" }, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => pi.kill("SIGKILL"));
   let piErr = "";
   pi.stderr.on("data", (chunk) => (piErr += chunk));
@@ -638,6 +638,24 @@ test("agentrun pi imports its TUI (seconds, cold) while the pane starts, not aft
 });
 
 
+test("agentrun pi: a --max-cost-usd not applied is said again once the TUI is gone (a TUI clears the screen it draws on), last before the leave's words", { timeout: 30_000 }, async (t) => {
+  const { env } = scratch("pi-cap-after");
+  const silent = await silentServer(t, { cap: 2 });
+  const base = silent.url.replace(/^ws/, "http").replace(/\/runs\/.*$/, "");
+  const said = [];
+  // One terminal: what the CLI says and what the TUI draws, which starts by clearing the screen.
+  const io = { stdin: { isTTY: true }, stdout: { isTTY: true, write: (text) => (said.push(String(text)), true) }, stderr: { write: (text) => (said.push(String(text)), true) } };
+  const CLEAR = "\x1b[2J\x1b[H";
+  const loadTui = async () => ({ runPiTui: async () => (said.push(`${CLEAR}[pi's screen]`), {}) });
+  const code = await runLocal({ ...PI, loadTui }, ["pi", "--run", "run-7", "--max-cost-usd", "5", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN, GIT_DIR: "/nonexistent-git-dir" }, io);
+  const out = said.join("");
+  assert.equal(code, 0, out);
+  const line = "agentrun pi: --max-cost-usd 5 is not applied: run run-7 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n";
+  assert.ok(out.startsWith(line), `said before the TUI: ${JSON.stringify(out)}`);
+  const shown = out.slice(out.lastIndexOf(CLEAR));
+  assert.ok(shown.includes(`${line}agentrun pi: run run-7's session goes on.`), `said again after the TUI cleared the screen: ${JSON.stringify(out)}`);
+});
+
 test("agentrun pi's pane: in a GitHub checkout the repo's one agent (whichever CLI made it), else one made for pi; a live pane joined; a new session, resume's pick, or with --run the session as left", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("pi-pane-of");
   delete env.AGENTRUN_PI_AGENT;
@@ -721,4 +739,61 @@ test("agentrun pi: a leave while the session's WebSocket is still opening closes
   await until(() => !tuiSocket(), "the TUI's socket let go", 5_000);
   assert.equal(held.length, 1, "no second WebSocket was opened after the leave");
   assert.doesNotMatch(term.text(), /attached/i, "nothing attached");
+});
+
+/** A process of its own running pi's TUI on `url` (with a terminal of its own), leaving once attached; then, with `bound`,
+ *  handing its code to leaveWith as `agentrun pi` does. It prints "left" once the TUI is gone. */
+const LEAVER = `
+import { runPiTui } from ${JSON.stringify(new URL("../lib/pi-tui.mjs", import.meta.url).href)};
+import { leaveWith } from ${JSON.stringify(new URL("../lib/pane.mjs", import.meta.url).href)};
+const [url, bound] = process.argv.slice(1);
+const terminal = { start: () => undefined, stop: () => undefined, drainInput: async () => undefined, write: () => undefined, columns: 110, rows: 60, kittyProtocolActive: false, moveBy() {}, hideCursor() {}, showCursor() {}, clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {} };
+let end;
+const ended = new Promise((resolve) => (end = resolve));
+setTimeout(() => end("cancelled"), 1_000);
+const result = await runPiTui({ url, token: "t", runId: "run-7", terminal, waitUp: async () => undefined, ended });
+process.stdout.write("left " + JSON.stringify(result) + "\\n");
+if (bound === "bound") leaveWith(process, 0);
+`;
+
+test("agentrun pi exits once its TUI is gone, even when the server never answers the WebSocket's close", { timeout: 60_000 }, async (t) => {
+  // Node's own WebSocket waits for the server's answer to a close with no bound, its socket holding the process open: on a
+  // deployed server `agentrun pi` said how to attach again and then did not exit for 20 s and more.
+  const silent = await silentServer(t);
+  const leaver = (bound) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", LEAVER, silent.url, bound], { stdio: ["ignore", "pipe", "pipe"] });
+    t.after(() => child.exitCode === null && child.kill("SIGKILL"));
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.stderr.on("data", (chunk) => (out += chunk));
+    const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+    return { child, exited, out: () => out };
+  };
+  const within = (promise, ms) => Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve("still running"), ms))]);
+
+  const held = leaver("none");
+  await until(() => /^left /m.test(held.out()), `the unbounded TUI left: ${held.out()}`);
+  assert.match(held.out(), /left \{"ended":"cancelled"\}/);
+  assert.equal(await within(held.exited, 3_000), "still running", "without the bound, the unanswered close holds the process");
+
+  const bounded = leaver("bound");
+  await until(() => /^left /m.test(bounded.out()), `the bounded TUI left: ${bounded.out()}`);
+  assert.equal(await within(bounded.exited, 5_000), 0, `the process exits with the command's code: ${bounded.out()}`);
+  assert.equal(silent.held.length, 2, "one WebSocket each, none opened again after its leave");
+});
+
+test("agentrun pi: --max-cost-usd on a run already started (--run, or the live pane joined) is said not applied, with the run's cap and how to raise it", { timeout: 60_000 }, async (t) => {
+  const { env } = scratch("pi-cap-kept");
+  delete env.AGENTRUN_PI_AGENT;
+  const again = await projectServer(t, { run: { cap: 2 } });
+  const back = await piPaneOf(again.base, ["--run", "run-9", "--max-cost-usd", "5"], env);
+  assert.equal(back.code, 0, back.said);
+  assert.equal(back.pane.runId, "run-9");
+  assert.equal(back.said, "agentrun pi: --max-cost-usd 5 is not applied: run run-9 keeps its cap of $2.00. To raise it: agentrun runs raise-cap run-9 --max-cost-usd 5\n");
+  assert.deepEqual(again.seen.requests, ["GET /v2/runs/run-9"]);
+
+  const live = await projectServer(t, { existing: true, run: { cap: 2 } });
+  const joined = await piPaneOf(live.base, ["--max-cost-usd", "1"], env);
+  assert.equal(joined.code, 0, joined.said);
+  assert.equal(joined.said, "agentrun pi: joining run run-7, the agent's live pi\nagentrun pi: --max-cost-usd 1 is not applied: run run-7 keeps its cap of $2.00; a run's cap is raised, never lowered.\n");
 });

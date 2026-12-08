@@ -178,7 +178,7 @@ test("its facts: plan billed (no wire of the host's), its own model, no steer, t
   assert.equal(cursorFacts.wire, 'plan');
   assert.equal(cursorFacts.ownModel, true);
   assert.equal(cursorFacts.steer, false);
-  assert.equal(cursorFacts.rerunsStarted, false);
+  assert.equal(cursorFacts.rerunsStarted, undefined, 'its resume runs a replay-safe call a crash cut again');
   assert.equal(cursorFacts.install.npmLine, CURSOR_INSTALL);
   assert.equal(CURSOR_INSTALL, 'agentrun harness install cursor');
   assert.equal(cursorFacts.install.spec, 'cursor@2026.11.13-eacade1');

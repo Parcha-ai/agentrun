@@ -147,9 +147,10 @@ export function underAgents(path: string): boolean {
 }
 
 /**
- * `text` with the folder's absolute names taken out: `<work>/notes/a.md` reads `notes/a.md`, the folder itself `.`, a
- * path beside it `../x` (pi's tools resolve a relative path before they refuse it), and pi's refusal ("<path>: outside
- * the workspace <work>") names no directory. `works` are the folder's names (as the environment names it and as the
+ * `text` with the folder's absolute names taken out. A nested path reads as a relative path, e.g. `notes/a.md` for
+ * `<work>/notes/a.md`. The folder itself reads `.`. A path beside it reads `../x` (pi's tools resolve a relative path
+ * before they refuse it). Pi's refusal ("<path>: outside the workspace <work>") names no directory.
+ * `works` are the folder's names (as the environment names it and as the
  * kernel resolves it: they differ under a symlinked directory). For a refusal, an error, and a write's or edit's result;
  * a read's result is the file's own text and is never changed.
  */

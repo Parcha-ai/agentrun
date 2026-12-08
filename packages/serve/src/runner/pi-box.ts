@@ -21,6 +21,9 @@ export type BoxEnd = { readonly exitCode: number | null; readonly stderr: string
 
 export type BoxRunOptions = {
   readonly cwd?: string;
+  /** Added to the sandbox's minimal environment for this program alone (process.start `env`): a pane command's granted
+   *  secrets (pane-bridge.ts), never a CLI's environment. */
+  readonly env?: Readonly<Record<string, string>>;
   /** Written to its stdin in chunks, which is closed after the last. Absent: its stdin is /dev/null. */
   readonly stdin?: Uint8Array;
   readonly onStdout?: (data: Buffer) => void;
@@ -44,7 +47,7 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
   const { signal } = options;
   if (signal?.aborted) throw abortError(signal);
   const call = <T>(method: string, params: unknown) => client.call(method as never, params as never) as Promise<Result<T>>;
-  const { id } = value(await call<{ id: string }>("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.stdin !== undefined ? { stdin: true } : {}) }), "process.start");
+  const { id } = value(await call<{ id: string }>("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) }), "process.start");
   const kill = () => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
   signal?.addEventListener("abort", kill, { once: true });
   let stderr = "";
@@ -138,7 +141,7 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
 
 /** A shell command (pi's bash, a person's `!command`) in `cwd`, its stdout and stderr to `onData` as they come; its exit
  *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
-export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal): Promise<number | null> {
+export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
   const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}) })).exitCode;
+  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
 }

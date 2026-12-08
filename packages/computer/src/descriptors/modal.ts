@@ -30,6 +30,8 @@ export const MODAL_GPU: Readonly<GpuCapability> = Object.freeze({
 	fence: "userns-netns",
 });
 
+const MODAL_SIZES = { range: { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } } };
+
 export const MODAL = defineProvider({
 	id: "modal",
 	label: "Modal",
@@ -46,6 +48,10 @@ export const MODAL = defineProvider({
 	],
 	connect: "either",
 	metered: true,
+	// Each sandbox and desktop sized as asked (modal.ts create: the CPUs as half as many physical cores, the memory in
+	// MiB, both limits), up to Modal's allocation ceilings, which can be lower on some hardware and for a GPU computer.
+	// Source: modal.com/docs/guide/sandbox-scale#sandbox-bursting (size catalog 12-07).
+	sizes: { sandbox: MODAL_SIZES, desktop: MODAL_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	mounts: ["archil"],
@@ -56,8 +62,11 @@ export const MODAL = defineProvider({
 	// A linux computer, with GPUs when asked; or, on connect dial alone, a desktop with none: the box image's X server and
 	// xfwm4, started through computerd over the socket the sandbox dialed, at the adapter's default size of 2 CPUs and
 	// 4 GiB (modal.ts). The desktop's configuration selects dial itself, whatever modalConnect says: a provider on connect
-	// exec refuses kind desktop when it is made.
-	capabilities: [{ ...SANDBOX, gpu: MODAL_GPU }, { ...LINUX_DESKTOP, options: { kind: "desktop", connect: "dial" } }],
+	// exec refuses kind desktop when it is made. A GPU computer's isolation is its gpu's (gVisor).
+	capabilities: [
+		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU },
+		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop", connect: "dial" } },
+	],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
 	load: () => import("../modal.js"),

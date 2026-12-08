@@ -12,7 +12,8 @@
 //  - the session's own MCP server of the sandbox's files (pane-mcp.ts, `sandbox`: pi's read, write and edit, and bash
 //    when the CLI's own shell is off), over the same bridge;
 //  - the run's model proxy (the kernel's startModelProxy) under the CLI's policy, which offers the model the CLI's tools
-//    that read nothing here and these servers' alone; the CLI holds its key, never a provider's;
+//    that read nothing here and these servers' alone; the CLI holds its key, never a provider's, and the proxy's peer
+//    check takes the key from each terminal's CLI alone (the jail's child, where the jail runs it);
 //  - the CLI's own setup (its home's files, its environment, the program each terminal runs: `configure`);
 //  - the terminal host, and the session handed over in the store for the server's attach route.
 // A failure at any step stops what started and throws.
@@ -23,6 +24,7 @@
 // `jailed` names, write its home, its working folder and the private folder, and connect to the session's ports alone.
 // Where the host can't give the jail, the CLI runs without it. Either way its environment is the names its setup gives
 // alone: the terminal host adds nothing of the runner's.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import type { ModelProxyHooks, ProviderPolicy } from "@parcha/agentrun-kernel/host";
@@ -32,8 +34,10 @@ import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { BOX_IDLE_MS, type CodexBox, sharedBox } from "./codex-attach.js";
 import type { ModelRoute } from "./model-route.js";
 import { type PaneBridge, startPaneBridge } from "./pane-bridge.js";
-import { PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
+import { streamMask } from "../onepassword/screen-mask.js";
+import { jailedProcessOf, PANE_JAIL, type PaneIsolation, paneIsolation, paneIsolationLine, paneJailArgs, portOf } from "./pane-jail.js";
 import { type PtyAsk, type PtyHost, type PtyProgram, startPtyHost } from "./pty-host.js";
+import { proxyLogLine } from "./proxy-log.js";
 
 /** The session's own MCP server of the sandbox's files, as the CLI's MCP config names it: with an underscore, which no
  *  saved MCP server's name may have (tool-names.ts MCP_SERVER_NAME), so an agent's own server never takes its place. */
@@ -45,6 +49,8 @@ const TERMINAL_ENV = { TERM: "xterm-256color", COLORTERM: "truecolor" } as const
 /** What a PTY pane's session takes whatever its CLI: where it runs, its sandbox, its model and its hand-over. */
 export type PtyPaneCommon = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   /** The sandbox, got now, the agent's workspace at /workspace: asked when a tool needs one and the session has none.
    *  `lost` is told, with serve's words, when its provider is found to have lost it: the session lets it go then, so the
    *  next tool makes a new one. */
@@ -148,7 +154,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
   const { log, tag } = opts;
   const redact = opts.redact ?? ((text: string) => text);
   const say = log && ((line: string) => log(`${tag}: ${line}`));
-  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const { peerModeOf, startModelProxy } = await import("@parcha/agentrun-kernel/host");
   const stops: (() => Promise<void>)[] = [];
   const stopAll = async () => {
     for (const stop of stops.splice(0).reverse()) await stop().catch(() => undefined);
@@ -178,7 +184,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       return made;
     }, opts.boxIdleMs ?? BOX_IDLE_MS, clock, say);
     stops.push(() => box.drop("the session stopped"));
-    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}) });
+    const bridge = await startPaneBridge({ box, dir: opts.dir, clock, ...(opts.command ? { command: opts.command } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}) });
     stops.push(() => bridge.close());
     const { startPaneMcp } = await import("./pane-mcp.js");
     const files = await startPaneMcp({ sandbox: { env: bridge.env, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.bash ? { bash: true } : {}) }, journal: async () => undefined, redact, ...(say ? { log: say } : {}) });
@@ -197,7 +203,12 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
         redact,
-        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(`${tag} model: ${message}${detail ? ` ${JSON.stringify(detail).slice(0, 300)}` : ""}`) } : {}),
+        // Its run named on each line: a session's input bound lines (model proxy: input bound) are read by run.
+        ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine(`${tag} run ${opts.runId} model: `, message, detail)) } : {}),
+        // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
+        // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
+        // Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.
+        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(isolation.tier !== "none" && isolation.uid !== undefined ? { runUid: isolation.uid } : {}) },
       },
       key,
     );
@@ -207,10 +218,15 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
     const host = await startPtyHost({
       program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
+      // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
+      spawned: (pid) => proxy.admitProcess(isolation.tier === "none" ? pid : jailedProcessOf(pid)),
       ...(opts.live ? { bind: opts.live.bind } : {}),
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
       ...(opts.spawn ? { spawn: opts.spawn } : {}),
+      // A value a command of the pane was given is cut from what its viewers are shown, and from the screen kept for
+      // the next one, beside the bridge's own cut of what the CLI is sent.
+      ...(opts.secrets ? { mask: () => streamMask(() => opts.secrets!.shown()) } : {}),
     });
     stops.push(() => host.stop());
 

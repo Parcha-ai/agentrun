@@ -14,6 +14,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createHash, randomBytes } from "node:crypto";
 import { agent, answerFlow, client, FAUX, flowAgent, follow, serve, startServe } from "./support.mjs";
+import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { workflow } from "./learn-format-support.mjs";
 import { landWorkflows } from "./learned-workflow-seed-support.mjs";
@@ -42,13 +43,14 @@ async function everyItem(api, path) {
 
 /** Each listed item against the item main's list built from the run's view (summaryOfView of the run's own read, read
  *  just after), field by field, its keys too. The run's read alone adds what learning spent for it to its cost
- *  (learning_usd, all_in_usd and its parts: server.ts allInViewOf), what its paid tool calls cost (tools_usd: store-view.ts
- *  toolsUsdOverStore) and what it bills (billable_usd: store-view.ts billableUsdOf), which no list item carries. */
+ *  (learning_usd, all_in_usd and its parts, and their split at the cap, learning_spend: server.ts allInViewOf), what its
+ *  paid tool calls cost (tools_usd: store-view.ts toolsUsdOverStore) and what it bills (billable_usd: store-view.ts
+ *  billableUsdOf), which no list item carries. */
 async function sameAsViews(api, items, why) {
   for (const item of items) {
     const { status, body: view } = await api("GET", `/runs/${item.run_id}`);
     assert.equal(status, 200, JSON.stringify(view));
-    const cost = Object.fromEntries(Object.entries(view.cost).filter(([key]) => !["learning_usd", "all_in_usd", "compile_usd", "followup_usd", "shadow_usd", "check_usd", "share_usd", "tools_usd", "billable_usd"].includes(key)));
+    const cost = Object.fromEntries(Object.entries(view.cost).filter(([key]) => !["learning_usd", "all_in_usd", "compile_usd", "followup_usd", "shadow_usd", "check_usd", "share_usd", "learning_spend", "tools_usd", "billable_usd"].includes(key)));
     const expected = summaryOfView({ ...view, cost });
     assert.deepEqual(Object.keys(item).sort(), Object.keys(expected).sort(), `${why}: ${item.run_id} (${expected.status}) lists the same fields`);
     for (const key of Object.keys(expected)) assert.deepEqual(item[key], expected[key], `${why}: ${item.run_id} (${expected.status}) lists ${key} as its read says it`);
@@ -80,6 +82,12 @@ test("a runs list shows each run as the run's own read does, field by field, in 
     return started.body.run_id;
   };
   const held = (file) => ({ content: `Answer once ${join(data, file)} exists.` });
+  // Working can precede the first model request. Keep both reads on the same side of that write.
+  const workingWithRequest = (runId) => until(async () => {
+    const { status, body } = await api("GET", `/runs/${runId}`);
+    assert.equal(status, 200, JSON.stringify(body));
+    return body.status === "working" && body.cost.tokens?.requests === 1;
+  }, "the working run has recorded its first model request", 30_000);
 
   const completed = await start("one", { content: "What is six times seven?" });
   await follow(api, completed, ["completed"]);
@@ -110,7 +118,7 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   await writeFile(join(data, "paused"), "");
   for (const end = Date.now() + 30_000; (await api("GET", `/runs/${paused}`)).body.status !== "paused"; await new Promise((resolve) => setTimeout(resolve, 100))) assert.ok(Date.now() < end, "the workflow reads paused");
   const working = await start("one", held("go"));
-  await follow(api, working, ["working"]);
+  await workingWithRequest(working);
   // The one place is the working run's (the paused run parked and let it go): this one waits for it.
   const queued = await start("one", { content: "What is two plus two?" });
 
@@ -135,7 +143,7 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   // A run that asks its person a question: the ask is its journal's, and the list says input_required as its read does.
   assert.equal((await api("POST", "/agents", agent("asks", { tools: ["ask_person"] }))).status, 201);
   const asks = await start("asks", { content: `Pick a region once ${join(data, "ask")} exists.` });
-  await follow(api, asks, ["working"]);
+  await workingWithRequest(asks);
   await sameAsViews(api, await everyItem(api, "/runs?agent=asks"), "before its ask");
   await writeFile(join(data, "ask"), "");
   for (const end = Date.now() + 30_000; (await api("GET", `/runs/${asks}`)).body.status !== "input_required"; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, "the run asks");

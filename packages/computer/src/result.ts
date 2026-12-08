@@ -21,6 +21,9 @@ export type ComputerErrorCode =
 	// No daemon binary on this machine where the provider reads it (an unbuilt checkout, a broken install): never the
 	// vendor's doing, and no retry finds one.
 	| "no_daemon"
+	// The daemon a machine fetched is not the one this release expects (its sha256 differs): the server that serves it runs
+	// another release than this one, as mid-rollout. Never the vendor's doing, and no machine started again finds a match.
+	| "daemon_mismatch"
 	// The vendor answered with a failure of its own (its API, its CLI, its device): `vendor` names which.
 	| "vendor";
 
@@ -29,6 +32,15 @@ export interface ComputerError {
 	message: string;
 	/** With code vendor: the provider whose vendor failed (docker, daytona, ...), its descriptor's id. */
 	vendor?: string;
+	/** With code gone, the provider confirmed the machine was deleted or is being deleted. */
+	readonly goneReason?: "provider_deleted";
+	/**
+	 * With code refused: the provider's machines dial in to this server, and it can't take their dial, so no machine was
+	 * made or billed. `relay`: the runner runs in a process of its own and relays no machine's socket; `public_url`: the
+	 * server has no public https address. The server's setup, not the vendor's failure nor the run's: its fix is the
+	 * operator's (the message names it).
+	 */
+	readonly serverLacks?: "relay" | "public_url";
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
@@ -41,8 +53,13 @@ export const errorOf = (code: ComputerErrorCode, message: string, vendor: string
 export const failFor =
 	(vendor: string) =>
 	(code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: errorOf(code, message, vendor) });
-/** `error` passed up in new words: its code kept (or `code`), and while the code is vendor, its vendor with it. */
+/** `error` in new words. The vendor and gone reason stay with their respective codes. */
 export const failAs = (error: ComputerError, message: string, code: ComputerErrorCode = error.code): Result<never> => ({
 	ok: false,
-	error: code === "vendor" && error.vendor !== undefined ? { code, vendor: error.vendor, message } : { code, message },
+	error: {
+		code,
+		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
+		message,
+		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+	},
 });

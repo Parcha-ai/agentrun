@@ -14,7 +14,8 @@ import { startWorkflowRevision } from "../dist/workflow-run.js";
 import { storeOn } from "./store-helpers.mjs";
 import { answerFlow, FAUX } from "./support.mjs";
 
-const { createWorkflowLoop, isWorkflowRevision } = await import("../dist/runner/workflow-loop.js");
+const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
+const { isWorkflowRevision } = await import("../dist/runner/harness-loops.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { runModels, FAUX_ENV } = await import("../dist/model.js");

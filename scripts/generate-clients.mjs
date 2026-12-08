@@ -279,14 +279,16 @@ export function publicFieldProblems(doc, map) {
 export const commandOf = (op, map) => map.commands[op.operationId] ?? [op.tags[0] ?? 'api', kebab(op.operationId)];
 
 /** What is wrong with the map against the operations: a name used twice, a name inside another, a reserved word, an
- *  entry (a name, a secret body, an omitted operation, a file path parameter) for an operation or a parameter the
+ *  entry (a name, a secret body, an omitted operation, a file path parameter, a help line) for an operation or a parameter the
  *  document no longer has. */
 export function problemsOf(ops, map) {
   const ids = new Set(ops.map((op) => op.operationId));
   const problems = [];
-  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment), ...(map.machineKept ?? [])]) {
+  for (const id of [...Object.keys(map.commands), ...map.secretBody, ...Object.keys(map.omit), ...Object.keys(map.multiSegment), ...Object.keys(map.summaries ?? {}), ...(map.machineKept ?? []), ...(map.rawBody ?? [])]) {
     if (!ids.has(id)) problems.push(`${RESOURCES} names ${id}, which the document has no operation for`);
   }
+  // A rawBody operation sends --body as its bytes by default (cli.mjs defaultTypeOf), so it must take a raw type too.
+  for (const op of ops.filter((o) => (map.rawBody ?? []).includes(o.operationId) && !(o.body?.types ?? []).some((type) => type === '*/*' || type === 'application/octet-stream'))) problems.push(`${RESOURCES} sends ${op.operationId}'s --body raw, and it takes no raw body`);
   // Each operation says who it is for, so `emit` decides what the clients and the CLI are made for: none is left
   // unplaced, and machineKept holds machine operations alone, the ones the clients had before a breaking release drops them.
   if (map.emit !== undefined) {
@@ -357,12 +359,13 @@ export function commandsOf(ops, map) {
       multiSegment: map.multiSegment[op.operationId] ? [map.multiSegment[op.operationId]] : [],
       // A secret body's string fields that are no secret, by their full path: every other one is cut from what is printed.
       ...(secretBody ? { publicFields: map.publicFields[op.operationId] ?? [] } : {}),
-      query, headers, bodyFlags, ...(Object.keys(bodyFill).length ? { bodyFill } : {}), hasBody: op.body !== null, bodyRequired: op.body?.required === true, bodyTypes: op.body?.types ?? [], secretBody,
+      query, headers, bodyFlags, ...(Object.keys(bodyFill).length ? { bodyFill } : {}), hasBody: op.body !== null, bodyRequired: op.body?.required === true, bodyTypes: op.body?.types ?? [], ...((map.rawBody ?? []).includes(op.operationId) ? { rawBody: true } : {}), secretBody,
       // A working body, as the document gives it: the command's help prints it as a --body to paste. Never a secret body's.
       ...(op.body?.example !== undefined && !secretBody ? { example: op.body.example } : {}),
       // A download: its answer is the file's bytes, written as received.
       raw: op.answers.length > 0 && !op.answers.includes('application/json'),
-      summary: op.summary,
+      // The CLI's own help line where the map gives one (summaries): the contract's summary is vendored and kept as it is.
+      summary: map.summaries?.[op.operationId] ?? op.summary,
     });
   }
   return entries.sort((a, b) => a.command.join(' ').localeCompare(b.command.join(' ')));
@@ -397,7 +400,7 @@ export function tableText(ops, map) {
 
 async function main() {
   const { values } = parseArgs({ options: { check: { type: 'boolean' }, out: { type: 'string' }, skill: { type: 'string' }, client: { type: 'string' }, python: { type: 'string' }, resources: { type: 'string' }, document: { type: 'string' }, types: { type: 'string' } } });
-  const map = { secretBody: [], omit: {}, multiSegment: {}, publicFields: {}, bodyFill: {}, ...JSON.parse(await readFile(resolve(root, values.resources ?? RESOURCES), 'utf8')) };
+  const map = { secretBody: [], omit: {}, multiSegment: {}, publicFields: {}, bodyFill: {}, rawBody: [], ...JSON.parse(await readFile(resolve(root, values.resources ?? RESOURCES), 'utf8')) };
   const doc = values.document ? JSON.parse(await readFile(resolve(values.document), 'utf8')) : await servedDocument();
   const ops = operationsOf(doc);
   const problems = [...problemsOf(ops, map), ...publicFieldProblems(doc, map), ...clientProblems(ops, map, commandOf), ...pythonProblems(ops, map, commandOf)];

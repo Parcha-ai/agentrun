@@ -16,13 +16,19 @@
     "readRunFile": "path",
     "readHomeFile": "path",
     "writeHomeFile": "path",
-    "deleteHomeFile": "path"
+    "deleteHomeFile": "path",
+    "readWorkspaceDiskFile": "path",
+    "writeWorkspaceDiskFile": "path"
   },
+  "rawBody": ["writeWorkspaceDiskFile"],
   "emit": ["customer", "owner"],
   "machineKept": ["cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun", "getCliLearningRun", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync", "importRemoteHistory", "importRemoteTarget", "pollRemoteConnector", "publishSourceSync", "receiveHook_composio", "registerRemoteConnector", "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun"],
   "omit": {
     "getCaller": "`agentrun whoami` reads it once both backends serve it (capabilities features.caller); until then whoami checks the key on the agents list, and no command or client method of its own is made.",
     "revokeCaller": "`agentrun logout` sends it with the key it kept, where capabilities features.caller_revoke says the server serves it; no command or client method of its own is made."
+  },
+  "summaries": {
+    "stopRun": "End the current turn; a TUI pane's run ends for good"
   },
   "commands": {
     "getCapabilities": ["server", "capabilities"],
@@ -66,6 +72,13 @@
     "startRun": ["runs", "start-held"],
     "callRunComputer": ["runs", "computer-call"],
     "releaseRunComputer": ["runs", "computer-release"],
+    "listComputerProviders": ["computers", "providers"],
+    "startHeldComputer": ["computers", "start"],
+    "listHeldComputers": ["computers", "list"],
+    "getHeldComputer": ["computers", "get"],
+    "callHeldComputer": ["computers", "call"],
+    "execHeldComputer": ["computers", "exec"],
+    "releaseHeldComputer": ["computers", "release"],
     "archiveRun": ["runs", "archive"],
     "unarchiveRun": ["runs", "unarchive"],
     "getRunGraph": ["runs", "graph"],
@@ -81,6 +94,11 @@
     "getFile": ["files", "get"],
     "uploadFile": ["files", "upload"],
     "deleteFile": ["files", "delete"],
+    "getWorkspaceDisk": ["fs", "disk"],
+    "ensureWorkspaceDisk": ["fs", "setup"],
+    "listWorkspaceDiskFiles": ["fs", "ls"],
+    "readWorkspaceDiskFile": ["fs", "cat"],
+    "writeWorkspaceDiskFile": ["fs", "write"],
     "listHomeFiles": ["home", "list"],
     "readHomeFile": ["home", "read"],
     "writeHomeFile": ["home", "write"],

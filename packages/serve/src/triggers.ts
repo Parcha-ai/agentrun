@@ -35,6 +35,7 @@ import { agentDeleting, purgedAgent } from "./agents.js";
 import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
+import { isTerminalStatus } from "./run-status.js";
 import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
@@ -100,7 +101,6 @@ const DAY_MS = IDEMPOTENCY_TTL_S * 1000;
 export const SEEN_KEPT = 5_000;
 /** The highest max_active_runs a trigger may set (the store's CHECK holds the same). */
 export const MAX_ACTIVE_RUNS = 100;
-const ENDED = new Set(["completed", "failed", "cancelled"]);
 /** A polled source's trigger setting its last check is kept in (TriggerAdapter.poll), with the sign-ins refused in a row. */
 export const LAST_CHECK = "last_check";
 /** The sign-ins a polled source's server refuses in a row that turn its trigger off. */
@@ -1313,7 +1313,7 @@ export class Triggers {
       const talk = this.adapter(trigger.source).conversation?.(trigger.source) ? talkOf(firing.attrs) : undefined;
       const read = talk ? await this.conversationOf(triggerId, talk.key) : undefined;
       if (this.closed) return;
-      const reach = talk && read?.state === "open" ? { runId: read.row!.runId!, key: talk.key, ended: ENDED.has(read.runStatus!) } : undefined;
+      const reach = talk && read?.state === "open" ? { runId: read.row!.runId!, key: talk.key, ended: isTerminalStatus(read.runStatus!) } : undefined;
       // With the launch hook, a conversation's events are handed in order: one waits (waits_on) while an earlier event of
       // its conversation is due, not yet answered by the host (being handed, or on its retry), and the poll drives it once
       // none is (the store's waiting, free). Store state alone, so a restart keeps the order too.
@@ -1529,7 +1529,7 @@ export class Triggers {
     const last = trigger.lastRunId;
     if (!last) return undefined;
     const status = await this.deps.statusOf(last);
-    if (status === null || ENDED.has(status)) return undefined;
+    if (status === null || isTerminalStatus(status)) return undefined;
     return { skipped: status === "input_required" ? `The last run, ${last}, is waiting for a person.` : `The last run, ${last}, is still ${status}.` };
   }
 

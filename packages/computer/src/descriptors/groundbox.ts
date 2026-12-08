@@ -13,11 +13,17 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
  */
 export const GROUNDBOX_OWN_IMAGE = "default";
 
+const GROUNDBOX_SIZES = { range: { cpus: { least: 1, most: 16, whole: true }, memoryGb: { least: 1, most: 64, whole: true }, memoryGbPerCpu: 4 } };
+
 export const GROUNDBOX = defineProvider({
 	id: "groundbox",
 	label: "Groundbox",
 	keys: [{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Each machine sized as asked, its create's cpus and memory_gb (groundbox.ts create), a sandbox's and a desktop's
+	// alike: 1 to 16 whole CPUs, whole GB of memory, at most 4 a CPU. Source: agentrun.ai/docs/computer/groundbox (size
+	// catalog 12-07); an account may set lower limits.
+	sizes: { sandbox: GROUNDBOX_SIZES, desktop: GROUNDBOX_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// None yet: the guest kernel has FUSE, and Archil's client there is untried.
@@ -27,7 +33,10 @@ export const GROUNDBOX = defineProvider({
 	network: ["none", "open", "allow"],
 	// A linux computer, or a desktop (create()'s kind: "desktop"): the box image's Xvfb and xfwm4, started through computerd
 	// over the exec, as on E2B and boxd. Groundbox's own desktop (desktop: true, its own X server and Chrome) is not used.
-	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm" },
+		{ ...LINUX_DESKTOP, isolation: "microvm", options: { kind: "desktop" } },
+	],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its spec names one.
 	prepareImage: true,
 	load: () => import("../groundbox.js"),

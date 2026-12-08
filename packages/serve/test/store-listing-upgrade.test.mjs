@@ -9,28 +9,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { loadPostgresFixture, loadSqliteFixture } from "./store-fixtures/load-release-store.mjs";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly, sqliteOnly } from "./store-target.mjs";
 
-const { migrate, migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION } = await import("../dist/store/index.js");
+const { migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION } = await import("../dist/store/index.js");
 const { listedItem, listingOverStore, summaryOverStore } = await import("../dist/store-view.js");
 
-const T = Date.parse("2026-11-10T09:00:00.000Z");
-const FAR = T + 365 * 24 * 3_600_000;
 const COLUMNS = ["list_mark", "listing", "list_status", "listing_mark", "listing_live", "listing_until", "listing_flags"];
 const TRIGGERS = ["runs_list_moved", "runs_list_parent", "commands_list_moved", "commands_list_settled", "learning_list_moved", "learning_list_changed"];
 const INDEXES = ["runs_listing_behind", "runs_listing_live", "runs_listing_until", "runs_by_list_status", "runs_listing_flagged", "learning_proposals_by_learning_run"];
 
-/** The earlier release's rows, as its own writes left them: one run in each row state the status table reads. */
-const ROWS = [
-  "INSERT INTO agents (id, name, current_revision, created_at) VALUES ('old', 'old', 'rev-old', 1)",
-  "INSERT INTO revisions (id, agent_id, kind, body, created_at) VALUES ('rev-old', 'old', 'agentic', '{\"instructions\":\"Answer.\"}', 1)",
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, cost_usd, started_at, ended_at) VALUES ('run-ended', 'old', 'rev-old', 'ended', 1, 0.25, ${T + 1}, ${T + 2})`,
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, cost_usd, started_at, ended_at) VALUES ('run-failed', 'old', 'rev-old', 'failed', 1, 0.5, ${T + 3}, ${T + 4})`,
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, outcome, started_at, ended_at) VALUES ('run-cancelled', 'old', 'rev-old', 'stopped', 1, 'cancelled', ${T + 5}, ${T + 6})`,
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, outcome, started_at, ended_at) VALUES ('run-stopped', 'old', 'rev-old', 'stopped', 1, 'stopped', ${T + 7}, ${T + 8})`,
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, runner, claimed_until, started_at) VALUES ('run-working', 'old', 'rev-old', 'running', 1, 'runner-a', ${FAR}, ${T + 9})`,
-  `INSERT INTO runs (id, agent_id, revision_id, state, epoch, started_at) VALUES ('run-queued', 'old', 'rev-old', 'queued', 0, ${T + 10})`,
-];
 /** Each run's status from its row as the upgrade sets it: the settled ones, none for a run still going. */
 const SETTLED = { "run-ended": "completed", "run-failed": "failed", "run-cancelled": "cancelled", "run-stopped": null, "run-working": null, "run-queued": null };
 const DEPS = { origin: "http://127.0.0.1:7340", serverSecrets: () => [] };
@@ -62,21 +50,7 @@ test("SQLite: a version 11 store comes to this version at its server's open, nev
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-listing-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "store.sqlite");
-  // Version 11's shape: this version's store with the listing taken out, and the earlier release's rows written into it.
-  await (await openSqliteStore({ file })).close();
-  const old = new DatabaseSync(file);
-  try {
-    for (const name of TRIGGERS) old.exec(`DROP TRIGGER ${name}`);
-    for (const name of INDEXES) old.exec(`DROP INDEX ${name}`);
-    for (const column of COLUMNS) old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
-    // Nor does it keep version 13's relay: no runner on a token's row, no runners (where their listeners answer).
-    old.exec("DROP TABLE runners");
-    for (const column of ["runner", "incarnation", "run", "refused"]) old.exec(`ALTER TABLE minted_tokens DROP COLUMN ${column}`);
-    old.exec("UPDATE store_meta SET schema_version = 11 WHERE singleton = 1");
-    for (const sql of ROWS) old.exec(sql);
-  } finally {
-    old.close();
-  }
+  await loadSqliteFixture(file, "store-v0.1.0-beta.37-listing.sql");
   const snapshot = () => {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -126,8 +100,8 @@ test("Postgres: a store at 0016 takes 0017, every run behind and each settled ru
   });
   const earlier = migrationsIn().filter((m) => m.version <= 16);
   assert.equal(earlier.at(-1).version, 16, "the earlier release's last migration");
-  await migrate(sql, schema, T, earlier);
-  for (const statement of ROWS) await sql.query(statement);
+  await loadPostgresFixture(sql, schema, "store-postgres-v0.1.0-beta.41.sql");
+  assert.equal(Number((await sql.query("SELECT schema_version FROM store_meta")).rows[0].schema_version), 16);
   const columns = async () => (await sql.query("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'runs' ORDER BY ordinal_position", [schema])).rows.map((row) => row.column_name);
   const old = await columns();
   assert.deepEqual(old.filter((name) => COLUMNS.includes(name)), [], "0016 keeps no listing");

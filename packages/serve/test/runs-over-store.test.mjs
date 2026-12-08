@@ -967,6 +967,28 @@ test("a learning run on a disk its start names starts from nothing the server's 
   assert.equal(own.disk, null);
 });
 
+test("a pane that names an archil_disk while its workspace keeps panes on another disk is refused at its start, at archil_disk, never moved to the workspace's disk; nothing is made", async () => {
+  const store = await freshStore();
+  const sandbox = { computer: { kind: "sandbox", provider: "e2b" } };
+  const asked = [];
+  const deps = (workspaceDisk) => startDeps({
+    pinnedOf: async () => ({ revision: revisionOf(sandbox), version: 1 }),
+    launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
+    paneDiskOf: async (agentId) => (asked.push(agentId), workspaceDisk),
+  });
+  const named = { disk_id: "dsk-00000000000000bb" };
+  await assert.rejects(
+    () => startRun(store, deps("dsk-00000000000000aa"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }),
+    (e) => e.code === "input_invalid" && e.extra?.fields?.[0]?.field === "archil_disk" && /dsk-00000000000000bb/.test(e.extra.fields[0].message) && /dsk-00000000000000aa/.test(e.extra.fields[0].message),
+  );
+  assert.deepEqual(asked, ["a1"], "the workspace's disk was read for the pane's agent");
+  assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  // The workspace's own disk named, no workspace disk, or a run that is no pane: started as before.
+  assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000bb"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
+  assert.ok(await startRun(await freshStore(), deps(undefined), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
+  assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000aa"), entryOf(), { input: { content: "hi" }, archil_disk: named }));
+});
+
 test("a launch's seedFailed outside its list is read as none", () => {
   assert.equal(readLaunchBody({ input: { content: "x" }, title: "t", place: { mode: "runner" }, learning: { seed: null, section: "", seedFailed: "elsewhere" } }).learning.seedFailed, undefined);
 });

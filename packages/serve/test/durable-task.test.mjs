@@ -12,7 +12,7 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import { runWorkflow } from '@parcha/agentrun-dsl';
 import { openRecovery, recoveryBound, withRecovery, workspaceFiles } from '@parcha/agentrun-dsl/recovery';
 import { createWorkflowExtension } from '../dist/workflow/task.js';
-import { documentStore } from '../dist/workflow/store.js';
+import { documentStore, effectKey } from '../dist/workflow/store.js';
 import { durableDoc, readJournal } from './durable-file.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'agentrun-durable-task-'));
@@ -51,9 +51,10 @@ async function refusingWrites(when, body) {
     return new Proxy(statement, { get(target, key) {
       if (key !== 'run') return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
       return (...args) => {
-        // pi-durable 1.5.2 writes many rows per statement: one JSON array of rows, or, for large rows, bound cells.
+        // pi-durable writes many rows per statement: one JSON array of rows, or, for large rows, bound cells. Since 1.8.0 a
+        // document's kind is plain text, not JSON.
         for (const row of rowsOf(table === 'documents' ? 9 : 5, args)) {
-          if (table === 'documents') kinds.set(row[0], JSON.parse(row[1]));
+          if (table === 'documents') kinds.set(row[0], row[1]);
           else if (when({ kind: kinds.get(row[0]), content: String(row[4]) })) throw Object.assign(new Error('injected store write failure'), { code: 'ERR_SQLITE_ERROR' });
         }
         return target.run(...args);
@@ -284,7 +285,7 @@ test('a run whose Session refuses its commits fails its waiters with its own fai
     if (!/^\s*INSERT INTO documents/i.test(String(sql))) return statement;
     return new Proxy(statement, { get(target, key) {
       if (key !== 'run') return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
-      return (...args) => { if (rowsOf(9, args).some((row) => JSON.parse(row[1]) === 'agentrun.effects')) throw Object.assign(new Error('injected store write failure'), { code: 'ERR_SQLITE_ERROR' }); return target.run(...args); };
+      return (...args) => { if (rowsOf(9, args).some((row) => row[1] === 'agentrun.effects')) throw Object.assign(new Error('injected store write failure'), { code: 'ERR_SQLITE_ERROR' }); return target.run(...args); };
     } });
   };
   try {
@@ -644,7 +645,7 @@ test('a task host settles a killed run\'s unknown effect through reconcile: the 
   const done = await (await flow.start(harness, request(), ctx)).wait(ctx);
   assert.deepEqual([done.status, done.output, calls, readJournal(file, 'run-1').generation], ['complete', { total: 42 }, 1, 3]);
   // The re-send was made by the settling process: the effect keeps the call record it reported, written by that generation.
-  assert.deepEqual(durableDoc(file, 'agentrun.effects', 'run-1\u0000step:/root/steps/0#call:0').calls, [{ outcome: 'applied', tool: 'prices.quote' }]);
+  assert.deepEqual(durableDoc(file, 'agentrun.effects', effectKey('run-1', 'step:/root/steps/0#call:0')).calls, [{ outcome: 'applied', tool: 'prices.quote' }]);
   await harness.close(ctx);
 });
 

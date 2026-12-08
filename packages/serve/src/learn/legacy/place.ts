@@ -1,7 +1,6 @@
-// The learning folder kept from before learning moved to the store's rows (changes/learning-store-rows.md): an agent's
-// git folder under the data directory, <data>/disk/agents/<agent>/learning. Nothing reads it any more; a run's purge
-// alone opens it, to take that run's text off it (legacy/scrub.ts). Local only: on an Archil disk the purge deletes the
-// agent's folder there whole (archil-routes.ts removeLearningFolder), as it did before.
+// The legacy learning checkout lives at <data>/disk/agents/<agent>/learning. Only run purge opens the local checkout,
+// to remove the run's text (./scrub.ts). For an Archil disk, purge deletes the agent's whole learning folder
+// (archil-routes.ts removeLearningFolder).
 import { lstat, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { localWorkspace } from "../../workspace/local.js";

@@ -7,6 +7,7 @@
 // moves after that one (a new seq, as a change), so a live log and a fresh read of the same rows agree. The usage row is
 // the run's running total, its time the latest entry's, so it is always the last row, and moves to the end (a new seq,
 // as a change) when a row is served after it.
+import { createHash } from "node:crypto";
 import type { TimelineEvent } from "./timeline/index.js";
 
 export type Row = TimelineEvent & { seq: number };
@@ -29,14 +30,22 @@ export class ChangeClock {
 
 export type Page = { reset: boolean; rows: Row[]; drop: string[]; next_after: number; unchanged: boolean; has_more: boolean };
 
-type Slot = { id: string; source: string; seq: number; row: Row; change: number; dropped: boolean; text: string };
+/** `text` is the digest of the row as served, its seq and id left out (SEQ_FREE), and `bytes` that row's length: a slot
+ *  never keeps a second copy of the row's words, which for a run's whole answer can be megabytes. */
+type Slot = { id: string; source: string; seq: number; row: Row; change: number; dropped: boolean; text: string; bytes: number };
 
-const SEQ_FREE = (row: TimelineEvent) => JSON.stringify({ ...row, seq: undefined, id: undefined });
+const SEQ_FREE = (row: TimelineEvent): { text: string; bytes: number } => {
+  const json = JSON.stringify({ ...row, seq: undefined, id: undefined });
+  return { text: createHash("sha256").update(json).digest("base64"), bytes: json.length };
+};
 
 export class RowLog {
   private readonly slots = new Map<string, Slot>();
   private readonly uses = new Map<string, number>();
   private seq = 0;
+  /** This log's first change number: a cursor below it came from before this log was made (before this process, or from
+   *  a log of the same run its reader let go, rows-cache bound), so it answers every row with `reset`. */
+  readonly base: number;
   /** The last change of this run: rows, drops and its status. */
   last: number;
   private stateChange: number;
@@ -44,9 +53,13 @@ export class RowLog {
   private readonly waiters = new Set<() => void>();
 
   constructor(private readonly clock: ChangeClock) {
-    this.last = clock.base;
-    this.stateChange = clock.base;
+    this.base = clock.next();
+    this.last = this.base;
+    this.stateChange = this.base;
   }
+
+  /** About how many characters the rows this log keeps hold, dropped ones too: what keeping it costs. */
+  bytes = 0;
 
   private next(): number {
     return this.clock.next();
@@ -64,7 +77,7 @@ export class RowLog {
     let latest = -1;
     for (const row of rows) {
       present.add(row.id);
-      const text = SEQ_FREE(row);
+      const { text, bytes } = SEQ_FREE(row);
       const slot = this.slots.get(row.id);
       if (slot && !slot.dropped) {
         const behind = row.kind !== "usage" && slot.seq < latest;
@@ -72,6 +85,8 @@ export class RowLog {
         if (row.kind !== "usage") latest = Math.max(latest, slot.seq);
         if (slot.text === text && !behind) continue;
         slot.text = text;
+        this.bytes += bytes - slot.bytes;
+        slot.bytes = bytes;
         slot.row = { ...row, id: slot.id, seq: slot.seq };
         slot.change = this.next();
         changed = true;
@@ -83,7 +98,8 @@ export class RowLog {
       if (slot) this.slots.set(`${row.id}\0${slot.change}`, slot);
       const seq = this.seq++;
       if (row.kind !== "usage") latest = seq;
-      this.slots.set(row.id, { id, source: row.id, seq, row: { ...row, id, seq }, change: this.next(), dropped: false, text });
+      this.bytes += bytes;
+      this.slots.set(row.id, { id, source: row.id, seq, row: { ...row, id, seq }, change: this.next(), dropped: false, text, bytes });
       changed = true;
     }
     for (const [key, slot] of this.slots) {
@@ -118,10 +134,10 @@ export class RowLog {
     return [...this.slots.values()].filter((s) => !s.dropped).map((s) => s.row).sort((a, b) => a.seq - b.seq);
   }
 
-  /** The changes after `after`, at most `limit` rows. A cursor from before this process, ahead of this run, or 0
+  /** The changes after `after`, at most `limit` rows. A cursor from before this log (this.base), ahead of this run, or 0
    *  answers every row with `reset`. */
   page(after: number, limit: number): Page {
-    const reset = after <= 0 || after < this.clock.base || after > this.last;
+    const reset = after <= 0 || after < this.base || after > this.last;
     const slots = [...this.slots.values()];
     const changed = slots.filter((s) => !s.dropped && (reset || s.change > after)).sort((a, b) => a.change - b.change);
     const has_more = changed.length > limit;

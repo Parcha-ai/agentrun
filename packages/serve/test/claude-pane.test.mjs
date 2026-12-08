@@ -53,6 +53,15 @@ async function until(check, what, ms = 60_000) {
 
 const RUN = { agentId: "agt_1", runId: "run_1" };
 
+/** The proxy's peer check enforced for test `t`, where it can be (Linux's /proc): whether it is. */
+function enforcePeers(t) {
+  if (process.platform !== "linux") return false;
+  const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
+  process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
+  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  return true;
+}
+
 test("Claude Code's working directory is in a folder the run's own slot owns (its uid's, under uid isolation) and the same at every claim of the run", () => {
   const host = { data: "/srv/data" };
   const cwd = claudeCwd(host, RUN);
@@ -91,11 +100,46 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
 });
 
+test("a Claude pane on a translated route (a Claude model through OpenRouter) answers Claude Code as Messages does: a request with no stream whole, as JSON, never the stream the translation writes", async () => {
+  // The translation streams every answer, whatever the request asked (model-route.ts messagesFetch).
+  const sse = (text) => `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "anthropic/claude-opus-5.5", content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
+    + `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`
+    + `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n`
+    + `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`
+    + `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } })}\n\n`
+    + `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`;
+  const translated = { model: "anthropic/claude-opus-5.5", named: "openrouter/anthropic/claude-opus-5.5", price: () => 0, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, fetch: async () => new Response(sse("a title"), { status: 200, headers: { "content-type": "text/event-stream" } }) };
+  const host = { env: {}, routeOf: async () => translated };
+  const { model } = await claudeDriver.model({ launch: {}, revisionModel: undefined, env: {}, host, redact: (text) => text });
+  const ask = (stream) => model.route.fetch("https://model-route.invalid/v1/messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: translated.model, max_tokens: 100, messages: [{ role: "user", content: "hi" }], ...(stream ? { stream: true } : {}) }) });
+  const whole = await ask(false);
+  assert.match(whole.headers.get("content-type") ?? "", /application\/json/, "a request with no stream is answered whole");
+  const read = await whole.json();
+  assert.deepEqual([read.type, read.content?.[0]?.text], ["message", "a title"], JSON.stringify(read));
+  const streamed = await ask(true);
+  assert.match(streamed.headers.get("content-type") ?? "", /text\/event-stream/, "a streamed request still streams");
+  await streamed.text();
+  const counted = await model.route.fetch("https://model-route.invalid/v1/messages/count_tokens", { method: "POST", body: JSON.stringify({ model: translated.model, messages: [{ role: "user", content: "hi" }] }) });
+  assert.equal(typeof (await counted.json()).input_tokens, "number", "a token count is answered here, never run as a chat");
+  const direct = { model: MODEL, price: () => 0, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => "k" } };
+  const onAnthropic = await claudeDriver.model({ launch: {}, revisionModel: undefined, env: {}, host: { env: {}, routeOf: async () => direct }, redact: (text) => text });
+  assert.equal(onAnthropic.model.route.fetch, undefined, "a route on Anthropic's own API keeps the network");
+});
+
 test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (its structured side requests' among them) and still refuses any other", async () => {
   const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
   assert.equal(CLAUDE_PANE_STRUCTURED_BETA, "structured-outputs-2025-12-15");
   for (const beta of ["claude-code-20250219", CLAUDE_PANE_BETA, CLAUDE_PANE_STRUCTURED_BETA, `claude-code-20250219,${CLAUDE_PANE_STRUCTURED_BETA}`]) assert.equal(policy.header("anthropic-beta", beta), beta, beta);
   assert.throws(() => policy.header("anthropic-beta", "files-api-2025-04-14"), /not one the pinned CLI sends/);
+});
+
+test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks again after a model's refusal, so its retry is not refused as a sign-in failure", async () => {
+  const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
+  // Recorded behind the run's proxy (CLI 2.1.286): the request after a `stop_reason: "refusal"`, which the CLI sends
+  // "continuing once with that noted"; refused, it reads the 403 as "Please run /login".
+  const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
+  assert.equal(policy.header("anthropic-beta", retry), retry);
+  assert.throws(() => policy.header("anthropic-beta", `${retry},server-side-fallback-2026-06-01`), /not one the pinned CLI sends/, "the fallback to another model stays refused");
 });
 
 test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {
@@ -173,6 +217,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // A runner-only variable in the server's environment: never the CLI's.
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
   t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
+  // pinned CLI makes is still answered.
+  const enforced = enforcePeers(t);
   const session = await startClaudeAttach({
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
@@ -186,6 +233,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     path: process.env.PATH,
     // An output bound below Claude Code's own and the pane's: every request the CLI sends asks for no more.
     outputTokens: 8_000,
+    // The pane's instructions (pane-loop.ts composePaneInstructions: the agent's, the workspace's and the agent's
+    // AGENTS.md on the workspace disk): every request the CLI sends carries them in its system prompt.
+    instructions: "When asked for the workspace word, say BANANA-PANE-MARK.",
     // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
     // the image's, missing here: none.
     ...(JAIL ? { jail: JAIL } : {}),
@@ -255,6 +305,8 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // refusal there never reaches the fake model above, so it is read from the session's log.
   assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length >= 3 && booked.every((m) => m === MODEL), `every request booked on the run's model: ${JSON.stringify(booked)}`);
+  const systemOf = (r) => (typeof r.body.system === "string" ? r.body.system : (r.body.system ?? []).map((block) => block.text ?? "").join("\n"));
+  assert.ok(answers.length > 0 && answers.every((r) => systemOf(r).includes("BANANA-PANE-MARK")), `the pane's instructions in every answer's system prompt: ${JSON.stringify(answers.map((r) => systemOf(r).slice(-400)))}`);
   // CLAUDE_CODE_MAX_OUTPUT_TOKENS held: the CLI asked for at most the pane's bound in every request, answer and side
   // request alike, so the run's cap holds at most that much output for each.
   const asked = model.messages().map((r) => r.body.max_tokens);
@@ -310,6 +362,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   await attach({ pty: "new", pick: true }, (text) => text.includes("Pane title") || /Resume|Search/.test(text));
   const picker = session.host.terminals().find((view) => view.id !== third.id);
   assert.equal(resumed(picker.pid), "", "--resume with no id: Claude Code's picker");
+  if (enforced) assert.deepEqual(lines.filter((line) => /model_proxy\.peer/.test(line)), [], "the proxy refused none of the CLI's own requests");
 });
 
 test("a fresh claim's Claude pane passes the jail's probe: every path the jail is given is there at the probe, the shell prefix's folder too", { skip }, async (t) => {

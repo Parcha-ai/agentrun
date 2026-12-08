@@ -8,6 +8,7 @@
 // is an expectation: a miss can cost more than it was held at, and a booked spend can pass the cap by what the steps in
 // flight at the cap missed. A host that prices so bills no more than the cap and absorbs the difference.
 import { providerInputOverhead } from "../../host/overhead.js";
+import type { InputRead } from "../../booking.js";
 import type { ModelCapRequest, ModelPrice, PriceRates } from "./types.js";
 
 /** The tokens a limited request keeps for its answer. */
@@ -57,6 +58,15 @@ export function pricingOf(price: ModelPrice): Pricing {
     const read = Math.min(rates.cacheRead ?? rates.input, fresh);
     return ((inputTokens - cached) * fresh + cached * read + output * rates.output) / 1e6;
   };
+}
+
+/** A stopped request's price when its answer reported its input (`read`): that input as the provider bills it (uncached
+ *  tokens at the input rate, cache reads at the cache-read rate, cache writes at the cache-write rate, each the input rate
+ *  where the price has none, at the tier the whole input passes) and `output` tokens at the output rate, with the fee. */
+export function readInputPrice(price: ModelPrice, read: InputRead, output: number, feeUsd = 0): number {
+  const written = read.cacheWrite ?? 0;
+  const rates = ratesFor(price, read.input + read.cacheRead + written);
+  return (read.input * rates.input + read.cacheRead * (rates.cacheRead ?? rates.input) + written * (rates.cacheWrite ?? rates.input) + output * rates.output) / 1e6 + feeUsd;
 }
 
 /** A request of `bound` input tokens at its worst case: what it costs at `output` tokens, its hosted tools' most fee

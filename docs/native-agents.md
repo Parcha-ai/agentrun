@@ -71,4 +71,4 @@ Use a disposable connected agent and its original source configuration. In Learn
 
 For remote connections, use the actual source worker and also verify connector revocation, cancellation and source configuration preservation. Confirm that the worker cannot call unrelated server APIs. Preserve run/session IDs and reported usage as evidence without recording credentials.
 
-The historical `native-learning-e2e.mjs` and `remote-learning-e2e.mjs` scripts target the retired notes/skills and grading pipeline. They are not acceptance tests for the current corrections model. The [backend SDK examples](../examples/sdk-learning/README.md) include automated fresh-session correction checks for SDK integrations.
+The [backend SDK examples](../examples/sdk-learning/README.md) include automated fresh-session correction checks for SDK integrations.

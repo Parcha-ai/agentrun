@@ -1,5 +1,5 @@
 ---
-description: 'Repeat. The transactions of week 7 alone; the format is not restated.'
+description: 'Change. The transactions of week 7 alone; after the run the owner moves the flag threshold to $300 from now on (correction.md).'
 max_cost_usd: 0.10
 ---
 This week's transactions (date | merchant | amount):
