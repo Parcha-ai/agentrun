@@ -132,7 +132,7 @@ import { isRunStatus, STATUSES } from "./run-status.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
-import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -212,7 +212,7 @@ import { unifiedUsage } from "./unified-usage.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
-import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
+import { costCsv, learningCostQuery, learningSpendOf, RUN_PATHS } from "./learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "./learning-receipt.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
@@ -1366,7 +1366,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** This server's learning switch (`--learning`): on, a run learns when its agent says `learning: true`; off, none does. */
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
-       *  whatever its revision says, on its own model_key inside its own max_cost_usd (else 400 learning_needs_cap). Only
+       *  whatever its revision says, on its own model_key, bounded by its own max_cost_usd and learning's runaway bound past
+       *  it (learning-work.ts learningOverCapOf; else 400 learning_needs_cap). Only
        *  while this server's learning is on: off, the object is 400 learning_off. */
       run_learning: learning !== "off",
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
@@ -2638,7 +2639,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const { learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } = all;
     const usd = cost.upper_bound === true ? cost.usd : all.usd;
     const billable_usd = billableUsdOf(usd, absorbed_usd);
-    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } };
+    // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
+    // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
+    // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
+    // `bill_usd` takes the job's `billable_usd` at most up to the cap: a cache miss can book the job alone past it.
+    const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
+    const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
+    const learning_spend = learningSpendOf({ capUsd, usd: cost.upper_bound === true ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
+    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
   // The agents accessor the routes call, over the one store (module A): the agents-store functions, with the run-row reads
   // the server makes (store-reads) under `.store`. `.request` is a thin pass-through — the store runs its own transactions,
@@ -5418,7 +5426,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
     const raw = await bodyOf(req);
-    // A run that asks to learn with its own settings spends its own key inside its own cap, all its learning work with it:
+    // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
+    // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
     if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);

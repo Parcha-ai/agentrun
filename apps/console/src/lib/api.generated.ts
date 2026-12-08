@@ -358,6 +358,18 @@ export interface components {
     shadow_usd?: number | null;
     check_usd?: number | null;
     share_usd?: number | null;
+    learning_spend?: {
+      room_usd: number | null;
+      billable_usd: number | null;
+      absorbed_usd: number | null;
+      bill_usd: number | null;
+      lines: {
+        kind: "compile" | "followup" | "check" | "shadow";
+        usd: number | null;
+        billable_usd: number | null;
+        absorbed_usd: number | null;
+      }[];
+    };
     plan?: {
       requests: number;
       tokens: number;
@@ -1135,7 +1147,7 @@ export interface components {
     };
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       at: string;
       workflows?: {
@@ -1214,7 +1226,7 @@ export interface components {
       deadline_at: string | null;
       dropped?: {
         kind: "replay" | "shadow";
-        reason: "no_budget";
+        reason: "learning_bound" | "no_budget";
         at: string;
         detail: string;
       }[];
@@ -1226,7 +1238,7 @@ export interface components {
         why: "agent" | "server" | "use" | "other_disk";
       } | {
         kind: "dropped";
-        reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+        reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
       } | {
         kind: "corrections_added";
         count: number;
@@ -1276,7 +1288,7 @@ export interface components {
       } | {
         kind: "compile";
         outcome: "refused";
-        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+        reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
       } | {
         kind: "compile";
         outcome: "errored";
@@ -1625,7 +1637,7 @@ export interface components {
     error?: components["RunError"] | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       workflows?: {
         file: string;
@@ -1832,7 +1844,7 @@ export interface components {
     tool_result_text?: string | null;
     learning?: {
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
     };
   };
@@ -4055,7 +4067,7 @@ export interface operations {
     answer: {
       run: string;
       state: "seeded" | "reflecting" | "merged" | "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
       detail: string | null;
       at: string;
       seed: string | null;
@@ -4088,6 +4100,7 @@ export interface operations {
         }[];
         digest: string | null;
         promoted: boolean | null;
+        stopped?: "learning_bound";
       } | null;
       draft_errors: string[];
       compile: {
@@ -4100,7 +4113,7 @@ export interface operations {
         first_error: string | null;
       } | {
         outcome: "refused";
-        reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+        reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
       } | {
         outcome: "errored";
         reason: string;
@@ -5847,7 +5860,7 @@ export interface operations {
         shadow_cost: number | null;
         at: string;
         turn?: string;
-        skipped?: "no allowance";
+        skipped?: "learning_bound" | "no allowance";
         parked?: true;
       }[];
     };

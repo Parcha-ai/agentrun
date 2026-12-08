@@ -1,13 +1,13 @@
 // A run that asked to learn with settings of its own (RunCreate `learning: {settings}`, kept in its launch as
 // `learning.settings`), through the runner, on an agent whose definition has no learning: its learning work reads the
-// run's settings, never its revision's, and spends only the run's own key inside the run's own cap. Proven here:
+// run's settings, never its revision's, and spends only the run's own key inside the run's learning bound (its cap and
+// learning's runaway bound past it, learning-work.ts learningCeilingOf). Proven here:
 //   - its learned workflow's check replays on the run's compile_after inputs (3, where the revision's default reads 20),
-//     each replay capped at its share of what the run's cap leaves (keyedCapOf), so the run and its replays book at most
-//     its max_cost_usd together;
-//   - replays that don't fit drop as no_budget with nothing spent, and the run says why in words: its learning_work's
-//     `dropped` and a learning row of its timeline;
+//     each replay capped at its share of what the run's learning bound leaves (keyedCapOf), so the run and its replays
+//     book at most that bound together, the job alone at most its max_cost_usd;
+//   - a cap the job left too little of still checks: replays made, nothing dropped;
 //   - its promoted workflow's audit draws at the run's audit_every (1), where the revision's default (10) would not draw
-//     it, and the shadow takes only what the cap leaves: the run and its shadow book at most max_cost_usd together.
+//     it, and the shadow takes only what the learning bound leaves.
 // The run's start (the 400 learning_needs_cap, the API's settings) is learn-run-learning.test.mjs's.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -128,9 +128,12 @@ async function world(t, { prior = 0, promoted = false } = {}) {
   return { dir, server, gw, logs, ended, asked, children, view, settled };
 }
 
-test("a run that asked to learn with compile_after 3, on a revision with no learning, has its new workflow checked on 3 inputs at its end, each replay capped at its share of what the run's cap leaves: the run and its replays book at most its max_cost_usd", { timeout: 240_000 }, async (t) => {
+// A run's cap bounds its job; its learning is bounded by the cap and learning's runaway bound past it
+// (learning-work.ts learningCeilingOf: a $1 cap's learning bound is $3).
+test("a run that asked to learn with compile_after 3, on a revision with no learning, has its new workflow checked on 3 inputs at its end, each replay capped at its share of what the run's learning bound leaves: the run and its replays book at most that bound", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { prior: 6 });
   const CAP = 1;
+  const BOUND = 3;
   await w.asked("run-1", "What is six times seven", CAP, { compile_after: 3 });
   const parent = await w.ended("run-1");
   assert.equal(parent.state, "ended", JSON.stringify(parent));
@@ -141,39 +144,36 @@ test("a run that asked to learn with compile_after 3, on a revision with no lear
     const rows = await w.children("replay");
     return rows.length === 3 && (await Promise.all(rows.map((row) => w.server.runs.get(row.id)))).every((row) => FINAL.includes(row.state)) && rows.map((row) => row.id);
   }, "the 3 replay runs ended");
-  const room = CAP - parent.costUsd;
+  const room = BOUND - parent.costUsd;
   for (const id of ids) {
     const cap = readLaunchBody((await w.server.runs.launch(id)).body).maxCostUsd;
-    assert.ok(typeof cap === "number" && cap > 0 && micro(cap) <= micro(room / 3) + 1, `each replay capped at its share of what the run's cap left (${room}/3): ${cap}`);
+    assert.ok(typeof cap === "number" && cap > 0 && micro(cap) <= micro(room / 3) + 1, `each replay capped at its share of what the run's learning bound left (${room}/3): ${cap}`);
   }
   const booked = [parent, ...(await Promise.all(ids.map((id) => w.server.runs.get(id))))].map((row) => row.costUsd);
   assert.ok(booked.every((usd) => typeof usd === "number"), JSON.stringify(booked));
-  assert.ok(booked.reduce((sum, usd) => sum + micro(usd), 0) <= micro(CAP), `the run and its replays book at most its cap: ${booked}`);
+  assert.ok(booked.reduce((sum, usd) => sum + micro(usd), 0) <= micro(BOUND), `the run and its replays book at most its learning bound: ${booked}`);
+  assert.ok(micro(parent.costUsd) <= micro(CAP), `the job alone books at most its cap: ${parent.costUsd}`);
   assert.deepEqual([...new Set(w.gw.requests.filter((request) => request.method === "POST").map(keyOf))].filter((key) => key !== "not-a-secret-pi"), [RUN_KEY], "the run's learning work spent the run's own key alone");
 });
 
-test("a run that asked to learn whose cap leaves too little for its check drops it (no_budget, nothing spent) and says why in words: its learning_work's dropped, and a learning row of its timeline", { timeout: 240_000 }, async (t) => {
+test("a run that asked to learn whose cap leaves too little for its check still checks it, within learning's bound past the cap: replays made, nothing dropped on its learning_work or its timeline", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { prior: 6 });
   await w.asked("tight-1", "What is six times seven", 0.03, { compile_after: 3 });
   await w.ended("tight-1");
   const work = await w.settled("tight-1");
   assert.equal(work.state, "ended", JSON.stringify(work));
-  assert.deepEqual(await w.children("replay"), [], "no replay run made");
-  assert.equal(work.dropped?.length, 1, `the drop is on the run's learning_work: ${JSON.stringify(work)}`);
-  const [dropped] = work.dropped;
-  assert.deepEqual([dropped.kind, dropped.reason], ["replay", "no_budget"], JSON.stringify(dropped));
-  assert.match(dropped.detail, /cap/i, `in words: ${dropped.detail}`);
+  assert.equal((await w.children("replay")).length, 3, "the check's 3 replay runs, never dropped for the cap");
+  assert.deepEqual(work.dropped ?? [], [], `nothing dropped: ${JSON.stringify(work)}`);
   const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, w.server, "tight-1", BACKGROUND_CONTEXT);
-  const row = rows.find((one) => one.kind === "learning" && one.learning?.reason === "no_budget");
-  assert.ok(row, `a learning row says the check dropped: ${JSON.stringify(rows.filter((one) => one.kind === "learning"))}`);
-  assert.equal(row.summary, dropped.detail, "its timeline row says what its learning_work says");
+  assert.deepEqual(rows.filter((one) => one.kind === "learning" && ["no_budget", "learning_bound"].includes(one.learning?.reason)), [], "no learning row says a drop");
 });
 
-test("a run that asked to learn with audit_every 1, on a revision with no learning, has its served answer audited where the revision's default (1 in 10) would not draw it; its shadow takes only what its cap leaves: the run and its shadow book at most its max_cost_usd", { timeout: 240_000 }, async (t) => {
+test("a run that asked to learn with audit_every 1, on a revision with no learning, has its served answer audited where the revision's default (1 in 10) would not draw it; its shadow takes only what its learning bound leaves: the run and its shadow book at most that bound", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { promoted: true });
   // A run id the default (audit_every 10) does not draw, so only the run's own audit_every 1 audits it.
   const id = Array.from({ length: 200 }, (_, i) => `served-${i}`).find((one) => !auditDrawn(one, 10));
   const CAP = 1;
+  const BOUND = 3;
   await w.asked(id, "What is six times seven", CAP, { audit_every: 1 });
   const served = await w.ended(id);
   assert.deepEqual([served.state, served.metrics?.path], ["ended", "workflow"], JSON.stringify(served.metrics));
@@ -182,7 +182,8 @@ test("a run that asked to learn with audit_every 1, on a revision with no learni
     return rows.length === 1 && rows;
   }, "the served run's shadow (audit_every 1)");
   const cap = readLaunchBody((await w.server.runs.launch(shadow.id)).body).maxCostUsd;
-  assert.ok(typeof cap === "number" && micro(cap) <= micro(CAP - served.costUsd), `the shadow capped at what the run's cap left: ${cap}`);
+  assert.ok(typeof cap === "number" && micro(cap) <= micro(BOUND - served.costUsd), `the shadow capped at what the run's learning bound left: ${cap}`);
   const done = await w.ended(shadow.id);
-  assert.ok(micro(served.costUsd) + micro(done.costUsd ?? 0) <= micro(CAP), `the run and its shadow book at most its cap: ${served.costUsd} + ${done.costUsd}`);
+  assert.ok(micro(served.costUsd) + micro(done.costUsd ?? 0) <= micro(BOUND), `the run and its shadow book at most its learning bound: ${served.costUsd} + ${done.costUsd}`);
+  assert.ok(micro(served.costUsd) <= micro(CAP), `the job alone books at most its cap: ${served.costUsd}`);
 });
