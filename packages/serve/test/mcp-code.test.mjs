@@ -7,6 +7,8 @@
 // rented.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { claimSeam, heldServer, letGoSeen, mcpClient } from "./computers-held-fixture.mjs";
 import { scratch, withEnv } from "./support.mjs";
@@ -128,6 +130,44 @@ test("computers_code: a script has the endpoint's answer time less a margin; a s
   assert.match(textOf(kept), /^run-7\nStill held, and billed until released: run-7 \(modal\)\. Release each with computers_release/);
   const released = await tool("computers_code").run({ code: "const box = await computers.start({ kind: 'sandbox' });\nawait computers.release({ id: box.id });\nreturn 'done';" }, up.context);
   assert.equal(textOf(released), "done", "nothing left held: no line");
+});
+
+const JAILED = process.env.AGENTRUN_SCRIPT_JAIL === "required" && process.env.AGENTRUN_SCRIPT_JAIL_PATH ? process.env.AGENTRUN_SCRIPT_JAIL_PATH : undefined;
+/** The jail, its child ready `seconds` late: a cold engine start. */
+async function slowJail(t, seconds) {
+  const dir = await scratch(t);
+  const path = join(dir, "slow-jail");
+  await writeFile(path, `#!/bin/sh\nsleep ${seconds}\nexec ${JSON.stringify(JAILED)} "$@"\n`, { mode: 0o755 });
+  return path;
+}
+
+test("computers_code: a script's time counts from the call, its engine's start in it, so a cold start still answers before the endpoint's cut, naming what it left held; a start that takes all of it says so", { skip: JAILED ? false : "needs the script jail (AGENTRUN_SCRIPT_JAIL=required): a cold start is the jailed child's" }, async (t) => {
+  const timing = { answerMs: 3_000, startMs: 6_000, stepMs: 500 };
+  withEnv(t, { AGENTRUN_SCRIPT_JAIL_PATH: JAILED });
+  for (const language of ["js", "python"]) {
+    // The child is ready 1.5 s late; the script then starts a computer whose start never answers in time.
+    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 1.5);
+    const route = gated();
+    const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? route.until(answered({ id: "run-3", state: "starting" }, 202)) : answered({})), timing);
+    const code = language === "js" ? "await computers.start({ kind: 'sandbox', idempotency_key: 'cold-1' });" : "await computers.start(kind='sandbox', idempotency_key='cold-1')";
+    const began = Date.now();
+    const cut = await tool("computers_code").run({ code, language }, hung.context);
+    const took = Date.now() - began;
+    route.go();
+    await settle();
+    assert.ok(took < timing.answerMs, `${language}: answered at ${took} ms, before the endpoint's ${timing.answerMs} ms`);
+    assert.equal(cut.isError, true, textOf(cut));
+    assert.match(textOf(cut), /ran past 2700 ms/, `${language}: ${textOf(cut)}`);
+    assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "cold-1"/, `${language}: ${textOf(cut)}`);
+
+    // Ready only after the whole of the script's time: nothing ran, in words that say why.
+    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 3.5);
+    const coldBegan = Date.now();
+    const cold = await tool("computers_code").run({ code: "return 1;", language }, recording(undefined, timing).context);
+    assert.ok(Date.now() - coldBegan < timing.answerMs, `${language}: the cold start answered in time`);
+    assert.equal(cold.isError, true, textOf(cold));
+    assert.match(textOf(cold), /did not start: its engine was not ready within the 2700 ms the script had \(a cold start\); nothing ran: call again/, `${language}: ${textOf(cold)}`);
+  }
 });
 
 test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's place held until every call it made has ended (waited on or not); one more is refused, retryable`, async (t) => {

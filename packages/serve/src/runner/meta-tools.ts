@@ -31,7 +31,7 @@ import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { JailedCodemodeSandbox, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
+import { JailedCodemodeSandbox, missetWords, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { imagesIn } from "./script-values.js";
 
 export { CODEMODE, imagesIn, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH };
@@ -318,8 +318,18 @@ export async function scriptStart(tools: readonly HostTool[], nested: NestedCall
 /** How a script runs (runScript). `ms`: its deadline (CODEMODE_MS). `binding`: the name its tools are under (RUN_BINDING).
  *  `concurrent`: its calls run as it makes them, as many at once as it awaits together (Promise.all), up to
  *  MAX_IN_FLIGHT, each answered as it ends and its clock the host's: for a caller that records nothing to replay (the
- *  MCP endpoint's computers_code). Absent: one at a time, in order, the clock the first run's, so a rerun replays it. */
-export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly binding?: ScriptBinding; readonly concurrent?: true };
+ *  MCP endpoint's computers_code). Absent: one at a time, in order, the clock the first run's, so a rerun replays it.
+ *  `until`: the script's deadline as a time (Date.now()), set before its engine started, `ms` before it: the engine's
+ *  start counts in it (a jailed child's can take seconds cold), and the script gets what is left (timeLeft). Absent:
+ *  `ms` from once the engine is up. */
+export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true };
+
+/** What is left of a script's time now: `ms`, or with `until` what is left before it. */
+export const timeLeft = (ms: number, until: number | undefined): number => (until === undefined ? ms : Math.max(0, until - Date.now()));
+/** How long a script's engine may take to start: SCRIPT_READY_MS, or with `until` no longer than the time left. */
+export const readyWithin = (ms: number, until: number | undefined): number => (until === undefined ? SCRIPT_READY_MS : Math.min(SCRIPT_READY_MS, timeLeft(ms, until)));
+/** The words of a script whose engine's start took all of its `ms` (its `until`): nothing ran. */
+export const coldWords = (ms: number): string => `The script did not start: its engine was not ready within the ${ms} ms the script had (a cold start); nothing ran: call again.`;
 /** The most calls a concurrent script has running at once; one past it waits for one of them to end. */
 export const MAX_IN_FLIGHT = 16;
 
@@ -330,16 +340,17 @@ export const MAX_IN_FLIGHT = 16;
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  * `concurrent` (ScriptOptions) answers each call as it ends instead, for a caller with nothing to replay.
  */
-export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, binding = RUN_BINDING, concurrent }: ScriptOptions = {}): Promise<ScriptAnswer> {
+export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent }: ScriptOptions = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: the VM runs in a jailed child (script-jail.ts), or the script doesn't run.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
   let child: ScriptChild | undefined;
   if (jail.mode === "required") {
     try {
-      child = await scriptChild(jail.binary, "javascript", CODEMODE_CPU_SECONDS, signal);
+      child = await scriptChild(jail.binary, "javascript", CODEMODE_CPU_SECONDS, signal, readyWithin(ms, until));
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
+      if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
       return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
     }
   }
@@ -347,6 +358,12 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     child?.kill("its script did not start");
     throw error;
   });
+  // The script's own time: what its engine's start left of it.
+  const budget = timeLeft(ms, until);
+  if (budget === 0) {
+    child?.kill("its script's time went on its start");
+    return { text: coldWords(ms), isError: true };
+  }
   const stop = new AbortController();
   const sandbox = child ? new JailedCodemodeSandbox(child, { memoryLimitBytes: CODEMODE_MEMORY_BYTES }) : new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
@@ -362,7 +379,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
       seed: start.seed,
       tools: kept,
       signal: AbortSignal.any([signal, stop.signal]),
-      timeoutMs: ms,
+      timeoutMs: budget,
       onCall: (call) => {
         calls.push(call);
         wake();

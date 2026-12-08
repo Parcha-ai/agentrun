@@ -23,7 +23,7 @@ import type { FutureResolution, MontySession, Snapshot } from "@pydantic/monty";
 
 import { CODEMODE } from "../meta-tool-names.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, endedWith, ownDiskLine, RUN_BINDING, type ScriptAnswer, type ScriptBinding, scriptStart, scriptValue, shownOf, withOwnDisk } from "./meta-tools.js";
+import { CODEMODE_CPU_SECONDS, CODEMODE_MEMORY_BYTES, CODEMODE_MS, coldWords, endedWith, ownDiskLine, readyWithin, RUN_BINDING, type ScriptAnswer, type ScriptBinding, scriptStart, scriptValue, shownOf, timeLeft, withOwnDisk } from "./meta-tools.js";
 import { EngineMissing, type Line, missetWords, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { argumentsOf, imagesIn, plain, pythonName } from "./script-values.js";
 
@@ -118,11 +118,11 @@ function pythonOutput(ms: number, kill: () => void) {
  *  `ms` (CODEMODE_MS; a test's shorter one). `computer`: the run's desktop or phone as a script gets it bound, whose
  *  `apart` makes a script that ends tell each file it wrote there (ownDiskLine), as a JavaScript script does. `binding`:
  *  the module the tools are imported as (RUN_BINDING's `tools`). */
-export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, computer, binding = RUN_BINDING }: { readonly ms?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding } = {}): Promise<ScriptAnswer> {
+export async function runPython(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { ms = CODEMODE_MS, until, computer, binding = RUN_BINDING }: { readonly ms?: number; readonly until?: number; readonly computer?: ScriptComputer; readonly binding?: ScriptBinding } = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: Monty's WebAssembly build runs in a jailed child (script-jail.ts), or nothing runs.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
-  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, computer, binding.name);
+  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name);
   const module = binding.name;
   let lib: Monty;
   try {
@@ -136,7 +136,13 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
   } catch (error) {
     return { text: optInWords(`${MONTY_PACKAGE} could not start its worker: ${error instanceof Error ? error.message : String(error)}`), isError: true };
   }
-  const deadline = AbortSignal.timeout(ms);
+  // The script's own time: what its engine's start left of it (ScriptOptions' until).
+  const budget = timeLeft(ms, until);
+  if (budget === 0) {
+    await pool.close();
+    return { text: coldWords(ms), isError: true };
+  }
+  const deadline = AbortSignal.timeout(budget);
   const stop = AbortSignal.any([signal, deadline]);
   let session: MontySession | undefined;
   let kill = () => {};
@@ -147,7 +153,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
     session = await pool.checkout({
       scriptName: "script.py",
       externalModules: { [module]: new lib.ExternalModule(Object.fromEntries([...byName.keys()].map((name) => [name, () => undefined]))) },
-      limits: { maxMemory: CODEMODE_MEMORY_BYTES, maxFeedDurationSecs: ms / 1000, maxSuspensions: MONTY_SUSPENSIONS },
+      limits: { maxMemory: CODEMODE_MEMORY_BYTES, maxFeedDurationSecs: budget / 1000, maxSuspensions: MONTY_SUSPENSIONS },
       osPolicy: { datetime: new Date(start.startedAt), randomStart: { seed: start.seed }, sleep: "zero" },
     });
     // The worker is this script's alone (a pool of one, never reused): past the deadline, or once the call is aborted, it
@@ -262,16 +268,23 @@ function imagesOf(value: unknown): { data: string; mimeType: string }[] | undefi
 /** runPython's script, run in a jailed child (script-host.js python, Monty's WebAssembly build) by the same rules: the
  *  child runs the interpreter and says each print, image and call; every decision stays here (which tool a call
  *  names, the gate, the journal, the call bound, the print bound, the deadline and the kill). */
-async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, computer: ScriptComputer | undefined, module: string): Promise<ScriptAnswer> {
+async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, until: number | undefined, computer: ScriptComputer | undefined, module: string): Promise<ScriptAnswer> {
   let child: ScriptChild;
   try {
-    child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal);
+    child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal, readyWithin(ms, until));
   } catch (error) {
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (error instanceof EngineMissing) return { text: optInWords(MISSING), isError: true };
+    if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
     return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
   }
-  const deadline = AbortSignal.timeout(ms);
+  // The script's own time: what its child's start left of it (ScriptOptions' until).
+  const budget = timeLeft(ms, until);
+  if (budget === 0) {
+    child.kill("its script's time went on its start");
+    return { text: coldWords(ms), isError: true };
+  }
+  const deadline = AbortSignal.timeout(budget);
   const stop = AbortSignal.any([signal, deadline]);
   const kill = () => child.kill("its script was stopped");
   const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill);
@@ -306,7 +319,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
       startedAt: start.startedAt,
       seed: start.seed,
       offered: [...byName].map(([name, tool]) => ({ name, description: tool.description })),
-      limits: { maxMemory: CODEMODE_MEMORY_BYTES, maxFeedDurationSecs: ms / 1000, maxSuspensions: MONTY_SUSPENSIONS },
+      limits: { maxMemory: CODEMODE_MEMORY_BYTES, maxFeedDurationSecs: budget / 1000, maxSuspensions: MONTY_SUSPENSIONS },
     });
     let calls = 0;
     let lastId = -1;

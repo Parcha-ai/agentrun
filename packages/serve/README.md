@@ -5668,7 +5668,9 @@ and a computer tool added is a call of the API. A script runs on the run's codem
 a worker, or Monty for `language: "python"`, each in the jailed child under `AGENTRUN_SCRIPT_JAIL=required`, with no
 network, environment, keys, files or clock of its own; only its console output and returned value come back. A
 JavaScript script's calls run as it makes them (16 at once at most), so `await Promise.all(...)` fans them out; a Python
-script's run one after another. A script has 90% of the endpoint's answer time (49.5 s), and the answer names each
+script's run one after another. A script has 90% of the endpoint's answer time (49.5 s), counted from the call with
+its engine's start in it (a jailed child's can take seconds cold; one that takes all of it answers that nothing ran,
+a cold start, to call again), and the answer names each
 computer it started and did not release, and each start still on its way when it ended (by its `idempotency_key`): each
 is held, and billed, until released. A call the deadline cut, or one the script never waited on, goes on to its own
 end, and a script counts until every call it made has ended: at most 8 count at once on a server; one more is refused
