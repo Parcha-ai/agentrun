@@ -13,6 +13,8 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { atTestEnd, client, dropSchema, freshSchema, onPostgres, PG_URL, postgresOnly, raw, sqliteOnly } from "./store-target.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -923,6 +925,51 @@ test("a scoped request's Agent Factory pages (scope=active, scope=review) hold i
   // The operator's unscoped token reads every workspace's, as before.
   assert.deepEqual(await ids(unscoped, "/v2/runs?scope=active"), new Set([w1Active, w1Unscoped, w2Active]));
   assert.deepEqual(await ids(unscoped, "/v2/runs?scope=review"), new Set([w1Review, w2Review]));
+});
+
+test("a scoped status list never shows another workspace's running run whose listing is behind", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  // listerIdleMs Infinity: no background pass brings a listing up to date; only a list's own build does.
+  const server = await scopedServer(t, { listerIdleMs: Infinity });
+  const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
+  const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
+  const a2 = (await inW2(server, "POST", "/v2/agents", { body: definition("W2 agent") })).body.agent_id;
+  // A run each workspace has working: claimed, its journal begun, its listing built (as working); then another journal
+  // commit moves its mark, as a busy run's do, so its listing is behind and its row's status says nothing (a run still going).
+  const commit = (claim, id) => commitWrites(server.store.journal(claim), [
+    ...(id === 1
+      ? [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: { id: 2, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "Hello.", timestamp: Date.now() }] } }]
+      : [{ type: "entry", value: { id: id + 1, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: `Step ${id}.` }], timestamp: Date.now(), usage: { cost: { total: 0 } } }] } }]),
+  ], BACKGROUND_CONTEXT);
+  const working = async (request, agent) => {
+    const answer = await request(server, "POST", `/v2/agents/${agent}/runs`, { body: { input: { content: "Hello." } } });
+    assert.equal(answer.status, 202, answer.text);
+    const id = answer.body.run_id;
+    const claim = await server.store.claim(id, "runner-test", { leaseMs: 600_000 });
+    assert.ok(claim);
+    await commit(claim, 1);
+    return { id, claim };
+  };
+  const w1 = await working(inW1, a1), w2 = await working(inW2, a2);
+  const ids = async (request, path) => {
+    const answer = await request(server, "GET", path);
+    assert.equal(answer.status, 200, `${path}: ${answer.text}`);
+    return answer.body.runs.map((run) => run.run_id);
+  };
+  // Each workspace's list builds its own run's listing, as working.
+  assert.deepEqual(await ids(inW1, "/v2/runs?status=working"), [w1.id]);
+  assert.deepEqual(await ids(inW2, "/v2/runs?status=working"), [w2.id]);
+  for (const { claim } of [w1, w2]) await commit(claim, 2);
+  const behind = await server.store.runs.listings([w1.id, w2.id]);
+  assert.deepEqual(behind.map((row) => [row.id, row.behind]).sort(), [[w1.id, true], [w2.id, true]].sort(), "both listings behind");
+
+  // W1's list reads only W1's rows, the behind ones too: W2's running run is never on it, though it would say working.
+  assert.deepEqual(await ids(inW1, "/v2/runs?status=working"), [w1.id]);
+  assert.deepEqual(await ids(inW1, `/v2/agents/${a1}/runs?status=working`), [w1.id]);
+  assert.deepEqual(await ids(inW1, `/v2/runs?status=working&agent=${a2}`), []);
+  // The same list in W2 shows its run, built again: the run that W1's list left out is a match.
+  assert.deepEqual(await ids(inW2, "/v2/runs?status=working"), [w2.id]);
+  assert.deepEqual(new Set(await ids(unscoped, "/v2/runs?status=working")), new Set([w1.id, w2.id]));
 });
 
 test("two workspaces importing one new package name at once on one server both take it, each its own package", { timeout: 60_000 }, async (t) => {
