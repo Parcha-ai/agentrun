@@ -169,11 +169,18 @@ export function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
 /** How long the ends taken before a computer is let go wait for a command they killed to read ended. */
 export const KILL_SETTLE_MS = 3_000;
 
+/** The end kept of a process whose end could not be read before its computer was let go (the read outlived its bound):
+ *  the computer's delete killed it, `letGoBy`'s; what it wrote is not known (`unread`, its streams empty). */
+export function unreadEnd(argv: readonly string[], startedAt: number, letGoBy: Exclude<EndedBy, "itself">): Json {
+  const none = { size: 0, from: 0, data: "" };
+  return { argv: [...argv], started_at: startedAt, ended_at: null, exit_code: null, signal: null, ended_by: letGoBy, unread: true, stdout: none, stderr: none };
+}
+
 /** Before a computer is let go, the end of each of the processes `ids` on it (endOf): one still running is killed
  *  (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as `letGoBy`'s; one that had ended, as
- *  its own. A process the computer can't read (gone, or no such process) has none. Each by its id. */
-export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">): Promise<Record<string, Json>> {
-  const ends: Record<string, Json> = {};
+ *  its own. A process the computer can't read (gone, or no such process) has none. Each by its id, put in `ends` as it
+ *  is read, so a caller that stops waiting keeps those read by then. */
+export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">, ends: Record<string, Json> = {}): Promise<Record<string, Json>> {
   await Promise.all(
     ids.map(async (processId) => {
       try {

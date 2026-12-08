@@ -3898,7 +3898,7 @@ class _RunSummaryComputerHeldRequired(TypedDict):
 
 class RunSummaryComputerHeld(_RunSummaryComputerHeldRequired, total=False):
     until: str
-    why: Literal["release", "timeout", "lost", "cap"]
+    why: Literal["release", "cancel", "timeout", "lost", "cap"]
     agent: Literal[False]
 
 
@@ -4677,7 +4677,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"] | None
-    ended_by: Literal["release", "cap", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
     until: str | None
     image: str | None
     gpu: GetHeldComputerResponseObject1Gpu | None
@@ -4762,7 +4762,7 @@ class GetHeldComputerResponseObject2TriedItem(_GetHeldComputerResponseObject2Tri
     left: str
 
 
-class GetHeldComputerExecResponse(TypedDict):
+class _GetHeldComputerExecResponseRequired(TypedDict):
     id: Id
     process_id: str
     running: bool
@@ -4774,6 +4774,10 @@ class GetHeldComputerExecResponse(TypedDict):
     ended_by: Literal["itself", "release", "cap", "idle"] | None
     stdout: GetHeldComputerExecResponseStdout
     stderr: GetHeldComputerExecResponseStderr
+
+
+class GetHeldComputerExecResponse(_GetHeldComputerExecResponseRequired, total=False):
+    unread: Literal[True]
 
 
 GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout", {"size": "int", "from": "int", "data": "str"})
@@ -4791,7 +4795,7 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"]
-    ended_by: Literal["release", "cap", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
     until: str | None
     size: ListHeldComputersResponseComputersItemSize | None
     name: str | None
@@ -7347,7 +7351,7 @@ class _RunComputerHeldRequired(TypedDict):
 
 class RunComputerHeld(_RunComputerHeldRequired, total=False):
     until: str
-    why: Literal["release", "timeout", "lost", "cap"]
+    why: Literal["release", "cancel", "timeout", "lost", "cap"]
     agent: Literal[False]
 
 

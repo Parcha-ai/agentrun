@@ -1551,7 +1551,7 @@ const RUN_COMPUTER = {
         minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: "How long the hold waits with no call from its owner (the run's `hold_minutes`)." },
       }, {
         until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. Absent once released." },
-        why: { enum: ["release", "timeout", "lost", "cap"], description: "Why it was let go: `release`, its owner's release; `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, and its computer with it; `cap`, a computer held with no agent (POST /computers/held) reached its `limits.max_seconds`." },
+        why: { enum: ["release", "cancel", "timeout", "lost", "cap"], description: "Why it was let go: `release`, its owner's release; `cancel`, a cancel of its run (POST /runs/{run_id}/cancel) while it held it; `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, and its computer with it; `cap`, a computer held with no agent (POST /computers/held) reached its `limits.max_seconds`." },
         agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run." },
       }),
       description: "A run started with `hold: true`: where its held computer is.",
@@ -1613,17 +1613,22 @@ const HELD_JOB = {
   gpu_seconds: { type: "integer", minimum: 0, description: "Its GPU-seconds: for each computer its run made, the seconds from its provider's create to its proven delete (to now while none is), times the GPUs it was made with. Live while it is held, final once it was deleted; 0 for no GPU (and on a provider whose computers this server keeps no interval of: --faux's, a paired one)." },
 };
 /** Why a held computer was let go. */
-const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cap", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cap`, its `limits.max_seconds` passed; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it. Null while it is held, or where its run does not say." };
+const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "cap", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `cap`, its `limits.max_seconds` passed; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it. Null while it is held, or where its run does not say." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
 const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." } });
-const HELD_EXEC_READ = closed({
-  id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
-  argv: { type: "array", items: { type: "string" } },
-  started_at: { type: "number", description: "When it started, in ms since the epoch." },
-  ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
-  exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
-  stdout: HELD_STREAM, stderr: HELD_STREAM,
-}, "A command on the computer: running, or ended (its end as it was kept).");
+const HELD_EXEC_READ = {
+  ...closedWith({
+    id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
+    argv: { type: "array", items: { type: "string" } },
+    started_at: { type: "number", description: "When it started, in ms since the epoch." },
+    ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
+    exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
+    stdout: HELD_STREAM, stderr: HELD_STREAM,
+  }, {
+    unread: { const: true, description: "Its end could not be read before its computer was let go at its cap or idle minutes (the read outlived its bound): the computer's delete killed it, and what it wrote is not known (its streams empty). Absent on an end that was read." },
+  }),
+  description: "A command on the computer: running, or ended (its end as it was kept).",
+};
 const HELD_RELEASED_PROCESSES = {
   type: "array",
   description: "What became of each command POST /computers/held/{id}/exec started on it: before the computer was let go, the release read each one's end (killing any still running) and kept it, readable a day with GET /computers/held/{id}/exec/{process_id}. Empty for none.",

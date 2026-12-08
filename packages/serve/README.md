@@ -1748,12 +1748,14 @@ agentrun computers release "$ID"
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held and the ones let go in the last day (`state: "ended"`, with
-  `ended_by`: `release`, `cap`, `idle` or `lost`), so a client that lost its ids finds what ran; `?name=` lists one
-  name's.
+  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `cap`, `idle` or `lost`), so a client
+  that lost its ids finds what ran; `?name=` lists one name's.
 - **Name and bound it.** `name` (64 characters at most) labels the computer on every answer and in the list.
   `limits.max_seconds` is its whole lifetime from its start: then it is let go whatever runs on it, each command still
-  running killed and its end kept (`ended_by: "cap"`), and a call or `/exec` past it is 409 `computer_not_live`. It
-  bounds time, and so what a GPU computer costs; no money cap applies to a held computer. Every answer, `GET` and the
+  running killed and its end kept (`ended_by: "cap"`), and a call or `/exec` past it is 409 `computer_not_live`. No
+  computer is made past it, and a start not up by then is let go and refused (409 `computer_unavailable`, its details
+  `ended_by: "cap"`), so a slow start bills no longer than the cap. It bounds time, and so what a GPU computer costs;
+  no money cap applies to a held computer. Every answer, `GET` and the
   list say its `age_s` and `gpu_seconds` (seconds from its provider's create to its delete, or to now while held,
   times its GPUs): live while it is held, final once it is gone.
 - **Run long.** `POST /v2/computers/held/{id}/exec` with `{argv, cwd?, env?}` starts a command in the background
@@ -1773,7 +1775,8 @@ agentrun computers release "$ID"
   One nobody lets go goes once no call came for `hold_minutes` (30 by default, 120 at most) and no process its owner
   started with `process.start` still runs ([a long command keeps its computer](#for-coding-agents)), or at its
   `limits.max_seconds`, and the janitor ends any past its deadline. Either way the hold reads each command its owner
-  started before it lets the computer go and keeps its end, as a release does (`ended_by` `idle` or `cap`).
+  started before it lets the computer go and keeps its end, as a release does (`ended_by` `idle` or `cap`); one whose
+  end it could not read within 30 s is kept `unread`, killed with the computer, the others as read.
 
 A held computer is a run of this server's (an inline run with `hold: true` and no agent, labelled
 `agentrun.mcp: computer`; its `computer.held.agent` reads `false`, and `POST /v2/runs/{id}/start` on it is 409

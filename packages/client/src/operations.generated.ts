@@ -413,7 +413,7 @@ export type RunSummary = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "release" | "timeout" | "lost" | "cap";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -920,7 +920,7 @@ export type Run = {
       state: "starting" | "waiting" | "started" | "ended" | "released";
       minutes: number;
       until?: string;
-      why?: "release" | "timeout" | "lost" | "cap";
+      why?: "release" | "cancel" | "timeout" | "lost" | "cap";
       agent?: false;
     };
   };
@@ -2984,7 +2984,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cap" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
   until: string | null;
   image: string | null;
   gpu: {
@@ -3062,6 +3062,7 @@ export type GetHeldComputerExecResponse = {
     from: number;
     data: string;
   };
+  unread?: true;
 };
 
 /** The computers held for you now, and those let go in the last day (GET /computers/held). */
@@ -3074,7 +3075,7 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cap" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
     until: string | null;
     size: {
       via: "range" | "type" | "configuration" | "default";

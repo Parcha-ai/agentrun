@@ -25,9 +25,10 @@
 // computer after (computers-held.ts) finds what each command left.
 import { type ComputerClient, listProcesses } from "@parcha/agentrun-computer";
 import { HOST_PHASE } from "../timeline/index.js";
-import { endsBefore, ExecError, type ProcessCall } from "../computer-exec.js";
+import { endsBefore, ExecError, type ProcessCall, unreadEnd } from "../computer-exec.js";
 import { COMPUTER_RELEASE, COMPUTER_START, HELD_COMMANDS, HELD_KIND, heldIn, type HeldRead, type HeldState, heldWords } from "../computer-held.js";
 import { isObject, type Json } from "../validate.js";
+import { asOwnWords } from "../workspace/provider-error-words.js";
 import type { LoopComputer } from "./computer-channel.js";
 import type { RootEntry } from "./computer-journal.js";
 import type { Command } from "./loop-contract.js";
@@ -38,8 +39,38 @@ export type HeldSpec = { readonly minutes: number; readonly cap?: HeldCap };
 export type HeldCap = { readonly at: number; readonly seconds: number };
 
 /** The ends of the processes `ids` the owner started (computer-exec.ts endsBefore over the computer's client), read as
- *  the hold lets the computer go itself: one still running killed, its end said as `by`'s. */
-export type EndsProbe = (ids: readonly string[], by: "cap" | "idle") => Promise<Record<string, Json>>;
+ *  the hold lets the computer go itself: one still running killed, its end said as `by`'s. Each is put in `into` as it
+ *  is read, so the hold keeps those read when it stops waiting for the rest. */
+export type EndsProbe = (ids: readonly string[], by: "cap" | "idle", into: Record<string, Json>) => Promise<unknown>;
+
+/** A held computer's start refused since its lifetime cap (limits.max_seconds) passed before its computer came up: none
+ *  is made past it. In the server's words. */
+export class CapSpent extends Error {
+  override name = "CapSpent";
+  constructor(seconds: number) {
+    super(`its limit of ${seconds} seconds (limits.max_seconds) passed before its computer came up`);
+    asOwnWords(this);
+  }
+}
+
+/** A held computer's start (`start`, given the signal that cuts it) under its lifetime cap: none begun once the cap
+ *  passed (CapSpent, thrown at once), and one still coming up at the cap cut there by its signal (its start's own
+ *  cleanup lets go what it made) and refused as the cap's. The signal it is given is the claim's (`signal`) and the
+ *  cap's, which never aborts once the start is done: past it, the hold lets the computer go at its cap. */
+export function startWithinCap<T>(cap: HeldCap | undefined, signal: AbortSignal | undefined, start: (signal: AbortSignal | undefined) => Promise<T>, now: () => number = Date.now): Promise<T> {
+  if (!cap) return start(signal);
+  const left = cap.at - now();
+  if (left <= 0) throw new CapSpent(cap.seconds);
+  const cut = new AbortController();
+  const timer = setTimeout(() => cut.abort(new CapSpent(cap.seconds)), left);
+  return start(signal ? AbortSignal.any([signal, cut.signal]) : cut.signal).then(
+    (value) => (clearTimeout(timer), value),
+    (error: unknown) => {
+      clearTimeout(timer);
+      throw cut.signal.aborted ? new CapSpent(cap.seconds) : error;
+    },
+  );
+}
 
 /** What came of an owner's row: refused in words, or the change to commit (the commit takes the row). */
 export type HeldDecision = { readonly refused: string } | { readonly write: () => Promise<void> };
@@ -63,7 +94,8 @@ export function runningOn(client: Pick<ComputerClient, "call">): RunningProbe {
   };
 }
 
-/** How long the ends a hold takes before it lets its computer go may take in all: past it, it lets it go with none. */
+/** How long the ends a hold takes before it lets its computer go may take in all: past it, it lets it go with those read
+ *  by then, each other one kept unread (computer-exec.ts unreadEnd). */
 export const ENDS_MS = 30_000;
 
 /** The ends probe over the computer's client (endsBefore), each call bounded by PROBE_MS: a refusal of the computer's is
@@ -74,13 +106,14 @@ export function endsOn(client: Pick<ComputerClient, "call">): EndsProbe {
     if (!answer.ok) throw new ExecError(answer.error.code === "not_found" ? "not_found" : "failed", `${method}: ${answer.error.message}`);
     return isObject(answer.value as Json) ? (answer.value as Json) : {};
   };
-  return (ids, by) => endsBefore(call, ids, by);
+  return (ids, by, into) => endsBefore(call, ids, by, into);
 }
 
 /** The journal's side of a run's held computer, for the pass whose Harness `commit` writes root entries (in one commit, in
  *  order). `now` is the clock its entries are stamped with; `running`, how it asks the computer which of the owner's
- *  background processes still run (none asked without it). */
-export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry[]) => Promise<void>, now: () => number = Date.now, running?: RunningProbe, ends?: EndsProbe) {
+ *  background processes still run (none asked without it); `ends`, how it takes their ends as it lets the computer go
+ *  itself, within `endsMs`. */
+export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry[]) => Promise<void>, now: () => number = Date.now, running?: RunningProbe, ends?: EndsProbe, endsMs: number = ENDS_MS) {
   const ms = spec.minutes * 60_000;
   const capAt = spec.cap?.at ?? Number.POSITIVE_INFINITY;
   let read: HeldRead | undefined;
@@ -88,8 +121,9 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
   let calls = 0;
   /** The processes the owner started in the background on this pass's computer, not yet seen to end. */
   const owned = new Set<string>();
-  /** Every process the owner started on this pass's computer: their ends are kept when the hold lets it go itself. */
-  const startedAll = new Set<string>();
+  /** Every process the owner started on this pass's computer, with its argv and when: their ends are kept when the hold
+   *  lets it go itself. */
+  const startedAll = new Map<string, { readonly argv: readonly string[]; readonly at: number }>();
   /** Why the hold is letting its computer go itself, from the moment it decides to until its release is read: every call
    *  is refused from then, so nothing starts on the computer after its processes' ends were taken. */
   let letting: "cap" | "idle" | undefined;
@@ -118,24 +152,28 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
     return write([{ kind: HELD_KIND, data: { state, at, minutes: spec.minutes, ...extra } }, ...(words ? [phase(words, at)] : [])]);
   };
   /** The hold lets its computer go itself, at its cap or its idle minutes: calls refused from now (`letting`), the end of
-   *  each process the owner started taken first (`ends`, within ENDS_MS; none taken past it or on a failure), then
-   *  released in one entry with them. */
+   *  each process the owner started taken first (`ends`, within endsMs: each read by then kept as read, each other one
+   *  kept unread, the computer's delete killing it), then released in one entry with them. */
   const letGo = async (by: "cap" | "idle"): Promise<void> => {
     letting = by;
     poke();
-    // A call already in flight (a process.start among them) is waited for, within ENDS_MS: a process it starts is one
+    // A call already in flight (a process.start among them) is waited for, within endsMs: a process it starts is one
     // the owner was answered, so its end is taken with the rest.
-    for (const until = Date.now() + ENDS_MS; calls > 0 && Date.now() < until; ) {
+    for (const until = Date.now() + endsMs; calls > 0 && Date.now() < until; ) {
       let tick: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([changed, new Promise<void>((resolve) => (tick = setTimeout(resolve, 100)))]);
       clearTimeout(tick);
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const taken = ends && startedAll.size > 0
-      ? await Promise.race([ends([...startedAll], by).catch(() => ({})), new Promise<Record<string, Json>>((resolve) => (timer = setTimeout(() => resolve({}), ENDS_MS)))])
-      : {};
-    clearTimeout(timer);
-    const kept = Object.keys(taken).length > 0 ? { ends: taken } : {};
+    const taken: Record<string, Json> = {};
+    if (ends && startedAll.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const read = ends([...startedAll.keys()], by, taken).then(() => true, () => false);
+      const done = await Promise.race([read, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), endsMs)))]);
+      clearTimeout(timer);
+      // Past the bound (or a read that failed): each end not read yet is kept unread, as the cap's or the idle hold's.
+      if (!done) for (const [id, one] of startedAll) taken[id] ??= unreadEnd(one.argv, one.at, by);
+    }
+    const kept = Object.keys(taken).length > 0 ? { ends: { ...taken } } : {};
     // Every row was refused meanwhile (letting): the hold is where it was. A row the journal refuses (a lost claim's fence) is the cut's to answer, not this wait's.
     if (by === "cap") await move("released", { why: "cap", ...kept }, heldWords.cap(spec.cap!.seconds)).catch(() => undefined);
     else await move("released", { why: "timeout", ...kept }, heldWords.timeout(spec.minutes)).catch(() => undefined);
@@ -254,9 +292,9 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
       this.touched(at);
     },
     /** The owner started process `processId` in the background (process.start through the channel): while it runs, the
-     *  hold does not lapse. */
-    ownerStarted(processId: string): void {
-      startedAll.add(processId);
+     *  hold does not lapse. `argv`, what it runs: said in its end if its end can't be read as the hold lets it go. */
+    ownerStarted(processId: string, argv: readonly string[] = []): void {
+      startedAll.set(processId, { argv, at: now() });
       if (read?.state !== "released") owned.add(processId);
     },
     /** The hold's count starts again from `at`. */

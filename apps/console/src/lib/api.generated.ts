@@ -1141,7 +1141,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "release" | "timeout" | "lost" | "cap";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -1518,7 +1518,7 @@ export interface components {
         state: "starting" | "waiting" | "started" | "ended" | "released";
         minutes: number;
         until?: string;
-        why?: "release" | "timeout" | "lost" | "cap";
+        why?: "release" | "cancel" | "timeout" | "lost" | "cap";
         agent?: false;
       };
     };
@@ -3396,7 +3396,7 @@ export interface operations {
       provider: string | null;
       kind: string | null;
       state: "starting" | "waiting" | "ended" | null;
-      ended_by: "release" | "cap" | "idle" | "lost" | null;
+      ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
       until: string | null;
       image: string | null;
       gpu: {
@@ -3475,6 +3475,7 @@ export interface operations {
         from: number;
         data: string;
       };
+      unread?: true;
     };
   };
   getLearnedWorkflowReplay: {
@@ -5837,7 +5838,7 @@ export interface operations {
         provider: string | null;
         kind: string | null;
         state: "starting" | "waiting" | "ended";
-        ended_by: "release" | "cap" | "idle" | "lost" | null;
+        ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
         until: string | null;
         size: {
           via: "range" | "type" | "configuration" | "default";

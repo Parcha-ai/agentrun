@@ -23,6 +23,7 @@ import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { uuidv7Ms } from "./ids.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
 import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
 import { isTerminalStatus } from "./run-status.js";
@@ -131,8 +132,8 @@ async function startRun(args: Json, context: Context): Promise<Json> {
  *  a provider left to try; from the held computers' runs, by their labels. Past the deadline with no computer up, every
  *  read of the walk ends it (computers-held.ts stepOf), so it is not on its way: so too a walk whose next attempt's create
  *  was refused, its runs a failed attempt with a provider left, which only the deadline tells from one between steps. */
-async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null; name: string | null }[]> {
-  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string; name: string | null }>();
+async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null; name: string | null; maxSeconds: number | null; createdAt: string | undefined }[]> {
+  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string; name: string | null; maxSeconds: number | null }>();
   // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
   // counted once by its id.
   const seen = new Set<unknown>();
@@ -146,7 +147,8 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
       const first = labels[WALK.first];
       if (typeof first !== "string" || !isObject(run) || seen.has(run.run_id)) continue;
       seen.add(run.run_id);
-      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0, name: typeof labels[JOB.name] === "string" ? (labels[JOB.name] as string) : null };
+      const seconds = Number(labels[JOB.maxSeconds]);
+      const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0, name: typeof labels[JOB.name] === "string" ? (labels[JOB.name] as string) : null, maxSeconds: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null };
       walk.attempts += 1;
       if (run.run_id === first) walk.createdAt = String(run.created_at ?? "");
       if (String(run.created_at ?? "") > String(walk.last.created_at ?? "")) walk.last = run;
@@ -158,8 +160,10 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
   const now = Date.now();
   return [...walks]
     .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > WALK_MS))
+    // Past its max_seconds (from its start: its first run id's time) with no computer up, every read of it ends it too.
+    .filter(([first, walk]) => walk.maxSeconds === null || !(now >= uuidv7Ms(first) + walk.maxSeconds * 1000))
     .filter(([, walk]) => !ended(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
-    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ended(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null, name: walk.name }));
+    .map(([first, walk]) => ({ first, last: String(walk.last.run_id), provider: walk.plan[ended(walk.last.status) ? walk.attempts : walk.attempts - 1] ?? null, name: walk.name, maxSeconds: walk.maxSeconds, createdAt: walk.createdAt }));
 }
 
 /** computers_list: the held computers (GET /computers/held), and each start still on its way, listed `starting` under
@@ -173,7 +177,19 @@ async function listRun(args: Json, context: Context): Promise<Json> {
   const computers = (json(held).computers as Json[] | undefined) ?? [];
   const listed = new Set(computers.map((one) => one.id));
   const starting = (await startsOnTheirWay(context)).filter(({ last, name: named }) => !listed.has(last) && (name === undefined || named === name));
-  return ownResult({ computers: [...computers, ...starting.map(({ first, provider, name: named }) => ({ id: first, provider, state: "starting", name: named }))] });
+  // A start on its way says what a computer up says of its job: its name and limits, its age from the start's first
+  // create, and no GPU-seconds yet (no computer of it is held).
+  const now = Date.now();
+  const ageOf = (createdAt: string | undefined): number | null => {
+    const made = Date.parse(createdAt ?? "");
+    return Number.isFinite(made) ? Math.max(0, Math.floor((now - made) / 1000)) : null;
+  };
+  return ownResult({
+    computers: [
+      ...computers,
+      ...starting.map(({ first, provider, name: named, maxSeconds, createdAt }) => ({ id: first, provider, state: "starting", name: named, limits: maxSeconds === null ? null : { max_seconds: maxSeconds }, age_s: ageOf(createdAt), gpu_seconds: 0 })),
+    ],
+  });
 }
 
 /** computers_call's params as sent: an exec.run with no timeoutMs gets EXEC_MS, and one over it is refused; a
@@ -535,7 +551,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
-      description: "The computers computers_start started that are still held, and those let go in the last day (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls; ended once let go, with ended_by: release, cap, idle or lost), until, when it is let go if no call comes before (or at its max_seconds, if sooner), size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null), name, limits, age_s and gpu_seconds (seconds alive times its GPUs, final once ended). name: only the computers of that name. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, as it is stored, until the start's deadline; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
+      description: "The computers computers_start started that are still held, and those let go in the last day (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls; ended once let go, with ended_by: release, cancel, cap, idle or lost), until, when it is let go if no call comes before (or at its max_seconds, if sooner), size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null), name, limits, age_s and gpu_seconds (seconds alive times its GPUs, final once ended). name: only the computers of that name. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, its name, limits, age_s from the start and gpu_seconds 0, as it is stored, until the start's deadline or its max_seconds; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
       inputSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: MAX_NAME, description: "Optional: list only the computers computers_start gave this name." } } },
       run: (args, context) => listRun(args, context),
     },

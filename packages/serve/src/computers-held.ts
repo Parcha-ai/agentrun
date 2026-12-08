@@ -940,8 +940,11 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   );
 }
 
-/** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create). */
-const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps);
+/** Whether walk `walk`'s limits.max_seconds passed (capAtOf): no computer of it is to come up after. */
+const capPassed = (walk: Walk): boolean => Date.now() >= (capAtOf(walk.first.labels) ?? Number.POSITIVE_INFINITY);
+
+/** Whether walk `walk` is past its deadline (walkMsOf from its first attempt's create), or past its cap (capPassed). */
+const late = (deps: ComputersDeps, walk: Walk): boolean => Date.now() - Date.parse(walk.first.created_at ?? "") > walkMsOf(deps) || capPassed(walk);
 
 /** What words a step's refusal has, for `replay` (a retry under the start's key) or not. */
 function overWords(walk: Walk, replay: boolean) {
@@ -951,6 +954,10 @@ function overWords(walk: Walk, replay: boolean) {
     unavailable: (all: Json[]): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `no provider started a ${walk.kind} computer: ${words(all)}`, all),
     stopped: (all: Json[]): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `this ${walk.kind} computer was let go (DELETE /v2/computers/held/${walk.first.run_id}) before it came up: ${words(all)}`, all),
     late: (all: Json[], walkMs: number): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `no ${walk.kind} computer came up within the start's ${walkMs / 1000} s: ${words(all)}`, all),
+    capped: (all: Json[], seconds: number): Step => ({
+      state: "over",
+      refusal: new ApiError("computer_unavailable", `this ${walk.kind} computer's limits.max_seconds of ${seconds} s passed before it came up, so none is held: ${words(all)}${replay ? ". A new key starts another" : ""}`, { details: { tried: all, ended_by: "cap" } }),
+    }),
     unconfirmed: (run: RunRead, provider: string, left: string, all: Json[]): Step => ({
       state: "over",
       refusal: new ApiError("computer_cleanup_unconfirmed", `${provider} did not start a ${walk.kind} computer and its run ${run.run_id} was not seen to end (${left}), so no other provider was tried: let it go with DELETE /v2/computers/held/${run.run_id}, or read GET /v2/computers/held`, { details: { id: run.run_id, tried: all } }),
@@ -1047,29 +1054,32 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   return { state: "starting", provider: next, tried: all };
 }
 
-/** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes) or past its
- *  deadline (its record removed here). Each attempt not ended is let go (a DELETE's own work, again where it was cut
- *  short), and the walk is over. */
+/** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes), or past its
+ *  deadline or its cap (its record removed here; ended_by cap for the cap). Each attempt not ended is let go (a DELETE's
+ *  own work, again where it was cut short), and the walk is over. */
 async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late", record?: WalkRecord): Promise<Step> {
   const startMs = deps.timing?.startMs ?? START_MS;
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const walkMs = walkMsOf(deps);
+  const seconds = why === "late" && capPassed(walk) ? maxSecondsOf(walk.first.labels) : undefined;
   const words = overWords(walk, replay);
   const all: Json[] = [];
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
-    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, why === "stopped" ? "let go" : `not up within the start's ${walkMs / 1000} s`, left));
+    const outcome = why === "stopped" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
+    all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, outcome, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
   if (why === "stopped") return words.stopped(all);
   await recordDrop(deps, walk.first.run_id, record);
-  return words.late(all, walkMs);
+  return seconds !== undefined ? words.capped(all, seconds) : words.late(all, walkMs);
 }
 
-/** Why a computer was let go, as its run's hold says it (computer-held.ts heldIn `why`): by DELETE (`release`), at its
+/** Why a computer was let go, as its run's hold says it (computer-held.ts heldIn `why`, computer-held-routes.ts
+ *  heldField): by DELETE (`release`), by a cancel of its run (POST /runs/{id}/cancel: `cancel`), at its
  *  `limits.max_seconds` (`cap`), with no call for its hold_minutes (`idle`), or with the runner that held it (`lost`). */
-const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cap: "cap", timeout: "idle", lost: "lost" };
+const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cancel: "cancel", cap: "cap", timeout: "idle", lost: "lost" };
 
 /** Whether computer `run` was let go: its run ended, or its hold reads released. */
 const isEnded = (run: RunRead): boolean => isTerminalStatus(run.status) || run.computer?.held?.state === "released";
@@ -1215,9 +1225,11 @@ const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promis
   ...(isEnded(run) ? await endedOf(deps, run) : {}),
 });
 
-/** Whether computer `run` came up and was let go: ended, its hold saying why (a release, its cap, its idle minutes, a
- *  lost runner). An attempt that never came up has no hold to say it. */
-const cameUpAndWent = (run: RunRead): boolean => isEnded(run) && run.computer?.held?.why !== undefined;
+/** Whether computer `run` came up and was let go: ended, and live before it: its hold says why it went (a release, a
+ *  cancel of its run, its cap, its idle minutes, a lost runner), which only a hold that came up can, or its provider
+ *  made it a computer (an interval: deps.intervals). An attempt that never came up has neither. */
+const cameUpAndWent = async (deps: ComputersDeps, run: RunRead): Promise<boolean> =>
+  isEnded(run) && (run.computer?.held?.why !== undefined || (await deps.intervals(run.run_id)).length > 0);
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
  *  with where it is; once up, its computer's read (`id` the run of the provider it came up on) with `tried`; once over,
@@ -1226,7 +1238,7 @@ async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Pr
   const run = await heldRunOf(call, runId);
   if (!walkFirst(run)) return { status: 200, body: await readOf(call, deps, run) };
   const last = (await walkOf(call, runId)).attempts.at(-1)!;
-  if (cameUpAndWent(last)) return { status: 200, body: await readOf(call, deps, last) };
+  if (await cameUpAndWent(deps, last)) return { status: 200, body: await readOf(call, deps, last) };
   const at = await stepOf(call, deps, runId, false);
   if (at.state === "over") throw at.refusal;
   if (at.state === "starting") return { status: 202, body: await startingAnswer(deps, run, String(run.computer?.kind ?? ""), at) };
@@ -1261,7 +1273,7 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
-      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
+      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !(await cameUpAndWent(deps, run)))) continue;
       held.push({
         id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), size: sizedOf(run), ...(await jobOf(deps, run)),
         ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
