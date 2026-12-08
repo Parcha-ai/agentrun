@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -367,6 +367,18 @@ test("the volumes script, run by sh: each mount chowned to the user as root (sud
 			assert.equal(refused.status, 6, path);
 			assert.match(refused.stdout, /is not a folder/, path);
 		}
+		// A folder the user can already write in (setpriv here runs its command as it is, as that user would) is left as it
+		// is, with nothing of the check left in it; one it can't, whose chown fails too, refuses saying who owns it.
+		writeFileSync(join(bin, "setpriv"), '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+		const before = readFileSync(log, "utf8");
+		assert.equal(run(join(root, "b")).status, 0);
+		assert.equal(readFileSync(log, "utf8"), before, "no chown");
+		assert.deepEqual(readdirSync(join(root, "b")), [], "the write check left nothing");
+		mkdirSync(join(root, "shut"), { mode: 0o555 });
+		writeFileSync(join(bin, "chown"), "#!/bin/sh\necho \"chown: changing ownership of '$2': Operation not permitted\" >&2\nexit 1\n", { mode: 0o755 });
+		const shut = run(join(root, "shut"));
+		assert.equal(shut.status, 5);
+		assert.match(shut.stdout, /the volume at .*shut is not the computer user's to write \(dr-x.* \d+ \d+ .*shut\), and was not made so/, "with its owner by number");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
