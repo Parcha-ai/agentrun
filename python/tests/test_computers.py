@@ -6,19 +6,25 @@ feature the server has not got refused as NotSupportedYet)."""
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
+import stat
+import tarfile
 import threading
+import time
+import tracemalloc
 import unittest
+from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlsplit
 
 from helpers import KEY, Listener, Reply, Request, json_answer
 
 from agentrun import AgentRun, AgentRunRefused, computers
-from agentrun.computers import CommandFailed, Computers, Image, NotSupportedYet, gpu_of
-from agentrun.computers._core import CHUNK, JsonObject
-from agentrun.computers.testing import FakeCall, FakeComputers, FakeResult
+from agentrun.computers import CommandFailed, ComputerCallError, Computers, Image, NotSupportedYet, gpu_of
+from agentrun.computers._core import CHUNK, JsonObject, _files_of, files_hash, tar_to
+from agentrun.computers.testing import RING_BYTES, FakeCall, FakeComputers, FakeResult
 
 
 class FakeTest(unittest.TestCase):
@@ -39,6 +45,7 @@ class StartTest(FakeTest):
         self.assertEqual((c.provider, c.name, c.gpu), ("fake", "eval-variant", {"type": "H100", "count": 1}))
         self.assertEqual(c.image["ref"], "python:3.12-slim")
         self.assertTrue(c.image["id"].startswith("fake-im-"), "a built image answers an id a later start can name")
+        self.assertEqual(c.port(8000), {"url": f"https://{c.id}-8000.fake.invalid/", "auth": {"kind": "none"}}, "a URL that reaches nothing")
         c.release()
         self.assertEqual(fake.left(), [])
 
@@ -202,6 +209,240 @@ class FilesTest(FakeTest):
         self.assertEqual((fake.volume("cache") / "weights" / "w.bin").read_bytes(), b"w")
 
 
+def alive(pid: int) -> bool:
+    """Whether `pid` runs: there, and not a zombie its new parent has yet to reap."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def until(test: unittest.TestCase, done: Any, what: str, seconds: float = 10) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        if time.monotonic() > deadline:
+            test.fail(f"no {what} after {seconds} s")
+        time.sleep(0.02)
+
+
+class CleanupTest(FakeTest):
+    def test_a_start_whose_reads_fail_releases_the_computer_it_asked_for(self) -> None:
+        fake = self.fake()
+        real = fake.backend.get
+        reads = {"n": 0}
+
+        def interrupted(id: str) -> JsonObject:
+            reads["n"] += 1
+            if reads["n"] == 1:
+                raise KeyboardInterrupt
+            return real(id)
+
+        fake.backend.get = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            fake.start(name="interrupted")
+        self.assertEqual(fake.left(), [], "the start's computer is released: no handle reached the caller")
+
+    def test_a_spawn_releases_every_started_computer_though_a_release_is_refused_and_raises_the_starts_error(self) -> None:
+        fake = self.fake()
+        real_start, real_release = fake.backend.start, fake.backend.release
+        starts = {"n": 0}
+        releases: List[str] = []
+        lock = threading.Lock()
+
+        def flaky(body: JsonObject, key: str) -> JsonObject:
+            with lock:
+                starts["n"] += 1
+                if starts["n"] == 3:
+                    raise AgentRunRefused("POST /computers/held", 503, "computer_unavailable", {"code": "computer_unavailable", "message": "none"})
+            return real_start(body, key)
+
+        def refused_once(id: str) -> JsonObject:
+            releases.append(id)
+            if len(releases) == 1:
+                raise AgentRunRefused("DELETE /computers/held/{id}", 500, "internal", {"code": "internal", "message": "try again"})
+            return real_release(id)
+
+        fake.backend.start = flaky  # type: ignore[method-assign]
+        fake.backend.release = refused_once
+        with self.assertRaises(AgentRunRefused) as caught:
+            fake.spawn(3)
+        self.assertEqual(caught.exception.status, 503, "the start's error, not the refused release's")
+        self.assertEqual(len(releases), 2, "each started computer's release was tried")
+        self.assertEqual(fake.left(), releases[:1], "only the one whose release was refused is left")
+
+    def test_a_release_ends_the_commands_whole_group_and_waits_for_it(self) -> None:
+        fake = self.fake()
+        c = fake.start()
+        c.exec(["sh", "-c", "sleep 300 & echo $! > bg.pid; wait"])
+        pid_file = fake.path(c.id, "/work/bg.pid")
+        until(self, lambda: pid_file.exists() and pid_file.read_text().strip(), "background pid")
+        pid = int(pid_file.read_text())
+        self.assertTrue(alive(pid))
+        c.release()
+        self.assertFalse(alive(pid), "the command's background child ended with it, before release returned")
+
+    def test_a_signal_is_the_one_asked_for_and_a_command_that_handles_it_exits_its_own_way(self) -> None:
+        with self.fake().start() as c:
+            p = c.exec(["sh", "-c", "trap 'echo got-int; exit 7' INT; echo ready; while :; do sleep 0.05; done"])
+            until(self, lambda: b"ready" in p.read("stdout"), "ready")
+            p.kill("INT")
+            p.wait(10)
+            self.assertEqual((p.exit_code, p.signal, p.stdout), (7, None, "ready\ngot-int\n"))
+            q = c.exec(["sleep", "30"])
+            q.kill("HUP")
+            self.assertEqual((q.wait(10).exit_code, q.signal), (None, "HUP"))
+
+    def test_an_ended_runs_output_is_kept_so_it_reads_after_the_release(self) -> None:
+        with self.fake().start() as c:
+            p = c.run(["sh", "-c", "echo out; echo err >&2"])
+        self.assertEqual((p.stdout, p.stderr), ("out\n", "err\n"))
+
+    def test_output_past_the_computers_ring_is_counted_as_dropped(self) -> None:
+        fake = self.fake()
+        fake.on(["chatty"], lambda call: FakeResult(stdout=b"a" * 5 + b"b" * RING_BYTES))
+        with fake.start() as c:
+            p = c.run(["chatty"])
+            self.assertEqual((len(p.stdout), p.stdout[:1], p.dropped), (RING_BYTES, "b", {"stdout": 5, "stderr": 0}))
+
+    def test_an_upload_whose_write_fails_is_ended_and_the_writes_error_raised(self) -> None:
+        fake = self.fake()
+        src = fake.root / "src"
+        src.mkdir()
+        (src / "a.txt").write_text("a")
+        real = fake.backend.call
+
+        def failing(id: str, method: str, params: JsonObject, timeout: float) -> JsonObject:
+            if method == "tar.push.write":
+                return {"ok": False, "error": {"code": "timeout", "message": "no answer"}}
+            return real(id, method, params, timeout)
+
+        fake.backend.call = failing
+        with fake.start() as c:
+            with self.assertRaises(ComputerCallError) as caught:
+                c.push(src, "/work/code")
+            self.assertEqual(caught.exception.code, "timeout")
+            self.assertEqual([method for _, method, _ in fake.calls], ["tar.push.begin", "tar.push.end"])
+
+
+class PushTreeTest(FakeTest):
+    def tree(self) -> Path:
+        src = self.fake_root / "src"
+        src.mkdir()
+        return src
+
+    def setUp(self) -> None:
+        self.f = self.fake()
+        self.fake_root = self.f.root
+
+    def test_a_hard_link_goes_as_a_file_of_its_own(self) -> None:
+        src = self.tree()
+        (src / "a.txt").write_text("same\n")
+        os.link(src / "a.txt", src / "b.txt")
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes(_files_of(src, ())))) as archive:
+            self.assertEqual([(m.name, m.isfile()) for m in archive.getmembers()], [("a.txt", True), ("b.txt", True)])
+        with self.f.start() as c:
+            c.push(src, "/work/code")
+            self.assertEqual((c.read("/work/code/a.txt"), c.read("/work/code/b.txt")), (b"same\n", b"same\n"))
+
+    def test_a_mode_change_alone_is_a_new_tree_and_reaches_the_computer(self) -> None:
+        src = self.tree()
+        (src / "run.sh").write_text("#!/bin/sh\necho run\n")
+        (src / "run.sh").chmod(0o644)
+        with self.f.start() as c:
+            first = c.push(src, "/work/code")
+            (src / "run.sh").chmod(0o755)
+            again = c.push(src, "/work/code")
+            self.assertFalse(again.skipped, "an executable bit is part of the tree")
+            self.assertNotEqual(again.files_hash, first.files_hash)
+            self.assertEqual(stat.S_IMODE(self.f.path(c.id, "/work/code/run.sh").stat().st_mode), 0o755)
+            self.assertEqual(c.run(["./run.sh"], cwd="/work/code").stdout, "run\n")
+        linked, written = self.fake_root / "linked", self.fake_root / "written"
+        linked.mkdir()
+        written.mkdir()
+        os.symlink("x", linked / "l")
+        (written / "l").write_text("x")
+        (written / "l").chmod(0o777)
+        self.assertNotEqual(files_hash(_files_of(linked, ())), files_hash(_files_of(written, ())), "a symlink is not a file of its target's text")
+
+    def test_directories_go_with_their_modes_an_empty_one_too(self) -> None:
+        src = self.tree()
+        (src / "out").mkdir()
+        (src / "conf").mkdir(mode=0o750)
+        (src / "conf").chmod(0o750)
+        (src / "conf" / "c.toml").write_text("a = 1\n")
+        with self.f.start() as c:
+            pushed = c.push(src, "/work/code")
+            self.assertEqual(pushed.files, 1, "files counts files and symlinks, not directories")
+            self.assertTrue(self.f.path(c.id, "/work/code/out").is_dir(), "an empty directory arrives")
+            self.assertEqual(stat.S_IMODE(self.f.path(c.id, "/work/code/conf").stat().st_mode), 0o750)
+
+    def test_a_named_pipe_is_left_out_never_read(self) -> None:
+        src = self.tree()
+        (src / "a.txt").write_text("a")
+        os.mkfifo(src / "pipe")
+        self.assertEqual([one.rel for one in _files_of(src, ())], ["a.txt"])
+
+    def test_a_push_holds_a_piece_of_the_tree_in_memory_not_all_of_it(self) -> None:
+        src = self.tree()
+        size = 32 * 1024 * 1024
+        with (src / "big.bin").open("wb") as f:
+            for _ in range(size // CHUNK):
+                f.write(os.urandom(CHUNK))
+        real = self.f.backend.call
+
+        def forgetting(id: str, method: str, params: JsonObject, timeout: float) -> JsonObject:
+            answer = real(id, method, params, timeout)
+            self.f.calls.clear()  # the fake's own record of each call's data is not the SDK's memory
+            return answer
+
+        self.f.backend.call = forgetting
+        with self.f.start() as c:
+            tracemalloc.start()
+            try:
+                pushed = c.push(src, "/work/code")
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertGreater(pushed.bytes, size)
+            self.assertLess(peak, 12 * 1024 * 1024, f"a {size >> 20} MiB push peaked at {peak >> 20} MiB")
+            self.assertEqual(self.f.path(c.id, "/work/code/big.bin").stat().st_size, size)
+
+    def test_a_fake_push_replaces_a_symlink_never_writing_through_it(self) -> None:
+        src = self.tree()
+        outside = self.fake_root / "outside.txt"
+        outside.write_text("keep\n")
+        os.symlink(str(outside), src / "entry")
+        with self.f.start() as c:
+            c.push(src, "/work/code")
+            (src / "entry").unlink()
+            (src / "entry").write_text("new\n")
+            c.push(src, "/work/code")
+            self.assertEqual(outside.read_text(), "keep\n", "the link's target is untouched")
+            self.assertFalse(self.f.path(c.id, "/work/code/entry").is_symlink())
+            self.assertEqual(c.read("/work/code/entry"), b"new\n")
+
+    def test_a_fake_push_refuses_what_the_computer_refuses(self) -> None:
+        with self.f.start() as c:
+            for name, kind, code in (("h", tarfile.LNKTYPE, "invalid"), ("../up", tarfile.REGTYPE, "denied"), ("p", tarfile.FIFOTYPE, "invalid")):
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                    info = tarfile.TarInfo(name)
+                    info.type = kind
+                    info.linkname = "a" if kind == tarfile.LNKTYPE else ""
+                    archive.addfile(info, io.BytesIO(b""))
+                push = str(c.call("tar.push.begin", {"path": "/work/x"})["id"])
+                c.call("tar.push.write", {"id": push, "data": base64.b64encode(buffer.getvalue()).decode()})
+                with self.assertRaises(ComputerCallError, msg=name) as caught:
+                    c.call("tar.push.end", {"id": push})
+                self.assertEqual(caught.exception.code, code, name)
+
+
+def tar_bytes(entries: Any) -> bytes:
+    buffer = io.BytesIO()
+    tar_to(entries, buffer)
+    return buffer.getvalue()
+
+
 class CapTest(FakeTest):
     def test_max_seconds_ends_the_computer_its_commands_with_it(self) -> None:
         fake = self.fake()
@@ -258,6 +499,8 @@ class Server:
                 self.waits.append(call["params"]["timeoutMs"])
                 self.left -= 1
                 return json_answer(200, {"ok": True, "value": {"running": self.left > 0, "exitCode": None if self.left > 0 else 0, "signal": None}})
+            if call["method"] == "process.read":
+                return json_answer(200, {"ok": True, "value": {"data": "", "nextOffset": 0, "dropped": 0, "exited": True, "size": 0}})
             if call["method"] == "files.read":
                 return json_answer(200, {"ok": True, "value": {"data": base64.b64encode(b"hello").decode(), "eof": True, "size": 5}})
         if (request.method, path) == ("POST", "/v2/computers/held/c1/ports"):

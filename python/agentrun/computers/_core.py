@@ -8,17 +8,17 @@ from __future__ import annotations
 import base64
 import fnmatch
 import hashlib
-import io
 import json
 import os
 import re
+import stat
 import tarfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, TypeVar, Union, cast
 from urllib.parse import quote
 
 from .._errors import AgentRunError, AgentRunRefused, Kind
@@ -228,6 +228,9 @@ class Process:
         self.running = True
         self.exit_code: Optional[int] = None
         self.signal: Optional[str] = None
+        self.dropped: Dict[str, int] = {"stdout": 0, "stderr": 0}
+        """The bytes of each stream the computer no longer held when it was read (it keeps each stream's last 8 MiB):
+        not 0, and `stdout` or `stderr` is that stream's tail."""
         self._out: Dict[str, bytes] = {}
 
     def __repr__(self) -> str:
@@ -241,13 +244,15 @@ class Process:
 
     def wait(self, timeout: Optional[float] = None) -> "Process":
         """Wait for the end, `timeout` seconds at most (None: as long as it takes); TimeoutError past it, the process
-        left running. Returns the process."""
+        left running. Returns the process, both streams read and kept, so they read after its computer is released."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while self.running:
             left = WAIT_SLICE_S if deadline is None else min(WAIT_SLICE_S, deadline - time.monotonic())
             if left <= 0:
                 raise TimeoutError(f"{self.argv[0]} still running after {timeout} s")
             self._wait_once(left)
+        self.read("stdout")
+        self.read("stderr")
         return self
 
     def _wait_once(self, seconds: float) -> None:
@@ -258,19 +263,23 @@ class Process:
             self.signal = value.get("signal")
 
     def read(self, stream: str = "stdout") -> bytes:
-        """Every byte of `stream` ("stdout" or "stderr") the computer still holds; once the process ended, kept."""
+        """Every byte of `stream` ("stdout" or "stderr") the computer still holds; once the process ended, kept. What it
+        no longer held is counted in `dropped`."""
         if stream in self._out:
             return self._out[stream]
         chunks: List[bytes] = []
         offset = 0
+        dropped = 0
         while True:
             value = self.computer.call("process.read", {"id": self.id, "stream": stream, "offset": offset, "maxBytes": CHUNK})
             data = base64.b64decode(value.get("data") or "")
             chunks.append(data)
+            dropped += int(value.get("dropped") or 0)
             offset = int(value.get("nextOffset", offset + len(data)))
             if not data or value.get("exited") and offset >= int(value.get("size", offset)):
                 break
         out = b"".join(chunks)
+        self.dropped[stream] = dropped
         if not self.running:
             self._out[stream] = out
         return out
@@ -299,10 +308,22 @@ class Process:
 # ---- Computers ---------------------------------------------------------------------------------------------------------
 
 
-def _files_of(local: Path, ignore: Sequence[str]) -> List[Tuple[str, Path]]:
-    """The files and symlinks under `local` a push sends, as (path relative to it, POSIX), sorted; a directory or file
-    matching an `ignore` glob (by its relative path or its own name) is left out, with everything under it."""
-    out: List[Tuple[str, Path]] = []
+@dataclass(frozen=True)
+class _Entry:
+    """One thing a push sends: its path relative to the tree (POSIX), "file", "link" or "dir", its permission bits."""
+
+    rel: str
+    path: Path
+    kind: str
+    mode: int
+
+
+def _files_of(local: Path, ignore: Sequence[str]) -> List[_Entry]:
+    """The directories, files and symlinks under `local` a push sends, sorted by path (a directory before what is in
+    it); one matching an `ignore` glob (by its relative path or its own name) is left out, with everything under it. A
+    symlink goes as the link, never followed; anything else (a named pipe, a socket, a device) is left out unread, as
+    the computer takes none."""
+    out: List[_Entry] = []
 
     def skipped(rel: str) -> bool:
         return any(fnmatch.fnmatchcase(rel, pattern) or fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1], pattern) for pattern in ignore)
@@ -311,28 +332,82 @@ def _files_of(local: Path, ignore: Sequence[str]) -> List[Tuple[str, Path]]:
         base = Path(root)
         here = base.relative_to(local).as_posix()
         rel = {name: name if here == "." else f"{here}/{name}" for name in dirs + files}
-        # A symlink to a directory goes as the link, never followed.
-        links = [d for d in dirs if (base / d).is_symlink()]
-        dirs[:] = [d for d in dirs if d not in links and not skipped(rel[d])]
-        out.extend((rel[name], base / name) for name in files + links if not skipped(rel[name]))
-    return sorted(out)
+        walked: List[str] = []
+        for name in dirs + files:
+            if skipped(rel[name]):
+                continue
+            info = os.lstat(base / name)
+            if stat.S_ISLNK(info.st_mode):
+                out.append(_Entry(rel[name], base / name, "link", 0o777))
+            elif stat.S_ISDIR(info.st_mode):
+                out.append(_Entry(rel[name], base / name, "dir", stat.S_IMODE(info.st_mode)))
+                walked.append(name)
+            elif stat.S_ISREG(info.st_mode):
+                out.append(_Entry(rel[name], base / name, "file", stat.S_IMODE(info.st_mode)))
+        dirs[:] = walked
+    return sorted(out, key=lambda one: one.rel)
 
 
-def files_hash(files: Iterable[Tuple[str, Path]]) -> str:
-    """sha256 over each file's relative path and content (a symlink's target): the same tree, the same hash."""
+def files_hash(entries: Iterable[_Entry]) -> str:
+    """sha256 over each entry's relative path, kind, mode and content (a symlink's target; a directory has none): the
+    same tree, the same hash, as the TypeScript client's filesHash."""
     digest = hashlib.sha256()
-    for rel, path in files:
-        content = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
-        digest.update(rel.encode() + b"\0" + hashlib.sha256(content).hexdigest().encode() + b"\n")
+    for one in entries:
+        content = hashlib.sha256()
+        if one.kind == "link":
+            content.update(os.readlink(one.path).encode())
+        elif one.kind == "file":
+            with one.path.open("rb") as f:
+                for piece in iter(lambda: f.read(1024 * 1024), b""):
+                    content.update(piece)
+        digest.update(f"{one.rel}\0{one.kind}\0{one.mode:o}\0{content.hexdigest()}\n".encode())
     return digest.hexdigest()
 
 
-def tar_of(files: Iterable[Tuple[str, Path]]) -> bytes:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        for rel, path in files:
-            archive.add(str(path), arcname=rel, recursive=False)
-    return buffer.getvalue()
+def tar_to(entries: Iterable[_Entry], out: Any) -> None:
+    """The entries as a tar (PAX), written to `out` as it is made: each file is read in pieces, so a push holds no more
+    than one piece of the tree. Every file goes as a file of its own (never a hard link, which the computer refuses),
+    with its mode and mtime; owners are left out."""
+    with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+        for one in entries:
+            info = tarfile.TarInfo(one.rel)
+            local = os.lstat(one.path)
+            info.mode = one.mode
+            info.mtime = int(local.st_mtime)
+            if one.kind == "dir":
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            elif one.kind == "link":
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.readlink(one.path)
+                archive.addfile(info)
+            else:
+                info.size = local.st_size
+                with one.path.open("rb") as f:
+                    archive.addfile(info, f)
+
+
+class _Upload:
+    """What a push's tar is written to: each CHUNK of it goes to the computer as one tar.push.write, as it comes."""
+
+    def __init__(self, send: Callable[[bytes], object]) -> None:
+        self.send = send
+        self.pending = bytearray()
+        self.total = 0
+
+    def write(self, data: bytes) -> int:
+        piece = bytes(data)
+        self.pending += piece
+        self.total += len(piece)
+        while len(self.pending) >= CHUNK:
+            self.send(bytes(self.pending[:CHUNK]))
+            del self.pending[:CHUNK]
+        return len(piece)
+
+    def finish(self) -> None:
+        if self.pending:
+            self.send(bytes(self.pending))
+            self.pending.clear()
 
 
 @dataclass(frozen=True)
@@ -342,6 +417,7 @@ class Pushed:
 
     files_hash: str
     files: int
+    """The files and symlinks it holds (its directories go too, uncounted)."""
     bytes: int
     skipped: bool
 
@@ -454,22 +530,31 @@ class Computer:
 
     def push(self, local_dir: Union[str, os.PathLike[str]], to: str, *, ignore: Sequence[str] = ()) -> Pushed:
         """Copy the tree at `local_dir` into `to` on the computer (made if missing; files there are replaced, others
-        kept). `ignore` globs leave out matching paths. A push of the same tree to the same place again on this handle
-        sends nothing."""
+        kept), its directories and modes with it. `ignore` globs leave out matching paths. A push of the same tree to
+        the same place again on this handle sends nothing. The tar is sent as it is made, a piece at a time."""
         local = Path(local_dir)
         if not local.is_dir():
             raise NotADirectoryError(str(local))
-        files = _files_of(local, ignore)
-        digest = files_hash(files)
+        entries = _files_of(local, ignore)
+        files = sum(1 for one in entries if one.kind != "dir")
+        digest = files_hash(entries)
         if self._pushed.get(to) == digest:
-            return Pushed(digest, len(files), 0, True)
-        tar = tar_of(files)
+            return Pushed(digest, files, 0, True)
         push = str(self.call("tar.push.begin", {"path": to})["id"])
-        for at in range(0, len(tar), CHUNK):
-            self.call("tar.push.write", {"id": push, "data": base64.b64encode(tar[at:at + CHUNK]).decode()})
+        upload = _Upload(lambda piece: self.call("tar.push.write", {"id": push, "data": base64.b64encode(piece).decode()}))
+        try:
+            tar_to(entries, upload)
+            upload.finish()
+        except BaseException:
+            # The computer keeps an upload open until it ends: end this one, and raise what stopped it.
+            try:
+                self.call("tar.push.end", {"id": push})
+            except Exception:  # noqa: BLE001 - the first error is the one raised
+                pass
+            raise
         self.call("tar.push.end", {"id": push})
         self._pushed[to] = digest
-        return Pushed(digest, len(files), len(tar), False)
+        return Pushed(digest, files, upload.total, False)
 
     def port(self, port: int) -> JsonObject:
         """A URL that reaches `port` inside the computer, and how it is guarded: {url, auth}."""
@@ -486,6 +571,14 @@ class Computer:
             if error.status not in (404, 410):
                 raise
         self.released = True
+
+
+def _release_quietly(computer: Computer) -> None:
+    """Release on the way out of an error: every release is tried, and the error that got here is the one raised."""
+    try:
+        computer.release()
+    except Exception:  # noqa: BLE001 - the caller raises its own error
+        pass
 
 
 T = TypeVar("T")
@@ -542,17 +635,20 @@ class Computers:
         tried: List[JsonObject] = started.get("tried") or [{}]
         id = str(started["id"] if started.get("state") == "starting" else tried[0].get("run_id", started["id"]))
         deadline = time.monotonic() + start_timeout
-        while True:
-            info = self.backend.get(id)
-            if "run_status" in info:
-                if name is not None:
-                    info.setdefault("name", name)
-                return Computer(self, info)
-            if time.monotonic() > deadline:
-                computer = Computer(self, {**info, "id": id})
-                computer.release()
-                raise TimeoutError(f"computer {id} not up after {start_timeout} s; released")
-            time.sleep(self.poll_s)
+        try:
+            while True:
+                info = self.backend.get(id)
+                if "run_status" in info:
+                    if name is not None:
+                        info.setdefault("name", name)
+                    return Computer(self, info)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"computer {id} not up after {start_timeout} s; released")
+                time.sleep(self.poll_s)
+        except BaseException:
+            # No handle reached the caller, so nothing else would release it: a failed read, the timeout, Ctrl-C.
+            _release_quietly(Computer(self, {"id": id}))
+            raise
 
     def spawn(self, count: int, kind: str = "sandbox", **start: Any) -> List[Computer]:
         """`count` computers started at once, as start() takes them; if any start fails, the others are released."""
@@ -569,7 +665,7 @@ class Computers:
         except BaseException:
             for computer in got:
                 if computer is not None:
-                    computer.release()
+                    _release_quietly(computer)
             raise
         return [computer for computer in got if computer is not None]
 

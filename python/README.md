@@ -116,7 +116,10 @@ with computers.start(gpu="H100!", cpus=8, memory_gb=32, image="registry.example/
 - **Release:** the `with` block releases the computer however it ends. `max_seconds` is enforced by the server, so a
   computer whose launcher died is still let go at its cap.
 - **Waits:** `Process.wait()` waits as long as you ask, in waits of at most 50 seconds, so no request sits silent long
-  enough for a client to cut it.
+  enough for a client to cut it. Once it returns, `stdout` and `stderr` are kept and still read after the release. The
+  computer keeps the last 8 MiB of each stream; `Process.dropped` counts what came before them.
+- **Pushes:** `push()` sends files, symlinks and directories with their modes, a piece at a time. It skips named pipes,
+  sockets and devices.
 - **Other calls:** `computers.list(name=)`, `computers.get(id)`, `computers.spawn(n, ...)` (several at once) and
   `computers.gather(*processes)`.
 - **Older servers:** a server that does not have a feature yet (volumes, a built `Image`, `name`, `max_seconds`,

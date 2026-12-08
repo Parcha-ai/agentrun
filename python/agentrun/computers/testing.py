@@ -13,9 +13,11 @@
 A computer is a directory: its "/" is a temporary folder, `/work` made in it, and each volume a folder of the fake's
 own that every computer naming it shares (fake.volume(name)), so what one run leaves there the next one reads. A
 command runs one of two ways: the first responder whose match fits its argv answers it (a FakeResult, an exit code, or
-None for 0), else it runs here as a subprocess, its cwd the computer's folder for its cwd (default /work). Paths inside
-its argv are this machine's: a command that names a computer's path wants a responder. Files, pushes and process waits
-go through the same protocol calls a server takes, so the SDK's chunking and waiting run as they do live.
+None for 0), else it runs here as a subprocess, its cwd the computer's folder for its cwd (default /work), in a process
+group of its own that a signal, a release or close() ends whole. Paths inside its argv are this machine's: a command
+that names a computer's path wants a responder. Files, pushes and process waits go through the same protocol calls a
+server takes, under the computer's rules (a push makes only files, directories and symlinks, never through a symlink;
+a stream keeps its last 8 MiB), so the SDK's chunking and waiting run as they do live.
 
 The fake keeps the server's rules a launcher's tests rely on: a start under the same idempotency key is the same
 computer; `limits.max_seconds` ends a computer at its cap (fake.advance moves the clock), its commands killed and
@@ -26,16 +28,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import posixpath
 import shutil
+import signal as signals
+import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union, cast
@@ -87,6 +91,16 @@ Match = Union[Sequence[str], Callable[[List[str]], bool]]
 _FIELDS = {"name": ("name", "not_allowed"), "max_seconds": ("limits", "not_allowed"), "volumes": ("needs.volumes", "not_allowed"), "image": ("needs.image", "wrong_type")}
 
 
+RING_BYTES = 8 << 20
+"""What the computer keeps of each stream of a command: its last 8 MiB. A read from before them says how many bytes it
+no longer holds (`dropped`), as the computer does."""
+
+MAX_PUSHES = 8
+"""How many uploads (tar.push.begin, not yet ended) the computer keeps open at once."""
+
+_SIGNALS = {"TERM": signals.SIGTERM, "INT": signals.SIGINT, "HUP": signals.SIGHUP, "KILL": signals.SIGKILL}
+
+
 class _Process:
     def __init__(self, popen: Optional["subprocess.Popen[bytes]"], out: Path, result: Optional[FakeResult]) -> None:
         self.popen = popen
@@ -107,18 +121,38 @@ class _Process:
                 code = self.popen.wait(timeout=max(seconds, 0))
             except subprocess.TimeoutExpired:
                 return {"running": True, "exitCode": None, "signal": None}
-            return {"running": False, "exitCode": code if code >= 0 else None, "signal": self.signal or (None if code >= 0 else "KILL")}
+            return {"running": False, "exitCode": code if code >= 0 else None, "signal": None if code >= 0 else signals.Signals(-code).name[3:]}
         if not self.ended.wait(timeout=max(seconds, 0)):
             return {"running": True, "exitCode": None, "signal": None}
         assert self.result is not None
         return {"running": False, "exitCode": None if self.signal else self.result.exit_code, "signal": self.signal}
 
-    def kill(self, signal: str) -> None:
-        self.signal = signal
-        if self.popen is not None and self.popen.poll() is None:
-            self.popen.kill() if signal == "KILL" else self.popen.terminate()
+    def kill(self, name: str) -> None:
+        """Send `name` to the command's group, as the computer does (a responder's command just ends by it). KILL
+        returns once the whole group has ended."""
+        if self.popen is None:
+            if not self.ended.is_set():
+                self.signal = name
+                self.ended.set()
+            return
+        try:
+            os.killpg(self.popen.pid, _SIGNALS[name])
+        except ProcessLookupError:
+            return
+        if name == "KILL":
             self.popen.wait()
-        self.ended.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(self.popen.pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.01)
+
+    def stop(self) -> None:
+        """End the command and everything it started in its group, the leader gone or not."""
+        if self.popen is not None or self.running():
+            self.kill("KILL")
 
     def running(self) -> bool:
         return self.popen.poll() is None if self.popen is not None else not self.ended.is_set()
@@ -131,7 +165,8 @@ class _Machine:
         self.info = info
         self.born = born
         self.processes: Dict[str, _Process] = {}
-        self.pushes: Dict[str, Tuple[str, io.BytesIO]] = {}
+        self.pushes: Dict[str, Tuple[str, Path]] = {}
+        self.uploads = 0
 
     def path(self, path: str) -> Path:
         clean = posixpath.normpath(posixpath.join("/work", path))
@@ -252,7 +287,8 @@ class _FakeBackend:
         self._machine(id, route="POST /computers/held/{id}/ports")
         if "port" in self.unsupported:
             raise NotSupportedYet("port()", "POST /computers/held/{id}/ports", "no route")
-        return {"url": f"http://127.0.0.1:{port}", "auth": {"kind": "none"}}
+        # A name under .invalid (RFC 2606): the fake opens nothing, and no URL it gives reaches anything.
+        return {"url": f"https://{id}-{port}.fake.invalid/", "auth": {"kind": "none"}}
 
     # ---- protocol calls
 
@@ -278,25 +314,38 @@ class _FakeBackend:
         return {"size": path.stat().st_size}
 
     def _tar_push_begin(self, machine: _Machine, params: JsonObject) -> JsonObject:
-        push = f"t{len(machine.pushes) + 1}"
-        machine.pushes[push] = (params["path"], io.BytesIO())
+        if len(machine.pushes) >= MAX_PUSHES:
+            raise _Refused("limit", f"a connection has at most {MAX_PUSHES} pushes open: end one first")
+        machine.uploads += 1
+        push = f"t{machine.uploads}"
+        spool = self.root / "uploads" / machine.id / push
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        spool.write_bytes(b"")
+        machine.pushes[push] = (params["path"], spool)
         return {"id": push}
 
     def _tar_push_write(self, machine: _Machine, params: JsonObject) -> JsonObject:
-        machine.pushes[params["id"]][1].write(base64.b64decode(params["data"]))
+        with machine.pushes[self._push(machine, params)][1].open("ab") as f:
+            f.write(base64.b64decode(params["data"]))
         return {}
 
     def _tar_push_end(self, machine: _Machine, params: JsonObject) -> JsonObject:
-        at, data = machine.pushes.pop(params["id"])
+        at, spool = machine.pushes.pop(self._push(machine, params))
         target = machine.path(at)
         target.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(data.getvalue())) as archive:
-            members = archive.getmembers()
-            for member in members:
-                if member.name.startswith("/") or ".." in member.name.split("/"):
-                    raise _Refused("invalid", f"tar entry {member.name} leaves the directory")
-            archive.extractall(target, members)
-        return {"entries": len(members)}
+        try:
+            with spool.open("rb") as f, tarfile.open(fileobj=f, mode="r|") as archive:
+                return {"entries": _extract(archive, Path(os.path.realpath(target)))}
+        except tarfile.TarError as error:
+            raise _Refused("invalid", f"the archive cannot be read: {error}") from None
+        finally:
+            spool.unlink()
+
+    @staticmethod
+    def _push(machine: _Machine, params: JsonObject) -> str:
+        if params["id"] not in machine.pushes:
+            raise _Refused("not_found", f"no push {params['id']!r} on this connection: it ended, failed, or was never begun")
+        return str(params["id"])
 
     def _process_wait(self, machine: _Machine, params: JsonObject) -> JsonObject:
         return self._process(machine, params).wait(int(params["timeoutMs"]) / 1000)
@@ -304,9 +353,12 @@ class _FakeBackend:
     def _process_read(self, machine: _Machine, params: JsonObject) -> JsonObject:
         process = self._process(machine, params)
         data = (process.out / params["stream"]).read_bytes()
-        offset = int(params["offset"])
+        # The computer keeps a stream's last RING_BYTES: a read from before them starts at the first it holds.
+        held = max(len(data) - RING_BYTES, 0)
+        offset = max(int(params["offset"]), held)
         piece = data[offset:offset + min(int(params.get("maxBytes", CHUNK)), CHUNK)]
-        return {"data": base64.b64encode(piece).decode(), "nextOffset": offset + len(piece), "dropped": 0, "exited": not process.running() and offset + len(piece) >= len(data), "size": len(data)}
+        return {"data": base64.b64encode(piece).decode(), "nextOffset": offset + len(piece), "dropped": offset - int(params["offset"]),
+                "exited": not process.running() and offset + len(piece) >= len(data), "size": len(data)}
 
     def _process_signal(self, machine: _Machine, params: JsonObject) -> JsonObject:
         self._process(machine, params).kill(params["signal"])
@@ -345,8 +397,7 @@ class _FakeBackend:
         if machine.info["state"] == "released":
             return
         for process in machine.processes.values():
-            if process.running():
-                process.kill("KILL")
+            process.stop()
         machine.info.update(state="released", run_status="canceled", ended_by=why)
 
 
@@ -354,6 +405,69 @@ class _Refused(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+_KINDS = {tarfile.REGTYPE: "file", tarfile.AREGTYPE: "file", tarfile.DIRTYPE: "dir", tarfile.SYMTYPE: "link"}
+
+
+def _extract(archive: tarfile.TarFile, root: Path) -> int:
+    """tar.push.end's extraction, the computer's rules: only files, directories and symlinks; no entry outside `root`,
+    and nothing written through a symlink (a file or link replaces what is there by a rename, never following it); a
+    directory's mode applied once the archive ends. The count of entries written."""
+    entries = 0
+    dirs: Dict[Path, int] = {}
+    try:
+        for member in archive:
+            kind = _KINDS.get(member.type)
+            if kind is None:
+                raise _Refused("invalid", f"entry {member.name!r} has type {member.type.decode()!r}: a push makes only files, directories and symlinks")
+            if member.name.startswith("/") or ".." in member.name.split("/"):
+                raise _Refused("denied", f"entry {member.name!r} is outside the target directory")
+            name = posixpath.normpath(member.name)
+            if name == ".":
+                continue
+            parts = name.split("/")
+            parent = root
+            for part in parts[:-1]:
+                parent = parent / part
+                try:
+                    on_way = os.lstat(parent)
+                except FileNotFoundError:
+                    parent.mkdir(mode=0o755)
+                    parent.chmod(0o755)
+                    continue
+                if not stat.S_ISDIR(on_way.st_mode):
+                    raise _Refused("denied", f"entry {member.name!r} is outside the target directory: a symlink or a file is on its way")
+            leaf = parent / parts[-1]
+            try:
+                there: Optional[os.stat_result] = os.lstat(leaf)
+            except FileNotFoundError:
+                there = None
+            if there is not None and stat.S_ISDIR(there.st_mode) != (kind == "dir"):
+                raise _Refused("exists", f"entry {member.name!r} meets a {'directory' if stat.S_ISDIR(there.st_mode) else 'file'} already there")
+            perm = member.mode & 0o777
+            if kind == "dir":
+                if there is None:
+                    leaf.mkdir(mode=0o700)
+                leaf.chmod(perm | 0o700)
+                dirs[leaf] = perm
+            else:
+                temp = parent / f".fake-tmp-{uuid.uuid4().hex}"
+                if kind == "link":
+                    os.symlink(member.linkname, temp)
+                else:
+                    source = archive.extractfile(member)
+                    assert source is not None
+                    with temp.open("xb") as out:
+                        shutil.copyfileobj(source, out)
+                    temp.chmod(perm)
+                    os.utime(temp, (member.mtime, member.mtime))
+                os.replace(temp, leaf)
+            entries += 1
+    finally:
+        for path in sorted(dirs, key=lambda one: -len(one.parts)):
+            path.chmod(dirs[path])
+    return entries
 
 
 class FakeComputers(Computers):
@@ -402,11 +516,10 @@ class FakeComputers(Computers):
         return [id for id, machine in self._fake.machines.items() if self._fake.tick(machine).info["state"] != "released"]
 
     def close(self) -> None:
-        """Kill what still runs and remove the fake's folders."""
+        """Kill what still runs (each command's whole group) and remove the fake's folders."""
         for machine in self._fake.machines.values():
             for process in machine.processes.values():
-                if process.running():
-                    process.kill("KILL")
+                process.stop()
         shutil.rmtree(self.root, ignore_errors=True)
 
     def __enter__(self) -> "FakeComputers":
