@@ -3004,7 +3004,7 @@ export const COMMANDS = [
         "name": "q",
         "type": "string",
         "required": false,
-        "description": "Search text, as fal's catalog searches it (a name, a vendor, a family)."
+        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
       },
       {
         "name": "category",
@@ -3026,13 +3026,13 @@ export const COMMANDS = [
           "video-to-text"
         ],
         "required": false,
-        "description": "One category of fal's catalog."
+        "description": "One category of fal's catalog (a server's own fal key alone)."
       },
       {
         "name": "cursor",
         "type": "string",
         "required": false,
-        "description": "A later page: an answer's `next_cursor`."
+        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
       }
     ],
     "headers": [],
@@ -3042,7 +3042,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing"
+    "summary": "The fal models an agent can pick: priced models alone, read-only; stores nothing"
   },
   {
     "command": [

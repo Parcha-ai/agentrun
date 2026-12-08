@@ -143,15 +143,15 @@ const writeKeyOf = (node: Record<string, unknown>): unknown => (node.node === "r
  *  write in the body is in the answer. */
 const WHOLE = Symbol("whole state");
 
-/** Why a draft's answer is not written on the agent's own model: each model node that writes the state key its
- *  output.path reads (its answering step) and names tier "fast", one line each, in words the compile retry acts on. A
- *  composed workflow node that writes it answers with its own workflow's answering step, held to the same; a map that
- *  writes it collects each item's result (the DSL's map: its resultPath's key in the item's state, else its body's `as`,
- *  else the item's whole state), so the body's step writing that is the answering one. A map body's other writes stay in
- *  its item and are never the answer; a loop's body writes the state around it. Legwork on fast and an answer on strong
- *  pass. Out of sample (H1), the same answering step on the fast model scored 8.5-9.6 points lower than on the agent's. */
-export function answerTierProblems(doc: unknown): string[] {
-  const problems: string[] = [];
+/** A workflow's answering steps: each model node that writes the state key its output.path reads, in the document's
+ *  order, with that output.path (the workflow's, or a composed workflow's own). A composed workflow node that writes it
+ *  answers with its own workflow's answering step; a map that writes it collects each item's result (the DSL's map: its
+ *  resultPath's key in the item's state, else its body's `as`, else the item's whole state), so the body's step writing
+ *  that is the answering one. A map body's other writes stay in its item and are never the answer; a loop's body writes
+ *  the state around it. Each node is the document's own object: what answerTierProblems reads and a step-down
+ *  (learn/step-down.ts stepDownText) moves to the fast tier. */
+export function answeringSteps(doc: unknown): { readonly node: Record<string, unknown>; readonly path: string }[] {
+  const steps: { node: Record<string, unknown>; path: string }[] = [];
   const answered = (workflow: unknown): void => {
     const path = (workflow as { output?: { path?: unknown } } | null)?.output?.path;
     if (typeof path !== "string" || !path) return;
@@ -165,15 +165,22 @@ export function answerTierProblems(doc: unknown): string[] {
         const bodyAs = isNode(node.body) && typeof node.body.as === "string" && node.body.as ? node.body.as : undefined;
         return walk(node.body, result ?? bodyAs ?? WHOLE);
       }
-      if (TIERED_KINDS.has(node.node as string) && node.tier === "fast" && writes) {
-        problems.push(`the ${node.node as string} step ${JSON.stringify(String(node.label ?? "(no label)").slice(0, 64))} writes the answer (output.path ${JSON.stringify(path.slice(0, 64))}) on tier "fast": the answering node runs on the agent's model: drop its tier`);
-      }
+      if (TIERED_KINDS.has(node.node as string) && writes) steps.push({ node, path });
       for (const child of childNodes(node)) walk(child, key);
     };
     walk((workflow as { root?: unknown } | null)?.root, path.split(".")[0]);
   };
   answered(doc);
-  return problems;
+  return steps;
+}
+
+/** Why a draft's answer is not written on the agent's own model: each answering step (answeringSteps) that names tier
+ *  "fast", one line each, in words the compile retry acts on. Legwork on fast and an answer on strong pass. Out of
+ *  sample (H1), the same answering step on the fast model scored 8.5-9.6 points lower than on the agent's: only a
+ *  promoted revision's opt-in step-down (learn/step-down.ts), checked and audited against the agent's own answers,
+ *  answers there. */
+export function answerTierProblems(doc: unknown): string[] {
+  return answeringSteps(doc).filter(({ node }) => node.tier === "fast").map(({ node, path }) => `the ${node.node as string} step ${JSON.stringify(String(node.label ?? "(no label)").slice(0, 64))} writes the answer (output.path ${JSON.stringify(path.slice(0, 64))}) on tier "fast": the answering node runs on the agent's model: drop its tier`);
 }
 
 /** The key each page mark stands for (pageStateOf). */

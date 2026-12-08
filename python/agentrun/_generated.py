@@ -558,6 +558,11 @@ __all__ = [
     "GetRunLearningDiffResponseFilesItem",
     "GetRunLearningResponse",
     "GetRunLearningResponseObject",
+    "GetRunLearningResponseObjectCompile1",
+    "GetRunLearningResponseObjectCompile2",
+    "GetRunLearningResponseObjectCompile3",
+    "GetRunLearningResponseObjectCompile4",
+    "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
     "GetRunLearningResponseObjectGraded",
@@ -853,6 +858,7 @@ __all__ = [
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueAgent",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsFieldsValueGrade",
     "ListLearningPromotionsResponsePromotionsItemCheckTurnsOutcomes",
+    "ListLearningPromotionsResponsePromotionsItemStepDown",
     "ListLearningPromotionsResponseServingItem",
     "ListLearningPromotionsResponseServingItemAudit",
     "ListLearningPromotionsResponseServingItemChampion",
@@ -1191,6 +1197,12 @@ __all__ = [
     "RunLearningReceiptItemsItem1",
     "RunLearningReceiptItemsItem10",
     "RunLearningReceiptItemsItem11",
+    "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem13",
+    "RunLearningReceiptItemsItem14",
+    "RunLearningReceiptItemsItem15",
+    "RunLearningReceiptItemsItem16",
+    "RunLearningReceiptItemsItem17",
     "RunLearningReceiptItemsItem2",
     "RunLearningReceiptItemsItem3",
     "RunLearningReceiptItemsItem4",
@@ -1889,7 +1901,7 @@ class DefinitionToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -1971,6 +1983,7 @@ class DefinitionLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class Source(TypedDict):
@@ -2413,7 +2426,7 @@ class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
 
 class DefinitionInputToolSettingsFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -2495,6 +2508,7 @@ class DefinitionInputLearning(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 SkillFiles: TypeAlias = "dict[str, str]"
@@ -3006,6 +3020,7 @@ class ListLearningPromotionsResponsePromotionsItem(_ListLearningPromotionsRespon
     replay_id: str
     commit: str
     via: Literal["sdk"]
+    step_down: ListLearningPromotionsResponsePromotionsItemStepDown
     audit: ListLearningPromotionsResponsePromotionsItemAudit
 
 
@@ -3165,6 +3180,9 @@ class _ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemEx
 
 class ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItem(_ListLearningPromotionsResponsePromotionsItemCheckTurnsDisagreementsItemExpectedItemRequired, total=False):
     value: str
+
+
+ListLearningPromotionsResponsePromotionsItemStepDown = TypedDict("ListLearningPromotionsResponsePromotionsItemStepDown", {"from": "str"})
 
 
 class _ListLearningPromotionsResponsePromotionsItemAuditRequired(TypedDict):
@@ -3991,7 +4009,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -6572,20 +6590,25 @@ class ListComputersResponseKindsItemProvidersItemPersistent(TypedDict, total=Fal
 
 
 class _ListFalModelsResponseRequired(TypedDict):
+    route: Literal["gateway", "direct", "none"]
     models: list[ListFalModelsResponseModelsItem]
 
 
 class ListFalModelsResponse(_ListFalModelsResponseRequired, total=False):
+    pricing: str
     next_cursor: str
+    note: str
 
 
 class _ListFalModelsResponseModelsItemRequired(TypedDict):
     id: str
-    name: str
-    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
 
 
 class ListFalModelsResponseModelsItem(_ListFalModelsResponseModelsItemRequired, total=False):
+    price_usd: float
+    name: str
+    priced_by: Literal["length", "count"]
+    category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"]
     featured: Literal[True]
     retires_at: str
     replacement: str
@@ -7050,7 +7073,7 @@ class RunLearningWorkDroppedItem(TypedDict):
 
 class RunLearningReceipt(TypedDict):
     text: str
-    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11]
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17]
 
 
 class RunLearningReceiptItemsItem1(TypedDict):
@@ -7123,8 +7146,49 @@ class RunLearningReceiptItemsItem10(TypedDict):
 
 
 class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class RunLearningReceiptItemsItem12(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept_nothing"]
+    drafts: int
+
+
+class RunLearningReceiptItemsItem13(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class RunLearningReceiptItemsItem14(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["errored"]
+
+
+class _RunLearningReceiptItemsItem15Required(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["not_due"]
+
+
+class RunLearningReceiptItemsItem15(_RunLearningReceiptItemsItem15Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
+
+
+class RunLearningReceiptItemsItem16(TypedDict):
     kind: Literal["learning_cost_usd"]
     usd: float | None
+
+
+class RunLearningReceiptItemsItem17(TypedDict):
+    kind: Literal["answer_step_down"]
+    workflow: str
+    state: Literal["served", "checking", "fell_back"]
 
 
 class RunWorkflow(TypedDict):
@@ -9205,6 +9269,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
+    compile: GetRunLearningResponseObjectCompile1 | GetRunLearningResponseObjectCompile2 | GetRunLearningResponseObjectCompile3 | GetRunLearningResponseObjectCompile4 | GetRunLearningResponseObjectCompile5 | None
     used: GetRunLearningResponseObjectUsed
 
 
@@ -9245,6 +9310,38 @@ class GetRunLearningResponseObjectCompiled(TypedDict):
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class GetRunLearningResponseObjectCompile1(TypedDict):
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class GetRunLearningResponseObjectCompile2(TypedDict):
+    outcome: Literal["kept_nothing"]
+    drafts: int
+    first_error: str | None
+
+
+class GetRunLearningResponseObjectCompile3(TypedDict):
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class GetRunLearningResponseObjectCompile4(TypedDict):
+    outcome: Literal["errored"]
+    reason: str
+
+
+class _GetRunLearningResponseObjectCompile5Required(TypedDict):
+    outcome: Literal["not_due"]
+
+
+class GetRunLearningResponseObjectCompile5(_GetRunLearningResponseObjectCompile5Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
 
 
 class GetRunLearningResponseObjectUsed(TypedDict):
@@ -9455,6 +9552,7 @@ class RunCreateLearningSettings(TypedDict, total=False):
     stop_window: int
     repick: bool
     repick_max_chars: int
+    answer_step_down: bool
 
 
 class RunCreateArchilDisk(TypedDict):
@@ -10422,7 +10520,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -11015,7 +11113,7 @@ class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -11198,7 +11296,7 @@ class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
 
 
 class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -11361,7 +11459,7 @@ class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
 
 
 class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
-    models: dict[str, float]
+    models: list[str] | dict[str, float]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
@@ -11442,7 +11540,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
     kind: Literal["tool", "model", "vault"]
     label: str
     unlocks: list[str]
@@ -14523,7 +14621,7 @@ class LocalResource(Group):
         return self._call("listComputers", (), None, None, timeout=timeout)
 
     def list_fal_models(self, *, q: str | None = None, category: Literal["text-to-image", "image-to-image", "text-to-video", "image-to-video", "video-to-video", "audio-to-video", "text-to-audio", "audio-to-audio", "video-to-audio", "text-to-speech", "speech-to-speech", "speech-to-text", "audio-to-text", "video-to-text"] | None = None, cursor: str | None = None, timeout: float | None = None) -> ListFalModelsResponse:
-        """The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models)."""
+        """The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models)."""
         return self._call("listFalModels", (), None, {"q": q, "category": category, "cursor": cursor}, timeout=timeout)
 
     def list_git_hub_repositories(self, *, timeout: float | None = None) -> ListGitHubRepositoriesResponse:

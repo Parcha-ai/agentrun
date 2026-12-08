@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const { migrate, migrationsIn, openPostgresStore, runnerFloorOf } = await import("../dist/store/index.js");
+/** The floor this build's migrations leave: the version of the last one marked "-- runners: breaking". */
+const lastBreaking = () => Math.max(...migrationsIn().filter((m) => m.breaking).map((m) => m.version));
 
 /** A schema at 0041 with one agent, revision and run handed back (retry) by the build before, its attempt with no fault. */
 async function atBefore(t) {
@@ -26,7 +28,7 @@ async function atBefore(t) {
 
 const checkValidated = async (sql) => (await sql.query("SELECT convalidated FROM pg_constraint WHERE conrelid = 'run_attempts'::regclass AND conname = 'run_attempts_fault_check'")).rows.map((row) => row.convalidated);
 
-test("Postgres migration 0042 adds run_attempts.fault to a store at 0041: an attempt kept from before has none, a claim after it counts none for it, and the floor stays at 39", postgresOnly("the upgrade from 0041"), async (t) => {
+test("Postgres migration 0042 adds run_attempts.fault to a store at 0041: an attempt kept from before has none, a claim after it counts none for it, and the floor stays the last breaking migration's", postgresOnly("the upgrade from 0041"), async (t) => {
   const { schema, sql } = await atBefore(t);
   const column = async () => (await sql.query("SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'run_attempts' AND column_name = 'fault'", [schema])).rowCount;
   assert.deepEqual([(await sql.query("SELECT schema_version FROM store_meta")).rows[0].schema_version, await column()], [41, 0], "the build before: version 41, no fault");
@@ -35,7 +37,7 @@ test("Postgres migration 0042 adds run_attempts.fault to a store at 0041: an att
   t.after(() => store.close());
   assert.equal(await column(), 1, "this build's server adds the column");
   assert.deepEqual((await sql.query("SELECT name, runners_breaking FROM schema_migrations WHERE version = 42")).rows, [{ name: "run_attempts_fault", runners_breaking: false }]);
-  assert.deepEqual((await runnerFloorOf(sql, schema)).runnerFloor, 39, "additive: the floor stays where the panes put it");
+  assert.deepEqual((await runnerFloorOf(sql, schema)).runnerFloor, lastBreaking(), "additive: the floor stays the last breaking migration's");
   assert.deepEqual((await sql.query("SELECT run_id, cut, died, fault FROM run_attempts")).rows, [{ run_id: "run-kept", cut: "retry", died: null, fault: null }], "the kept attempt, as it was, with no fault");
   assert.deepEqual(await checkValidated(sql), [true], "the server's open validated its check, after the migration's transaction");
 

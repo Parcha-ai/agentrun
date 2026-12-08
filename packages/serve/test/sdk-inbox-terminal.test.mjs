@@ -159,8 +159,13 @@ test("SDK durable error closure rejects a completion whose API write was already
   await writing.promise;
   const claim = await store.claim(id, "early-error", { leaseMs: 60_000 });
   const reader = proxy(store, { runs: proxy(store.runs, { get: async () => { throw new Error("Synthetic initial source read failed."); } }) });
-  assert.equal((await f.loop(reader).start(claim)).state, "failed"); write.resolve();
+  const end = await f.loop(reader).start(claim);
+  assert.equal(end.state, "failed"); write.resolve();
   assert.equal((await request).error?.code, "not_continuable"); await failedUnknown(f);
+  // Its class, on the loop's end and on the end the run's error is served from.
+  assert.equal(end.error.cause, "harness_error");
+  const ended = (await runEntries(store, id, BACKGROUND_CONTEXT)).find(e => e.kind === "agentrun.end");
+  assert.equal(ended.data.cause, "harness_error", JSON.stringify(ended.data));
 });
 
 test("SDK failed completed-end commit preserves accepted answer and usage for reclaim", async t => {

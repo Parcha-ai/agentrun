@@ -41,6 +41,7 @@ import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
@@ -52,6 +53,7 @@ import type { CodexBox } from "./codex-attach.js";
 import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
+import { failureOf } from "./failure-of.js";
 import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -177,7 +179,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               }
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
               const result = await journal.commit([writes], () => {}, writeCtx);
-              if (!result.stored) throw result.refused;
+              if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
             const written = sequence.then(write);
@@ -532,6 +534,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
+              // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is
+              // read-only (workspace/desk-write.ts).
+              ...(paneDisk !== undefined && archil !== undefined ? { desk: deskWriter(archil.disk, run.agentId) } : {}),
               journal: (kind, data) => append(kind, data),
               // A web call or a call of the agent's server is the session's work while it runs, as a model request is.
               work: clock.work,
@@ -840,8 +845,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             if (sessionEnd !== undefined) {
               const message = redact(sessionEnd);
               host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
-              await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, ...patch });
-              return { state: "failed" as const, error: { code: "pane_ended", message } };
+              // Its class, kept on the end the run's error is served from: the pane's CLI session ended on its own.
+              await append(KINDS.end, { state: "failed", error: message, cause: "harness_error" as const }, { state: "failed", outcome: null, summary: message, ...patch });
+              return { state: "failed" as const, error: { code: "pane_ended", message, cause: "harness_error" as const } };
             }
             const summary = `Nothing used the session for ${Math.round(idleMs / 60_000)} min: attach to wake it.`;
             await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
@@ -861,8 +867,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             // Said in the runner's log as well as on the run's row: a pane that never came up has no other trace there.
             host.log?.(`pane ${claim.runId}: ${name} failed: ${message}`);
-            await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
-            return { state: "failed" as const, error: { code: "pane_failed", message } };
+            // Its class by what it caught (failure-of.ts), else the pane's CLI's own.
+            const cause = failureOf(error, "harness_error");
+            await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
+            return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.

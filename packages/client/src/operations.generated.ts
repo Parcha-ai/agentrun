@@ -234,7 +234,7 @@ export type DefinitionInput = {
     };
     fal?: {
       permission?: "allow" | "ask" | "deny";
-      models?: Record<string, number>;
+      models?: Array<string> | Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -303,6 +303,7 @@ export type DefinitionInput = {
     stop_window?: number;
     repick?: boolean;
     repick_max_chars?: number;
+    answer_step_down?: boolean;
   };
   checkout?: "pull_request" | "repository" | "none";
   max_requests?: number;
@@ -659,7 +660,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
   };
   limit?: "usd" | "requests";
 };
@@ -1024,8 +1025,34 @@ export type Run = {
       what: "compile" | "draft" | "check";
       n: number;
     } | {
+      kind: "compile";
+      outcome: "kept";
+      workflow: string;
+      digest: string | null;
+    } | {
+      kind: "compile";
+      outcome: "kept_nothing";
+      drafts: number;
+    } | {
+      kind: "compile";
+      outcome: "refused";
+      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+    } | {
+      kind: "compile";
+      outcome: "errored";
+    } | {
+      kind: "compile";
+      outcome: "not_due";
+      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+      runs?: number;
+      compile_after?: number;
+    } | {
       kind: "learning_cost_usd";
       usd: number | null;
+    } | {
+      kind: "answer_step_down";
+      workflow: string;
+      state: "served" | "checking" | "fell_back";
     }>;
   } | null;
   path?: "agent" | "handed_back" | "workflow" | "replay" | "audit" | null;
@@ -1206,6 +1233,7 @@ export type RunCreate = {
       stop_window?: number;
       repick?: boolean;
       repick_max_chars?: number;
+      answer_step_down?: boolean;
     };
   };
   repo?: string;
@@ -1487,7 +1515,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -2220,6 +2248,9 @@ export type ListLearningPromotionsResponse = {
     replay_id?: string;
     commit?: string;
     via?: "sdk";
+    step_down?: {
+      from: string;
+    };
     audit?: {
       window: number;
       disagree: number;
@@ -4508,22 +4539,27 @@ export type ListComputersResponse = {
   }>;
 };
 
-/** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+/** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
 export interface ListFalModelsParams {
   q?: string;
   category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
   cursor?: string;
 }
 export type ListFalModelsResponse = {
+  route: "gateway" | "direct" | "none";
   models: Array<{
     id: string;
-    name: string;
-    category: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    price_usd?: number;
+    name?: string;
+    priced_by?: "length" | "count";
+    category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
     featured?: true;
     retires_at?: string;
     replacement?: string;
   }>;
+  pricing?: string;
   next_cursor?: string;
+  note?: string;
 };
 
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
@@ -6040,6 +6076,26 @@ export type GetRunLearningResponse = {
     promoted: boolean | null;
   } | null;
   draft_errors: Array<string>;
+  compile: {
+    outcome: "kept";
+    workflow: string;
+    digest: string | null;
+  } | {
+    outcome: "kept_nothing";
+    drafts: number;
+    first_error: string | null;
+  } | {
+    outcome: "refused";
+    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+  } | {
+    outcome: "errored";
+    reason: string;
+  } | {
+    outcome: "not_due";
+    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+    runs?: number;
+    compile_after?: number;
+  } | null;
   used: {
     workflows: Array<{
       name: string;
@@ -6852,7 +6908,7 @@ export type GetTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -6978,7 +7034,7 @@ export type ImportTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7097,7 +7153,7 @@ export type ListTemplatesResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7168,7 +7224,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -9194,7 +9250,7 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
-      /** The fal image, video and audio models an agent can pick, from fal's own catalog; stores nothing (GET /settings/fal/models). */
+      /** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
       listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
