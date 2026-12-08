@@ -291,6 +291,9 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
   // The probe held (a failed one would have thrown): the stand-in said tier B, and agy runs without the jail, saying so.
   assert.equal(session.isolation.tier, "none");
   assert.match(session.isolation.why ?? "", /the jail here would give tier B/, JSON.stringify(session.isolation));
+  // Its network stays open, in its own words: the network-only jail takes no listening socket either, so it is never
+  // probed for one.
+  assert.deepEqual(session.isolation.network, { held: false, why: "it listens, and the network-only jail takes no listening socket either" });
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the sandbox shell is in place before any terminal starts");
 });
 

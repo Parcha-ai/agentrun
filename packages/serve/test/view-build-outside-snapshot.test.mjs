@@ -3,6 +3,7 @@
 // render. These pin what that keeps and what it promises:
 // - the oracle: over a corpus of runs, the view built outside the snapshot is byte-equal to the view built inside one
 //   (the old path, reads and build in one snapshot, as readAheadTest.inside builds it), and no read the build makes was missed;
+// - the same oracle for an answer kept in memory (kept-answers.ts);
 // - no transaction is open while any of a view's timelines renders;
 // - one render of the run's timeline in the common case, two when a structured answer or a cut final answer asks for the
 //   run whole (the two share one Whole), and one journal read;
@@ -18,6 +19,7 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 const { viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { timelineRenders, Whole, WholeRefused } = await import("../dist/store-reads/journal.js");
+const { KeptAnswers } = await import("../dist/kept-answers.js");
 const { timelineOf, timelineOfYielding, TIMELINE_YIELD_EVERY } = await import("../dist/timeline/index.js");
 
 const context = BACKGROUND_CONTEXT;
@@ -320,6 +322,27 @@ for (const name of Object.keys(CORPUS)) {
           assert.ok(now.some((row) => row.trigger?.name === "Hook relay"), "the trigger a marker named, named as it is now");
         }
       });
+    }
+  });
+}
+
+for (const name of Object.keys(CORPUS)) {
+  test(`the kept answer's oracle (${name}): the view and the rows served from memory are byte-equal to the ones built again, and no build ran for them`, async (t) => {
+    const held = name === "long-held" ? [KEY] : [];
+    const store = await corpusRun(t, name);
+    const kept = new KeptAnswers({ store, serverSecrets: () => held }, (sources) => sources);
+    for (const [key, build] of [
+      ["view", (from) => viewOverStore(from.store, "run-1", { ...depsOf(held), serverSecrets: from.serverSecrets })],
+      ["rows", (from) => servedTimelineRows({ ...timelineDeps(held), serverSecrets: from.serverSecrets }, from.store, "run-1", context, false)],
+      ["whole rows", (from) => servedTimelineRows({ ...timelineDeps(held), serverSecrets: from.serverSecrets }, from.store, "run-1", context, true)],
+    ]) {
+      let builds = 0;
+      const read = () => kept.read("run-1", key, async (from) => (builds++, { body: await build(from), final: true }));
+      const first = String(await read());
+      const second = String(await read());
+      assert.equal(builds, 1, `${key}: the second read is the kept one`);
+      assert.equal(second, first);
+      assert.equal(second, JSON.stringify(await build({ store, serverSecrets: () => held })), `${key}: as built with nothing kept`);
     }
   });
 }

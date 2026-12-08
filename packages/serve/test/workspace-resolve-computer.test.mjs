@@ -381,7 +381,7 @@ test("start: a computer that cannot be had fails as computer_unavailable, in ser
   const resolved = await resolveComputer({ kind: "desktop", provider: "e2b" }, 2, KIND_REGISTRY, side);
   const lines = [];
   const tell = { runId: "run-1", log: (line) => lines.push(line) };
-  await assert.rejects(resolved.start({ workspace: localWorkspace(scratch()), check: { readBackOf }, held: {}, tell }), (error) => error.code === "computer_unavailable" && error.message === "E2B could not start a desktop computer: E2B couldn't be reached. Try again, or pick another place in Settings.");
+  await assert.rejects(resolved.start({ workspace: localWorkspace(scratch()), check: { readBackOf }, held: {}, tell }), (error) => error.code === "computer_unavailable" && error.message === "computer_unavailable: E2B could not start a desktop computer: E2B couldn't be reached. Try again, or pick another place in Settings.");
   assert.deepEqual(lines, ["run run-1 claim: down: E2B answered 503: no capacity"]);
 });
 
@@ -401,7 +401,8 @@ test("start: a Docker launch that fails where no daemon answers is refused in th
   const start = async (side) => (await resolveComputer({ kind: "sandbox", provider: "docker" }, 1, KINDS, side)).start({ workspace: localWorkspace(scratch()), check: { readBackOf } });
   await assert.rejects(start(failing(async () => ({ up: false, absent: true, reason: "exit 1" }))), (error) => error.code === "computer_unavailable" && error.message === NO_DOCKER);
   // "Cannot connect to the Docker daemon", by the one text table: down.
-  const DOWN = "Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.";
+  // A provider not reached begins with its code, as a run's end it serves as computer_unavailable, reason unreached.
+  const DOWN = "computer_unavailable: Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.";
   await assert.rejects(start(failing(async () => ({ up: true }))), (error) => error.code === "computer_unavailable" && error.message === DOWN);
   await assert.rejects(start(failing(undefined)), (error) => error.message === DOWN, "no daemon check: serve's sentence for the launch's failure");
 });

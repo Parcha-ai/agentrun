@@ -29,7 +29,7 @@ const scratch = () => {
   return dir;
 };
 const TIMEOUTS = { requestMs: 2_000, createMs: 400, uploadMs: 2_000, execMs: 2_000, helloMs: 300, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 200, listedStableMs: 0, mountMs: 2_000 };
-const FAST = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
+const FAST = { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 };
 
 /** A hosted provider over the fake host whose first machine fails as `first` says; `live` holds, at each create, how
  *  many of the run's machines were up. */

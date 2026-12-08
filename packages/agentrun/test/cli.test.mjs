@@ -416,6 +416,11 @@ test("header parameters are flags; a required one is checked; a raw body goes as
   assert.equal(fielded.code, 0, fielded.err);
   assert.equal(server.requests.at(-1).headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(server.requests.at(-1).body.toString()), { content: "Use bun." });
+  // fs rm deletes one file, its path's slashes kept.
+  const removed = await run(env, ["fs", "rm", "desk/notes/probe.sh", ...at], { extra });
+  assert.equal(removed.code, 0, removed.err);
+  assert.equal(server.requests.at(-1).method, "DELETE");
+  assert.equal(server.requests.at(-1).url, "/v2/workspace/disk/files/desk/notes/probe.sh");
 
   const big = '{ "input": {"n": 9007199254740993} }';
   assert.equal((await run(env, ["runs", "start", "a", "--body", big, ...at], { extra })).code, 0);

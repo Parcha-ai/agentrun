@@ -32,7 +32,7 @@ import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUs
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
-import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
+import { CapacityRefused, capacityEnd, unreachedEnd } from "../computer-capacity.js";
 import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
@@ -735,6 +735,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A provider that binds a folder of this machine (Docker) whose daemon does not answer: the one wording.
         const said = entry.mounts.includes("bind") && side.daemon ? await side.daemon(entry.id).catch(() => undefined) : undefined;
         if (said && !said.up && said.absent) return unavailable(noDockerWords(kind, registry.PROVIDERS, mode, { noFolder }));
+        // A provider not reached past the launch's tries (its class down): computer_unavailable, retryable, in the same
+        // sentence (computer-capacity.ts unreachedEnd), so no reader takes it for the run's own failure.
+        if (!isOwnWords(error)) {
+          const said = providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
+          return unavailable(said.class === "down" ? unreachedEnd(entry.label, kind, said.words) : `${entry.label} could not start a ${kind} computer: ${said.words}`);
+        }
         return failure(error, `${entry.label} could not start a ${kind} computer`, "claim");
       };
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose
