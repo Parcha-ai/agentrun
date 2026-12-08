@@ -48,7 +48,7 @@ if (process.env.AGENTRUN_SECRETS_FD !== undefined) {
   }
   secrets = bytes.toString("hex");
 }
-log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, v8: process.execArgv, secrets }));
+log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, v8: process.execArgv, secrets, peers: process.env.AGENTRUN_HOST_PEERS ?? null }));
 process.stdout.write(role + " says on stdout\n");
 process.stderr.write(role + " says on stderr\n");
 let server;
@@ -159,7 +159,8 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
   const secrets = Buffer.from("AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_TOKENS=id:tok-abcdef1234567890abcdef1234567890\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_API_KEY=api-1234\0AGENTRUN_TOKEN_X=kept\0", "utf8");
   const runnerSecrets = Buffer.from("AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_TOKEN_X=kept\0", "utf8");
   const options = ["--data", "/data", "--harness-module", "/walk/one harness.mjs", "--listen", "0.0.0.0", "--port", String(port), "--drain-timeout", "6s", "--max-runs", "3", "--faux=/walk/faux.mjs", "--faux-browser", "/walk/browser.mjs", "--harness-module=/walk/two.mjs"];
-  const run = start(at, ["server-and-runner", ...options], { secrets, env: { STUB_RUNNER_DRAIN_MS: "700" } });
+  // AGENTRUN_HOST_PEERS from the caller: never handed on as it was.
+  const run = start(at, ["server-and-runner", ...options], { secrets, env: { STUB_RUNNER_DRAIN_MS: "700", AGENTRUN_HOST_PEERS: "2 3" } });
   const server = await until("the server starts", () => up(at.log, "server"));
   const runner = await until("the runner starts", () => up(at.log, "runner"));
   assert.deepEqual(server.args, [...options, "--no-runner"], "the server takes the options and --no-runner");
@@ -174,6 +175,12 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
   assert.equal(runner.secrets, runnerSecrets.toString("hex"), "the runner got the same bytes less the server's own three, over a pipe of its own");
   assert.notEqual(server.pid, runner.pid);
   assert.ok(alive(server.pid) && alive(runner.pid), "both run");
+  // The runner is told the server's pid and the subshell's that started it (runner/host-peers.ts); each started in a
+  // subshell of the script's own, the server's a branch beside the runner's.
+  assert.equal(runner.peers, `${server.ppid} ${server.pid}`, "the runner is named the server and its subshell");
+  assert.equal(server.peers, null, "the server is named nothing, and the caller's variable reaches neither");
+  const parentOf = (pid) => Number(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[1]);
+  assert.deepEqual([parentOf(server.ppid), parentOf(runner.ppid)], [run.child.pid, run.child.pid], "both subshells are the script's");
   await until("both outputs reach the script's", () => ["server", "runner"].every((role) => run.seen.out.includes(`${role} says on stdout`) && run.seen.err.includes(`${role} says on stderr`)));
   run.child.kill("SIGTERM");
   const { code } = await run.exited;
@@ -234,7 +241,7 @@ test("any other command is that one process, run as given, the launcher's pipe h
   const secrets = Buffer.from("AGENTRUN_SEAL_KEY=k\0", "utf8");
   for (const args of [["runner", "--data", "/data", "--name", "runner-1"], ["--data", "/data", "--port", "7340"], ["server-and-runner", "--data", "/data", "--port", "7340", "--no-runner"]]) {
     await rm(at.log, { force: true });
-    const run = start(at, args, { secrets, env: { STUB_RUNNER_EXIT: "0", STUB_SERVER_EXIT: "0", STUB_HEALTH: "never" } });
+    const run = start(at, args, { secrets, env: { STUB_RUNNER_EXIT: "0", STUB_SERVER_EXIT: "0", STUB_HEALTH: "never", AGENTRUN_HOST_PEERS: "2 3" } });
     const { code } = await run.exited;
     assert.equal(code, 0, run.seen.err);
     const ups = lines(at.log).filter((line) => line.event === "up");
@@ -243,6 +250,7 @@ test("any other command is that one process, run as given, the launcher's pipe h
     assert.deepEqual(ups[0].detail.args, args[0] === "server-and-runner" ? args.slice(1) : args);
     assert.deepEqual(ups[0].detail.v8, args[0] === "runner" ? ["--max-semi-space-size=4"] : [], "a runner alone caps its young generation too");
     assert.equal(ups[0].detail.secrets, secrets.toString("hex"));
+    assert.equal(ups[0].detail.peers, null, "one process alone is named no peers, and the caller's variable doesn't reach it");
   }
 });
 
