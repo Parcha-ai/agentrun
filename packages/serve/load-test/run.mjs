@@ -133,14 +133,23 @@ async function load(base, token) {
       const sent = fetch(`${base}${request.path}`, {
         method: request.method ?? "GET", signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { authorization: `Bearer ${token}`, ...(request.body ? { "content-type": "application/json" } : {}) }, ...(request.body ? { body: JSON.stringify(request.body) } : {}),
-      }).then(async (res) => (await res.arrayBuffer(), res.status), (error) => (error.name === "TimeoutError" ? "timeout" : "failed"))
+      }).then(async (res) => (await res.arrayBuffer(), res.status)).catch((error) => (error.name === "TimeoutError" ? "timeout" : "failed"))
         .then((status) => void seen.push({ route: request.route, at: Math.round(due - from), ms: Math.round((performance.now() - due) * 10) / 10, status }))
         .finally(() => open.delete(sent));
       open.add(sent);
     }
   }));
   // The window ends here for the server's figures; the answers still due are waited for after it.
+  await sleep(Math.max(0, until - performance.now()));
   return { seen, rest: () => Promise.all(open) };
+}
+
+/** How many commits the writer has made so far. Throws when it has ended: a cell with fewer commits is no comparison. */
+async function committed(writer, label) {
+  if (!writer.connected) throw new Error(`${label}: the writer ended early`);
+  const answer = messageOf(writer, (message) => message.commits !== undefined, `${label}: the writer`);
+  writer.send("count");
+  return (await answer).commits;
 }
 
 async function cell(pg, arm, round) {
@@ -174,14 +183,13 @@ async function cell(pg, arm, round) {
     const probing = messageOf(server, (message) => message.probe === "started", `${label}: the server`);
     server.send({ probe: "start", ...(args.profile ? { profile: join(out, `${label}.cpuprofile`) } : {}) });
     await probing;
+    const commitsBefore = await committed(writer, label);
     const { seen, rest } = await load(base, token);
+    const commits = (await committed(writer, label)) - commitsBefore;
     const stopped = messageOf(server, (message) => message.probe === "stopped", `${label}: the server`);
     server.send({ probe: "stop" });
     const { figures } = await stopped;
     await rest();
-    const wrote = messageOf(writer, (message) => message.commits !== undefined, `${label}: the writer`);
-    writer.send("stop");
-    const { commits } = await wrote;
     const result = { arm: arm.name, version: arm.version, round, host_load: [hostLoad, loadavg()[0]], commits, server: figures, requests: seen };
     writeFileSync(join(out, `${label}.json`), JSON.stringify(result));
     return result;

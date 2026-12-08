@@ -79,7 +79,8 @@ try {
     process.send({ ready: true });
     let stopping = false;
     let commits = 0;
-    const stopped = new Promise((resolve) => process.once("message", resolve));
+    process.on("message", () => process.send({ commits }));
+    const stopped = new Promise((resolve) => process.once("disconnect", resolve));
     const writers = working.map(async (one, at) => {
       await new Promise((resolve) => setTimeout(resolve, (one.every * at) / working.length));
       while (!stopping) {
@@ -89,13 +90,12 @@ try {
         await next;
       }
     });
-    // A commit the store refused ends the writer, and the cell with it: a cell with fewer commits is no comparison.
-    await Promise.race([stopped, Promise.all(writers)]);
+    // A commit the store refused ends the writer, and the cell with it. With no working runs it only waits.
+    await Promise.race([stopped, ...writers]);
     stopping = true;
     await Promise.all(writers);
-    process.send({ commits });
   }
 } finally {
   await store.close();
 }
-process.disconnect?.();
+if (process.connected) process.disconnect();
