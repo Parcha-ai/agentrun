@@ -52,7 +52,7 @@
 // and the janitor, which ends any computer past its deadline or whose run is over.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit } from "@parcha/agentrun-computer";
+import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -287,8 +287,10 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
 
 /** Where a held computer's programs read the size it got: its size as the start answered it (sizeJson's, as JSON),
  *  written there once a start answers it up (sizeFileOf). Inside a computer its own reads can say less (a Modal
- *  sandbox's nproc counts physical cores, its free a smaller request than its limit), so this is the size to plan by. */
-export const SIZE_FILE = "/etc/agentrun/size";
+ *  sandbox's nproc counts physical cores, its free a smaller request than its limit; a Daytona sandbox's nproc the
+ *  host's), so this is the size to plan by. In the computer's home (WORK), which its programs' user owns: computerd's
+ *  calls run as that user, and /etc is root's. */
+export const SIZE_FILE = `${WORK}/.agentrun/size`;
 
 /** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec):
  *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
@@ -305,7 +307,7 @@ export function sizeEnv(size: Json | null): Record<string, string> {
 
 /** Writes computer `run`'s size (its label's, sizedOf) to SIZE_FILE on it, through its call route as the owner's call
  *  (files.write, the directories made, 0644): SIZE_FILE once written, null where no size is known or the computer
- *  refused the write (a read-only /etc). A refusal leaves the computer up and held: the start answers it all the same. */
+ *  refused the write (a computer whose home is elsewhere: a Windows desktop's). A refusal leaves the computer up and held: the start answers it all the same. */
 async function sizeFileOf(call: Dispatch, run: RunRead): Promise<string | null> {
   const size = sizedOf(run);
   if (size === null) return null;
