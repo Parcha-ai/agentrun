@@ -5820,6 +5820,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
   }
 
+  /** GET /runs?status=working&view=light (runslight/1): the runs last listed working, from their rows alone
+   *  (Runs.lastWorking), for a host that polls which of its runs still work. Where the list above builds every working run
+   *  whose listing is behind, which is nearly all of them while they work, this builds none. */
+  async function lightRunsPage(url: URL) {
+    const taken = new Set(["view", "status", "limit", "cursor"]);
+    const keys = [...url.searchParams.keys()];
+    if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
+      throw new ApiError("bad_request", "view is light, with status=working, and takes no other filter but limit and cursor; each once");
+    }
+    const limit = limitOf(url.searchParams.get("limit"));
+    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
+    const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
+    return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
+  }
+
   async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string): Promise<void> {
     const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
     const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
@@ -6890,6 +6906,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         await needAgent(id);
         return send(res, 200, await runsPage(url, { agent: id }, linkOrigin(req)));
       case "listAllRuns": {
+        if (url.searchParams.has("view")) return send(res, 200, await lightRunsPage(url));
         const agent = url.searchParams.get("agent") ?? undefined;
         const revision = url.searchParams.get("revision") ?? undefined;
         return send(res, 200, await runsPage(url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)));

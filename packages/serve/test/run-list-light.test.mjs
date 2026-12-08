@@ -1,0 +1,155 @@
+// GET /runs?status=working&view=light (runslight/1): the runs last listed working, from their rows alone. These hold what a
+// poller of it depends on: it builds no run's view and writes no listing, however far behind the listings are; a run that
+// settled, or that no runner holds and moved since, is never in it; a run a runner holds may read as it was last listed,
+// and says so (`behind`); and a request's workspace bounds it as it bounds every list.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { openStore } from "../dist/store/index.js";
+import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
+import { schemaProblems } from "./schema-support.mjs";
+import { serve, withEnv } from "./support.mjs";
+
+const LIGHT = "/runs?status=working&view=light";
+const LEASE = { leaseMs: 600_000 };
+
+/** An API-only server with no runner whose lister builds only when asked, its view builds' reads (`seen.gets`, each view
+ *  reads its run's row first) and listing writes (`seen.puts`) counted while `seen.on`. */
+async function lightServer(t, options = {}) {
+  if (PG_URL) {
+    const schema = await freshSchema();
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    atTestEnd(() => dropSchema(schema));
+  }
+  const seen = { on: false, gets: [], puts: [] };
+  const server = await serve(t, {
+    runner: false, listerIdleMs: Infinity, ...options,
+    openStore: async (given) => {
+      const opened = await openStore(given);
+      for (const [name, into] of [["get", seen.gets], ["putListing", seen.puts]]) {
+        const real = opened.runs[name];
+        t.mock.method(opened.runs, name, async (id, ...rest) => {
+          if (seen.on) into.push(id);
+          return real.call(opened.runs, id, ...rest);
+        });
+      }
+      return opened;
+    },
+  });
+  await server.store.agents.create({ id: "mine", name: "mine" }, { id: "rev-mine", kind: "agentic", body: { instructions: "Answer." } });
+  return { ...server, seen };
+}
+
+/** Run `id`, claimed by a runner, its journal begun with the person's message and one tool call: it reads working. */
+async function working(store, id, startedAt, agentId = "mine") {
+  await store.runs.create({ id, agentId, revisionId: `rev-${agentId}`, startedAt }, { body: { input: { content: "Research widgets." }, place: { mode: "runner" } } });
+  const claim = await store.claim(id, "test-runner", LEASE);
+  assert.ok(claim);
+  const journal = store.journal(claim);
+  const entry = async (kind, model) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model: [{ ...model, timestamp: 0 }] } });
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    await entry("pi.user", { role: "user", content: "Research widgets." }),
+    await entry("pi.assistant", { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "web_search", arguments: { query: "widgets" } }] }),
+  ], BACKGROUND_CONTEXT);
+  const more = async () => commitWrites(journal, [await entry("pi.assistant", { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `c${randomBytes(4).toString("hex")}`, name: "web_search", arguments: { query: "more" } }] })], BACKGROUND_CONTEXT);
+  return { claim, more };
+}
+
+const ids = (answer) => answer.body.working.map((run) => run.run_id);
+
+test("the light list reads working runs whose listings are all behind without building a view", { timeout: 120_000 }, async (t) => {
+  const { api, store, seen, listingSettled } = await lightServer(t);
+  const runs = {};
+  for (const [i, id] of ["one", "two", "three"].entries()) runs[id] = await working(store, id, i + 1);
+  await listingSettled();
+  const current = await api("GET", LIGHT);
+  assert.equal(current.status, 200, JSON.stringify(current.body));
+  assert.deepEqual(current.body.working.map((run) => [run.run_id, run.behind]), [["three", false], ["two", false], ["one", false]]);
+
+  for (const { more } of Object.values(runs)) await more();
+  seen.on = true;
+  const behind = await api("GET", LIGHT);
+  seen.on = false;
+  assert.deepEqual(behind.body.working.map((run) => [run.run_id, run.status, run.behind]), [["three", "working", true], ["two", "working", true], ["one", "working", true]]);
+  assert.deepEqual([seen.gets, seen.puts], [[], []], "the light list built a run's view");
+  assert.deepEqual(behind.body.runs, []);
+
+  // Each entry says what the run's own read says of those fields, and the document describes the answer.
+  for (const run of behind.body.working) {
+    const { body: view } = await api("GET", `/runs/${run.run_id}`);
+    assert.deepEqual(run, { run_id: view.run_id, agent_id: view.agent_id, status: view.status, state: view.state, cost: { usd: view.cost.usd, cap_usd: view.cost.cap_usd ?? null }, behind: true, held: true });
+  }
+  const { body: doc } = await api("GET", "/openapi.json");
+  assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/RunList" }, behind.body), []);
+});
+
+test("a run that settled, was let go or was never listed is not in the light list, whatever its kept listing says", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await lightServer(t);
+  const ended = await working(store, "ended", 1);
+  const failed = await working(store, "failed", 2);
+  const parked = await working(store, "parked", 3);
+  const held = await working(store, "held", 4);
+  await listingSettled();
+  assert.deepEqual(ids(await api("GET", LIGHT)), ["held", "parked", "failed", "ended"]);
+  await store.runs.update(ended.claim, { state: "ended", outcome: "completed" });
+  await store.runs.update(failed.claim, { state: "failed" });
+  // A run that waits on its person is let go by its runner: its kept listing still says working until the lister's pass.
+  await store.release(parked.claim, { state: "parked" });
+  await held.more();
+  await working(store, "unlisted", 5);
+  assert.deepEqual(ids(await api("GET", LIGHT)), ["held"]);
+  // Once its listing is built it reads as that build says, and the new run is in the list.
+  await listingSettled();
+  const after = ids(await api("GET", LIGHT));
+  assert.ok(after.includes("unlisted") && after.includes("held") && !after.includes("ended") && !after.includes("failed"), JSON.stringify(after));
+  const { body: full } = await api("GET", "/runs?status=working");
+  assert.deepEqual(after, full.runs.map((run) => run.run_id), "with every listing current, the light list holds the runs the full one does");
+});
+
+test("the light list says which runs no runner holds", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await lightServer(t);
+  await working(store, "held", 1);
+  const lost = await working(store, "lost", 2);
+  // Its runner is gone and no other took it: it still reads working, and its listing is built again.
+  await store.release(lost.claim, { state: "running" });
+  await listingSettled();
+  const { body } = await api("GET", LIGHT);
+  assert.deepEqual(body.working.map((run) => [run.run_id, run.behind, run.held]), [["lost", false, false], ["held", false, true]]);
+});
+
+test("the light list pages by its cursor and takes no other filter", { timeout: 120_000 }, async (t) => {
+  const { api, store, listingSettled } = await lightServer(t);
+  for (const [i, id] of ["one", "two", "three"].entries()) await working(store, id, i + 1);
+  await listingSettled();
+  const first = await api("GET", `${LIGHT}&limit=2`);
+  assert.deepEqual(ids(first), ["three", "two"]);
+  const second = await api("GET", `${LIGHT}&limit=2&cursor=${first.body.next_cursor}`);
+  assert.deepEqual([ids(second), second.body.next_cursor], [["one"], null]);
+  for (const query of ["view=light", "view=light&status=queued", "view=full&status=working", "view=light&view=light&status=working", "view=light&status=working&agent=mine", "view=light&status=working&archived=true", "view=light&status=working&scope=active"]) {
+    const refused = await api("GET", `/runs?${query}`);
+    assert.equal(refused.status, 400, `${query}: ${JSON.stringify(refused.body)}`);
+  }
+});
+
+test("a workspace's light list holds its own runs alone", { timeout: 120_000 }, async (t) => {
+  const [scoped, operator] = [randomBytes(24).toString("hex"), randomBytes(24).toString("hex")];
+  const { url, store, listingSettled } = await lightServer(t, { apiOnly: true, tokens: [{ id: "v2", token: scoped }, { id: "ops", token: operator }], workspaceTokens: ["v2"] });
+  for (const workspace of ["org:one", "org:two"]) {
+    const id = workspace.slice(4);
+    await store.agents.create({ id, name: id, workspace }, { id: `rev-${id}`, kind: "agentic", body: { instructions: "Answer." } });
+    await working(store, `run-${id}`, 1, id);
+  }
+  await listingSettled();
+  const read = async (token, workspace) => {
+    const res = await fetch(`${url}/v2${LIGHT}`, { headers: { authorization: `Bearer ${token}`, ...(workspace ? { "agentrun-workspace": workspace } : {}) } });
+    return { status: res.status, body: await res.json() };
+  };
+  assert.deepEqual(ids(await read(scoped, "org:one")), ["run-one"]);
+  assert.deepEqual(ids(await read(scoped, "org:two")), ["run-two"]);
+  assert.deepEqual(ids(await read(scoped, "org:none")), []);
+  assert.deepEqual(ids(await read(operator)).sort(), ["run-one", "run-two"]);
+  assert.notEqual((await read(scoped)).status, 200, "a workspace token names its workspace");
+});

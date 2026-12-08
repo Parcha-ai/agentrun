@@ -2011,6 +2011,30 @@ class SqliteStore implements Store {
           more: rows.length > limit,
         };
       },
+      // The runs still going by their rows (runs_claimable), each as its kept listing says it: only those few rows' listings
+      // are read, and only the fields served leave the database.
+      lastWorking: async ({ limit, offset = 0, workspace }) => {
+        const n = clock();
+        const behind = listingBehind(n.sql);
+        const item = (...path: string[]) => ["item", ...path];
+        const rows = await db.all<{ id: string; agent_id: string; state: string | null; cost_usd: number | string | null; cap_usd: number | string | null; behind: number; held: number }>(
+          `SELECT runs.id, runs.agent_id, ${d.jsonText("runs.listing", item("state"))} AS state, ${d.jsonNumber("runs.listing", item("cost", "usd"))} AS cost_usd,
+                  ${d.jsonNumber("runs.listing", item("cost", "cap_usd"))} AS cap_usd, ${behind.sql} AS behind,
+                  CASE WHEN ${heldAt(n.sql)} THEN 1 ELSE 0 END AS held
+             FROM runs JOIN agents ON agents.id = runs.agent_id
+            WHERE runs.state IN ('queued', 'running', 'parked') AND runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL
+              AND COALESCE(runs.archived_at, agents.archived_at) IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}
+              AND ${d.jsonText("runs.listing", item("status"))} = 'working' AND (NOT ${behind.sql} OR ${heldAt(n.sql)})
+            ORDER BY runs.started_at DESC, runs.id DESC LIMIT ? OFFSET ?`,
+          ...behind.params(n.params), ...n.params, ...(workspace === undefined ? [] : [workspace]), ...behind.params(n.params), ...n.params, limit + 1, offset,
+        );
+        // Postgres answers a JSON number as numeric, which its driver reads as text.
+        const usd = (value: number | string | null) => (value === null ? null : Number(value));
+        return {
+          rows: rows.slice(0, limit).map((row) => ({ id: row.id, agentId: row.agent_id, state: String(row.state), costUsd: usd(row.cost_usd), capUsd: usd(row.cap_usd), behind: Boolean(Number(row.behind)), held: Boolean(Number(row.held)) })),
+          more: rows.length > limit,
+        };
+      },
       // The same columns `listed` reads beside a row, for the runs named: one read, whatever their journals. A purged run
       // is a tombstone, as it is to `listed`: it keeps no listing, and none is built for it.
       listings: async (runIds) => {
