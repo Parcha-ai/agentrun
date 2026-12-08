@@ -244,7 +244,10 @@ export function unifiedPatch(before: string, after: string): string {
  *  seed, or the save a revision's text was read at). `seed`: a save the agent's learning must still hold (a run's seed:
  *  a reset removed it, and the whole merge is refused). */
 export type LearningWrite = {
-  by: { person: PersonKind; file: string; approved?: boolean } | { run: string; reason: string; round?: number };
+  /** A run's `key`: the save's merge key in place of its round's (runDiffKey), for a save the host writes as the run's
+   *  text that is no merge of a round of it (learn/step-down.ts: a promoted revision's step-down, as the run that wrote
+   *  that revision). */
+  by: { person: PersonKind; file: string; approved?: boolean } | { run: string; reason: string; round?: number; key?: string };
   writes: readonly { path: string; text: string }[];
   deletes?: readonly string[];
   same?: readonly { at: string; path: string }[];
@@ -397,7 +400,7 @@ export async function writeLearning<T>(learning: AgentLearning, compute: (folder
       base, files, items,
       by: "run" in by ? { run: by.run, ...(by.round !== undefined && by.round > 1 ? { round: by.round } : {}) } : { person: by.person, file: by.file, ...(by.approved ? { approved: true } : {}) },
       reason: "run" in by ? by.reason : `${by.person} by a person: ${by.file}`,
-      ...("run" in by ? { mergeKey: runDiffKey(by.run, by.round) } : {}),
+      ...("run" in by ? { mergeKey: by.key ?? runDiffKey(by.run, by.round) } : {}),
       ...(change.seed !== undefined ? { seed: change.seed } : {}),
       ...(change.readAt?.length ? { readAt: change.readAt } : {}),
     });

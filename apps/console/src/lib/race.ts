@@ -7,6 +7,7 @@ import { runnerShellOf } from "./computers";
 import { tokensWords } from "./format";
 import { uuid } from "./idempotency";
 import { newAgentPlace, type Places } from "./place";
+import { isTerminalStatus } from "./run-status";
 import { steps } from "./timeline";
 import type { ComputerKindView, Run, TimelineRow } from "./v2";
 
@@ -28,7 +29,6 @@ export const RACE_PAGES = 4;
 /** GET /runs' label filter for race `label`. */
 export const raceFilter = (label: string) => `${RACE_KEY}:${label}`;
 
-const ENDED = new Set(["completed", "failed", "cancelled"]);
 const laneOrder = new Intl.Collator(undefined, { numeric: true });
 
 /** A race's lanes: by their lane label (a number read as a number), the run id breaking a tie, at most MAX_LANES. A run
@@ -107,7 +107,7 @@ export function newRaceLabel(now = new Date(), random: () => string = uuid): str
 export type LaneStats = { cost: Run["cost"] | null; tokens?: string; toolCalls: number; failed: number; seconds: number };
 
 export function laneStats(run: Run, rows: readonly TimelineRow[], pageCost: Run["cost"] | null, now: number): LaneStats {
-  const ended = ENDED.has(run.status);
+  const ended = isTerminalStatus(run.status);
   const cost = ended || !pageCost ? run.cost : pageCost;
   const tools = steps(rows).filter((s) => s.row.kind === "tool_use" || s.row.kind === "tool_result");
   const until = ended && run.ended_at ? Date.parse(run.ended_at) : now;

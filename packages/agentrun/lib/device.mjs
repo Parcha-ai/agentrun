@@ -4,11 +4,8 @@
 // fetched is on the target's own origin, over https unless the target is on this machine; no redirect is followed; each
 // answer's size and shape are checked before any of it is used. The device code and the token are never printed, never
 // in an error and never in argv.
-import { OWN_VERSION } from "./own.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { CLOUD_CONSOLE, CLOUD_URL } from "./target.mjs";
-
-/** What each request of the flow names itself: this package and its version. */
-const USER_AGENT = `agentrun-cli/${OWN_VERSION}`;
 
 /** A sign-in that stopped: its exit code (cli.mjs's), and words of this CLI's own, never a server's answer. */
 export class SignInError extends Error {
@@ -83,7 +80,7 @@ async function ask(url, { form, max = ANSWER_BYTES, ms = REQUEST_MS, now = Date.
     method: form ? "POST" : "GET",
     redirect: "manual",
     signal: AbortSignal.timeout(ms),
-    headers: { accept: "application/json", "user-agent": USER_AGENT, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+    headers: { accept: "application/json", "user-agent": CLI_USER_AGENT, ...(form ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
     ...(form ? { body: new URLSearchParams(form).toString() } : {}),
   });
   if (response.status >= 300 && response.status < 400) return await response.body?.cancel(), { status: response.status, redirect: true };

@@ -6,6 +6,7 @@
 /** The calls a lock needs: one statement in the open transaction. */
 export interface LockExecutor {
   run(sql: string, ...params: (string | number)[]): Promise<void>;
+  all<T extends object>(sql: string, ...params: (string | number)[]): Promise<T[]>;
 }
 
 export interface Dialect {
@@ -32,6 +33,10 @@ export interface Dialect {
   jsonArrayLength(column: string): string;
   /** The JSON object in TEXT column `column` without its top-level `key`. */
   jsonWithout(column: string, key: string): string;
+  /** TEXT column `column` as it is, or as its UTF-8 bytes (a BLOB) when it is longer than `bytes` bytes, for a reader
+   *  that cuts it before it is a string (journal/light-record.ts): where the database can say a value's length without
+   *  reading it. Elsewhere the column as it is. */
+  textOrBytesOver(column: string, bytes: number): string;
   /** trigger_firings' insertion order: the tie-break of rows written in the same ms. */
   readonly firingOrder: string;
   /** No row limit, before an OFFSET. */
@@ -62,15 +67,15 @@ export interface Dialect {
   /** After a SELECT of a run row a write depends on (a command's insert, a live or viewer put, a fenced write that keeps
    *  the epoch: a journal commit, a take, a retry, a pin): hold it shared, so a write that moves the run's epoch (a claim,
    *  a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits for this one, and this waits for
-   *  one in flight, then reads its outcome. A renew, which moves only the lease, never waits for it. */
+   *  one in flight, then reads its outcome. A lease-only renew can take its lock alongside this shared lock. */
   readonly shareLock: string;
   /** Holds the row `table`.`column` = `value` until the transaction ends: a read-modify-write of what hangs off it (a
    *  trigger's firings, an agent's current revision) is not interleaved with another. `"update"`: the run row of a write
    *  that moves its epoch (a release, a run's end), held against every write under the claim (`shareLock`) as well. */
   lockRow(tx: LockExecutor, table: string, column: string, value: string, mode?: "update"): Promise<void>;
-  /** lockRow (its first form) of every row whose `column` is one of `values`, in one statement and in `column`'s order, so
-   *  two transactions holding overlapping sets never wait on each other in a cycle. */
-  lockRows(tx: LockExecutor, table: string, column: string, values: readonly string[]): Promise<void>;
+  /** For each visible row, whether a lease renew locked it. Rows held by another writer are skipped. SQLite already
+   *  holds the writer lock and returns undefined. */
+  lockRows(tx: LockExecutor, table: string, column: string, values: readonly string[]): Promise<ReadonlyMap<string, boolean> | undefined>;
   /** Holds the named lock until the transaction ends: two transactions that each check, then write what the other checks. */
   lockKey(tx: LockExecutor, key: string): Promise<void>;
 }
@@ -96,6 +101,8 @@ export const SQLITE: Dialect = {
   jsonObjectHasKey: (column, path) => `EXISTS (SELECT 1 FROM json_each(${column}, ${jsonPath(path)}) AS entry WHERE entry.key = ?)`,
   jsonArrayLength: (column) => `json_array_length(${column})`,
   jsonWithout: (column, key) => `json_remove(${column}, ${jsonPath([key])})`,
+  // octet_length reads a TEXT value's size from its record header, not the value; a BLOB cast reaches the reader as bytes.
+  textOrBytesOver: (column, bytes) => `CASE WHEN octet_length(${column}) > ${Math.trunc(bytes)} THEN CAST(${column} AS BLOB) ELSE ${column} END`,
   firingOrder: "rowid",
   limitAll: "LIMIT -1",
   nullSafeEquals: (column) => `${column} IS ?`,

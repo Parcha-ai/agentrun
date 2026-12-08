@@ -33,8 +33,11 @@ export const MESSAGES_MAX = 64;
 export const CUT_MARK = "…[cut]";
 
 /** The most characters of one piece of content held before it is redacted and cut (a message's text as its deltas
- *  come, a value a run's process posts): past it, the rest is dropped as it comes. */
-export const HELD_MAX = 1_048_576;
+ *  come, a value a run's process posts): past it, the rest is dropped as it comes. Four times CONTENT_MAX: an attribute
+ *  keeps at most CONTENT_MAX bytes of a piece, so a held value split where the rest was dropped lies past half of what
+ *  is held (redacted), far past what is kept; and the runner's redactor reads no more than this of a piece on its event
+ *  loop, where a whole cut of a megabyte holds every claim's renewals for seconds. */
+export const HELD_MAX = 65_536;
 
 /** The values of the conventions' variable (OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT) that put content on spans. */
 const SPAN_VALUES: ReadonlySet<string> = new Set(["span_only", "span_and_event"]);

@@ -17,6 +17,8 @@ export async function consumer(): Promise<void> {
   const text: string = await client.runs.readFile("r1", "a.md"); // error
   await client.runs.nope("r1"); // error
   void text;
+  const pending = await client.computers.start({ kind: "desktop", wait: false });
+  void pending.run_status; // error
 }
 
 import * as workflowEngine from "@parcha/agentrun-dsl";

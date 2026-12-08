@@ -88,6 +88,8 @@ const QUEUE_BYTES = 64 * 1024 * 1024;
 /**
  * The plans a size maps to (https://northflank.com/pricing: vCPUs and MB a plan). A spec names cpus, memoryMb or both; one
  * alone takes its plan's other.
+ * Source of the descriptor's size catalog (size catalog 12-07):
+ * https://northflank.com/docs/v1/application/billing/resource-plans-and-quotas
  */
 const PLANS: ReadonlyArray<{ id: string; cpus: number; memoryMb: number }> = [
 	{ id: "nf-compute-100-2", cpus: 1, memoryMb: 2048 },

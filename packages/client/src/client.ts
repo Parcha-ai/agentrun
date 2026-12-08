@@ -3,6 +3,7 @@
 // valid header value before any request; no error holds it. A path argument is encoded whole (a file path keeps its
 // slashes), and one that would read as another route is refused before anything is sent. Only a GET, or a request that
 // carries an Idempotency-Key, is tried again. A secret body's values are cut from the answer to it.
+import { type Computers, computersOf } from "./computers.js";
 import { AgentRunAuthError, AgentRunError, AgentRunRefused, AgentRunUnreachable, AgentRunUnsupported, AgentRunUsage, said, type ServerError } from "./errors.js";
 import { BAD_HEADER, backoff, LATE, MAX_RETRY_AFTER_MS, pause, RESTART_BUDGET_MS, restartWait, restarting, segmentOf, wholeMs, type Exchange } from "./http.js";
 import { followRun, waitRun, type FollowOptions, type WaitOptions } from "./live.js";
@@ -87,8 +88,9 @@ type Runs = Resources["runs"] & {
   follow(runId: string, options?: FollowOptions): AsyncGenerator<TimelinePage, void, undefined>;
 };
 
-export interface AgentRun extends Omit<Resources, "runs"> {
+export interface AgentRun extends Omit<Resources, "runs" | "computers"> {
   readonly runs: Runs;
+  readonly computers: Computers;
 }
 
 /** A client for one AgentRun server. The local server's discovery (its data directory, its record of its address) is the
@@ -121,6 +123,7 @@ export class AgentRun {
     const groups = resources((id, args, body, params, opts) => this.#call(id, args, body, params, opts));
     Object.assign(this, groups, {
       runs: { ...groups.runs, wait: (runId: string, opts?: WaitOptions) => waitRun(this.#send, runId, opts), follow: (runId: string, opts?: FollowOptions) => followRun(this.#send, this.baseUrl, runId, opts) },
+      computers: computersOf(groups.computers),
     });
   }
 

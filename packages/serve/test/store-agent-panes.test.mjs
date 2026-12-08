@@ -3,7 +3,7 @@
 // schema race in separate transactions.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PaneLive } from "../dist/store/index.js";
+import { PaneLive, PaneStopping } from "../dist/store/index.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
 const pane = (store, id, agentId = "agent-1", revisionId = "rev-1") => store.runs.create({ id, agentId, revisionId, pane: true }, { body: { input: { content: "" }, pane: "codex" } });
@@ -27,6 +27,29 @@ test("an agent's second pane is refused while its first has not ended (PaneLive 
   await end(store, "pane-1");
   await pane(store, "pane-3");
   await assert.rejects(pane(store, "pane-4"), (error) => error instanceof PaneLive && error.runId === "pane-3", "the new pane is the live one");
+});
+
+test("a pane asked to stop (or cancel) is no live pane: holding nothing (queued) a new pane takes its place; still running (claimed) a new one is refused (PaneStopping names it, nothing written); livePane names neither", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  // Queued, never claimed, then asked to stop: it holds nothing, so a new pane takes its place.
+  await pane(store, "pane-1");
+  assert.equal(await store.runs.livePane("agent-1"), "pane-1");
+  await store.command("pane-1", { kind: "stop", body: {} });
+  assert.equal(await store.runs.livePane("agent-1"), undefined, "a pane asked to stop is none to join");
+  await pane(store, "pane-2");
+  assert.equal(await store.runs.livePane("agent-1"), "pane-2", "the new pane is the agent's");
+  // Claimed (it runs: its claim holds the agent's workspace), then asked to cancel: no second beside it.
+  const claim = await store.claim("pane-2", "runner-a");
+  assert.ok(claim, "pane-2 claimed");
+  await store.command("pane-2", { kind: "cancel", body: {} });
+  assert.equal(await store.runs.livePane("agent-1"), undefined);
+  await assert.rejects(pane(store, "pane-3"), (error) => error instanceof PaneStopping && error.runId === "pane-2" && error.agentId === "agent-1");
+  assert.equal(await store.runs.get("pane-3"), undefined, "the refused pane wrote no run");
+  // Ended, it makes room.
+  await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "cancelled by a person" });
+  await pane(store, "pane-4");
+  assert.equal(await store.runs.livePane("agent-1"), "pane-4");
 });
 
 test("pane starts at once, from two stores of one store, make one pane: every other is refused naming it", async (t) => {

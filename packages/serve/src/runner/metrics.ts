@@ -1,8 +1,6 @@
-// The run's metrics and cost for its end commit, from its journal. This is the old per-run end path's metrics
-// computation (serve/src/runs.ts storedMetrics) moved onto the runner: the token, request and tool counts are the
-// timeline's own (runMetricsWithDecisions), and the cost is the run's usage row read the same way the old costOf read it,
-// so no money rule changes. The end commit stages the result on the run's row: `metrics` as the StoredMetrics JSON that
-// the stats and analytics readers read, and `costUsd` as the row's cost.
+// The runner computes metrics and cost from the journal for the run's end commit. The timeline supplies token, request,
+// and tool counts (runMetricsWithDecisions), and its usage row supplies cost. The end commit writes StoredMetrics JSON
+// for stats and analytics to the run's `metrics` field and the cost to `costUsd`.
 //
 // A pi run has no workflow decision receipts, so the decisions list is empty; a workflow run (when it joins the runner)
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
@@ -41,6 +39,26 @@ export type BookedSpend = { readonly usd: number | null; readonly known: number;
 
 /** A booking record's request, as every reader of a booking names it: its conversation and its turn. */
 const turnOf = (e: EntryLike): string => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
+
+/** What a request the run's end booked cut carries on its runner.turn, beside the kernel's cut fields (adapter-loop.ts
+ *  cutAtEnd): it was still out when the end could wait no longer, and is counted at its hold, or unknown with none. */
+export const END_CUT_FIELD = "endCut";
+
+/** How many of the run's requests its end booked cut (END_CUT_FIELD), over `entries`, every conversation of its journal:
+ *  each request once, and only where that cut is its booking (the first runner.turn of its turn, as every reader of the
+ *  booking takes it). The run read's `cut_at_end`: why its cost is a bound, or unknown. */
+export function endCutsOf(entries: readonly EntryLike[]): number {
+  const seen = new Set<string>();
+  let cut = 0;
+  for (const e of entries) {
+    if (e.kind !== RUNNER_RECORDS.turn || typeof (e.data as { turn?: unknown } | undefined)?.turn !== "number") continue;
+    const key = turnOf(e);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if ((e.data as Record<string, unknown>)[END_CUT_FIELD] === true) cut += 1;
+  }
+  return cut;
+}
 
 /** How a run's cost was reached, by how its model requests were priced: `reported` when every request priced had the
  *  provider's or its gateway's own figure (LiteLLM's `x-litellm-response-cost`, OpenRouter's usage `cost`); `estimate`
@@ -372,8 +390,8 @@ export function runMetrics(
   options: { readonly decisions?: readonly DecisionLike[]; readonly effort?: string; readonly model?: string; readonly catalog?: ReadonlyMap<string, string> } = {},
 ): { metrics: RunMetricsStored; costUsd: number | null } {
   const counted = catalogKeyed(runMetricsWithDecisions(entries, options.decisions ?? []), options.catalog);
-  // The run's cost from its usage row, as serve/src/runs.ts costOf reads it: the usage row's usd (null unknown, 0 before
-  // any request). The usage row is the one the settled timeline appends from the run's request-cost marks.
+  // The settled timeline builds its usage row from request-cost marks. Its USD total supplies the cost, with zero before
+  // any request and null when the total is unknown.
   const usage = timelineOf(entries, { settled: true }).findLast((row) => row.kind === "usage");
   // An exact reader: a cost that counts a hold (`upper_bound`) is the most the run can have cost, unknown here.
   const costUsd = usage ? (usage.usage?.upper_bound === true ? null : (usage.usage?.usd ?? null)) : 0;

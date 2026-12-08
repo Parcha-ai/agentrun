@@ -4,7 +4,7 @@
 // but their reads and turn on or off (api-only-deploy.test.mjs) and a firing's release, their webhook hooks, the agents
 // list and their writes, and a live view's WebSocket. It has no owner. Its token saves a
 // Composio server by api_key_env and a per_run server at an origin AGENTRUN_API_ONLY_MCP_ORIGINS lists, deletes a server,
-// and lists the servers' names (GET /settings/mcp-server-names); their list, read, any other save, previews, refreshes
+// and reads their names and Composio IDs; their full list, read, any other save, previews, refreshes
 // and sign-ins are refused (api-only-mcp.test.mjs). The computer settings' two reads (GET /computers, GET /workspace/archil) are served by the token, their
 // writes, tests and key choices refused. So are an agent's learning reads (the loop, promotions, cost per run and a
 // run's learning) and its reset (DELETE learning), its learning's other writes and its own texts refused. A run's purge
@@ -80,7 +80,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["GET", "/v2/runs/run_1/usage"], ["HEAD", "/v2/runs/run_1/usage"], ["GET", "/v2/runs/run_1/trace"], ["HEAD", "/v2/runs/run_1/trace"],
     ["PUT", "/v2/runs/run_1/grade"], ["POST", "/v2/runs/run_1/messages"], ["POST", "/v2/runs/run_1/stop"], ["POST", "/v2/runs/run_1/cancel"],
     ["GET", "/v2/runs/run_1/files"], ["GET", "/v2/runs/run_1/files/out/report.md"], ["POST", "/v2/files"], ["GET", "/v2/files/file_1"],
-    ["GET", "/v2/capabilities"], ["GET", "/v2/settings/mcp-server-names"], ["GET", "/v2/settings/prices"], ["GET", "/v2/health"], ["GET", "/v2/usage"], ["GET", "/v2/capacity"], ["POST", "/v2/templates/import"],
+    ["GET", "/v2/capabilities"], ["GET", "/v2/settings/mcp-server-names"], ["GET", "/v2/settings/mcp-servers/x/composio-id"], ["GET", "/v2/settings/prices"], ["GET", "/v2/health"], ["GET", "/v2/usage"], ["GET", "/v2/capacity"], ["POST", "/v2/templates/import"],
     ["GET", "/v2/agents/a1/archil"], ["DELETE", "/v2/agents/a1/archil"], ["DELETE", "/v2/agents/a1"], ["DELETE", "/v2/agents/a1/learning"], ["DELETE", "/v2/runs/run_1"], ["GET", "/v2/computers/daemon"],
     ["GET", "/v2/computers"], ["HEAD", "/v2/computers"], ["GET", "/v2/workspace/archil"], ["HEAD", "/v2/workspace/archil"],
     ["GET", "/v2/runs/run_1/computer"], ["POST", "/v2/runs/run_1/computer/take-over"], ["POST", "/v2/runs/run_1/computer/hand-back"],
@@ -91,7 +91,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/templates/x/apply"], ["GET", "/v2/agents/a1"], ["HEAD", "/v2/agents/a1"], ["GET", "/v2/agents/a1/revisions"],
     ["POST", "/v2/agents/a1/current"], ["POST", "/v2/agents/a1/archive"], ["POST", "/v2/agents/a1/unarchive"],
     // The MCP servers a deploy's agents need: a Composio server saved through the preset, and a server deleted. Their
-    // names are listed by GET /settings/mcp-server-names, above.
+    // Names and Composio IDs are read through the narrow settings routes above.
     ["PUT", "/v2/settings/mcp-servers/x/composio"], ["DELETE", "/v2/settings/mcp-servers/x"],
     // Composio's catalog for that save, its key named by api_key_env (a key sent is 403: mcp-secret-writes.ts).
     ["POST", "/v2/settings/mcp-servers/composio/toolkits"], ["POST", "/v2/settings/mcp-servers/composio/tools"],
@@ -109,7 +109,7 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["PUT", "/v2/settings/tool-keys/monid"], ["PUT", "/v2/settings/tools"], ["PUT", "/v2/settings/webhook"], ["GET", "/v2/settings/tools"],
     ["POST", "/v2/settings/mcp-servers/preview"], ["POST", "/v2/settings/mcp-servers/x/refresh"],
     ["POST", "/v2/settings/mcp-servers/x/oauth/start"], ["GET", "/v2/settings/mcp-servers/x/composio/events"], ["PUT", "/v2/settings/mcp-servers/oauth/private-hosts"],
-    // No list or read of the MCP servers (their names route is the listing), and no save of a server at an address or
+    // No full list or read of the MCP servers, and no save of a server at an address or
     // with headers of the caller's own.
     ["GET", "/v2/settings/mcp-servers"], ["GET", "/v2/settings/mcp-servers/x"], ["HEAD", "/v2/settings/mcp-servers/x"], ["PUT", "/v2/settings/mcp-servers/x"],
     ["POST", "/v2/mcp"], ["POST", "/v2/triggers"], ["POST", "/v2/hooks/trg_1"],

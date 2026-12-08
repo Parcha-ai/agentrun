@@ -10,6 +10,7 @@ import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, open
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { SignInError, capabilitiesOf, deviceOffer, deviceSignIn } from "./device.mjs";
+import { CLI_USER_AGENT } from "./own.mjs";
 import { CLOUD_URL, consoleOf, entitlementLine, shareBase, toUrl } from "./target.mjs";
 
 /** The config file `login` writes and every command reads (cli.mjs's targetOf, which refuses it unless it is a private
@@ -427,7 +428,7 @@ async function revokeOwn(file, cli) {
   if (cli.BAD_HEADER.test(token) || /\s/.test(token)) return { read, outcome: "refused", words: `Not revoked: the key in ${file} is not a valid header value, so it was not sent; if it is a key, it may still open ${base}. ${where}` };
   let response;
   try {
-    response = await fetch(`${base}/caller`, { method: "DELETE", redirect: "error", headers: { accept: "application/json", authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REVOKE_MS) });
+    response = await fetch(`${base}/caller`, { method: "DELETE", redirect: "error", headers: { accept: "application/json", "user-agent": CLI_USER_AGENT, authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(REVOKE_MS) });
     await response.arrayBuffer();
   } catch (error) {
     return { read, outcome: "unreachable", words: `Not revoked: could not reach the server at ${base} (${error?.cause?.code ?? error?.name}), so the key may still open it. ${where}` };

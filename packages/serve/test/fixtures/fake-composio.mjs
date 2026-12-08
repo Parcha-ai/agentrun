@@ -315,6 +315,9 @@ export async function startFakeComposio({ apiKey = "fake-test-key", toolkits, au
     mcpOrigin,
     /** Its MCP endpoint's requests, each `{ path, method, tool }` (fake-mcp-server.mjs's log; none for an empty one). */
     mcpLog: mcp.log ?? [],
+    /** The tools its MCP endpoint serves, by name (fake-mcp-server.mjs's; none for an empty one): a test may add, change
+     *  or drop one, and the next list shows it. */
+    mcpTools: mcp.tools ?? {},
     apiKey, calls, strays, mcpKeys, mcpId: id, mcpIds, mcpLive,
     /** The auth configs it made that it still has, by toolkit slug; and the connected accounts its links started that it
      *  still has. */

@@ -8,6 +8,7 @@ import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
+import { openerEnv } from "./helper-env.js";
 import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
@@ -30,6 +31,7 @@ import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // The rest of the server (server.js, the runner, the harness adapters) loads after the port is bound (listen-first.ts):
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
+import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
 // command, the server and the runner alike.
@@ -40,6 +42,8 @@ installEnvProxy();
 
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
+       agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
+       agentrun-serve secrets disconnect 1password [--data DIR]
        agentrun-serve validate-template DIR
        agentrun-serve install-harness HARNESS [--data DIR]
        agentrun-serve install-harness --list
@@ -50,10 +54,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
        agentrun-serve learning connect|status|disconnect|retry --project PATH --runtime codex|claude-code [--url URL] [--data DIR] [--no-sync]
-       agentrun-serve runner --data DIR [--loops N] [--drain-timeout D] [--name NAME]
-       agentrun-serve runner --check --data DIR [--name NAME]
-       agentrun-serve runner --check --env [--data DIR]
-       agentrun-serve runner --check --heartbeat --data DIR [--name NAME]
+${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
@@ -258,6 +259,13 @@ if (process.argv[2] === "learning") {
 if (process.argv[2] === "native") {
   const { nativeMain } = await import("./native/cli.js");
   process.exit(await nativeMain(process.argv.slice(3), commandUsage));
+}
+
+// The operator connects a secret store on the server's host (onepassword/connect-command.ts): the token on stdin, saved
+// as the console saves it. 0 done, 1 refused, 2 a wrong command line.
+if (process.argv[2] === "secrets") {
+  const { secretsMain } = await import("./onepassword/connect-command.js");
+  process.exit(await secretsMain(process.argv.slice(3), defaultData, { stdin: process.stdin, out: (line) => console.log(line), err: (line) => console.error(line), env: process.env }));
 }
 
 if (process.argv[2] === "reset-password") {
@@ -841,7 +849,7 @@ if (process.argv[2] === "eval-template") {
   // first visit sets the password with nothing to look up. That code works once and for 30 minutes, unlike the token, so
   // the opener's arguments and the browser's history hold nothing that outlasts the setup.
   // API-only: there is no console, so nothing to open.
-  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+  if (values.open && !apiOnly && !shareHost && canOpen(process.env)) spawn(process.platform === "darwin" ? "open" : "xdg-open", [serve.setupUrl ?? `${publicUrl ?? serve.url}/`], { stdio: "ignore", detached: true, env: openerEnv(process.env) }).on("error", () => {}).unref();
   const record = join(resolve(data), SERVER_FILE);
   // The record goes only while it is this server's: a server that takes the lock next writes its own, which this stop must
   // not remove. One stop per press or process-manager stop; a later signal, or a stop past its deadline, stops at once

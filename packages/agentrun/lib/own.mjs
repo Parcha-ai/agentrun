@@ -6,5 +6,6 @@ const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url),
 
 /** This package's version. */
 export const OWN_VERSION = own.version;
+export const CLI_USER_AGENT = `agentrun-cli/${OWN_VERSION}`;
 /** The Node.js versions it runs on: package.json's engines.node. */
 export const OWN_NODE = own.engines.node;

@@ -12,12 +12,13 @@ export const gpuNoFolder = (label: string, unmounted: GpuCapability["unmounted"]
 /**
  * Why `asked` can't be had from a provider declaring `offered`, with the run's folder as `mount`: checkGpu's words for
  * the GPU itself, `folder: false`; gpuNoFolder's when only the folder's mount is refused, `folder: true`; undefined when
- * it can be had.
+ * it can be had. No `mount`: a computer that holds no run's folder (one held with no agent), only the GPU itself checked.
  */
-export function gpuRefused(asked: GpuSpec | unknown, offered: GpuCapability | undefined, mount: { kind: string }, label: string): { words: string; folder: boolean } | undefined {
+export function gpuRefused(asked: GpuSpec | unknown, offered: GpuCapability | undefined, mount: { kind: string } | undefined, label: string): { words: string; folder: boolean } | undefined {
   const declared = offered ? { gpu: offered } : {};
   const [itself] = checkGpu(asked, declared);
   if (itself) return { words: itself.message, folder: false };
+  if (mount === undefined) return undefined;
   const [withFolder] = checkGpu(asked, declared, mount);
   return withFolder ? { words: gpuNoFolder(label, offered?.unmounted), folder: true } : undefined;
 }

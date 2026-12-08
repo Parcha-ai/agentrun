@@ -6,6 +6,7 @@
 // never under the faux model or a model gateway (model.ts asksOllama). Once a pull ends, the kept listing is dropped
 // (ollamaForget), so the model is in the picker at once.
 import { execFile } from "node:child_process";
+import { helperEnv } from "./helper-env.js";
 import { arch, platform, totalmem } from "node:os";
 import { ApiError } from "./errors.js";
 import { isLoopbackName } from "./host-check.js";
@@ -116,7 +117,7 @@ export const NVIDIA_SMI_TIMEOUT_MS = 2_000;
 /** The first GPU nvidia-smi names (`name, memory.total` in MiB), or unknown where it is not there, fails or is slow. */
 async function nvidiaGpu(): Promise<Gpu> {
   const out = await new Promise<string | undefined>((resolve) => {
-    execFile("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], { timeout: NVIDIA_SMI_TIMEOUT_MS, windowsHide: true }, (error, stdout) => resolve(error ? undefined : stdout));
+    execFile("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], { timeout: NVIDIA_SMI_TIMEOUT_MS, windowsHide: true, env: helperEnv() }, (error, stdout) => resolve(error ? undefined : stdout));
   });
   return nvidiaOf(out);
 }

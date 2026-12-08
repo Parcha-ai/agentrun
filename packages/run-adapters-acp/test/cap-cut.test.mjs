@@ -56,10 +56,10 @@ const HARNESSES = {
     style: 'antigravity',
     api: 'gemini',
     model: 'gemini-4-neon',
-    // agy asks what half the run has left buys, 32,768 to 65,535 tokens (AGY_OUTPUT_SHARE): 65,535 cost $0.79, so a $1
-    // cap leaves a request about 41,000.
+    // agy asks what the run has left buys, less the 4,096 tokens it keeps back for its title, its least to 65,535 tokens
+    // (AGY_OUTPUT_SHARE): 65,535 cost $0.79, so a $0.50 cap leaves a request about 37,000.
     asked: 65_535,
-    cap: 1,
+    cap: 0.5,
     capModel: (id) => ({ id, api: 'gemini-generate', price: { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 }, outputCeiling: 65_536 }),
     async proxy(t, model) {
       const origin = await fakeGemini(t);

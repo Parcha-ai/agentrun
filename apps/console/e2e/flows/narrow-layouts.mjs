@@ -174,6 +174,34 @@ export const agentRunBoxNarrow = {
       check(sized.zone >= 300, `${at}: the drop zone is ${Math.round(sized.zone)} px wide`);
       check(sized.lines <= 3, `${at}: the drop zone's words run to ${sized.lines} lines`);
     }
+
+    const run = page.getByRole("region", { name: "Start a run" });
+    const files = run.getByRole("group", { name: "Files for the run" });
+    const handoff = run.getByRole("group", { name: "Run with your coding agent options" });
+    await page.setViewportSize({ width: 639, height: 800 });
+    check(await files.isVisible(), "639 px: files are hidden");
+    check(!(await handoff.isVisible()), "639 px: the coding-agent handoff is visible on mobile");
+    await page.setViewportSize({ width: 640, height: 800 });
+    check(await handoff.isVisible(), "640 px: the coding-agent handoff is hidden");
+    await page.setViewportSize({ width: 1600, height: 800 });
+    const fileBox = await files.boundingBox();
+    const handoffBox = await handoff.boundingBox();
+    const beside = fileBox && handoffBox && handoffBox.x >= fileBox.x + fileBox.width - 1
+      && handoffBox.y < fileBox.y + fileBox.height && handoffBox.y + handoffBox.height > fileBox.y;
+    check(beside, "1600 px: the coding-agent handoff is not beside the files");
+
+    await page.setViewportSize({ width: 1600, height: 300 });
+    await handoff.getByRole("button", { name: "Run with your coding agent", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Run with your coding agent" });
+    const draft = dialog.getByRole("textbox", { name: "Prompt to copy" });
+    await draft.fill("");
+    await page.keyboard.press("Tab");
+    check(await dialog.evaluate((el) => el.contains(document.activeElement)), "Tab left the empty draft dialog");
+    await draft.fill("Review this report.");
+    await draft.evaluate((el) => { el.style.height = "720px"; });
+    const copy = dialog.getByRole("button", { name: "Copy prompt" });
+    await copy.scrollIntoViewIfNeeded();
+    check(await copy.evaluate(inView), "the copy button cannot scroll into view in a 300 px window");
   },
 };
 

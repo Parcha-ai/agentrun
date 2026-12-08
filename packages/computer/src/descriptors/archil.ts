@@ -13,6 +13,9 @@ export const ARCHIL = defineProvider({
 	// and a disk mounts only in its own. A server that names none has the provider not set up.
 	settings: [{ name: "archilRegion", option: "region", required: true }],
 	metered: true,
+	// Each sandbox sized as asked, its create's vcpuCount and memSizeMiB (archil.ts create): 1 to 32 whole vCPUs, 256 to
+	// 65536 MiB. Source: pypi.org/project/archil/0.22.0 (size catalog 12-07); an account's limits can be narrower.
+	sizes: { sandbox: { range: { cpus: { least: 1, most: 32, whole: true }, memoryGb: { least: 0.25, most: 64 } } } },
 	// Its create answers the vCPUs and memory Archil runs the sandbox at, which its time is priced by.
 	sized: true,
 	mounts: ["archil"],
@@ -20,7 +23,7 @@ export const ARCHIL = defineProvider({
 	// mount is made with Archil's egress deny as a second layer. Open and a list: Archil's default egress, and its programs' one way out is
 	// init's egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: every computer starts from the box image its prepareImage() answers.
 	prepareImage: true,
 	load: () => import("../archil.js"),

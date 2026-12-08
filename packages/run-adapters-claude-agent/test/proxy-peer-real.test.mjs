@@ -25,7 +25,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-peer-real-'));
  *  message may come after it). */
 const answered = (request) => JSON.stringify(request.messages?.findLast((message) => message.role === 'user') ?? {}).includes('tool_result');
 
-/** One session on the pinned CLI: what its tool ran, every line its proxy logged, and the provider's requests. */
+/** One session on the pinned CLI: what its tool ran, its proxy's peer verdicts, and the provider's requests. */
 async function session(t, key) {
   const provider = await fakeAnthropic({ reply: (request) => (answered(request) ? { text: 'done' } : { tool: { name: 'mcp__hands__lookup', input: { q: key } } }) });
   t.after(() => provider.close());
@@ -34,10 +34,16 @@ async function session(t, key) {
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => { ran.push(args); return { text: 'found' }; } };
   const spec = { key, label: 'peer', system: ['Answer briefly.'], tools: [lookup], context: 'fresh' };
   const store = memorySessionStore();
-  const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 's-')), log: (message, fields) => logged.push(JSON.stringify([message, fields ?? null])) });
+  const adapter = claudeAgentAdapter({
+    model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' },
+    sessionsDir: mkdtempSync(join(ROOT, 's-')),
+    log: (message, fields) => {
+      if (fields?.event === 'model_proxy.peer') logged.push(JSON.stringify([message, fields]));
+    },
+  });
   const s = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   t.after(() => s.close());
-  return { s, ran, provider, peerLines: () => logged.filter((line) => line.includes('model_proxy.peer')) };
+  return { s, ran, provider, peerLines: () => logged };
 }
 
 test('a turn with a host tool call, then a follow-up turn: every request admitted from the CLI', { skip, timeout: 240_000 }, async (t) => {

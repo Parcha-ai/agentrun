@@ -137,6 +137,7 @@ test("capabilities: a linux computer with init a child of Daytona's toolbox, a v
 	assert.deepEqual(provider.capabilities(), {
 		kind: "linux",
 		lifetime: "vendor",
+		listing: "bulk",
 		network: ["none", "open", "allow"],
 		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
 		networkReadBack: false,
@@ -149,8 +150,8 @@ test("capabilities: a linux computer with init a child of Daytona's toolbox, a v
 		mount: ["sync"],
 		vendorAgentPorts: [2280],
 		// daytona-gpu's one H100 and its limits: its stop deletes it, it runs in region earth, its size is the snapshot's, and
-		// it takes a synced folder alone.
-		gpu: { types: ["H100"], max: 1, preemptible: true, stopDeletes: true, region: "earth", perGpu: { cpus: 16, memoryMb: 102400, diskMb: 409600 }, mounts: ["sync"], unmounted: { why: "Daytona's GPU runtime gives it no /dev/fuse", yet: false } },
+		// it takes a synced folder alone; it starts from daytona-gpu, asked as its name or "default", alone.
+		gpu: { types: ["H100"], max: 1, images: ["daytona-gpu", "default"], preemptible: true, stopDeletes: true, region: "earth", perGpu: { cpus: 16, memoryMb: 102400, diskMb: 409600 }, mounts: ["sync"], unmounted: { why: "Daytona's GPU runtime gives it no /dev/fuse", yet: false } },
 	});
 	assert.deepEqual(kindRefusals(provider.capabilities()), []);
 	assert.equal(provider.extend, undefined, "no extend(): Daytona's TTL is set once, at create");
@@ -1434,8 +1435,14 @@ test("Daytona's desktop configuration, as serve builds it over connect exec, mak
 	assert.equal(made.state, "destroyed", "release deleted the sandbox");
 });
 
-test("Daytona's descriptor offers a sandbox and, on connect dial, a desktop, and leaves no kind unserved", () => {
-	assert.deepEqual(DAYTONA.capabilities.map(({ kind, options }) => [kind, options?.connect]), [["linux", undefined], ["desktop", "dial"]]);
+test("Daytona's descriptor offers a sandbox, its sized default snapshots as exact types, and, on connect dial, a desktop, and leaves no kind unserved", () => {
+	assert.deepEqual(DAYTONA.capabilities.map(({ kind, options, type, image }) => [kind, options?.connect, type, image]), [
+		["linux", undefined, undefined, undefined],
+		["linux", undefined, "daytona-small", "daytona-small"],
+		["linux", undefined, "daytona-medium", "daytona-medium"],
+		["linux", undefined, "daytona-large", "daytona-large"],
+		["desktop", "dial", undefined, undefined],
+	]);
 	assert.equal(DAYTONA.unserved, undefined);
 });
 

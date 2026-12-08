@@ -74,6 +74,7 @@ export const EXCEPTIONS = [
   ['packages/decisions/src/parallel.ts', 'packages/dsl', 2, ...PROVIDER_DSL],
   ['packages/jev/package.json', 'packages/dsl', 1, ...PROVIDER_DSL],
   ['packages/jev/src/index.ts', 'packages/dsl', 2, ...PROVIDER_DSL],
+  ['apps/console/src/lib/run-status.ts', 'packages/client', 1, 'the client run status constants live in an import-free leaf, and the console guard allows exactly this one import', 'generate the console status constants from the public contract'],
   ['apps/console/tsconfig.json', 'packages/dsl', 1, ...CONSOLE_SOURCE],
   ['apps/console/tsconfig.json', 'packages/pi-browser', 1, ...CONSOLE_SOURCE],
   ['apps/console/tsconfig.json', 'packages/serve', 2, ...CONSOLE_SERVE],

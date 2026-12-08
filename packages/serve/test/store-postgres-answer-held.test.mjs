@@ -1,7 +1,7 @@
 // The store's Postgres answers read while this process's own event loop was held (a long synchronous build: a run's view
 // of a long journal). A COMMIT, and a statement on its own, are bounded by the time the process could run, as the
 // transaction's deadline and getting a connection are (store/deadline.ts runnableDeadline): an answer that came during a
-// hold is read once the hold ends, never refused as Unanswered by a timer due during the hold (GREP-3PX). A database that
+// hold is read once the hold ends, never refused as Unanswered by a timer due during the hold. A database that
 // never answers is still refused within a wall-clock ceiling however often the process is held.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -26,7 +26,8 @@ async function connectionFor(t, options = {}) {
 }
 
 test("a write whose COMMIT is answered while the event loop is held past the commit's bound lands, never Unanswered", ONLY, async (t) => {
-  const { connection, schema } = await connectionFor(t);
+  // A pool of one: the client the write ran on is the one the next call gets, unless the commit let it go (destroyed).
+  const { connection, schema } = await connectionFor(t, { poolSize: 1 });
   await connection.transaction(async (tx) => {
     await tx.exec(`CREATE SCHEMA ${schema}`);
     await tx.exec("CREATE TABLE marks (n integer)");
@@ -34,15 +35,34 @@ test("a write whose COMMIT is answered while the event loop is held past the com
   // A 300 ms deadline: its COMMIT's bound is the 1 s floor. The loop is held 1.5 s from just after the COMMIT is sent
   // (the callback's return is a microtask chain to the send; the hold runs in the check phase after it), so the
   // database's answer waits in the socket past the bound.
+  let pid;
   const wrote = connection.transaction(async (tx) => {
     await tx.run("INSERT INTO marks (n) VALUES (?)", 1);
+    pid = (await tx.get("SELECT pg_backend_pid() AS pid")).pid;
     setImmediate(() => hold(1_500));
     return "done";
   }, { deadlineMs: 300 });
   assert.equal(await wrote, "done");
   assert.deepEqual(await connection.all("SELECT n FROM marks"), [{ n: 1 }]);
-  // The connection was kept: the pool's client answers the next call.
-  assert.equal((await connection.get("SELECT 1 AS one")).one, 1);
+  assert.equal((await connection.get("SELECT pg_backend_pid() AS pid")).pid, pid, "the commit's client was kept, not let go");
+});
+
+test("a statement on its own answered while the event loop is held past its 12 s bound is read, never Unanswered", ONLY, async (t) => {
+  const { connection } = await connectionFor(t, { poolSize: 1 });
+  const pid = (await connection.get("SELECT pg_backend_pid() AS pid")).pid;
+  // The statement's bound is a transaction's deadline and 2 s (12 s). It is sent on the pool's one client, the database
+  // answers 200 ms on, and the loop is held from 50 ms on for 12.5 s: past the bound, inside its 36 s wall-clock ceiling.
+  // The hold runs in the check phase (setImmediate), as a request's work does outside the timers phase: held inside a
+  // timer's callback, Node's timers phase would not look at the clock again before the poll phase read the answer.
+  const read = connection.get("SELECT pg_sleep(0.2), 1 AS one, pg_backend_pid() AS pid");
+  read.catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setImmediate(resolve));
+  hold(12_500);
+  const row = await read;
+  assert.equal(row.one, 1);
+  assert.equal(row.pid, pid);
+  assert.equal((await connection.get("SELECT pg_backend_pid() AS pid")).pid, pid, "the statement's client was kept, not let go");
 });
 
 test("an answer that arrives while the event loop is held past its bound is taken, not Unanswered", async () => {

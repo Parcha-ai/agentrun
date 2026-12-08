@@ -87,8 +87,9 @@ test("owed is set only in the OWED tables of browser-cost.ts and compute-cost.ts
 // `hold` (kernel/cap run-cap.ts) gives a step back on a lost claim: money reserved, never booked as cut. So only the
 // browser's holds set it, in browser-cost.ts: its ledger holds (holdOf: a session's reserve, a reopen's, a delayed
 // release, a person's time) and a browser call's hold. Every other `hold: true` only passes on the one it was given; the
-// recorder's credential `hold` (pi-browser, which reaches no ledger) and computer-bench's `hold` (a serve run's create
-// body, asking for a held computer) are other words for other things. Words in a string (a held computer's "a run
+// recorder's credential `hold` (pi-browser, which reaches no ledger), computer-bench's `hold` (a serve run's create
+// body, asking for a held computer) and the held computers' one create body (computers-held.ts attemptBody, the same
+// ask) are other words for other things. Words in a string (a held computer's "a run
 // started with hold: true", computer-held.ts) set nothing: strings are read as empty.
 const STRINGS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
 // And a computer's stretch ahead (compute-cost.ts holdOf, #3338): money reserved for time it may run, given back at each
@@ -107,6 +108,9 @@ test("hold is set in exactly two places in browser-cost.ts and one in compute-co
       }
     });
   }
+  const createBody = setters.filter(({ where }) => where.startsWith("serve/src/computers-held.ts:"));
+  assert.equal(createBody.length, 1, `exactly one create body in computers-held.ts asks for a held computer: ${JSON.stringify(createBody.map(({ where }) => where))}`);
+  setters.splice(setters.indexOf(createBody[0]), 1);
   const browser = setters.filter(({ where }) => where.startsWith("serve/src/browser-cost.ts:"));
   const compute = setters.filter(({ where }) => where.startsWith("serve/src/compute-cost.ts:"));
   assert.equal(browser.length + compute.length, setters.length, `hold is set only in browser-cost.ts and compute-cost.ts: ${JSON.stringify(setters.map(({ where }) => where))}`);

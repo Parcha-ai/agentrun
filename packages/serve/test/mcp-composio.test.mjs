@@ -183,6 +183,31 @@ test("a body that is missing its key, toolkit or tools is 422 on the field", asy
   assert.equal(s.composio.calls.length, 0);
 });
 
+test("a save takes every action of a toolkit as large as Composio's GitHub (1,332), and refuses more than the cap capabilities announce before any call", async (t) => {
+  const big = Array.from({ length: 1332 }, (_, i) => ({ slug: `GITHUB_ACTION_${String(i).padStart(4, "0")}`, name: `Action ${i}`, description: "An action." }));
+  const s = await setup(t, { toolkits: { ...TOOLKITS, github: { no_auth: true, tools: big } }, toolsPage: 200 });
+  const cap = (await s.api("GET", "/capabilities")).body.features.mcp_client.composio_max_tools;
+  assert.equal(cap, 2000);
+  const over = await s.api("PUT", "/settings/mcp-servers/gh/composio", { api_key: s.composio.apiKey, toolkit: "github", tools: Array.from({ length: cap + 1 }, (_, i) => `GITHUB_ACTION_${i}`) });
+  assert.equal(over.status, 422, JSON.stringify(over.body).slice(0, 300));
+  assert.deepEqual(over.body.error.fields.map((f) => [f.field, f.reason]), [["tools", "invalid"]]);
+  assert.match(over.body.error.fields[0].message, /1 to 2000 of them/);
+  assert.equal(s.composio.calls.length, 0, "refused before anything is sent");
+  const all = big.map((tool) => tool.slug);
+  // Its MCP server serves every action, each described at length as GitHub's are: together past the 1 MiB a saved
+  // server's tool list once held, within the 4 MiB it holds now.
+  for (const name of Object.keys(s.composio.mcpTools)) delete s.composio.mcpTools[name];
+  const described = "Reads or changes one thing on a repository. ".repeat(28);
+  for (const slug of all) s.composio.mcpTools[slug] = { description: described, input: { type: "object", properties: {}, additionalProperties: false }, run: () => ({ content: [{ type: "text", text: slug }] }) };
+  const res = await s.api("PUT", "/settings/mcp-servers/gh/composio", { api_key: s.composio.apiKey, toolkit: "github", tools: all });
+  assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 300));
+  assert.deepEqual(s.composio.to("/api/v3.1/mcp/servers/custom", "POST")[0].body.allowed_tools, all, "every action is one server's");
+  assert.equal(res.body.not_served, undefined, "every granted action is served");
+  const saved = (await s.api("GET", "/settings/mcp-servers/gh")).body;
+  assert.deepEqual(saved.tools.map((tool) => tool.name).sort(), all, "the saved snapshot holds every action");
+  assert.ok(JSON.stringify(saved.tools).length > 2 ** 20, "the snapshot is past the old 1 MiB");
+});
+
 test("a save that wrote its entry and then failed keeps the Composio server its entry points to; one that wrote nothing deletes it", async (t) => {
   const { composioSave } = await import("../dist/composio-preset.js");
   const composio = await startFakeComposio({ toolkits: TOOLKITS });

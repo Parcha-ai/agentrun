@@ -21,6 +21,12 @@ test("the run's computer field: none for no computer; the run's own state; taken
   assert.deepEqual(runComputerField(PHONE, { id: "r1", status: "failed", error: { code: "computer_unavailable", message: why } }), { kind: "phone", provider: "phone-harness", state: "failed", why });
 });
 
+test("the run's computer field carries the setting's image and a sandbox's GPUs, where it names them", () => {
+  const pinned = { kind: "sandbox", provider: "modal", image: "cuda", gpu: { type: "H100", count: 2 }, needs: ["nvidia-smi"] };
+  assert.deepEqual(runComputerField(pinned, { id: "r1", status: "queued" }), { kind: "sandbox", provider: "modal", image: "cuda", gpu: { type: "H100", count: 2 }, state: "starting" });
+  assert.deepEqual(runComputerField({ kind: "desktop", provider: "orgo", image: "linux" }, { id: "r1", status: "running" }), { kind: "desktop", provider: "orgo", image: "linux", state: "ready" });
+});
+
 test("a stopped run's computer reads released, and a parked run's once its claim let it go, ready while it is kept for the resume", async () => {
   const { runComputerRead } = await import("../dist/computer-held-routes.js");
   const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");

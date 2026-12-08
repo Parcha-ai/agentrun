@@ -6,21 +6,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { lstatSync, readFileSync, rmSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { after, before, describe, it } from "node:test";
 import "./teardown.mjs";
-import { DockerProvider } from "../../dist/docker.js";
-import { newRequest } from "./request.mjs";
+import { createDaemonModeComputer, daemonModeFixture, DAEMON_USER as USER } from "./daemon-mode-fixture.mjs";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
-const IMAGE = "debian:bookworm-slim";
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" });
 const decode = (base64) => Buffer.from(base64, "base64").toString("utf8");
-/** A non-root uid that does not own the daemon's copy, which this process owns. */
-const USER = process.getuid() === 1000 ? "2000" : "1000";
 
 describe("a Docker computer whose daemon was installed under umask 077", { skip: LIVE ? false : "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker" }, () => {
 	let dir;
@@ -31,17 +25,7 @@ describe("a Docker computer whose daemon was installed under umask 077", { skip:
 	let connection;
 
 	before(() => {
-		const arch = docker("version", "--format", "{{.Server.Arch}}").trim();
-		const built = fileURLToPath(new URL(`../../dist/computerd-linux-${arch}`, import.meta.url));
-		assert.ok(existsSync(built), `no daemon for Docker's arch at ${built}: run npm run build:daemon`);
-		dir = realpathSync(mkdtempSync(join(tmpdir(), "computer-daemon-mode-")));
-		installed = join(dir, "computerd");
-		// What `umask 077; npm i` leaves: the package's 0755 file, less the umask's bits.
-		copyFileSync(built, installed);
-		chmodSync(installed, 0o755 & ~0o077);
-		assert.equal(statSync(installed).mode & 0o7777, 0o700);
-		cache = join(dir, "cache");
-		provider = new DockerProvider({ env: process.env, daemonPath: installed, daemonCache: cache });
+		({ dir, installed, cache, provider } = daemonModeFixture());
 	});
 
 	after(async () => {
@@ -57,9 +41,7 @@ describe("a Docker computer whose daemon was installed under umask 077", { skip:
 	});
 
 	it(`creates a computer running as user ${USER}, neither root nor the daemon file's owner`, async () => {
-		const created = await provider.create({ image: IMAGE, lifetimeMs: 10 * 60_000, network: "none", user: USER, labels: { "agentrun.test": "daemon-mode" } }, newRequest("daemon-mode"));
-		assert.equal(created.ok, true, JSON.stringify(created));
-		ref = created.value;
+		ref = await createDaemonModeComputer(provider);
 	});
 
 	it("binds a 0755 copy named by the daemon's sha256, in a 0700 directory of this user's, never the 0700 original", () => {

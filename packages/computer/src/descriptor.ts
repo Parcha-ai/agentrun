@@ -5,9 +5,10 @@
 import type { KindCapabilities } from "./kinds.js";
 import type { MountKind, Unmounted } from "./mount.js";
 import type { ComputerKind } from "./protocol.js";
-import type { NetworkForm } from "./provider.js";
+import type { Isolation, NetworkForm } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
+import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
 
 /** One key a provider takes in Settings: its serve-side name, the create() option it fills, and whether it is needed. */
 export interface DescriptorKey {
@@ -43,6 +44,9 @@ export interface DescriptorSetting {
  * as an offered one's, and why it is parked, in words. The conformance suite holds a built one to it as to an offered one.
  */
 export type ParkedConfiguration = KindCapabilities & { readonly image: string; readonly why: string };
+
+/** The isolations a configuration may declare (provider.ts Isolation), weakest first. */
+export const ISOLATIONS = ["host", "container", "gvisor", "microvm", "vm", "machine"] as const satisfies readonly Isolation[];
 
 /** A program a provider runs on the server's own machine: the command it looks for on PATH, and what installs it. */
 export interface HostCommand {
@@ -92,6 +96,16 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * without it has its computer time unpriced, whatever its price setting says: time no one can measure is never $0.
 	 */
 	readonly sized?: boolean;
+	/**
+	 * The sizes its create gives a sandbox and a desktop, by kind, as its adapter honors them (sizes.ts ComputerSizes): a
+	 * range, named sizes it picks by the CPUs and memory asked, the size it gives with none asked. With the size of each
+	 * exact type among its configurations (KindCapabilities.size), a kind's catalog (sizeCatalog), which the router fits
+	 * a requested size to. A kind absent, with no sized type: a computer of it is the size the vendor makes, and a
+	 * request for a size skips it.
+	 */
+	readonly sizes?: ProviderSizes;
+	/** Why a computer of it can't be sized as asked, in one sentence naming no field (E2B's template fixes it). */
+	readonly unsized?: string;
 	/**
 	 * The mount kinds its computers take beside the synced folder, bind or archil; [] for none. sync is never listed: it
 	 * is derived (syncs, derivedMounts), and capabilities().mount declares both.
@@ -224,6 +238,8 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	problems.push(...providerSizesProblems(d.sizes));
+	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");
 	if (!Array.isArray(d.mounts) || d.mounts.some((kind) => kind !== "bind" && kind !== "archil")) problems.push("mounts is not a list of mount kinds (bind, archil): sync is derived, never listed");
 	if (d.unmounted !== undefined) {
@@ -242,11 +258,23 @@ export function descriptorProblems(value: unknown): string[] {
 	if (!Array.isArray(d.capabilities) || d.capabilities.length === 0) problems.push("capabilities is not a list of one configuration or more");
 	else if (d.capabilities.some((one) => typeof one?.kind !== "string" || !Array.isArray(one.groups))) problems.push("each configuration is a machine kind and its groups");
 	else {
+		if (d.capabilities.some((one) => !(ISOLATIONS as readonly unknown[]).includes(one.isolation))) problems.push(`each configuration says its isolation: ${ISOLATIONS.join(", ")}`);
 		const images = new Set<string>();
+		const types = new Set<string>();
 		for (const one of d.capabilities) {
 			if (one.image !== undefined && (typeof one.image !== "string" || one.image.trim() === "" || one.image !== one.image.trim())) problems.push(`a configuration's image ${JSON.stringify(one.image)} is not a name`);
 			else if (one.image !== undefined && images.has(`${one.kind} ${one.image}`)) problems.push(`two ${one.kind} configurations have the image ${one.image}`);
 			else if (one.image !== undefined) images.add(`${one.kind} ${one.image}`);
+			if (one.type !== undefined) {
+				if (typeof one.type !== "string" || one.type.trim() === "" || one.type !== one.type.trim()) problems.push(`a configuration's type ${JSON.stringify(one.type)} is not a name`);
+				else if (one.image === undefined) problems.push(`the ${one.kind} type ${one.type} needs a named image`);
+				else if (types.has(`${one.kind} ${one.type}`)) problems.push(`two ${one.kind} configurations have the type ${one.type}`);
+				else types.add(`${one.kind} ${one.type}`);
+			}
+			if (one.size !== undefined) {
+				if (one.type === undefined) problems.push(`a ${one.kind} configuration's size needs its exact type`);
+				else problems.push(...sizesProblems({ default: { ...one.size, name: one.type } }).map((problem) => problem.replace("sizes.default", `the ${one.kind} type ${one.type}'s size`)));
+			}
 			if (one.options !== undefined && (typeof one.options !== "object" || one.options === null || Array.isArray(one.options))) problems.push("a configuration's options are an object, as create() takes them");
 		}
 	}

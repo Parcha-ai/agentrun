@@ -9,7 +9,8 @@
 // read answers without a round trip.
 import { decisionsOf } from "./decisions.js";
 import { ApiError, invalid } from "./errors.js";
-import { checkKey, type KeyCheck } from "./key-check.js";
+import { checkKey, type CheckOutcome, type KeyCheck } from "./key-check.js";
+import { checkVaultToken } from "./onepassword/check.js";
 import { type KeptRefusal, keyVersion } from "./key-refusals.js";
 import { type Opened, openSealed, putSealedKey, removeSealedKey, sealFingerprint, UNREADABLE, type Unreadable } from "./server-keys.js";
 import { rowSecrets, rowUnlocks, SEAL_KEY_ENV, sealKeyIn, type StartCheck, TOOL_KEYS } from "./tool-keys.js";
@@ -153,8 +154,15 @@ class ToolKeysOverStore {
   /** Each tool key the server is started with, checked against its provider once (key-check.ts), all at once; `answered`
    *  as each answers unless `stop` came first. Held in memory for this start. */
   async checkServer(fetchFor: (id: string) => Promise<typeof fetch | null>, stop: AbortSignal, answered: () => void): Promise<void> {
-    await Promise.all(TOOL_KEYS.filter((row) => row.kind === "tool" && this.env[row.fields[0]]).map(async (row) => {
+    await Promise.all(TOOL_KEYS.filter((row) => (row.kind === "tool" || row.kind === "vault") && this.env[row.fields[0]]).map(async (row) => {
       const name = row.fields[0];
+      if (row.kind === "vault") {
+        const outcome = await checkVaultToken(this.env[name] as string, this.env, undefined, stop, name).catch(() => undefined);
+        if (!outcome || stop.aborted) return;
+        this.started[row.id] = outcome.state === "refused" ? { state: "refused", reason: `${outcome.message} when this server started: set the right one where AgentRun starts, then restart it`, at: new Date().toISOString() } : outcome;
+        answered();
+        return;
+      }
       let fetcher: typeof fetch | null;
       try {
         fetcher = await fetchFor(row.id);
@@ -187,7 +195,8 @@ class ToolKeysOverStore {
     const { row, values } = this.admit(id, body);
     const name = row.fields[0];
     if (values[name] === undefined) return undefined;
-    const outcome = await checkKey(row, values[name] as string, this.env, await fetchFor(row.id), undefined, stop);
+    // A vault's token is checked by signing in with it (onepassword/check.ts), never with a provider's HTTP call.
+    const outcome: CheckOutcome = row.kind === "vault" ? await checkVaultToken(values[name] as string, this.env, undefined, stop) : await checkKey(row, values[name] as string, this.env, await fetchFor(row.id), undefined, stop);
     if (outcome.state === "refused") throw invalid([{ field: `values.${name}`, reason: "refused_by_provider", message: outcome.message }]);
     return outcome;
   }

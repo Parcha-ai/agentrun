@@ -6,6 +6,17 @@
 // The adapter loop makes one per pass, for a spec that carries `held`, once the run's Harness is open (as it does the
 // take-over's journalHold), and reads the hold's state from the journal, so a restart within the claim goes on where the
 // last pass left it. A new claim has a new computer: a hold an earlier claim left open is gone with that claim's computer.
+//
+// A process the owner started in the background (process.start through the channel: POST /runs/{id}/computer/call, or
+// the MCP tool computers_call over it) that still runs keeps the computer too. When the count runs out, the hold asks
+// the computer which of those still run (process.list, `running`); while one does, the count starts again from then,
+// and the journal says so (a hold entry of the same state, `kept`), so the run's read says when it lapses next. One
+// seen to have ended since the last check starts the count again too, so the owner has the hold's whole minutes after
+// the end to read what it left (seen on the runner's clock, never the computer's: the hold lapses no sooner than its
+// minutes after the end, and no later than twice them). Only the owner's own starts count, never the agent's, and each
+// lives no longer than the computer it runs on (its lifetime: the leak bound). A process.list that fails or does not
+// answer in PROBE_MS counts as none running: the hold lapses as it would have.
+import { type ComputerClient, listProcesses } from "@parcha/agentrun-computer";
 import { HOST_PHASE } from "../timeline/index.js";
 import { COMPUTER_RELEASE, COMPUTER_START, HELD_COMMANDS, HELD_KIND, heldIn, type HeldRead, type HeldState, heldWords } from "../computer-held.js";
 import type { LoopComputer } from "./computer-channel.js";
@@ -21,13 +32,32 @@ export type HeldDecision = { readonly refused: string } | { readonly write: () =
 /** How the hold's wait ended: its state moved on (started, or released by the owner or its lapse), or `cut` settled first. */
 export type HeldWait = "moved" | "cut";
 
+/** Which of the processes `ids` still run on the computer: what keeps a hold past its count. `signal` aborts it once the
+ *  hold no longer waits on its answer. */
+export type RunningProbe = (ids: readonly string[], signal: AbortSignal) => Promise<readonly string[]>;
+
+/** How long the hold waits for the computer's process.list when its count runs out. */
+export const PROBE_MS = 15_000;
+
+/** The probe over the computer's client: process.list, every page, the given ids that read running. */
+export function runningOn(client: Pick<ComputerClient, "call">): RunningProbe {
+  return async (ids, signal) => {
+    const listed = await listProcesses(client as ComputerClient, { signal: AbortSignal.any([signal, AbortSignal.timeout(PROBE_MS)]) });
+    if (!listed.ok) throw new Error(listed.error.message);
+    return listed.value.filter((one) => one.running && ids.includes(one.id)).map((one) => one.id);
+  };
+}
+
 /** The journal's side of a run's held computer, for the pass whose Harness `commit` writes root entries (in one commit, in
- *  order). `now` is the clock its entries are stamped with. */
-export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry[]) => Promise<void>, now: () => number = Date.now) {
+ *  order). `now` is the clock its entries are stamped with; `running`, how it asks the computer which of the owner's
+ *  background processes still run (none asked without it). */
+export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry[]) => Promise<void>, now: () => number = Date.now, running?: RunningProbe) {
   const ms = spec.minutes * 60_000;
   let read: HeldRead | undefined;
   /** The owner's calls in flight: the hold's idle count cannot lapse while any is. */
   let calls = 0;
+  /** The processes the owner started in the background on this pass's computer, not yet seen to end. */
+  const owned = new Set<string>();
   let queue: Promise<void> = Promise.resolve();
   let wake: () => void = () => {};
   let changed = new Promise<void>((resolve) => (wake = resolve));
@@ -45,7 +75,7 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
   /** Why a row finds the hold over, in words. */
   const released = (): string => (read?.why === "timeout" ? `The run's computer was let go: no call came for ${spec.minutes} minutes.` : read?.why === "lost" ? heldWords.lost : "The run's computer was already released.");
   /** The hold moves to `state` now: read here at once, committed in order. */
-  const move = (state: HeldState, extra: { by?: number; why?: "timeout" | "lost" }, words: string | undefined): Promise<void> => {
+  const move = (state: HeldState, extra: { by?: number; why?: "timeout" | "lost"; kept?: number }, words: string | undefined): Promise<void> => {
     const at = now();
     read = { state, minutes: spec.minutes, until: at + ms, ...(extra.why ? { why: extra.why } : {}) };
     poke();
@@ -68,6 +98,29 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
         continue;
       }
       if (left <= 0) {
+        if (owned.size > 0 && running) {
+          const asked = [...owned];
+          // The probe races the hold's changes: an owner's row (a start, a release), a call, or the cut moves this wait on
+          // at once, never after a slow process.list. A probe that loses the race is aborted and tells nothing (the owner's
+          // processes stay as they were), and the loop reads the hold again.
+          const stop = new AbortController();
+          const probed = running(asked, stop.signal).then((ids) => ({ ids }), () => ({ ids: undefined }));
+          const first = await Promise.race([probed, changed.then(() => undefined)]);
+          if (first === undefined) {
+            stop.abort();
+            continue;
+          }
+          // A probe that fails tells nothing: every one asked is let go of, none kept, none seen to end.
+          const still = first.ids;
+          const ended = still ? asked.filter((one) => !still.includes(one)) : [];
+          for (const one of still ? ended : asked) owned.delete(one);
+          // Meanwhile a row moved the hold, the cut came, or a call started or touched it: the loop reads it again.
+          if (isCut || !states.includes(read.state) || calls > 0 || read.until > now()) continue;
+          if (owned.size > 0 || ended.length > 0) {
+            await move(read.state, { kept: owned.size }, owned.size > 0 ? heldWords.kept(spec.minutes) : heldWords.keptAfterEnd(spec.minutes)).catch(() => undefined);
+            continue;
+          }
+        }
         // A row the journal refuses (a lost claim's fence) is the cut's to answer, not this wait's.
         await move("released", { why: "timeout" }, heldWords.timeout(spec.minutes)).catch(() => undefined);
         return "moved";
@@ -125,6 +178,11 @@ export function journalHeld(spec: HeldSpec, commit: (entries: readonly RootEntry
     callEnded(at: number): void {
       calls = Math.max(0, calls - 1);
       this.touched(at);
+    },
+    /** The owner started process `processId` in the background (process.start through the channel): while it runs, the
+     *  hold does not lapse. */
+    ownerStarted(processId: string): void {
+      if (read?.state !== "released") owned.add(processId);
     },
     /** The hold's count starts again from `at`. */
     touched(at: number): void {

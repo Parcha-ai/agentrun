@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const exporter = await readFile(new URL('./export-source.mjs', import.meta.url));
 const machinePathRule = await readFile(new URL('./machine-path.mjs', import.meta.url));
+const releaseContentChecks = await readFile(new URL('./release-content-checks.mjs', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const pnpmLockReader = await readFile(new URL('./pnpm-lock.mjs', import.meta.url));
 const npmCommand = await readFile(new URL('./npm-command.mjs', import.meta.url));
@@ -73,6 +74,7 @@ async function fixture(t) {
   };
   await write('scripts/export-source.mjs', exporter);
   await write('scripts/machine-path.mjs', machinePathRule);
+  await write('scripts/release-content-checks.mjs', releaseContentChecks);
   await write('scripts/pnpm-lock.mjs', pnpmLockReader);
   await write('scripts/npm-command.mjs', npmCommand);
   for (const [name, content] of publishedText) await write(`scripts/${name}`, content);

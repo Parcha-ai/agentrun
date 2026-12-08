@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { request } from 'node:http';
 import { modelPortFor } from '@parcha/agentrun-kernel';
-import { NATIVE_SEARCH_USD, ProxyRefusal, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { NATIVE_SEARCH_USD, OUTPUT_TOKENS_PER_SECOND_MOST, ProxyRefusal, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { inputTokensMaxOf } from '@parcha/agentrun-kernel/testing';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harness-claude';
@@ -365,8 +365,9 @@ test("a refusal never carries the request's content: a canary in every field and
     text({ thinking: { type: 'enabled', budget_tokens: -1, note: CANARY } }),
   ];
   const answers = [];
+  const messagesPath = '/v1/messages?beta=true';
   const post = (payload, headers = {}) => new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: '/v1/messages?beta=true', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
+    const req = request({ host: '127.0.0.1', port: new URL(proxy.url).port, method: 'POST', path: messagesPath, headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers } }, (res) => {
       let out = '';
       res.on('data', (c) => { out += c; });
       res.on('end', () => resolve({ status: res.statusCode, text: out, headers: res.headers }));
@@ -375,6 +376,7 @@ test("a refusal never carries the request's content: a canary in every field and
     req.end(JSON.stringify(payload));
   });
   try {
+    await (await fetch(proxy.url)).text();
     for (const payload of requests) answers.push(await post(payload));
     answers.push(await post(body(), { 'anthropic-beta': `claude-code-20250219,${CANARY}` }));
   } finally {
@@ -382,7 +384,7 @@ test("a refusal never carries the request's content: a canary in every field and
   }
   assert.equal(forwarded, 0, 'every one was refused');
   for (const a of answers) assert.ok(a.status === 400 || a.status === 403, String(a.status));
-  assert.equal(logged.length, answers.length);
+  assert.equal(logged.filter((line) => line.method === 'POST' && line.path === messagesPath).length, answers.length);
   for (const where of [JSON.stringify(answers), JSON.stringify(logged)]) assert.ok(!where.includes(CANARY), where.slice(0, 300));
   for (const payload of requests) {
     try { policy.apply(payload, MESSAGES); assert.fail('not refused'); } catch (error) { assert.ok(!String(error?.message).includes(CANARY), error?.message); }
@@ -739,9 +741,9 @@ test("the reasoning a Messages stream shows, as the policy reads each event: a t
   );
 });
 
-test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and the budget its thinking left unseen", async () => {
-  // No speed stated (null): the budget its thinking left unseen counts whole, however soon the stop came.
-  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000, outputTokensPerSecondMost: null });
+test("a Messages request thinking at budget_tokens 8,192 whose short thinking summary came before 8,000 bytes of answer text, then stopped, counts all it was sent and nothing of the budget: its content streamed", async () => {
+  // A speed no model reaches: the time it was open bounds nothing, and still none of the budget counts once content streamed.
+  const thinker = anthropicPolicy({ model: 'claude-main', tools: [], maxOutputTokens: 32_000, outputTokensPerSecondMost: 1e12 });
   const summary = 'Weighing the layouts and the totals. '.repeat(8);
   const text = 'The ledger balances once the March entries move to April. '.repeat(140).slice(0, 8_000);
   const sse = (type, extra) => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`;
@@ -785,8 +787,8 @@ test("a Messages request thinking at budget_tokens 8,192 whose short thinking su
   const nano = (usd) => Math.round(usd * 1e9) / 1e9;
   assert.deepEqual(
     { streamed: booked.stoppedAfterBytes, hidden: booked.stoppedHiddenTokens, reasoning: booked.stoppedReasoningBytes, counted: nano(booking.spentUsd()) },
-    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: 8_192, reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text) + 8_192 - Buffer.byteLength(summary))) },
-    'the summary and the text it sent, and the unseen thinking, count',
+    { streamed: Buffer.byteLength(summary) + Buffer.byteLength(text), hidden: Buffer.byteLength(summary), reasoning: Buffer.byteLength(summary), counted: nano(stoppedUsd(Buffer.byteLength(summary) + Buffer.byteLength(text))) },
+    'the summary and the text it sent count, and nothing of the budget',
   );
 });
 
@@ -838,19 +840,27 @@ test("a Claude request a person stops 1.5 s in, its adaptive thinking never stre
   assert.ok(booking.spentUsd() >= escStoppedUsd(1_500), `never below what 1.5 s of thinking can cost: $${booking.spentUsd()}`);
 });
 
-test("a stopped request of a model that is not Claude's, on the same policy, counts its whole unseen budget: its speed is not one the policy states", { timeout: 30_000 }, async () => {
-  const { ended } = await escAfter('kimi-k3', 200);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
+/** That a stop `ms` in counted the unseen thinking the proxy's own speed for any model allows in that time
+ *  (OUTPUT_TOKENS_PER_SECOND_MOST), with room for a loaded machine's few seconds: never the whole budget. */
+const atProxySpeed = (ended, ms) => {
+  assert.equal(ended.end, 'stopped');
+  assert.ok(ended.streamedTokens >= (OUTPUT_TOKENS_PER_SECOND_MOST * ms) / 1000 && ended.streamedTokens <= (OUTPUT_TOKENS_PER_SECOND_MOST * (ms + 3_000)) / 1000, `at most ${OUTPUT_TOKENS_PER_SECOND_MOST} a second for the time it was open, never the 128,000 budget: ${JSON.stringify(ended)}`);
+};
+
+test("a stopped request of a model that is not Claude's, on the same policy, counts the unseen thinking the proxy's speed for any model allows (3,000 a second), never its whole budget", { timeout: 30_000 }, async () => {
+  assert.equal(OUTPUT_TOKENS_PER_SECOND_MOST, 3_000);
+  const { ended } = await escAfter('kimi-k3', 1_500);
+  atProxySpeed(ended, 1_500);
 });
 
-test("a stopped request on a Claude session's small model that is not Claude's counts its whole unseen budget: the speed is read from each request's model", { timeout: 30_000 }, async () => {
-  const { ended } = await escAfter('kimi-k3', 200, undefined, { model: 'claude-opus-5-5', smallModel: 'kimi-k3' });
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as for any model whose speed no one states');
+test("a stopped request on a Claude session's small model that is not Claude's counts at the proxy's speed: the speed is read from each request's model", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('kimi-k3', 1_500, undefined, { model: 'claude-opus-5-5', smallModel: 'kimi-k3' });
+  atProxySpeed(ended, 1_500);
 });
 
-test("a Claude policy told no speed (outputTokensPerSecondMost null) counts a stopped request's whole unseen budget", { timeout: 30_000 }, async () => {
-  const { ended } = await escAfter('claude-opus-5-5', 200, null);
-  assert.deepEqual(ended, { end: 'stopped', streamedTokens: 128_000 }, 'the whole budget, as before');
+test("a Claude policy told no speed of its own (outputTokensPerSecondMost null) counts a stopped request at the proxy's speed for any model", { timeout: 30_000 }, async () => {
+  const { ended } = await escAfter('claude-opus-5-5', 1_500, null);
+  atProxySpeed(ended, 1_500);
 });
 
 test("a Claude answer that comes whole as JSON with no usage says nothing of what it streamed (its content is not counted from JSON): booked at its hold, never priced by time", { timeout: 30_000 }, async () => {

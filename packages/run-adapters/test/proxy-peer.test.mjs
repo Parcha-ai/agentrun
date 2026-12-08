@@ -78,7 +78,7 @@ const policy = {
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
  *  the test's. `answerMs`: how long the provider takes to answer. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused } = {}) {
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -88,7 +88,10 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
     log: (message, detail) => {
       logs.push(JSON.stringify([message, detail ?? null]));
-      if (detail?.event === 'model_proxy.peer') peerAt.push(Date.now());
+      if (detail?.event === 'model_proxy.peer') {
+        peerAt.push(Date.now());
+        onPeerLine?.();
+      }
     },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     fetch: async (url, init) => {
@@ -228,6 +231,26 @@ test("the pinned process, with the session's key, is admitted: over several conn
   assert.deepEqual(peerLines(), [], 'nothing to log');
 });
 
+test("a process the host names by a promise (the harness a wrapper it started forks) is admitted once the promise settles: a check waits for it, and a promise of no process admits no one", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t);
+  const harness = proc(t);
+  let tell;
+  p.admitProcess(new Promise((resolve) => (tell = resolve)));
+  await harness.run(`connect ${port}`);
+  const asked = status(harness);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(sent.length, 0, 'nothing is sent while the pid is unknown');
+  tell(harness.pid);
+  assert.equal(await asked, '200');
+  assert.equal(sent.length, 1);
+
+  const none = await proxyFor(t);
+  none.p.admitProcess(Promise.resolve(undefined));
+  const outsider = await connected(t, none.port);
+  assert.equal(await status(outsider), '403');
+  assert.equal(none.sent.length, 0);
+});
+
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
   const harness = await connected(t, port);
@@ -247,6 +270,31 @@ test("another process of the same user, with the session's key, is refused, noth
   assert.match(detail.holders[0].start, /^\d+$/);
   noKeyIn(logs);
   assert.equal(await status(harness), '200', "the session's own still passes beside it");
+});
+
+test("the peer log names a holder by its program, never its arguments", { skip }, async (t) => {
+  const argument = ['sk', 'sample'.repeat(8)].join('-');
+  for (const mode of ['enforce', 'log']) {
+    let pid, comm;
+    const { p, logs, peerLines } = await proxyFor(t, {
+      key: argument,
+      mode,
+      onPeerLine: () => { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); },
+    });
+    const client = caller(p.url, argument);
+    t.after(() => client.child.kill());
+    pid = client.child.pid;
+    const pin = await pinOf(pid);
+    assert.ok(pin);
+
+    assert.equal(await client.go(), mode === 'enforce' ? '403' : '200');
+    assert.ok(logs.every((line) => !line.includes(argument)));
+    assert.ok(comm, 'the holder still has its program name when the proxy logs the verdict');
+    const lines = peerLines();
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0][1].verdict, mode === 'enforce' ? 'refused' : 'would_refuse');
+    assert.deepEqual(lines[0][1].holders, [{ ...pin, ppid: process.pid, comm }]);
+  }
 });
 
 test("a child of the pinned process (a code-mode host, a CLI's own re-exec), and its child, with the session's key, are refused", { skip }, async (t) => {
@@ -581,6 +629,32 @@ test("a process that hides its open files and calls with the session's key is re
   const [, detail] = peerLines()[0];
   assert.equal(detail.reason, 'unreadable-unknown-pid');
   assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
+  noKeyIn(logs);
+});
+
+test("the line places each process that hides its files by its parent and its name, and names the host the check let hide: nothing else of them", { skip: skipPy }, async (t) => {
+  // Other processes of the user may hide their files on this host too: the line is read for the outsider's entry only.
+  const { p, port, logs, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  assert.equal(await harness.run('nodump'), 'OK');
+  const outsider = proc(t);
+  assert.equal(await outsider.run('nodump'), 'OK');
+  await outsider.run(`connect ${port}`);
+  assert.equal(await status(outsider), '403');
+  const [, detail] = peerLines()[0];
+  assert.equal(detail.reason, 'unreadable-unknown-pid');
+  const named = detail.unknown.find((u) => u.pid === outsider.pid);
+  assert.deepEqual(Object.keys(named).sort(), ['comm', 'pid', 'ppid', 'start']);
+  assert.deepEqual([named.ppid, named.comm], [process.pid, 'python3']);
+  // This process, then each parent to the first.
+  assert.equal(detail.host[0].pid, process.pid);
+  assert.equal(detail.host.at(-1).ppid, 0);
+  for (const [at, each] of detail.host.entries()) {
+    assert.deepEqual(Object.keys(each).sort(), ['comm', 'pid', 'ppid', 'start']);
+    if (at > 0) assert.equal(each.pid, detail.host[at - 1].ppid);
+  }
+  assert.ok(!detail.unknown.some((u) => detail.host.some((h) => h.pid === u.pid && h.start === u.start)), 'the host is never unknown');
   noKeyIn(logs);
 });
 

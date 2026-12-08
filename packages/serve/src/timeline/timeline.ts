@@ -1,5 +1,5 @@
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
-import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
+import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -250,6 +250,11 @@ export const REQUEST_CONTINUED = "agentrun.request_continued";
  *  cut at CAPS.summary, at `at` (ms) when the host gave the time it happened, else at the time of the log before it. No
  *  request, no cost; one without a summary shows nothing. */
 export const HOST_PHASE = "agentrun.phase";
+/** A secret granted to the run, or refused it, from the operator's vault (onepassword/resolve.ts SecretAudit): `name` (the
+ *  slot: a header's or a variable's name), `to` (where it went: `mcp:<server>`, `exec`, `tool`), `source`, `outcome`, and a
+ *  refusal's `reason`. Never the value, never the reference. One `phase` row: "Granted NAME from 1Password (to)", or
+ *  "Refused NAME (to): reason". No request, no cost. */
+export const SECRET_AUDIT = "agentrun.secret";
 const COMPACTION = "compaction";
 const isCompaction = (entry: EntryLike) => obj(entry.data)?.request === COMPACTION;
 /** Whether `entry` is pi's compaction entry answering its summary request, the one rule both journal counters read (this
@@ -708,7 +713,7 @@ const blocksOf = (message: Obj | undefined): Obj[] => {
 const textOf = (message: Obj | undefined, type = "text", field = "text") =>
   blocksOf(message).filter((block) => block.type === type).map((block) => str(block[field]) ?? "").join("\n").trim();
 /** Every string a row shows goes through here: a URL keeps its origin, path and query keys, then the text is cut. */
-const clean = (text: string, max: number) => cut(scrubUrls(text), max);
+const clean = (text: string, max: number) => scrubbedCut(text, max);
 /** A call's arguments as `tool_input` carries them, at most `budget` characters a row, taken in order: each property
  *  name as `redact` makes it, as only this field shows them, each string as `read` makes it of the head it is given,
  *  each number, boolean or null as its text (a number `held` names as "[redacted]"), and each array or object its two
@@ -1015,12 +1020,13 @@ function createProjector(options: TimelineOptions) {
     const worded = shown.text === view.text ? outcome : outcomeOf(tool.name, { ...view, text: shown.text });
     // A call refused before it ran is named refused already (refusedLabel), and a computer step's label says it could not
     // (saysFailure, asked of an error alone, with the text its label read): its row says why, never that it failed.
-    const failedSummary = refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
+    // Made only for a call that failed: a successful one's output (megabytes, a page or a file) is never read for it.
+    const failedSummary = () => refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
     // One the run's end closed has no outcome: interrupted, as a call cut off reads (interrupt), with no status.
     const unended = endedWithRun(view);
     return make("tool_result", conv, rowId, {
-      summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
-      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? cut(scrubUrls(shown.text), caps.preview) : null,
+      summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
+      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
@@ -1257,6 +1263,14 @@ function createProjector(options: TimelineOptions) {
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
       const summary = str(obj(entry.data)?.summary);
       if (summary) add(make("phase", conv, base, { summary: firstLine(summary) }));
+    } else if (entry.kind === SECRET_AUDIT) {
+      const data = obj(entry.data);
+      if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;
+      const name = firstLine(str(data?.name) ?? "").slice(0, 128);
+      const to = firstLine(str(data?.to) ?? "").slice(0, 128);
+      const vault = str(data?.source) !== "1password" ? "the vault" : "1Password";
+      if (name && data?.outcome === "granted") add(make("phase", conv, base, { summary: `Granted ${name} from ${vault}${to ? ` (${to})` : ""}` }));
+      else if (name && data?.outcome === "refused") add(make("phase", conv, base, { summary: `Refused ${name}${to ? ` (${to})` : ""}: ${firstLine(str(data?.reason) ?? "no reason given")}` }));
     } else if (entry.kind === RUN_RESUMED) {
       const data = obj(entry.data);
       if (typeof data?.at === "number" && Math.abs(data.at) <= 8.64e15) stamp = data.at;

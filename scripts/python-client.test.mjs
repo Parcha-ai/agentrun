@@ -180,7 +180,7 @@ test('an operation the document marks x-agentrun-browser-only gets no method in 
   // The server's own document: the routes only the owner's browser reaches (an MCP sign-in's start, Connect GitHub and its
   // returns, and the owner's operations only the console's session makes, audience.ts BROWSER_ONLY), each marked with why.
   const served = operationsOf(await servedDocument()).filter((op) => op.browserOnly).map((op) => op.operationId).sort();
-  assert.deepEqual(served, ['answerApproval', 'approveLearningFile', 'connectGitHub', 'getAuthSession', 'getRunBrowser', 'getRunComputer', 'gitHubCallback', 'gitHubInstalled', 'handBackRunBrowser', 'putMcpPrivateHosts', 'restoreLearningFile', 'startLearnedWorkflowReplay', 'startMcpOAuth']);
+  assert.deepEqual(served, ['answerApproval', 'approveLearningFile', 'connectGitHub', 'getAuthSession', 'getRunBrowser', 'getRunComputer', 'gitHubCallback', 'gitHubInstalled', 'handBackRunBrowser', 'putMcpPrivateHosts', 'putSecretGrants', 'restoreLearningFile', 'startLearnedWorkflowReplay', 'startMcpOAuth']);
   const generated = readFileSync(GENERATED, 'utf8');
   for (const id of served) {
     assert.ok(generated.includes(`    "${id}": Operation(`), `${id} stays in the committed table`);

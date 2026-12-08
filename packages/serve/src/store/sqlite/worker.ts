@@ -71,6 +71,8 @@ let db: DatabaseSync | undefined;
 let owner: DatabaseSync | undefined;
 const NORMAL = "PRAGMA synchronous = NORMAL";
 const FULL = "PRAGMA synchronous = FULL";
+/** The most bytes the WAL file keeps once a checkpoint has copied it back (PRAGMA journal_size_limit). */
+const WAL_KEPT_BYTES = 16 * 1024 * 1024;
 let inTx = false;
 let txFull = false;
 
@@ -224,6 +226,7 @@ function handle(request: Request): unknown {
       // page it writes, so a purge (or any delete) leaves no copy in the file's free space once the WAL is checkpointed
       // (sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
       db.exec("PRAGMA secure_delete = ON");
+      db.exec(`PRAGMA journal_size_limit = ${WAL_KEPT_BYTES}`);
       return null;
     }
     case "exec":
@@ -280,6 +283,21 @@ function handle(request: Request): unknown {
   }
 }
 
+/** The buffers of the BLOB values among `value`'s rows (a get's row or an all's rows), each a buffer of its own: handed to
+ *  the server's thread with the reply, never copied (a journal record read as its bytes can be megabytes). */
+function blobBuffers(value: unknown): ArrayBuffer[] {
+  const rows = Array.isArray(value) ? value : value !== null && typeof value === "object" ? [value] : [];
+  const buffers = new Set<ArrayBuffer>();
+  for (const row of rows) {
+    if (row === null || typeof row !== "object") continue;
+    for (const cell of Object.values(row as Record<string, unknown>)) {
+      // node:sqlite gives each BLOB a buffer of its own; one that is a view into a larger one is copied, as before.
+      if (cell instanceof Uint8Array && cell.byteOffset === 0 && cell.buffer instanceof ArrayBuffer && cell.byteLength === cell.buffer.byteLength) buffers.add(cell.buffer);
+    }
+  }
+  return [...buffers];
+}
+
 parentPort!.on("message", ({ id, request }: { id: number; request: Request }) => {
   let reply: Reply;
   try {
@@ -287,5 +305,5 @@ parentPort!.on("message", ({ id, request }: { id: number; request: Request }) =>
   } catch (error) {
     reply = { id, ok: false, error: errorOf(error) };
   }
-  parentPort!.postMessage(reply);
+  parentPort!.postMessage(reply, reply.ok && request.op === "stmt" ? blobBuffers(reply.value) : []);
 });

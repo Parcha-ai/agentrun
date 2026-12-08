@@ -57,3 +57,41 @@ test("a refusal whose words begin with the cap's code but whose fields say nothi
   const other = await refusedWith(t, Object.assign(new Error('the turn cap was reached'), { code: 'HARNESS_NODE_NOT_DELIVERED' }));
   assert.equal('code' in other.body.error, false, `another error's code is not the refusal's: ${JSON.stringify(other)}`);
 });
+
+/** The proxy's answer, status and text, to `body` on a policy that answers the turn's own request refused for the cap
+ *  (`capRefusalAnswer`), its admission throwing `error`. */
+async function answeredWith(t, error, body, answer = (refusal, asked) => ({ contentType: 'text/plain', body: `${asked.path} | ${refusal.message} | ${refusal.figures?.leastCapUsd}` })) {
+  const turnPolicy = { ...policy, answers: (b) => b.turn === true, capRefusalAnswer: answer };
+  const p = await startModelProxy({
+    policy: turnPolicy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', price: () => 0, log: () => {},
+    hooks: { beforeRequest: async () => { throw error; }, afterRequest: async () => {} }, fetch: async () => { throw new Error('the provider was reached'); },
+  }, KEY);
+  t.after(() => p.close());
+  return new Promise((resolve, reject) => {
+    const { hostname, port } = new URL(p.url);
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], text }));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify(body));
+  });
+}
+
+test("a turn's own request the cap refused is answered as its policy says (capRefusalAnswer), with the refusal's words and figures; a side call, another refusal, or a policy that gives none is refused as before", async (t) => {
+  const figures = { spentUsd: 0.44, needsUsd: 0.63, leastCapUsd: 1.07 };
+  const capped = () => Object.assign(new Error(WORDS), { code: 'spend_cap_reached', figures });
+  const turn = await answeredWith(t, capped(), { turn: true });
+  assert.deepEqual(turn, { status: 200, type: 'text/plain', text: `/v1/test | ${WORDS} | 1.07` }, 'the policy\'s answer, at 200, never sent and never booked');
+  const side = await answeredWith(t, capped(), { turn: false });
+  assert.equal(side.status, 400, `a side call is refused as before: ${side.text}`);
+  assert.equal(JSON.parse(side.text).error.code, 'spend_cap_reached');
+  const other = await answeredWith(t, new Error('refused: the turn cap was reached'), { turn: true });
+  assert.equal(other.status, 400, `a refusal that is not the cap's is refused as before: ${other.text}`);
+  const none = await answeredWith(t, capped(), { turn: true }, () => undefined);
+  assert.equal(none.status, 400, `a policy that gives no answer leaves the refusal: ${none.text}`);
+  const unfigured = await answeredWith(t, Object.assign(new Error(WORDS), { code: 'spend_cap_reached', figures: { leastCapUsd: 'x' } }), { turn: true });
+  assert.equal(unfigured.text, `/v1/test | ${WORDS} | undefined`, 'figures that are not numbers are left out');
+});

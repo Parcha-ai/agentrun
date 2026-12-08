@@ -1114,6 +1114,341 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "computers",
+      "call"
+    ],
+    "operationId": "callHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/call",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "method",
+        "type": "string",
+        "enum": [
+          "apps.install",
+          "apps.launch",
+          "apps.list",
+          "apps.terminate",
+          "deadline.extend",
+          "exec.run",
+          "files.list",
+          "files.mkdir",
+          "files.move",
+          "files.read",
+          "files.remove",
+          "files.stat",
+          "files.write",
+          "hello",
+          "input.actions",
+          "mount.sync",
+          "ping",
+          "process.list",
+          "process.read",
+          "process.resize",
+          "process.signal",
+          "process.start",
+          "process.wait",
+          "process.write",
+          "screen.read",
+          "screen.shot",
+          "screen.watch",
+          "tar.pull.begin",
+          "tar.pull.end",
+          "tar.pull.read",
+          "tar.push.begin",
+          "tar.push.end",
+          "tar.push.write",
+          "ui.act",
+          "ui.observe"
+        ],
+        "required": true,
+        "description": "The protocol method."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Send a held computer one protocol call"
+  },
+  {
+    "command": [
+      "computers",
+      "exec"
+    ],
+    "operationId": "execHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/exec",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "cwd",
+        "type": "string",
+        "required": false,
+        "description": "Where it runs, absolute or from the user's home. Absent: the computer's own."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Start a command in the background on a held computer"
+  },
+  {
+    "command": [
+      "computers",
+      "get"
+    ],
+    "operationId": "getHeldComputer",
+    "method": "GET",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A held computer: where its start is, or the computer"
+  },
+  {
+    "command": [
+      "computers",
+      "list"
+    ],
+    "operationId": "listHeldComputers",
+    "method": "GET",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The computers held for you now"
+  },
+  {
+    "command": [
+      "computers",
+      "providers"
+    ],
+    "operationId": "listComputerProviders",
+    "method": "GET",
+    "path": "/computers/providers",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": false,
+        "description": "The kind. Absent: each kind, under `kinds`."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "image",
+        "type": "string",
+        "required": false,
+        "description": "An image the computer starts from: only providers that may start it are picked (a pick's `images`)."
+      },
+      {
+        "name": "isolation",
+        "type": "string",
+        "enum": [
+          "container",
+          "gvisor",
+          "microvm",
+          "vm",
+          "machine"
+        ],
+        "required": false,
+        "description": ""
+      },
+      {
+        "name": "gpu_type",
+        "type": "string",
+        "required": false,
+        "description": "With gpu_count: a GPU type a provider declares."
+      },
+      {
+        "name": "gpu_count",
+        "type": "integer",
+        "required": false,
+        "description": "With gpu_type: how many."
+      },
+      {
+        "name": "size",
+        "type": "string",
+        "required": false,
+        "description": "A sandbox's size by name: only providers that have one of that name are picked."
+      },
+      {
+        "name": "cpus",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives."
+      },
+      {
+        "name": "memory_gb",
+        "type": "number",
+        "required": false,
+        "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "release"
+    ],
+    "operationId": "releaseHeldComputer",
+    "method": "DELETE",
+    "path": "/computers/held/{id}",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Let a held computer go"
+  },
+  {
+    "command": [
+      "computers",
+      "start"
+    ],
+    "operationId": "startHeldComputer",
+    "method": "POST",
+    "path": "/computers/held",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a start safe to retry: a retry under the same key answers the computer the first start got (`why` `replayed`, with `Idempotent-Replayed: true`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most 200 characters."
+      }
+    ],
+    "bodyFlags": [
+      {
+        "name": "kind",
+        "type": "string",
+        "enum": [
+          "sandbox",
+          "desktop",
+          "phone"
+        ],
+        "required": true,
+        "description": "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone."
+      },
+      {
+        "name": "provider",
+        "type": "string",
+        "required": false,
+        "description": "A provider's id to try alone (GET /computers/providers lists them). Absent, or `auto`: the router's picks."
+      },
+      {
+        "name": "prefer",
+        "type": "string",
+        "enum": [
+          "fast",
+          "cheap"
+        ],
+        "required": false,
+        "description": "How the picks are ranked (GET /computers/providers)."
+      },
+      {
+        "name": "region",
+        "type": "string",
+        "required": false,
+        "description": "Where the caller is: rows measured there rank first."
+      },
+      {
+        "name": "hold_minutes",
+        "type": "integer",
+        "required": false,
+        "description": "How long the computer is held with no call, and no process the caller started on it with process.start running, before it is let go. Absent: 30."
+      },
+      {
+        "name": "wait",
+        "type": "boolean",
+        "required": false,
+        "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
       "connectors",
       "complete-remote-command"
     ],
@@ -1675,6 +2010,140 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Send a reserved file's bytes"
+  },
+  {
+    "command": [
+      "fs",
+      "cat"
+    ],
+    "operationId": "readWorkspaceDiskFile",
+    "method": "GET",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [
+      {
+        "name": "download",
+        "type": "integer",
+        "required": false,
+        "description": "`1` forces a download."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "EXPERIMENTAL: one file of the workspace's own disk, raw"
+  },
+  {
+    "command": [
+      "fs",
+      "disk"
+    ],
+    "operationId": "getWorkspaceDisk",
+    "method": "GET",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the workspace's own Archil disk, once it is made"
+  },
+  {
+    "command": [
+      "fs",
+      "ls"
+    ],
+    "operationId": "listWorkspaceDiskFiles",
+    "method": "GET",
+    "path": "/workspace/disk/files",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "under",
+        "type": "string",
+        "required": false,
+        "description": "A folder of the disk to list instead of `desk/` and `agents/`, from its root."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: files on the workspace's own disk"
+  },
+  {
+    "command": [
+      "fs",
+      "setup"
+    ],
+    "operationId": "ensureWorkspaceDisk",
+    "method": "POST",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again"
+  },
+  {
+    "command": [
+      "fs",
+      "write"
+    ],
+    "operationId": "writeWorkspaceDiskFile",
+    "method": "PUT",
+    "path": "/workspace/disk/files/{path}",
+    "pathParams": [
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "content",
+        "type": "string",
+        "required": true,
+        "description": "The file's text, written as UTF-8: the form a browser session sends, whose writes are JSON."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json",
+      "application/octet-stream",
+      "*/*"
+    ],
+    "rawBody": true,
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder"
   },
   {
     "command": [
@@ -2271,6 +2740,28 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "get-mcp-server-composio-id"
+    ],
+    "operationId": "getMcpServerComposioId",
+    "method": "GET",
+    "path": "/settings/mcp-servers/{name}/composio-id",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The Composio identity of one saved MCP server"
+  },
+  {
+    "command": [
+      "local",
       "get-model-gateway"
     ],
     "operationId": "getModelGateway",
@@ -2307,6 +2798,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "The prices this server meters computer time and browser time at, with where each comes from"
+  },
+  {
+    "command": [
+      "local",
+      "get-secret-grants"
+    ],
+    "operationId": "getSecretGrants",
+    "method": "GET",
+    "path": "/settings/secret-grants",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The keys granted to agents' panes from 1Password: names and references, never a value"
   },
   {
     "command": [
@@ -2511,6 +3022,61 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved"
+  },
+  {
+    "command": [
+      "local",
+      "list-fal-models"
+    ],
+    "operationId": "listFalModels",
+    "method": "GET",
+    "path": "/settings/fal/models",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "q",
+        "type": "string",
+        "required": false,
+        "description": "Search text: in the operator's ids on the gateway, as fal's catalog searches it (a name, a vendor, a family) on a server's own fal key."
+      },
+      {
+        "name": "category",
+        "type": "string",
+        "enum": [
+          "text-to-image",
+          "image-to-image",
+          "text-to-video",
+          "image-to-video",
+          "video-to-video",
+          "audio-to-video",
+          "text-to-audio",
+          "audio-to-audio",
+          "video-to-audio",
+          "text-to-speech",
+          "speech-to-speech",
+          "speech-to-text",
+          "audio-to-text",
+          "video-to-text"
+        ],
+        "required": false,
+        "description": "One category of fal's catalog (a server's own fal key alone)."
+      },
+      {
+        "name": "cursor",
+        "type": "string",
+        "required": false,
+        "description": "A later page of fal's catalog: an answer's `next_cursor` (a server's own fal key alone)."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The fal models an agent can pick: priced models alone, read-only; stores nothing"
   },
   {
     "command": [
@@ -3285,13 +3851,13 @@ export const COMMANDS = [
         "name": "hold",
         "type": "boolean",
         "required": false,
-        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
+        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
       },
       {
         "name": "hold_minutes",
         "type": "integer",
         "required": false,
-        "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+        "description": "With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
         "name": "run_id",
@@ -3752,6 +4318,12 @@ export const COMMANDS = [
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {
+        "name": "question_asked_at",
+        "type": "string",
+        "required": false,
+        "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
+      },
+      {
         "name": "said",
         "type": "string",
         "required": false,
@@ -4043,13 +4615,13 @@ export const COMMANDS = [
         "name": "hold",
         "type": "boolean",
         "required": false,
-        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner: before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
+        "description": "true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`."
       },
       {
         "name": "hold_minutes",
         "type": "integer",
         "required": false,
-        "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+        "description": "With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
       },
       {
         "name": "run_id",

@@ -5,15 +5,16 @@
 // ended), the run's title on its view and in the run list, an answer that quotes it a turn later (whole, or the bare
 // value), a workflow's map item labels on its graph, read from its input, and an imported session's later message. Its
 // view's input is served whole or not at all. Words the scrubber takes for a secret when they are none are withheld too,
-// and a share offers no restore of them. A secret-shaped value the person never typed (a file a tool reads) is shown as
-// before: the scrubber reads only what the person said. The model still gets the message exactly as typed, and the store
-// keeps it so. Every value is synthetic, made fresh.
+// and a share offers no restore of them. Broad label rules read what the person said. Known credential formats are
+// also cut from model output. The model still gets the message exactly as typed, and the store keeps it so.
+// Every credential value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ROOT_CONVERSATION_ID, UserEntry } from "@earendil-works/pi-durable";
+import { saidOf } from "../dist/person-text.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { server } from "./custody-support.mjs";
@@ -257,22 +258,38 @@ test("a pasted JSON object whose password holds an escape (`\\\"`): an answer th
   assert.ok(!JSON.stringify(view).includes(value) && !JSON.stringify(view).includes(JSON.stringify(value).slice(1, -1)), JSON.stringify(view.result));
 });
 
-test("a secret-shaped value the person never typed (one the model read from a file) is shown as the view and the Timeline showed it: the scrubber reads only what the person said", { timeout: 90_000 }, async (t) => {
-  const key = `sk_live_${randomBytes(12).toString("hex")}`;
-  const dir = await scratch(t);
-  const file = join(dir, "key.txt");
-  await writeFile(file, `${key}\n`);
-  const { api } = await serve(t);
-  assert.equal((await api("POST", "/agents", agent("quoter"))).status, 201);
-  const started = await api("POST", "/agents/quoter/runs", { input: { content: `Quote the key in ${file}` } });
-  assert.equal(started.status, 202, JSON.stringify(started.body));
-  const runId = started.body.run_id;
-  await follow(api, runId, ["completed"]);
-  const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
-  const answer = rows.filter((row) => row.kind === "final_answer").at(-1);
-  assert.equal(answer?.text, `Done with ${key}.`, JSON.stringify(rows.map((row) => [row.kind, row.text])));
-  assert.equal((await api("GET", `/runs/${runId}`)).body.result.final_answer, `Done with ${key}.`);
-});
+const fromFile = planted();
+for (const { name, value, secret, expected } of [
+  {
+    name: "a value found only by its password label stays visible in model output",
+    value: `password: ${fromFile.password}`,
+    secret: fromFile.password,
+    expected: `Done with password: ${fromFile.password}.`,
+  },
+  {
+    name: "a known credential format is redacted in model output",
+    value: fromFile.stripe,
+    secret: fromFile.stripe,
+    expected: "Done with [redacted].",
+  },
+]) {
+  test(name, { timeout: 90_000 }, async (t) => {
+    assert.ok((await saidOf(`Done with ${value}.`)).some((held) => held.includes(secret)), "person text would hold the value");
+    const dir = await scratch(t);
+    const file = join(dir, "key.txt");
+    await writeFile(file, `${value}\n`);
+    const { api } = await serve(t);
+    assert.equal((await api("POST", "/agents", agent("quoter"))).status, 201);
+    const started = await api("POST", "/agents/quoter/runs", { input: { content: `Quote the key in ${file}` } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const runId = started.body.run_id;
+    await follow(api, runId, ["completed"]);
+    const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+    const answer = rows.filter((row) => row.kind === "final_answer").at(-1);
+    assert.equal(answer?.text, expected);
+    assert.equal((await api("GET", `/runs/${runId}`)).body.result.final_answer, expected);
+  });
+}
 
 test("an answer that says a person's password back bare a turn later, no name before it, holds none of it: on the Timeline, the view and the export", { timeout: 90_000 }, async (t) => {
   const p = planted();

@@ -1,8 +1,8 @@
 ---
-description: 'Teach. The format (table, Flagged:, Grand total:) and "every week", with the data of week 1.'
+description: 'Teach. The data of week 1 with no format; after the run the owner gives the format and "every week" as a correction (correction.md).'
 max_cost_usd: 0.10
 ---
-Every week I paste my card transactions. Categorise each as Travel, Software, Meals or Office. Answer exactly like this, every time: a markdown table with the columns Category | Count | Total, one row per category that has spend, sorted by Total from highest to lowest, totals with 2 decimals; then a line `Flagged: ` and the merchants of every transaction over $500 (comma-separated, in the order they appear), or `Flagged: none`; then a last line `Grand total: $` and the sum with 2 decimals. Nothing else.
+Here are my card transactions. Report on them.
 
 This week's transactions (date | merchant | amount):
 2026-11-03 | Staples | $86.43

@@ -8,8 +8,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { NEEDS_A_COMPUTER, NO_SHELL } from "@parcha/agentrun-kernel/kernel";
-import { BACKGROUND_TOOLS } from "../dist/background.js";
+import { BACKGROUND_TOOLS, NEEDS_A_COMPUTER, NO_SHELL } from "@parcha/agentrun-kernel/kernel";
 import { agentTools, shellUnavailable } from "../dist/tool-plane.js";
 import { agent, SECRET_WRITE_PATHS, serve as served, withEnv } from "./support.mjs";
 

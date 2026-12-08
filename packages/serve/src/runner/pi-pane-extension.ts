@@ -148,12 +148,14 @@ export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "
       if (!got.readable || (mode === "rw" && !got.writable)) throw Object.assign(new Error(`EACCES: permission denied, access '${path}'`), { code: "EACCES" });
     },
     detectImageMimeType: async (path) => imageMimeType((await probe(path)).head),
+    // pi's read shows what it reads, so the bridge cuts any key a command of the pane was given from it (`shown`). A
+    // write or an edit reads the file to write it back: it gets the bytes as they are, so a key in the file stays.
     readFile: async (path) => {
       const parts: Buffer[] = [];
-      await bridgeCall("/read", { path }, signal, (data) => parts.push(data), env);
+      await bridgeCall("/read", { path, ...(mode === "r" ? { shown: true } : {}) }, signal, (data) => parts.push(data), env);
       return Buffer.concat(parts);
     },
-    createReadStream: (path, options) => readStream(path, options.signal ?? signal, env),
+    createReadStream: (path, options) => readStream(path, options.signal ?? signal, env, mode === "r"),
     // The file's folders are made by its write (pi's write asks this first): one program, not two.
     mkdir: async () => {},
     writeFile: async (path, content) => {
@@ -164,7 +166,7 @@ export function sandboxOperations(signal: AbortSignal | undefined, mode: "r" | "
 }
 
 /** A file's bytes as they come from the sandbox; its reader stopping (enough lines) ends the read there. */
-async function* readStream(path: string, signal: AbortSignal | undefined, env: NodeJS.ProcessEnv = process.env): AsyncGenerator<Uint8Array> {
+async function* readStream(path: string, signal: AbortSignal | undefined, env: NodeJS.ProcessEnv = process.env, shown = false): AsyncGenerator<Uint8Array> {
   const stop = new AbortController();
   const off = () => stop.abort(signal?.reason);
   signal?.addEventListener("abort", off, { once: true });
@@ -172,7 +174,7 @@ async function* readStream(path: string, signal: AbortSignal | undefined, env: N
   let wake: (() => void) | undefined;
   let finished = false;
   let failure: unknown;
-  const call = bridgeCall("/read", { path }, stop.signal, (data) => {
+  const call = bridgeCall("/read", { path, ...(shown ? { shown: true } : {}) }, stop.signal, (data) => {
     queue.push(data);
     wake?.();
   }, env).then(

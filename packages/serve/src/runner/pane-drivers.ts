@@ -5,6 +5,7 @@
 //
 // A session is the CLI's process here on the runner, handed over to the person's machine (agent-attach.ts) and stopped
 // at the claim's end; its `ended` resolves, with why, when it ends with nobody stopping it.
+import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { isAbsolute, join, relative } from "node:path";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import type { AttachHandover } from "../agent-attach.js";
@@ -18,6 +19,7 @@ import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
 import type { SessionEnd } from "./codex-front.js";
 import type { ModelRoute } from "./model-route.js";
 import { scratchFolder } from "../workspace/paths.js";
+import type { SectionSource } from "./pane-instructions.js";
 import type { PaneMcp, PaneMcpOptions } from "./pane-mcp.js";
 import { askRouteOf, type AskRoute } from "./sdk-ask.js";
 
@@ -51,6 +53,9 @@ export type PaneHost = AdapterSpecDeps & {
    *  directories are made in (else the data's pane-agy/). */
   readonly paneAgy?: { readonly binary?: string; readonly cwds?: string; readonly spawn?: unknown };
   readonly paneWeb?: (env: NodeJS.ProcessEnv) => NonNullable<PaneMcpOptions["web"]>;
+  /** The sources of the sections the server generates into every pane's instructions (pane-instructions.ts), checked
+   *  where the runner is composed (paneSectionSources). None: no generated section. */
+  readonly instructionSections?: readonly SectionSource[];
 };
 
 /** A started session: its stop (what its attached clients are told: codex-front.ts SessionEnd), and its end of its own,
@@ -60,6 +65,8 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
   readonly runId: string;
+  /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
+  readonly secrets?: PaneSecrets;
   readonly makeBox: (lost: (words: string) => void) => Promise<CodexBox>;
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;
@@ -293,7 +300,12 @@ export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   model: async ({ launch, revisionModel, env, host, redact }) => {
     const route = await host.routeOf(modelAskOf(launch.model, revisionModel), env, "default", ["anthropic-messages"], undefined, redact);
     const { claudePaneOutputTokens } = await import("./claude-attach.js");
-    return { model: { route, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
+    // A translated route (a Claude model through OpenRouter: model-route.ts messagesFetch) streams every answer; Claude Code
+    // asks some requests whole (a retry, a side request), so it is asked as a Messages client asks it (forMessagesClients),
+    // as the headless harness's is.
+    const { forMessagesClients } = await import("./model-route.js");
+    const asked = route.fetch ? { ...route, fetch: forMessagesClients(route.fetch) } : route;
+    return { model: { route: asked, outputTokens: claudePaneOutputTokens(host.env) }, name: route.model, plan: Boolean(route.provider.plan), route };
   },
   start: async ({ common, home, previous, restored, model, prepared, mcp, host, run }) => {
     const { startClaudeAttach } = await import("./claude-attach.js");
@@ -313,6 +325,25 @@ export const claudeDriver: PaneDriver<ClaudePaneModel, string> = {
   },
 };
 
+/**
+ * agy's model on a pane, as its cap prices it: the provider that sends it (providerFor, the route's fetch forwarded),
+ * and the route of whoever bills it (`routeOf` of that provider's price model), priced as the catalog prices that model,
+ * on the id its proxy sends. `priced` is undefined when the model has no route here (`unpricedWhy`). Shared by the
+ * pane's driver and the start check of a pane run (cap-short.ts shareShortOf), so a run's start is priced as its pane is.
+ */
+export async function agyPricedRoute(env: NodeJS.ProcessEnv, model: ModelRef, routeOf: (named: string) => Promise<ModelRoute>): Promise<{ provider: ReturnType<typeof providerFor>; named: string; priced?: ModelRoute; unpricedWhy?: string }> {
+  const provider = providerFor("gemini-generate", env, model, AGY_CLI, { forwardsRoute: true });
+  // Priced as the catalog prices the model of whoever bills it. The cap prices the session's one model by the same
+  // route, on the id its proxy sends. Under a cap, a model with no price here is refused at its start, in words: started,
+  // its first answer would be booked at an unknown cost and the cap would refuse every request after it.
+  const named = `${provider.priceModel.provider}/${provider.priceModel.modelId}`;
+  try {
+    return { provider, named, priced: await routeOf(named) };
+  } catch (error) {
+    return { provider, named, unpricedWhy: String((error as Error)?.message ?? error) };
+  }
+}
+
 /** agy's working directory on a runner for a run: a folder in the run's scratch folder, the same at every claim of the
  *  run (agy keys its last conversation by it), and the run's own: under uid isolation its slot's, which the server's data
  *  folder (traverse-only to a slot) is not. Its last part is the run's id, which -c finds a conversation by when the
@@ -321,9 +352,15 @@ export const agyCwd = (host: PaneHost, run: PaneRun) => join(host.paneAgy?.cwds 
 
 /** The files of agy's home a conversation is, kept whole (they are rewritten in place: SQLite stores and protobufs), under
  *  its settings folder: each conversation's store and its implicit context, the summaries' store, its artifacts, the
- *  last conversation of each working directory, and its own state. Its settings (written fresh at every start), its logs,
- *  its MCP schemas, its built-in files and its locks are not. */
-export const AGY_STATE_PATHS: readonly string[] = ["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`);
+ *  last conversation of each working directory, and its own state; and the projects its conversations belong to, with
+ *  the one a new conversation joins. agy makes its project once and records that in its state, so a home restored with
+ *  the state and without the project never gets it back, and each conversation there says its project is no longer valid.
+ *  Its settings (written fresh at every start), its MCP config (the claim's tokens), its logs, its MCP schemas, its
+ *  built-in files and its locks are not kept. */
+export const AGY_STATE_PATHS: readonly string[] = [
+  ...["conversations", "implicit", "brain", "conversation_summaries.db", "conversation_summaries.db-wal", "cache/last_conversations.json", "cache/default_project_id.txt", "jetski_state.pbtxt", "jetbox_summaries_proto.pb"].map((path) => `.gemini/antigravity-cli/${path}`),
+  ".gemini/config/projects",
+];
 
 /** The route agy's pane runs on: a Gemini model on Gemini's API, serve's gateway's or one the route translates onto it
  *  (harness-agy.ts agyModel, provider.ts providerFor): its id as its proxy's path names it, its price, its upstream. */
@@ -349,16 +386,7 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
     // The pane's proxy forwards with the route's fetch, so a Gemini model the route translates (OpenRouter's) is agy's too.
     const chosen = launch.model ? { model: launch.model } : agyModel(env, revisionModel, { route: true });
     if ("why" in chosen) throw new Error(chosen.why);
-    const provider = providerFor("gemini-generate", env, chosen.model, AGY_CLI, { forwardsRoute: true });
-    // Priced as the catalog prices the model of whoever bills it. The cap prices the session's one model by the same
-    // route, on the id its proxy sends. Under a cap, a model with no price here is refused now, in words: started, its
-    // first answer would be booked at an unknown cost and the cap would refuse every request after it.
-    const named = `${provider.priceModel.provider}/${provider.priceModel.modelId}`;
-    let unpricedWhy: string | undefined;
-    const priced = await host.routeOf(named, env, "default", PI_WIRES, undefined, redact).catch((error: unknown) => {
-      unpricedWhy = String((error as Error)?.message ?? error);
-      return undefined;
-    });
+    const { provider, named, priced, unpricedWhy } = await agyPricedRoute(env, chosen.model, (ask) => host.routeOf(ask, env, "default", PI_WIRES, undefined, redact));
     if (launch.maxCostUsd !== undefined && (!priced?.price || priced.unpriced)) {
       throw new Error(`agy can't run ${named} under this run's spend cap: the model has no price on this server, so the cap can't be kept${unpricedWhy ? ` (${unpricedWhy})` : ""}.`);
     }

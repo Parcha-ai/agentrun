@@ -18,7 +18,7 @@ export type WaitEndedSettings = {
 export type WaitEnded = { at: string; why: string };
 
 const keyOf = (runId: string) => `browser_wait_ended:${runId}`;
-/** The settings key a run's ended browser wait is kept under (the run's delete with its agent's: agent-delete.ts). */
+/** Settings key for a run's ended browser wait. The store's purge transaction removes it in `dropRunContent`. */
 export const waitEndedKey = keyOf;
 
 /** The run's process, as its wait ends with the browser let go: kept for the Screen tab. */

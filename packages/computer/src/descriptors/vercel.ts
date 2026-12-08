@@ -14,11 +14,24 @@ export const VERCEL = defineProvider({
 		{ name: "VERCEL_PROJECT_ID", option: "projectId", required: true },
 	],
 	metered: true,
+	// Its sandbox sizes, 1 or an even 2 to 8 vCPUs with 2048 MiB each, which its create sends as vcpus (vercel.ts create;
+	// check refuses any other memory). Source: vercel.com/docs/sandbox/pricing (size catalog 12-07).
+	sizes: {
+		sandbox: {
+			types: [
+				{ name: "cpu-1x2", cpus: 1, memoryGb: 2 },
+				{ name: "cpu-2x4", cpus: 2, memoryGb: 4 },
+				{ name: "cpu-4x8", cpus: 4, memoryGb: 8 },
+				{ name: "cpu-6x12", cpus: 6, memoryGb: 12 },
+				{ name: "cpu-8x16", cpus: 8, memoryGb: 16 },
+			],
+		},
+	},
 	mounts: [],
 	// All three are ours: root in the microVM makes a network namespace (unverified until the live run), so init's fence
 	// holds none and its egress proxy open and a list (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX],
+	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its spec names one.
 	prepareImage: true,
 	load: () => import("../vercel.js"),

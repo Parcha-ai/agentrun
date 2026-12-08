@@ -8,7 +8,8 @@
 //    header value (tracer.ts cutOf), so a record holds no key the line quoted;
 //  - a line in print.ts's format (logLine: `at=<ISO> event=<name> key=value ...`, after a prefix such as a runner's
 //    `agentrun-serve runner: `) gives the record its time, its event name, and each field as an attribute under
-//    `agentrun.` (a quoted value unquoted); a line in words alone is its body, at the time it was written;
+//    `agentrun.` (a quoted value unquoted; a measure, such as held_ms, as a number: MEASURE); a line in words alone is its
+//    body, at the time it was written;
 //  - a line with a run (`run=`) is in the run's trace: its trace id is the run's (traceIdOf), as every span of the run
 //    has, and its span id one made of the run's id that names no span (a record carries a trace id only beside a valid
 //    span id; Sentry and other backends find a run's logs by its trace id);
@@ -69,7 +70,7 @@ export interface LineRecord {
   timestamp: number;
   severityNumber: number;
   severityText: string;
-  attributes: Record<string, string>;
+  attributes: Record<string, string | number>;
   /** The run the line is of (its `run` field), whose trace it is in. */
   run?: string;
 }
@@ -78,6 +79,10 @@ export interface LineRecord {
 const LOG_LINE = /(?:^|\s)at=(\S+) event=(\S+)/;
 /** Each field after them: a key, and its value bare or quoted (print.ts value: a quoted one holds no quote). */
 const FIELD = /\s([^\s="]+)=("[^"]*"|[^\s"]*)/g;
+/** A field that measures something, by its unit: a number in its record, so a backend can chart it and alert on it. Every
+ *  other field stays text (a status, an id made of digits), as a query on it expects. */
+const MEASURE = /^(?:.+_)?(?:ms|mib|pct)$|^in_flight$/;
+const DECIMAL = /^-?\d+(?:\.\d+)?$/;
 
 /** `line` as a log record at `level`, or at the line's own `level` field when that is higher, written at `writtenAt` (see
  *  the module's comment). `ofRun`: the run its caller says
@@ -89,12 +94,13 @@ export function logRecordOf(line: string, level: LogLevel, writtenAt: number = D
     const [severityNumber, severityText] = SEVERITY[level];
     return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
   }
-  const attributes: Record<string, string> = {};
-  for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) attributes[`agentrun.${key}`] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
-  const [severityNumber, severityText] = SEVERITY[levelOf(level, attributes["agentrun.level"])];
+  const fields: Record<string, string> = {};
+  for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) fields[key!] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
+  if (ofRun && !fields.run) fields.run = ofRun;
+  const attributes = Object.fromEntries(Object.entries(fields).map(([key, value]) => [`agentrun.${key}`, MEASURE.test(key) && DECIMAL.test(value) ? Number(value) : value]));
+  const [severityNumber, severityText] = SEVERITY[levelOf(level, fields.level)];
   const at = Date.parse(found[1]!);
-  if (ofRun && !attributes["agentrun.run"]) attributes["agentrun.run"] = ofRun;
-  const run = attributes["agentrun.run"];
+  const run = fields.run;
   return { body: line, eventName: found[2]!, timestamp: Number.isFinite(at) ? at : writtenAt, severityNumber, severityText, attributes, ...(run ? { run } : {}) };
 }
 
