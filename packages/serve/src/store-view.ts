@@ -78,7 +78,7 @@ import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
-import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
+import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
@@ -398,6 +398,7 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
     computerAskOf(entries as unknown as Parameters<typeof computerAskOf>[0], commands, Number.NEGATIVE_INFINITY) !== undefined;
 }
 
+
 /** Reads the run from the store and builds the RunView the view functions read. Every read of the run (its row, launch,
  *  journal, live tick and commands) is made in one snapshot of the store (Store.snapshot), so the view is of one moment: a
  *  runner's commit that lands while it is built is in all of it or in none. What is read through the server's own handles
@@ -418,7 +419,7 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
-    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view", runId)));
+    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view", runId)));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
@@ -466,17 +467,18 @@ export async function lookingBackEnd(store: Store, stored: RunRow): Promise<Kept
 /** The reads storeRunIn makes of run `runId` for `deps`, made in its snapshot ahead of the build (outsideSnapshot): the
  *  same read helpers over the same arguments, so the build finds each kept. A read the build makes that is not here (a
  *  branch this misses) costs the build its way outside the snapshot, never its answer: it is made again inside one. */
-async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Promise<void> {
+async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>): Promise<void> {
   // The row first, kept with the instant it was read: the build judges its lease at that instant (storedAt), however
   // long the reads after it take (a running run's whole journal among them).
   const { at } = await storedAt(store, runId, deps.now ?? Date.now);
   const context = BACKGROUND_CONTEXT;
   // readRun's reads alone: a running run's spend is summed by the build, after the snapshot commits.
-  const read = await readRunReads(store, runId, context);
+  const read = await readRunReads(store, runId, context, lightJournalOf(cut) ?? "whole");
   const stored = await store.runs.get(runId);
   if (!read || !stored) return;
-  // The run's journal, read once: runReflect and wholeAnswers read it again by the same calls, which find it kept.
-  const records = await journalRecords(store.readJournal(runId), context);
+  // The run's journal, read once, light by the build's cut (lightJournalOf): the build reads it again by the same calls,
+  // which find it kept.
+  const records = await journalRecords(viewJournal(store, runId, cut), context);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
   await store.commands(runId, 0);
@@ -495,18 +497,28 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps): Prom
   if (stored.state === "running") await factoryChildren(store, runId, records, (text) => text);
 }
 
+/** Run `runId`'s journal as its view reads it under `cut`: light, each end of a long string of a call's input sized for
+ *  the longest value the cut holds (lightJournalOf), so each holds whole every value a whole read would cut there; whole
+ *  when the cut can't be read or holds none. The read-ahead and the build read it by the same call. */
+const viewJournal = (store: Store, runId: string, cut: Awaited<ReturnType<typeof runCutValues>>) => {
+  const options = lightJournalOf(cut);
+  return options ? store.readJournal(runId, options) : store.readJournal(runId);
+};
+
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
 async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awaited<ReturnType<typeof runCutValues>>, since: number): Promise<(StoreRun & { readonly shownEnd: Learning | null }) | undefined> {
   const context = BACKGROUND_CONTEXT;
   // The row first, with the instant it was read (storedAt): the read-ahead's own, or, built inside one snapshot, this one.
   const { stored, at: readAt } = await storedAt(store, runId, deps.now ?? Date.now);
-  const read = await readRun(store, runId, context);
+  // A running run's spend read through the view's own read of its journal (viewJournal), never a second one.
+  const read = await readRun(store, runId, context, lightJournalOf(cut) ?? "whole");
   if (!read) return undefined;
   if (!stored) return undefined;
   // The run's root records (the turns it took, its asks, its ends), and its command rows, read once for what needs them:
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not
-  // yet taken.
-  const records = await journalRecords(store.readJournal(runId), context);
+  // yet taken. Read light, each end held long enough for the longest value the cut holds (viewJournal): nothing here
+  // shows a call's input whole, and every row is cut of those values.
+  const records = await journalRecords(viewJournal(store, runId, cut), context);
   let commandRows: Awaited<ReturnType<Store["commands"]>> | undefined;
   const commandsNow = async () => (commandRows ??= await store.commands(runId, 0));
   // A run looking back after its job ended is that end, as every reader serves it (lookingBackOf).
@@ -563,7 +575,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const cli_learning = launch?.cli_learning ? {runtime:launch.cli_learning.runtime,session_id:launch.cli_learning.session_id,turn_id:launch.cli_learning.turn_id,model:cliCompletion?.model??launch.cli_learning.model??null,learning_revision:launch.learning?.seed??null,seed_observed:cliCompletion?.seed_observed??false,policy_complete:cliPolicyOf(launch,cliCompletion)?.complete??false,evidence_complete:cliCompletion?.evidence_complete??false,usage:cliCompletion?.usage??null} : undefined;
   const nativeConfiguration = records.entries.findLast(e=>e.kind === "agentrun.native.configuration")?.data as Record<string,unknown>|undefined;
   const nativeEvents = records.entries.filter(e=>e.kind === "agentrun.native.usage").map(e=>e.data as {phase:string;model?:string;usage:import("./native/types.js").NativeUsage;session_id:string});
-  const reflectRange = (await runReflect(store, runId, context)) as Reflect | undefined;
+  const reflectRange = reflectOf(records) as Reflect | undefined;
   const taskUsage = nativeEvents.filter(e=>e.phase==="task").map(e=>e.usage);
   // A native retry may fail before reporting usage. Do not present earlier attempts as the complete task total.
   // Reflection requests have their own usage and must not make otherwise complete task counters unknown.
@@ -840,11 +852,13 @@ export async function paidPartsOverStore(store: Store, runId: string, atWork?: n
   const ended = FINAL_STATES.includes(runRow.state);
   // At work, the view's `usd` is the one this subtracts from: what its own read found absorbed, when the caller has it.
   if (!ended && atWork !== undefined) return { tools_usd: null, absorbed_usd: atWork };
-  const records = await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  // Light (LIGHT_JOURNAL): a charge and a booking are entries of their own, never a call's input, and no figure here is
+  // cut of a held value, so its ends are the fixed floor's, never the view's.
+  const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   const entries = jobEntriesOf(records);
   const absorbed_usd = await absorbedOfRecords(store, runId, records);
   if (!ended) return { tools_usd: null, absorbed_usd };
-  const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT)) : new Set<string>();
+  const parallel = booksDecisions(entries) ? parallelChargedDecisions(await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL)) : new Set<string>();
   // A charge sent on the run's own model key (a fal job through the model gateway) is the key's: its gateway bills it beside
   // the run's model requests, so it is in `usd` and never in `tools_usd` (run-usage.ts withoutModelKeyed).
   const words = costWordsOf([bookedSpend(withoutModelKeyed(withoutAbsorbed(entries)), "paid"), ...(parallel.size ? [bookedDecisionsOf(entries, parallel)] : [])]);
@@ -906,10 +920,10 @@ async function costReadsAhead(store: Store, runId: string, own: number | null, a
   if (runRow.importedFrom || launch?.native || launch?.sdk) return;
   const ended = FINAL_STATES.includes(runRow.state);
   if (!ended && atWork !== undefined) return;
-  await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT);
+  await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
-  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
+  if (ended) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
 }
 
 /** How a run's cost was reached (metrics.ts CostBasis): by how its model requests were priced, as its booking says, while
