@@ -556,3 +556,65 @@ func TestCloseSystemSocketsTakesOthersAccessOffEveryWorldWritableSocketUnderTheR
 		}
 	}
 }
+
+// A mount below /run is walked only when it is an in-memory filesystem services leave their sockets in (tmpfs, ramfs:
+// systemd's /run/user/<uid>); any other (a FUSE disk, a network one) is not gone into, told from the mount table alone:
+// on 12-06 a FUSE disk mounted under /run held a 35,000-file clone, and the walk, as root before hello, crossed it whole
+// over the network until every box on that disk timed out at hello. And the walk is bounded: past its budget it stops
+// and fails, so init refuses to start rather than leave a socket it did not reach open to the programs.
+func TestCloseSystemSocketsStopsAtAMountThatIsNoInMemoryFilesystemAndFailsPastItsBudget(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "css-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := func(path string) string {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		if err := os.Chmod(path, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	own := listen(filepath.Join(root, "rpcbind.sock"))
+	user := listen(filepath.Join(root, "user", "1000", "bus"))
+	ram := listen(filepath.Join(root, "credentials", "x.sock"))
+	disk := listen(filepath.Join(root, "view", "disk", "deep", "x.sock"))
+	proc := listen(filepath.Join(root, "cloudchamber", "x.sock"))
+	// The test's mount table: user/1000 a tmpfs, credentials a ramfs, view/disk a FUSE disk, cloudchamber a proc.
+	mounts := map[string]string{
+		"/": "ext4", root: "tmpfs",
+		filepath.Join(root, "user", "1000"): "tmpfs", filepath.Join(root, "credentials"): "ramfs",
+		filepath.Join(root, "view", "disk"): "fuse.archil", filepath.Join(root, "cloudchamber"): "proc",
+	}
+	clock := time.Unix(0, 0)
+	if err := closeSockets(root, mounts, func() time.Time { return clock }, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{own: 0o660, user: 0o660, ram: 0o660, disk: 0o666, proc: 0o666} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s: mode %o; want %o", path, got, want)
+		}
+	}
+
+	// Past the budget: an error naming the root and the bound, and init does not go on.
+	late := func() time.Time { clock = clock.Add(6 * time.Second); return clock }
+	err = closeSockets(root, mounts, late, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), root) || !strings.Contains(err.Error(), "10s") {
+		t.Fatalf("a walk past its budget: %v; want an error naming %s and 10s", err, root)
+	}
+}
