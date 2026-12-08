@@ -4,43 +4,16 @@
 // (workspace/local.ts removeFolderHeld), which follows no link: the folder the link names keeps every file, and a
 // DELETE the swap cut short is 503, finished by the next.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { agentFolder, runFolder } from "../dist/workspace/paths.js";
 import { agent, follow, serve } from "./support.mjs";
+import { stop, swapping } from "./fixtures/swap-box.mjs";
 
 const CANARIES = 20;
 const BOXES = 2;
-const FILES = 1000;
-
-/** A box in `work` that fills a folder `name` with FILES files, the canary's names among them, and watches it: the moment
- *  a removal has begun emptying it, it moves the folder aside and puts a link to `target` in its place, so a removal
- *  that listed the folder and removes each name by its path then removes the canary's. It marks `<name>.ready` once it
- *  watches. Stopped by its process group, which only this test started. */
-const SWAP = `
-const fs = require("node:fs");
-const [work, name, target, count] = process.argv.slice(1);
-process.chdir(work);
-fs.mkdirSync(name);
-for (let i = 0; i < Number(count); i++) fs.writeFileSync(name + "/keep-" + i, "");
-fs.writeFileSync(name + ".ready", "");
-for (;;) {
-  try {
-    if (fs.readdirSync(name).length < Number(count)) { fs.renameSync(name, name + ".d"); fs.symlinkSync(target, name); break; }
-  } catch { break; }
-}
-setInterval(() => {}, 1000);`;
-function swapping(work, name, target) {
-  return spawn(process.execPath, ["-e", SWAP, work, name, target, String(FILES)], { stdio: "ignore", detached: true });
-}
-const stop = (box) => {
-  try {
-    process.kill(-box.pid, "SIGKILL");
-  } catch {}
-};
 
 /** The canary folder in the server's data folder, its files all there again; how many were missing. */
 async function canaryCheck(canary) {
