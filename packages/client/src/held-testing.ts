@@ -8,7 +8,8 @@
 // Files, pushes and waits go through the same protocol calls a server takes, under the computer's rules (a push makes
 // only files, directories and symlinks, never through a symlink; a stream keeps its last 8 MiB). A start under the same
 // idempotency key is the same computer; `limits.max_seconds` ends a computer at its cap (advance() moves the clock),
-// `ended_by` "cap"; a released computer refuses every call. `unsupported` plays an older server that refuses some of
+// `ended_by` "cap"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or
+// "cap") and run_status "cancelled", and refuses every call. `unsupported` plays an older server that refuses some of
 // the contract's features, as NotSupportedYet.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -312,11 +313,11 @@ class FakeBackend implements Backend {
     return { ...this.machine(id, "GET /computers/held/{id}", false).info };
   }
   async list(): Promise<Json[]> {
-    return [...this.machines.values()].map((one) => this.tick(one)).filter((one) => one.info.state !== "released").map((one) => ({ ...one.info }));
+    return [...this.machines.values()].map((one) => this.tick(one)).filter((one) => one.info.state !== "ended").map((one) => ({ ...one.info }));
   }
   async release(id: string): Promise<Json> {
     const machine = this.machine(id, "DELETE /computers/held/{id}", false);
-    this.end(machine, "released");
+    this.end(machine, "release");
     await Promise.all([...machine.processes.values()].map((one) => one.gone()));
     return { id, released: true, run_status: machine.info.run_status, ended_by: machine.info.ended_by };
   }
@@ -445,12 +446,12 @@ class FakeBackend implements Backend {
     const machine = this.machines.get(id);
     if (!machine) throw new AgentRunRefused(route, 404, "not_found", { code: "not_found", message: `no computer ${id}` });
     this.tick(machine);
-    if (live && machine.info.state === "released") throw new AgentRunRefused(route, 410, "gone", { code: "gone", message: `computer ${id} was released (${machine.info.ended_by})` });
+    if (live && machine.info.state === "ended") throw new AgentRunRefused(route, 410, "gone", { code: "gone", message: `computer ${id} was let go (${machine.info.ended_by})` });
     return machine;
   }
 
   tick(machine: Machine): Machine {
-    if (machine.info.state === "released") return machine;
+    if (machine.info.state === "ended") return machine;
     let alive = (this.now() - machine.born) / 1000;
     const cap = (machine.info.limits as { max_seconds?: number } | undefined)?.max_seconds;
     if (cap !== undefined && alive >= cap) {
@@ -462,9 +463,9 @@ class FakeBackend implements Backend {
   }
 
   end(machine: Machine, why: string): void {
-    if (machine.info.state === "released") return;
+    if (machine.info.state === "ended") return;
     for (const process of machine.processes.values()) process.stop();
-    Object.assign(machine.info, { state: "released", run_status: "canceled", ended_by: why });
+    Object.assign(machine.info, { state: "ended", until: null, run_status: "cancelled", ended_by: why });
   }
 }
 
@@ -513,7 +514,7 @@ export class FakeComputers extends Computers {
   }
   /** The computers started and not released (by the launcher, or by their cap). */
   left(): string[] {
-    return [...this.#fake.machines.values()].filter((one) => this.#fake.tick(one).info.state !== "released").map((one) => one.id);
+    return [...this.#fake.machines.values()].filter((one) => this.#fake.tick(one).info.state !== "ended").map((one) => one.id);
   }
   close(): void {
     for (const machine of this.#fake.machines.values()) for (const process of machine.processes.values()) process.stop();
