@@ -50,3 +50,48 @@ test("the room read past a shown head is the widest any spelling the redactor fi
   assert.equal(widestForm(["ab", value]), WIDEST_FORM_PER_CHARACTER * value.length + 16);
   assert.equal(widestForm([]), 16);
 });
+
+// A text stored cut (at a size bound, before it was redacted) may end inside a held value's spelling: the readers that
+// serve one hold back its last widestForm characters, where such a part would sit. Each reader below, its value
+// percent-encoded and cut 7000 characters in: past six characters a character of it (6016 here), short of nine (9016),
+// and short of the 8192-character run the redactor withholds whole by itself.
+const storedCut = `refused ${encoded.slice(0, 7_000)}`;
+
+test("a graph part's error stored cut inside a held value written percent-encoded shows no part of it", async () => {
+  const { servedPart } = await import("../dist/graph-served.js");
+  const decision = servedPart("decision", { id: "dec-1", status: "failed", error: storedCut, error_cut: true }, [value]);
+  const effect = servedPart("effect", { tool: "llm", status: "failed", error: storedCut, error_cut: true }, [value]);
+  for (const served of [decision, effect]) assert.equal(JSON.stringify(served).includes(part), false, JSON.stringify(served).slice(0, 200));
+});
+
+test("a Timeline decision row whose error was stored cut inside a held value written percent-encoded shows no part of it", async () => {
+  const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { decisionKey } = await import("../dist/workflow/decisions.js");
+  const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
+  const sessionDoc = (id, kind, key, docValue) => ({ type: "document.create", record: { id, kind, scope: { kind: "session" }, history: "latest", fork: "asOf", ...(key !== undefined ? { key } : {}) }, content: { kind: "base", version: 1, value: docValue } });
+  const { server } = await stores({ runners: 0 });
+  await queue(server, "run-decision");
+  const claim = await server.claim("run-decision", "runner-a", { leaseMs: 60_000 });
+  const journal = server.journal(claim);
+  const [countId, rowId] = [await journal.mintId(), await journal.mintId()];
+  const receipt = { v: 1, id: "d1", at: "2026-11-05T00:00:00.000Z", node: "check", kind: "judge", request: { index: 0, count: 1 }, status: "failed", error: storedCut, error_truncated: true };
+  await commitWrites(journal, [sessionDoc(countId, "agentrun.decisions.count", undefined, { count: 1 }), sessionDoc(rowId, "agentrun.decisions", decisionKey(0), receipt)], context);
+  await journal.close(context);
+  const rows = await servedTimelineRows({ serverSecrets: () => [value], sealKey: undefined, keyEnv: () => ({}) }, server, "run-decision", context);
+  const decision = rows.find((row) => row.kind === "decision");
+  assert.ok(decision, JSON.stringify(rows.map((row) => row.kind)));
+  assert.equal(JSON.stringify(rows).includes(part), false, JSON.stringify(decision).slice(0, 200));
+});
+
+test("a runner's log line or stored text cut at its head, a held value written percent-encoded starting before the cut: no part of it", async () => {
+  const { headCut, heldRedactorOf } = await import("../dist/runner/redact.js");
+  const cut = heldRedactorOf([value], []);
+  const keep = 2_000;
+  // The value starts 100 characters before the head's bound and ends 8900 past it: past the 8192 a shape is read for,
+  // short of nine characters a character of it. headCut reads at least those 8192 past the head, and a run of the value
+  // that long is withheld whole by the redactor itself, so this holds under the six-fold room too: a regression check of
+  // the runner's head, not a row the factor decides.
+  const text = `${"lorem ipsum ".repeat(200).slice(0, keep - 100)}${encoded} ${"tail ".repeat(4_000)}`;
+  assert.equal(headCut(cut, text, keep).includes(part), false);
+});
