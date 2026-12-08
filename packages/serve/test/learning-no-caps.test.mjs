@@ -135,6 +135,24 @@ test("a run's learning spend split at its cap: billable within what the job left
   assert.deepEqual(split(learningSpendOf({ capUsd: 10, usd: 4, rate: 2, lines: lines(3, 0, 0, 0) })).slice(0, 3), [1, 1, 2]);
 });
 
+test("a run's bill on this server's figures never passes its cap: a job booked past it (a cache miss under cap_pricing expected) bills the cap", () => {
+  const { learningSpendOf } = learningCost;
+  const lines = (compile, followup, check, shadow) => ({ compile, followup, check, shadow });
+  // The job booked $1.20 on a $1 cap: the bill is the cap, and every learning dollar is absorbed.
+  const over = learningSpendOf({ capUsd: 1, usd: 1.2, billableUsd: 1.2, lines: lines(0.3, 0, 0, 0) });
+  assert.deepEqual([over.room_usd, over.billable_usd, over.absorbed_usd, over.bill_usd], [0, 0, 0.3, 1]);
+  // Within the cap: the job's billable spend (its usd less an absorbed browser race) and the learning that fit.
+  assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: 0.5, lines: lines(0.3, 0, 0.2, 0.5) }).bill_usd, 0.9);
+  // No cap: the job's billable spend and all its learning.
+  assert.equal(learningSpendOf({ capUsd: null, usd: 5, billableUsd: 5, lines: lines(0.3, 0, 0.2, 0.5) }).bill_usd, 6);
+  // Rates: a $10 cap at the highest rate 2 is $5 of the job's dollars, so a job booked at $6 bills $5.
+  assert.equal(learningSpendOf({ capUsd: 10, usd: 6, rate: 2, billableUsd: 6, lines: lines(1, 0, 0, 0) }).bill_usd, 5);
+  // Unknown is never $0: the job's billable spend, a learning line or the job unknown leaves the bill unknown.
+  assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: null, lines: lines(0.3, 0, 0, 0) }).bill_usd, null);
+  assert.equal(learningSpendOf({ capUsd: 1, usd: 0.6, billableUsd: 0.6, lines: lines(0.3, 0, null, 0) }).bill_usd, null);
+  assert.equal(learningSpendOf({ capUsd: 1, usd: null, billableUsd: null, lines: lines(0, 0, 0, 0) }).bill_usd, null);
+});
+
 // A host's run is capped by its limits (the run's allowances and other spend), the cap their sum; a plain run by
 // max_cost_usd. Each, settled, reads every learning figure: none null.
 for (const [shape, capped] of [["max_cost_usd", { max_cost_usd: 0.01 }], ["limits", { limits: { time_usd: 0, other_usd: 0.01 } }]]) test(`through the server (capped by ${shape}): a run whose job leaves its cap less than its compile turn needs still compiles, its settled read gives every learning figure, and the compile's spend past the cap reads absorbed, never billable`, { timeout: 180_000 }, async (t) => {
@@ -154,7 +172,7 @@ for (const [shape, capped] of [["max_cost_usd", { max_cost_usd: 0.01 }], ["limit
   // never show the receipt's figure beside a null cost.learning_usd.
   const said = read.learning_receipt?.items?.find((item) => item.kind === "learning_cost_usd");
   assert.equal(said?.usd ?? 0, read.cost.learning_usd, JSON.stringify(read.learning_receipt));
-  assert.deepEqual(["room_usd", "billable_usd", "absorbed_usd"].filter((key) => typeof read.cost.learning_spend?.[key] !== "number"), [], JSON.stringify(read.cost.learning_spend));
+  assert.deepEqual(["room_usd", "billable_usd", "absorbed_usd", "bill_usd"].filter((key) => typeof read.cost.learning_spend?.[key] !== "number"), [], JSON.stringify(read.cost.learning_spend));
   const cost = view.cost;
   assert.equal(cost.cap_usd, 0.01, JSON.stringify(cost));
   assert.ok(cost.usd + cost.compile_usd > cost.cap_usd, `job and compile together passed the cap: ${JSON.stringify(cost)}`);
@@ -168,4 +186,7 @@ for (const [shape, capped] of [["max_cost_usd", { max_cost_usd: 0.01 }], ["limit
   assert.equal(Math.round((compile.billable_usd + compile.absorbed_usd) * 1e12) / 1e12, cost.compile_usd, "billable and absorbed make up the line");
   assert.ok(cost.usd + spend.billable_usd <= cost.cap_usd + 1e-12, "the job and the billable learning never pass the cap");
   assert.equal(spend.absorbed_usd, compile.absorbed_usd);
+  // The bill: the job's billable spend and the learning that fit, the cap here, never past it.
+  assert.equal(spend.bill_usd, Math.round((cost.billable_usd + spend.billable_usd) * 1e12) / 1e12, JSON.stringify(cost));
+  assert.ok(spend.bill_usd <= cost.cap_usd + 1e-12, `the bill never passes the cap: ${JSON.stringify(cost)}`);
 });
