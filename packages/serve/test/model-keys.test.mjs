@@ -97,7 +97,7 @@ test("with no model here, the refusal says what a person does: a model key in Se
   // pi, on a server that asks an Ollama (OLLAMA_HOST set: model.ts ollamaWouldRun): that first, then a key (START_OLLAMA).
   // With no OLLAMA_HOST (a shared server asks none) or under the model gateway: a key alone.
   const asks = { OLLAMA_HOST: "127.0.0.1:11434" };
-  const none = "No model yet: add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or PARTICLE_API_KEY where AgentRun starts.";
+  const none = "No model yet: add a model key in Settings → Model keys, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, PARTICLE_API_KEY, GEMINI_API_KEY, XAI_API_KEY or DEEPSEEK_API_KEY where AgentRun starts.";
   const withOllama = none.replace("No model yet: ", "No model yet: start Ollama and pull a model with tools, or ");
   assert.equal((await chooseModel({}, undefined)).why, none);
   assert.equal((await chooseModel(asks, undefined)).why, withOllama);
@@ -162,8 +162,11 @@ test("each default is listed and priced on its key's provider: the only model, o
     if (provider === "particle") {
       assert.deepEqual(models.getModels(provider).map((m) => m.id), ["particle-1"], "Particle has one registered model");
     } else {
-      const dearest = Math.max(...models.getModels(provider).map((m) => m.cost.input + m.cost.output));
-      assert.ok(model.cost.input + model.cost.output < dearest, `${row.model} is not ${provider}'s dearest`);
+      // Not the dearest, or one of several its vendor prices alike (xAI's current Groks).
+      const sums = models.getModels(provider).map((m) => m.cost.input + m.cost.output);
+      const dearest = Math.max(...sums);
+      const own = model.cost.input + model.cost.output;
+      assert.ok(own < dearest || sums.filter((sum) => sum === own).length > 1, `${row.model} is not ${provider}'s dearest`);
     }
   }
 });

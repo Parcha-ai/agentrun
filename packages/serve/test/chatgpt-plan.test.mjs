@@ -982,8 +982,8 @@ test("a sign-in whose models OpenAI doesn't list keeps the fallback list, still 
 
 test("the fallback list is every OpenAI model a person may pick, so a sign-in whose list can't be read still offers GPT-6.2 Sol and Astra", async () => {
   const { PLAN_FALLBACK_MODELS } = await import("../dist/chatgpt-plan.js");
-  const { PICKABLE } = await import("../dist/model-form.js");
-  const openai = PICKABLE.find((pickable) => pickable.vendor === "openai").ids;
+  const { FEATURED } = await import("../dist/model-form.js");
+  const openai = FEATURED.find((pickable) => pickable.vendor === "openai").ids;
   assert.deepEqual([...PLAN_FALLBACK_MODELS].sort(), [...openai].sort());
   assert.ok(PLAN_FALLBACK_MODELS.includes("gpt-6.2-sol") && PLAN_FALLBACK_MODELS.includes("gpt-6.2-astra"));
 });

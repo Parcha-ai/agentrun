@@ -69,7 +69,9 @@ request is made, or `apiKey` and `baseURL`.
   likeliest. Probabilities are the model's own (`probability: "self_reported"`).
 - **Sampling.** One table decides, by model, what is sent (`temperatureFor`, `takesEffort`): temperature 0 to a model
   that takes one, none to Opus 4.7 and later, the Claude 5 family, Fable or Mythos, which refuse it; low effort to a
-  model that takes effort (not Haiku 4.5 or Sonnet 4.5). No top_p or top_k. The outcome carries `temperature_sent` and
+  model that takes effort (not Haiku 4.5 or Sonnet 4.5). Where `@earendil-works/pi-ai` is installed (an optional peer),
+  its catalog's flags for the models it lists count too (`claudeFacts`), so a Claude model pi-ai lists reaches the right
+  request before the families here name it. A refusal or an effort from either one stands. No top_p or top_k. The outcome carries `temperature_sent` and
   `temperature_applied`: true direct to Anthropic, "unknown" through any other root (a proxy may drop the field),
   false when none was sent.
 - **Refusal.** `stop_reason: "refusal"` refuses every question, booked at its cost.

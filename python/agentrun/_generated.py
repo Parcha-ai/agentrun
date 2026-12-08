@@ -558,6 +558,11 @@ __all__ = [
     "GetRunLearningDiffResponseFilesItem",
     "GetRunLearningResponse",
     "GetRunLearningResponseObject",
+    "GetRunLearningResponseObjectCompile1",
+    "GetRunLearningResponseObjectCompile2",
+    "GetRunLearningResponseObjectCompile3",
+    "GetRunLearningResponseObjectCompile4",
+    "GetRunLearningResponseObjectCompile5",
     "GetRunLearningResponseObjectCompiled",
     "GetRunLearningResponseObjectCompiledAttemptsItem",
     "GetRunLearningResponseObjectGraded",
@@ -1193,6 +1198,11 @@ __all__ = [
     "RunLearningReceiptItemsItem10",
     "RunLearningReceiptItemsItem11",
     "RunLearningReceiptItemsItem12",
+    "RunLearningReceiptItemsItem13",
+    "RunLearningReceiptItemsItem14",
+    "RunLearningReceiptItemsItem15",
+    "RunLearningReceiptItemsItem16",
+    "RunLearningReceiptItemsItem17",
     "RunLearningReceiptItemsItem2",
     "RunLearningReceiptItemsItem3",
     "RunLearningReceiptItemsItem4",
@@ -3999,7 +4009,7 @@ class PersonAction(TypedDict):
 
 
 class RunErrorDetails(TypedDict):
-    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed"]
+    reason: Literal["server_lost_at_launch", "server_lost_at_setup", "capacity", "output_limit", "cap_cut", "workflow_failed", "model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "internal"]
 
 
 class _RunSummaryLearningRequired(TypedDict):
@@ -7063,7 +7073,7 @@ class RunLearningWorkDroppedItem(TypedDict):
 
 class RunLearningReceipt(TypedDict):
     text: str
-    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12]
+    items: list[RunLearningReceiptItemsItem1 | RunLearningReceiptItemsItem2 | RunLearningReceiptItemsItem3 | RunLearningReceiptItemsItem4 | RunLearningReceiptItemsItem5 | RunLearningReceiptItemsItem6 | RunLearningReceiptItemsItem7 | RunLearningReceiptItemsItem8 | RunLearningReceiptItemsItem9 | RunLearningReceiptItemsItem10 | RunLearningReceiptItemsItem11 | RunLearningReceiptItemsItem12 | RunLearningReceiptItemsItem13 | RunLearningReceiptItemsItem14 | RunLearningReceiptItemsItem15 | RunLearningReceiptItemsItem16 | RunLearningReceiptItemsItem17]
 
 
 class RunLearningReceiptItemsItem1(TypedDict):
@@ -7136,11 +7146,46 @@ class RunLearningReceiptItemsItem10(TypedDict):
 
 
 class RunLearningReceiptItemsItem11(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class RunLearningReceiptItemsItem12(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["kept_nothing"]
+    drafts: int
+
+
+class RunLearningReceiptItemsItem13(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class RunLearningReceiptItemsItem14(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["errored"]
+
+
+class _RunLearningReceiptItemsItem15Required(TypedDict):
+    kind: Literal["compile"]
+    outcome: Literal["not_due"]
+
+
+class RunLearningReceiptItemsItem15(_RunLearningReceiptItemsItem15Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
+
+
+class RunLearningReceiptItemsItem16(TypedDict):
     kind: Literal["learning_cost_usd"]
     usd: float | None
 
 
-class RunLearningReceiptItemsItem12(TypedDict):
+class RunLearningReceiptItemsItem17(TypedDict):
     kind: Literal["answer_step_down"]
     workflow: str
     state: Literal["served", "checking", "fell_back"]
@@ -9224,6 +9269,7 @@ class _GetRunLearningResponseObjectRequired(TypedDict):
     problems: list[GetRunLearningResponseObjectProblemsItem]
     compiled: GetRunLearningResponseObjectCompiled | None
     draft_errors: list[str]
+    compile: GetRunLearningResponseObjectCompile1 | GetRunLearningResponseObjectCompile2 | GetRunLearningResponseObjectCompile3 | GetRunLearningResponseObjectCompile4 | GetRunLearningResponseObjectCompile5 | None
     used: GetRunLearningResponseObjectUsed
 
 
@@ -9264,6 +9310,38 @@ class GetRunLearningResponseObjectCompiled(TypedDict):
 class GetRunLearningResponseObjectCompiledAttemptsItem(TypedDict):
     ok: bool
     errors: list[str]
+
+
+class GetRunLearningResponseObjectCompile1(TypedDict):
+    outcome: Literal["kept"]
+    workflow: str
+    digest: str | None
+
+
+class GetRunLearningResponseObjectCompile2(TypedDict):
+    outcome: Literal["kept_nothing"]
+    drafts: int
+    first_error: str | None
+
+
+class GetRunLearningResponseObjectCompile3(TypedDict):
+    outcome: Literal["refused"]
+    reason: Literal["no_budget", "unknown_cost", "secret_in_prompt", "hook_withheld", "safety_bound"]
+
+
+class GetRunLearningResponseObjectCompile4(TypedDict):
+    outcome: Literal["errored"]
+    reason: str
+
+
+class _GetRunLearningResponseObjectCompile5Required(TypedDict):
+    outcome: Literal["not_due"]
+
+
+class GetRunLearningResponseObjectCompile5(_GetRunLearningResponseObjectCompile5Required, total=False):
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    runs: int
+    compile_after: int
 
 
 class GetRunLearningResponseObjectUsed(TypedDict):
@@ -10442,7 +10520,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -11462,7 +11540,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter", "onepassword"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "google", "xai", "deepseek", "openrouter", "onepassword"]
     kind: Literal["tool", "model", "vault"]
     label: str
     unlocks: list[str]

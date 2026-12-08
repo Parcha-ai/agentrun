@@ -611,7 +611,8 @@ harness, and nothing is stored for it:
 
 - the run's learning rounds (`store-reads/learning.ts` roundsOf): the corrections its rounds kept, every round counted
   (`corrections_added`, a count), and its compile turn's draft (`workflow_compiled`: kept only when its round merged,
-  so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed);
+  so a draft whose save failed or was refused is said through the round's `dropped` reason alone; or failed), and what
+  became of the compile its end could ask (`compile`, below: the newest round's `kept`, else the newest round's);
 - its record's path, workflow calls and first choice (pathViewOf): served by a workflow that ran first
   (`workflow_served`, the run's `cost.usd` against the money rule's by-hand mean), handed back
   (`workflow_handed_back`), the agent's own call (`workflow_called`, `checked` when the revision it called is its
@@ -639,3 +640,29 @@ It is null while the run is not settled (not ended, or its end-of-run turn at wo
 run, a replay and a shadow, a withheld run, and a run of an agent with no `learning`. It carries counts, workflow names
 (cut as the learning reads cut them) and dollars, never a correction's words, an input or an answer: a run's purge
 leaves nothing of its content here.
+
+### What became of a compile
+
+A run whose end could ask a compile turn (`compileFacts`: every run that learns but a connected agent's run with no
+workflows) keeps what became of it on its learning row (`compile`, `learning.ts` LearningCompile; GET
+/runs/{id}/learning `compile`), written by `runner/reflect-hook.ts`, so a run with `cost.learning_usd` $0 still says
+whether a compile was asked:
+
+- `kept`: a draft passed its checks and merged; the revision is its `workflow` at its `digest`;
+- `kept_nothing`: every draft failed its checks: how many (`drafts`), and the first one's first error (`first_error`);
+- `refused`: no turn asked: `no_budget` (its cap reached, before the turn or by its first ask), `unknown_cost`,
+  `secret_in_prompt` (its prompt held a secret), `hook_withheld` (the launch hook's host did not keep a held revise's
+  text), `safety_bound` (a bound on learning's own work stopped it: a slot for that bound, which nothing writes yet).
+  `no_budget` and `unknown_cost` record the run cap's refusal where the step makes one today, and nothing else reads
+  them;
+- `errored`: its facts threw (never swallowed: kept with the error's words and logged), its turn ended before it
+  answered (with the ask's failure), its facts could not read the agent's learning, or a draft that passed was not
+  merged;
+- `not_due`: `runs` (`runs` of `compile_after`, the caller's own completed runs), `no_caller`, `run_failed`,
+  `has_workflow`, `stopped`, `revise_asked`; no reason when the facts gave none.
+
+The receipt's `compile` item carries the outcome and its codes and counts, never an error's words; its sentence is said
+only where no other item says the same (`workflow_compiled`, `dropped`, `runs_until`). A compile turn's spend stays
+where it was: its revision's, or the bill's `unattributed_usd` when it kept no draft, and the run read's own
+`cost.compile_usd` beside, never in its `cost.usd` or `cost.learning_usd`. No bill line, ledger row or money-rule figure
+reads `compile`.

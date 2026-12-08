@@ -57,6 +57,17 @@ test("record: one ledger row a run, and a spend row for each compile turn, check
   ]) assert.deepEqual(record(end), want, why);
 });
 
+test("record: a job its round kept unknown (a request not metered yet when it answered) is the run's settled cost less its look-back, said settled; unknown while either is", () => {
+  for (const [why, end, want] of [
+    ["no compile turn asked: the run's cost is the job's", endOf({ costUsd: 1.0745, rounds: [round(null, 0)] }), { row: row({ jobUsd: 1.0745 }), spend: [], settled: true }],
+    ["a look-back known: the run's cost less it", endOf({ costUsd: 1.3, rounds: [round(null, 0.25)] }), { row: row({ jobUsd: 1.05, lookBackUsd: 0.25 }), spend: [spendRow({ round: 1, kind: "compile", usd: 0.25 })], settled: true }],
+    ["the run's cost unknown: the job too", endOf({ rounds: [round(null, 0)] }), { row: row({ cost: "unknown" }), spend: [] }],
+    ["the look-back unknown (a compile turn asked on an unknown job): the two can't be told apart", endOf({ costUsd: 1.3, rounds: [round(null, null)] }), { row: row({ lookBackUsd: null }), spend: [spendRow({ round: 1, kind: "compile", usd: null })] }],
+    ["only a bound: no cost", endOf({ costAtMostUsd: 1.3, rounds: [round(null, 0)] }), { row: row({ cost: "at_most" }), spend: [] }],
+    ["a job known when it answered is not a settle", endOf({ costUsd: 1.3, rounds: [round(1, 0.3)] }), { row: row({ jobUsd: 1, lookBackUsd: 0.3 }), spend: [spendRow({ round: 1, kind: "compile", usd: 0.3 })] }],
+  ]) assert.deepEqual(record(end), want, why);
+});
+
 test("figuresOf: one formula; the series' learning is the look-back, the shadow and the own-key check, the run read's the follow-ups, the shadow, the own-key check and the share", () => {
   const figures = (over, parts) => figuresOf(row(over), { compile: 0, shadow: 0, check: 0, share: 0, ...parts });
   assert.deepEqual(figures({ jobUsd: 1, lookBackUsd: 0.3 }, { compile: 0.3 }), { usd: 1, compile_usd: 0.3, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0, series_learning_usd: 0.3, series_total_usd: 1.3, learning_usd: 0, all_in_usd: 1 }, "its compile turn is its revision's, never its own learning");

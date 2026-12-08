@@ -83,6 +83,11 @@ export const MODEL_KEYS: readonly { id: string; label: string; field: string; mo
   { id: "openai", label: "OpenAI", field: "OPENAI_API_KEY", model: "openai/gpt-6.1-terra", harnesses: onVendor("openai") },
   // Particle's direct API is Chat Completions; the adapter harnesses need Messages or HTTP Responses.
   { id: "particle", label: "Particle", field: "PARTICLE_API_KEY", model: "particle/particle-1", harnesses: [DEFAULT_HARNESS] },
+  // Google's Gemini API, xAI's Responses API and DeepSeek's Chat Completions: pi alone runs them on their own keys (no
+  // adapter harness's wire is theirs).
+  { id: "google", label: "Google Gemini", field: "GEMINI_API_KEY", model: "google/gemini-4-neon", harnesses: onVendor("google") },
+  { id: "xai", label: "xAI", field: "XAI_API_KEY", model: "xai/grok-4.7", harnesses: onVendor("xai") },
+  { id: "deepseek", label: "DeepSeek", field: "DEEPSEEK_API_KEY", model: "deepseek/deepseek-flash", harnesses: onVendor("deepseek") },
   // OpenRouter serves both wires: every harness runs on its key, an adapter harness on its wire's vendor's model there.
   { id: "openrouter", label: "OpenRouter", field: "OPENROUTER_API_KEY", model: "openrouter/openai/gpt-6.1-terra", harnesses: [DEFAULT_HARNESS, ...ADAPTER_FACTS.map((facts) => facts.id)], byVendor: { anthropic: "anthropic/claude-sonnet-5.5", openai: "openai/gpt-6.1-terra" } },
 ]);
