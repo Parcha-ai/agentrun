@@ -126,15 +126,18 @@ const OPENROUTER = {
     orModel('~anthropic/claude-fable-latest', 40, '0.000008', '0.00004'),
     orModel('deepseek/deepseek-flash', 50, '0.000000303', '0.0000012'),
     orModel('openrouter/auto', 300, '-1', '-1'),
+    orModel('particle-ai/particle-2', 2, '0.000001', '0.000002'),
+    orModel('aion-labs/aion-3', 200, '0.000002', '0.000002'),
   ],
 };
 const CATALOG = {
   anthropic: ['claude-opus-5-5'], google: ['gemini-4-neon'], meta: ['muse-ember-1.0'], openai: ['gpt-6.1-sol'], deepseek: ['deepseek-flash'],
-  openrouter: ['meta/muse-ember', 'openai/gpt-5.6-sol', 'z-ai/glm-5.1', '~anthropic/claude-fable-latest', 'deepseek/deepseek-flash'],
+  openrouter: ['meta/muse-ember', 'openai/gpt-5.6-sol', 'z-ai/glm-5.1', '~anthropic/claude-fable-latest', 'deepseek/deepseek-flash', 'aion-labs/aion-3'],
 };
 const COSTS = {
   'meta/muse-ember': { input: 0.1, output: 0.5 }, 'openai/gpt-5.6-sol': { input: 5, output: 30 }, 'z-ai/glm-5.1': { input: 1.4, output: 4.4 },
   '~anthropic/claude-fable-latest': { input: 8, output: 40 }, 'deepseek/deepseek-flash': { input: 0.3, output: 1.2 },
+  'aion-labs/aion-3': { input: 1, output: 2 },
 };
 
 test('OpenRouter\'s answer is read as ids, dates and per-1M prices; a router\'s -1 is no fixed price', () => {
@@ -157,12 +160,14 @@ test('a malformed OpenRouter answer is refused whole, and what it says is never 
   assert.throws(() => readOpenRouter(bad(m => { m.pricing.prompt = 1e-7; })), /no valid price/);
   assert.throws(() => readOpenRouter(bad(m => { delete m.pricing; })), /no valid price/);
   assert.throws(() => readOpenRouter(bad(m => { m.created = 'yesterday'; })), /no valid date/);
+  assert.throws(() => readOpenRouter(bad(m => { m.created = NOW * 1000; })), /no valid date/, 'a date in microseconds cannot be printed');
+  assert.equal(readOpenRouter(bad(m => { m.created = 1e10; })).length, OPENROUTER.data.length, 'the year 2286 can');
   assert.throws(() => readOpenRouter(bad(m => { m.architecture.output_modalities = 'text'; })), /no valid output/);
 });
 
 test('OpenRouter\'s new models: listed in the last 8 days, from a vendor the catalog covers, chat, under an id the catalog lacks however it is spelled', () => {
   const { added } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
-  assert.deepEqual(added.map(m => m.id), ['meta/muse-ember-1.1', 'openai/gpt-6.3-sol-20261201', 'qwen/qwen4-35b-a3b']);
+  assert.deepEqual(added.map(m => m.id), ['meta/muse-ember-1.1', 'openai/gpt-6.3-sol-20261201', 'particle-ai/particle-2', 'qwen/qwen4-35b-a3b']);
   assert.deepEqual(added[0], { id: 'meta/muse-ember-1.1', created: ago(1), input: 0.1, output: 0.5 });
 });
 
@@ -177,14 +182,17 @@ test('an id is matched across spellings: vendor prefix, dots or dashes, a previe
 test('the vendors OpenRouter is read for are data, and each maps to providers the pinned catalog has', async () => {
   const { builtinModels } = await import('../node_modules/@earendil-works/pi-ai/dist/providers/all.js');
   const providers = new Set(builtinModels().getModels().map(m => m.provider));
-  for (const prefix of ['anthropic', 'openai', 'google', 'x-ai', 'deepseek', 'meta', 'mistralai', 'moonshotai', 'z-ai', 'minimax', 'qwen']) assert.ok(OPENROUTER_VENDORS[prefix], prefix);
+  for (const prefix of ['anthropic', 'openai', 'google', 'x-ai', 'deepseek', 'meta', 'mistralai', 'moonshotai', 'z-ai', 'minimax', 'qwen', 'particle-ai']) assert.ok(OPENROUTER_VENDORS[prefix], prefix);
   for (const [prefix, list] of Object.entries(OPENROUTER_VENDORS)) for (const provider of list) assert.ok(providers.has(provider), `${prefix} maps to ${provider}, which the pinned catalog lacks`);
   assert.ok(providers.has('openrouter'));
 });
 
-test('a catalog model OpenRouter prices otherwise is told with both prices per 1M; an open-weight model, priced by its host, is not compared', () => {
+test('a catalog model OpenRouter prices otherwise is told with both prices per 1M, from any vendor; an open-weight model, priced by its host, is not compared', () => {
   const { repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
-  assert.deepEqual(repriced, [{ id: 'openai/gpt-5.6-sol', listed: { input: 5.5, output: 33 }, catalog: { input: 5, output: 30 } }]);
+  assert.deepEqual(repriced, [
+    { id: 'aion-labs/aion-3', listed: { input: 2, output: 2 }, catalog: { input: 1, output: 2 } },
+    { id: 'openai/gpt-5.6-sol', listed: { input: 5.5, output: 33 }, catalog: { input: 5, output: 30 } },
+  ]);
 });
 
 test('the report lists OpenRouter\'s new and repriced models, one line each, with the price per 1M tokens and a link', () => {

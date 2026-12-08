@@ -105,12 +105,15 @@ export const NEW_DAYS = 8;
 export const OPENROUTER_VENDORS = Object.freeze({
   anthropic: ['anthropic'], openai: ['openai'], google: ['google'], 'x-ai': ['xai'], deepseek: ['deepseek'], meta: ['meta'],
   mistralai: ['mistral'], moonshotai: ['moonshotai'], 'z-ai': ['zai'], minimax: ['minimax'], qwen: ['qwen-token-plan'],
+  'particle-ai': [],
 });
 /** At most this many models, and bytes, are read from OpenRouter (it lists some 500 models in about 1 MB). */
 const OPENROUTER_MAX_MODELS = 5000;
 const OPENROUTER_MAX_BYTES = 16 * 1024 * 1024;
 /** An OpenRouter id: `vendor/model`, an alias's `~`, a variant's `:free`. Nothing else is ever put in the issue. */
 const OPENROUTER_ID = /^~?[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,127}(?::[a-z0-9-]{1,32})?$/;
+/** The latest `created` (Unix seconds) read as a date: the year 2286. A larger one (milliseconds, say) is refused. */
+const MAX_CREATED = 1e10;
 /** A per-token USD price as OpenRouter writes it; `-1` is a router's, which has no fixed price. */
 const PRICE = /^(?:-1|\d{1,6}(?:\.\d{1,20})?(?:e-?\d{1,2})?)$/;
 
@@ -124,7 +127,7 @@ export function readOpenRouter(body) {
   return data.map((model, i) => {
     const id = model?.id;
     if (typeof id !== 'string' || !OPENROUTER_ID.test(id)) throw new Error(`OpenRouter's model ${i + 1} has no valid id`);
-    if (!Number.isSafeInteger(model.created) || model.created <= 0) throw new Error(`OpenRouter's ${id} has no valid date`);
+    if (!Number.isSafeInteger(model.created) || model.created <= 0 || model.created > MAX_CREATED) throw new Error(`OpenRouter's ${id} has no valid date`);
     const out = model.architecture?.output_modalities;
     if (!Array.isArray(out) || out.length > 8 || !out.every(kind => typeof kind === 'string' && /^[a-z_]{1,24}$/.test(kind))) throw new Error(`OpenRouter's ${id} has no valid output`);
     if (model.is_open_weight != null && typeof model.is_open_weight !== 'boolean') throw new Error(`OpenRouter's ${id} has no valid open-weight flag`);
@@ -172,8 +175,9 @@ const samePrice = (a, b) => Math.abs(a - b) <= Math.max(0.0005, 0.01 * Math.max(
 
 /** OpenRouter's models (readOpenRouter) against the pinned catalog (`ids` per provider, `costs` its `openrouter` models'
  *  per-1M prices): `added`, the chat models from a vendor it covers listed in the last NEW_DAYS days that it lacks under
- *  any spelling (one per model, not one per variant); `repriced`, its OpenRouter models whose list price OpenRouter gives
- *  otherwise. An open-weight model is not compared: OpenRouter prices it by whichever host serves it. */
+ *  any spelling (one per model, not one per variant); `repriced`, each of the catalog's OpenRouter models, from any
+ *  vendor, whose list price OpenRouter gives otherwise. An open-weight model is not compared: OpenRouter prices it by
+ *  whichever host serves it. */
 export function diffOpenRouter(models, ids, costs, now = Date.now()) {
   const listed = new Set(ids.openrouter ?? []);
   const known = {};
@@ -183,10 +187,10 @@ export function diffOpenRouter(models, ids, costs, now = Date.now()) {
   const since = now / 1000 - NEW_DAYS * 86_400;
   const added = new Map(), repriced = [];
   for (const model of [...models].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (!model.chat) continue;
     const prefix = model.id.replace(/^~/, '').split('/')[0];
-    if (!model.chat || !known[prefix]) continue;
     const key = `${prefix}/${modelKey(model.id)}`;
-    if (model.created >= since && !listed.has(model.id) && !known[prefix].has(modelKey(model.id)) && !added.has(key)) {
+    if (known[prefix] && model.created >= since && !listed.has(model.id) && !known[prefix].has(modelKey(model.id)) && !added.has(key)) {
       added.set(key, { id: model.id, created: model.created, input: model.input, output: model.output });
     }
     const cost = costs[model.id];
