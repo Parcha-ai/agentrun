@@ -298,7 +298,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       throw error;
     }
     log(`workflow-first: ${serve.name} at ${serve.digest} serves this run; drawn for its audit (1 in ${k}): its shadow run ${id} runs the agent on the same input`);
-    settleWhenShadowEnded(deps, runId, id);
+    settleWhenShadowEnded(deps, runId, id, row?.epoch);
   } catch (error) {
     log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }
@@ -307,12 +307,13 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
 /** How long a shadow's watcher waits between reads of its two runs: soon at first, then less often. */
 const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 
-/** Writes the audit row of served run `runId` as soon as it and its shadow run `shadow` ended (settleAudits), never
- *  waiting for the agent's next claim: the served run's learning_work reads the shadow's verdict once it is known. Runs
- *  beside the claim in the runner's process until both ended or the shadow's deadline passed (LEARNING_CHILD_MS, its
- *  runner cancels it there); a read that fails ends it, and the next claim writes the row as before. Its reads take no
- *  claim's context (the claim ended). */
-function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string): void {
+/** Writes the audit row of served run `runId` as soon as its shadow run `shadow` ended and the claim that ended the
+ *  served run let it go (its epoch moved past `epoch`, the one the claim held), never waiting for the agent's next claim:
+ *  the served run's learning_work reads the shadow's verdict once it is known. A follow-up that reopened the served run
+ *  since holds nothing back: the row is of the turn the audit drew. Runs beside the claim in the runner's process until
+ *  then or the shadow's deadline passed (LEARNING_CHILD_MS, its runner cancels it there); a read that fails ends it, and
+ *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). */
+function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
   const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
   const now = deps.now ?? Date.now;
   const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)!;
@@ -321,7 +322,7 @@ function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string): 
       await new Promise((resolve) => setTimeout(resolve, SHADOW_WAITS_MS[Math.min(i, SHADOW_WAITS_MS.length - 1)]).unref());
       const [served, audit] = await Promise.all([ports.store.runs.get(runId), ports.store.runs.get(shadow)]);
       if (!served || !audit) return;
-      if (ended(served) && ended(audit)) return settleAudits(ports);
+      if (ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch))) return settleAudits(ports);
     }
   })().catch((error: unknown) => deps.log(`workflow-first: the audit of this run is written at a later claim (${(error as Error)?.message ?? error})`));
 }
@@ -338,8 +339,8 @@ async function handedTo(deps: Pick<AuditDeps, "store" | "sealKey">, from: string
   return sealed;
 }
 
-/** Writes the row of each open audit (a started line with no row yet) whose two runs, read by id, ended, oldest served
- *  run first and only while every older open audit's runs ended too (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
+/** Writes the row of each open audit (a started line with no row yet) whose shadow run, read by id, ended, oldest served
+ *  run first and only while no older audit's shadow is still at work (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
  *  with no verdict. Then applies the hold rule over the ledger as it is now, rows added or not: the hold is a function of
  *  the ledger, so one a crash or a failed write lost after the rows were committed is made at the next claim. */
 export async function settleAudits(deps: AuditDeps): Promise<void> {
@@ -355,12 +356,16 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
     }));
     open.sort((a, b) => a.at - b.at || (a.line.run < b.line.run ? -1 : a.line.run > b.line.run ? 1 : 0));
     // Rows go in in served order, never in the order shadows end: the hold window (windowOf) is the ledger's tail, the
-    // newest served runs. So an open audit not ended yet holds back every newer one's row until it ends (a shadow at work
-    // ends by LEARNING_CHILD_MS, its runner cancels it there).
+    // newest served runs. So a shadow still at work holds back every newer audit's row until it ends (its runner cancels
+    // it at LEARNING_CHILD_MS). The served run's own state never holds anything back: its row is of the turn it audited
+    // (the line's turn), whatever a follow-up since does.
     const rows: { row: AuditRow; at: number }[] = [];
     for (const { line, servedRow, shadow, at } of open) {
+      if (shadow && !ended(shadow)) break;
       // Its shadow is created after its line, at the served run's claim: one missing once the served run ended never ran.
-      if ((servedRow && !ended(servedRow)) || (shadow && !ended(shadow))) break;
+      // One missing while the served run is at work may still be made: it waits, and holds nothing back, since the row
+      // of a shadow that never ran has no verdict, which the hold window never counts.
+      if (!shadow && servedRow && !ended(servedRow)) continue;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);
