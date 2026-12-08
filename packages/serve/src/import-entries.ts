@@ -79,7 +79,7 @@ const entryOf = (turn: Turn, model: string | undefined): { entry: typeof UserEnt
 };
 
 /** The entries `message` makes of a session's turns, as a transcript holds them. */
-export const entriesOf = (session: Session): EntryLike[] =>
+export const entriesOf = (session: Pick<Session, "turns" | "model">): EntryLike[] =>
   session.turns.map((turn) => {
     const { entry, model, data } = message(turn, session.model);
     return { kind: entry.kind, model: [model], ...(data ? { data } : {}) } as EntryLike;

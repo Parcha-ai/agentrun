@@ -314,7 +314,13 @@ test("over the real providers: GPUs and an image are judged together, as the pro
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot", gpu }, snapshot), 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot" }, snapshot), undefined, "with no GPU, the snapshot is one of Daytona's");
 	const routed = routeComputer({ kind: "sandbox", image: "my-snapshot", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS);
+	// The snapshot is Daytona's by name: no other provider takes it as its caller's own (a Modal registry pull).
 	assert.deepEqual(routed.picks, [], "no provider gives an H100 from my-snapshot");
+	assert.match(reasons(routed.skipped).daytona, /starts from daytona-gpu or default alone, not "my-snapshot"/);
+	assert.equal(reasons(routed.skipped).modal, 'Modal names no image "my-snapshot"; Daytona names it');
+	// A name no provider has is each one's caller's own where it takes those: Modal's registry pull, Daytona's snapshot.
+	const pulled = routeComputer({ kind: "sandbox", image: "python:3.12-slim", prefer: "fast" }, everyone(PROVIDERS), [], OPTIONS);
+	assert.deepEqual(ids(pulled.picks), PROVIDERS.filter((one) => one.images !== undefined).map((one) => one.id).sort());
 	// Modal's GPU computers take any of its images, and E2B gives none: only Daytona declares the images its GPUs start from.
 	assert.deepEqual(PROVIDERS.flatMap((one) => one.capabilities.filter((configuration) => configuration.gpu?.images !== undefined).map(() => one.id)), ["daytona"]);
 });

@@ -346,7 +346,10 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	const tags = labelsIn(rec.params().tags);
 	assert.deepEqual(Object.keys(rec.params().tags), ["agentrun", "agentrun-0"], "the labels go to Modal packed");
 	assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["debian:bookworm-slim"]);
-	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work"]);
+	// ENTRYPOINT cleared: an image whose own entrypoint is a program (python, a vLLM server) would run the command as its
+	// arguments and end the sandbox (live 12-08: cgr.dev/chainguard/python, ENTRYPOINT /usr/bin/python, shut down at the
+	// daemon's upload).
+	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
 	const params = rec.params();
 	assert.equal(params.runtime, "vm");
 	assert.equal(params.gpu, undefined);
@@ -432,6 +435,14 @@ test("create with volumes: each named volume looked up with createIfMissing (v2 
 			["cache.v1", { createIfMissing: true, version: 2 }],
 		]);
 		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" }, "/work/cache": { volumeId: "vo-cache.v1", name: "cache.v1" } });
+	}
+	// On a caller's image too: its layer clears the image's ENTRYPOINT and changes nothing of the mounts.
+	{
+		const { provider, rec } = setup();
+		await create(provider, { ...SPEC, image: "python:3.12-slim", volumes: { "/mnt/models": "agentrun-probe-vol-a" } });
+		assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["python:3.12-slim"]);
+		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" } });
 	}
 	const { provider, rec } = setup();
 	await create(provider);

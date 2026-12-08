@@ -22,7 +22,7 @@
 import { actStepsMs, batchMs, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, DEFAULT_EXPECT_MS, ISOLATION_NEEDS, KEY_SETTLE_MS, MAX_SETTLE_MS, SET_HOLD_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "@parcha/agentrun-computer";
 import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, processOf, readExec, splitAt, type StreamTail, textOf, WAIT_MS } from "./computer-exec.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
-import { COMPUTER_LABEL, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
+import { COMPUTER_LABEL, IMAGE_WALK_MS, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
 import { MAX_IGNORE, MAX_PUSH_BYTES } from "./computers-push.js";
 import { uuidv7Ms } from "./ids.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
@@ -50,7 +50,23 @@ const GPU = {
   properties: { type: { type: "string", description: "A GPU type by the vendor's own name, as computers_providers lists each pick's gpu.types: \"H100\", \"A100-80GB\"." }, count: { type: "integer", minimum: 1, description: "How many, at most the pick's gpu.max." } },
   description: "Optional, a sandbox's alone: the GPUs it needs. Only providers that declare that type and count are picked.",
 };
-const IMAGE = { type: "string", description: "Optional: the image the computer starts from, by the name its provider offers it under for the kind (computers_providers lists each pick's images). Absent: the kind's default. Only providers that offer it are picked." };
+const IMAGE = { type: "string", description: "Optional: the image the computer starts from, by the name its provider offers it under for the kind (computers_providers lists each pick's images), or a sandbox's own image where a pick's own_images takes one (a registry ref, an image id). Absent: the kind's default. Only providers that offer it are picked." };
+/** computers_start's image: a name as IMAGE, or a sandbox's spec to build. */
+const START_IMAGE = {
+  anyOf: [
+    IMAGE,
+    {
+      type: "object", required: ["from"], additionalProperties: false,
+      properties: {
+        from: { type: "string", minLength: 1, description: "The registry image the build starts FROM: \"python:3.12-slim\"." },
+        build: { type: "array", items: { type: "string", minLength: 1 }, description: "Shell steps, one line each, run in order as root: [\"pip install requests\"]." },
+        env: { type: "object", additionalProperties: { type: "string" }, description: "Variables set in the image and its steps, as a Dockerfile ENV sets them ($NAME expands from the base image: PATH=/opt/venv/bin:$PATH): never a secret, as the image holds it." },
+      },
+      description: "A sandbox's image built from a spec, on a provider whose pick says own_images.builds. Built once per provider account and spec, then pinned: the same spec starts from the same image with no build. A first build takes minutes, so the start answers \"starting\" first: call computers_start again with its idempotency_key. The answer's image.id names the built image for later starts.",
+    },
+  ],
+  description: "Optional: the image the computer starts from: a name, or {from, build, env} to build. Absent: the kind's default.",
+};
 const ISOLATION = { type: "string", enum: [...ISOLATION_NEEDS], description: "Optional: the least isolation the computer may have. container < gvisor < microvm = vm < machine: a container shares its host's kernel; gVisor runs a kernel of its own in user space; a microVM and a VM each run a guest kernel behind a hypervisor (one level); a machine is hardware of its own. Only providers isolated at that level or above are picked." };
 const SIZE = { type: "string", minLength: 1, description: "Optional, a sandbox's or a desktop's: one of a provider's sizes by name, as computers_providers lists each pick's sizes.types (\"cpu-4x8\", \"standard-2\"). Only providers that have a size of that name are picked. Not with cpus or memory_gb." };
 const CPUS = { type: "number", exclusiveMinimum: 0, description: `Optional, a sandbox's or a desktop's: the least CPUs it has. A provider that sizes each computer as asked (sizes.range) gives that many, with gpu too; one with named sizes gives the smallest that holds it (and memory_gb); a GPU computer whose provider fixes its size (sizes.gpus per_gpu) has that size; one whose sizes can't hold it is skipped saying why. The answer's size is what was given, and the computer's programs read it in ${SIZE_FILE} (JSON, the answer's size_file) and commands as AGENTRUN_CPUS (computers_exec's, and computers_call's exec.run and process.start): inside a Modal sandbox nproc counts physical cores (2 CPUs each), so 8 CPUs reads 4.` };
@@ -127,7 +143,10 @@ async function startRun(args: Json, context: Context): Promise<Json> {
   if (answered) return asStart(answered.answer);
   const where = await context.call({ ...start, body: { ...(start.body as Json), wait: false } });
   if (where.status !== 202 || where.tooBig) return asStart(where);
-  return ownResult({ ...json(where), idempotency_key: key, next: startNext(key) });
+  const body = json(where);
+  // A spec's image not built yet on the provider trying now (its id null): the build is what it waits on.
+  const building = isObject(body.image) && body.image.id === null ? `Its image is being built FROM ${String(body.image.ref)} on ${String(body.provider)}: a first build takes minutes, a spec built before none. ` : "";
+  return ownResult({ ...body, idempotency_key: key, next: `${building}${startNext(key)}` });
 }
 
 /** The starts that may still be on their way (computers_start's walks): each one's first run's id and its last attempt's,
@@ -136,7 +155,7 @@ async function startRun(args: Json, context: Context): Promise<Json> {
  *  read of the walk ends it (computers-held.ts stepOf), so it is not on its way: so too a walk whose next attempt's create
  *  was refused, its runs a failed attempt with a provider left, which only the deadline tells from one between steps. */
 async function startsOnTheirWay(context: Context): Promise<{ first: string; last: string; provider: string | null; name: string | null; maxSeconds: number | null; createdAt: string | undefined }[]> {
-  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string; name: string | null; maxSeconds: number | null }>();
+  const walks = new Map<string, { plan: string[]; last: Json; attempts: number; createdAt?: string; imaged?: true; name: string | null; maxSeconds: number | null }>();
   // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
   // counted once by its id.
   const seen = new Set<unknown>();
@@ -154,6 +173,7 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
       const walk = walks.get(first) ?? { plan: String(labels[WALK.plan] ?? "").split(" ").filter(Boolean), last: run, attempts: 0, name: typeof labels[JOB.name] === "string" ? (labels[JOB.name] as string) : null, maxSeconds: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null };
       walk.attempts += 1;
       if (run.run_id === first) walk.createdAt = String(run.created_at ?? "");
+      if (labels[WALK.image] !== undefined) walk.imaged = true;
       if (String(run.created_at ?? "") > String(walk.last.created_at ?? "")) walk.last = run;
       walks.set(first, walk);
     }
@@ -162,7 +182,7 @@ async function startsOnTheirWay(context: Context): Promise<{ first: string; last
   // The provider it is on: its last attempt's; once that failed with one left, the next one's, which a step makes.
   const now = Date.now();
   return [...walks]
-    .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > WALK_MS))
+    .filter(([, walk]) => !(now - Date.parse(walk.createdAt ?? "") > (walk.imaged ? IMAGE_WALK_MS : WALK_MS)))
     // Past its max_seconds (from its start: its first run id's time) with no computer up, every read of it ends it too.
     .filter(([first, walk]) => walk.maxSeconds === null || !(now >= uuidv7Ms(first) + walk.maxSeconds * 1000))
     .filter(([, walk]) => !ended(walk.last.status) || (walk.last.status === "failed" && walk.attempts < walk.plan.length))
@@ -555,6 +575,7 @@ export function computerTools(download: Download = publicArchive): Tool[] {
           kind: KIND,
           provider: { type: "string", description: "auto (default): the best provider here for what is needed; or a provider's id from computers_providers." },
           ...NEEDS,
+          image: START_IMAGE,
           volumes: VOLUMES,
           prefer: PREFER,
           region: REGION,

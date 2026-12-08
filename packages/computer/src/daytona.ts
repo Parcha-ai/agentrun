@@ -5,7 +5,7 @@
 // itself in a toolbox session (README, Daytona on dial). The rest of the computer is the shared machine-host adapter's
 // (./hosted/provider.ts). Every Daytona fact used here is cited in the README's Daytona section.
 import { createHash, randomBytes } from "node:crypto";
-import { daytonaBake } from "./daytona-bake.js";
+import { daytonaBake, daytonaImageBuild, daytonaImageHeld } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
 import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuImages, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
@@ -293,6 +293,10 @@ class DaytonaHost implements MachineHost {
 	readonly redial?: MachineHost["redial"];
 	/** connect exec alone: Daytona builds the image a computer starts from, the daemon in it, and keeps its warm pool. */
 	readonly bake?: MachineBake;
+	/** connect exec alone: a caller's image Daytona builds from a spec, as a snapshot (MachineHost.buildImage). */
+	readonly buildImage?: MachineHost["buildImage"];
+	/** With buildImage: whether the snapshot it built is still Daytona's (MachineHost.hasImage). */
+	readonly hasImage?: MachineHost["hasImage"];
 	/**
 	 * The session and command that run agentrun-dial, by sandbox id, from its create or its second start, and the attach
 	 * URL its line sets: what dialLog and dialExit read, and redial starts again. Let go of at its delete.
@@ -364,6 +368,9 @@ class DaytonaHost implements MachineHost {
 			// An image Daytona builds with the daemon in it (./daytona-bake.ts), and the warm pool on it: exec alone, as a dial
 			// machine's start is agentrun-dial's session command.
 			this.bake = daytonaBake({ rest: this.#rest, fetch: options.fetch, scope: options.scope, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause, warmPool: options.warmPool, onNote: options.onNote });
+			// A caller's image built from a spec: a snapshot named by its digest (./daytona-bake.ts daytonaImageBuild).
+			this.buildImage = daytonaImageBuild({ rest: this.#rest, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause });
+			this.hasImage = daytonaImageHeld({ rest: this.#rest, pause: options.pause });
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);

@@ -44,8 +44,10 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
     expect(shown).not.toContain("The run is starting");
   });
 
-  it("says an agy pane's conversation stays in agy", () => {
-    expect(page(pane("agy", "idle"), [], "timeline")).toContain("The conversation stays in agy");
+  it("says an agy pane's steps appear as any pane's do", () => {
+    const shown = page(pane("agy", "idle"), [], "timeline");
+    expect(shown).toContain("Steps appear here a few seconds after agy takes them.");
+    expect(shown).not.toContain("stays in agy");
   });
 
   it("says Between turns on the Report tab, not Writing the answer", () => {

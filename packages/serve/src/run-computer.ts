@@ -4,6 +4,7 @@
 // fails with the code computer_unavailable and the server's words, which the field carries as why. Whether the owner
 // has taken it over comes through the port ComputerStateOf, passed in where the run read is answered (server.ts, from
 // the store-backed take-over's computerHoldOf).
+import type { CallerImage } from "@parcha/agentrun-computer";
 import { type ComputerKind, type ComputerSetting, gpuOf } from "./computer-setting.js";
 import { COMPUTER_UNAVAILABLE } from "./computers.js";
 import { COMPUTER_TERMINAL } from "./run-status.js";
@@ -21,7 +22,7 @@ export type ComputerStateOf = (runId: string, state: ComputerState) => ComputerS
  *  its computer go, none kept for its resume (workspace/computer-kept.ts). */
 export type RunStateRead = { id: string; status: string; error?: { code: string; message: string }; released?: boolean };
 
-export type RunComputerField = { kind: ComputerKind; provider: string; image?: string; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; volumes?: Record<string, string>; state: ComputerState; why?: string };
+export type RunComputerField = { kind: ComputerKind; provider: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; volumes?: Record<string, string>; state: ComputerState; why?: string };
 
 /** The run's `computer` field: absent for a run with none; failed with why when its computer could not be had; ended
  *  once the run is over; released while it waits with its computer let go; else starting (queued) or ready (going),

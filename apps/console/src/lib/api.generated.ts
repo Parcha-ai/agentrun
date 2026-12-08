@@ -450,7 +450,11 @@ export interface components {
     computer?: {
       kind: "none" | "sandbox" | "desktop" | "phone" | "browser";
       provider?: string;
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
@@ -1131,7 +1135,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
@@ -1521,7 +1529,11 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
-      image?: string;
+      image?: string | {
+        from: string;
+        build?: string[];
+        env?: Record<string, string>;
+      };
       gpu?: {
         type: string;
         count: number;
@@ -3427,7 +3439,10 @@ export interface operations {
       state: "starting" | "waiting" | "ended" | null;
       ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
@@ -3466,6 +3481,10 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       name: string | null;
       limits: {
         max_seconds: number;
@@ -5590,6 +5609,10 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
         sizes: {
           range: {
             cpus: {
@@ -5658,6 +5681,10 @@ export interface operations {
             images?: string[];
           } | null;
           images: string[];
+          own_images: {
+            names: string;
+            builds: boolean;
+          } | null;
           sizes: {
             range: {
               cpus: {
@@ -8524,7 +8551,11 @@ export interface operations {
           type: string;
           count: number;
         };
-        image?: string;
+        image?: string | {
+          from: string;
+          build?: string[];
+          env?: Record<string, string>;
+        };
         isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
         size?: string;
         cpus?: number;
@@ -8545,7 +8576,10 @@ export interface operations {
       provider: string;
       kind: "sandbox" | "desktop" | "phone";
       until: string | null;
-      image: string | null;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       gpu: {
         type: string;
         count: number;
@@ -8584,6 +8618,10 @@ export interface operations {
           images?: string[];
         } | null;
         images: string[];
+        own_images: {
+          names: string;
+          builds: boolean;
+        } | null;
         sizes: {
           range: {
             cpus: {
@@ -8638,6 +8676,10 @@ export interface operations {
       kind: "sandbox" | "desktop" | "phone";
       state: "starting";
       provider: string;
+      image: {
+        ref: string;
+        id: string | null;
+      } | null;
       name: string | null;
       limits: {
         max_seconds: number;

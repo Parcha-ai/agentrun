@@ -71,7 +71,10 @@ export const MODAL = defineProvider({
 		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU, volumes: { via: "Modal Volumes (v2 for one made here)" } },
 		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop", connect: "dial" } },
 	],
-	// No default image: every computer starts from the box image its prepareImage() answers.
+	// No default image: every computer starts from the box image its prepareImage() answers, unless its caller names one
+	// (a registry ref Modal pulls, or an image Modal holds by its id) or a spec its image builder builds (modal.ts
+	// buildImage: FROM the ref, the env, each step), whose im- id a later create starts from.
 	prepareImage: true,
+	images: { names: "a public registry image for linux/amd64 (python:3.12-slim), or an image Modal holds by its id (im-...)", builds: true },
 	load: () => import("../modal.js"),
 });

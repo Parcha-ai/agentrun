@@ -9,7 +9,7 @@
 // setting's view, one to one where it can say it: {mode: "runner"} is {kind: "none"}, and {mode: "sandbox", box: X} is
 // {kind: "sandbox", provider: X}. Writing either sets both. A desktop, phone or browser computer leaves the run's folder
 // on the runner, so its place reads runner.
-import { checkVolumes, configurationOf, PROVIDERS, serves, WORK } from "@parcha/agentrun-computer";
+import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isImageSpec, PROVIDERS, serves, WORK } from "@parcha/agentrun-computer";
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
 import type { InputIssue } from "./errors.js";
@@ -30,11 +30,12 @@ export const COMPUTER_SURFACES = ["code", "tools"] as const;
 export type ComputerSurface = (typeof COMPUTER_SURFACES)[number];
 
 /** The setting as a revision keeps it. `image`: one the provider's descriptor offers for the kind (Orgo's `windows`);
- *  absent, the kind's default. A sandbox may ask for GPUs; whether its provider gives them is the claim's check. A
+ *  absent, the kind's default; a sandbox's may be its own image by name, or a spec built for it, where its provider
+ *  takes them (kinds.ts imageChoice). A sandbox may ask for GPUs; whether its provider gives them is the claim's check. A
  *  desktop or a phone may say its surface, and `exec: false`: the agent gets no shell and starts no program on it. */
 export type ComputerSetting =
   | { readonly kind: "none" }
-  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: string; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>> }
+  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>> }
   | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
   | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean };
@@ -53,8 +54,14 @@ export const gpuOf = (computer: { readonly kind: string; readonly gpu?: GpuSetti
  * its provider offers that type and count is the readiness check's and the claim's (resolve-computer.ts).
  */
 const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind[]; check(value: unknown, field: string): InputIssue[] }>> = {
+  // A name (one the provider offers for the kind, or a sandbox's own image where its provider takes one: GET
+  // /computers/providers says which), or for a sandbox a spec its provider builds (image-spec.ts). The kind is checked
+  // in computerIssues, as the spec is a sandbox's alone.
   image: {
-    check: (value, field) => (typeof value === "string" && value.trim() !== "" && value === value.trim() ? [] : [{ field, reason: "invalid", message: `${field} is the name of an image the provider offers for the kind (GET /computers lists them), with no spaces around it` }]),
+    check: (value, field) => {
+      if (isImageSpec(value)) return imageSpecIssues(value, field).map(({ field: at, message }) => ({ field: at, reason: "invalid", message }));
+      return typeof value === "string" && value.trim() !== "" && value === value.trim() ? [] : [{ field, reason: "invalid", message: `${field} is the name of an image the provider offers for the kind (GET /computers lists them), with no spaces around it, or for a sandbox a spec to build: {from, build?, env?}` }];
+    },
   },
   // An agent's own computer, kept between its runs (workspace/agent-computer.ts): true asks for it, where the provider's
   // configuration keeps one (persistenceIssues); false or absent is a fresh computer for each run.
@@ -171,8 +178,10 @@ export function computerIssues(value: unknown, field: string): InputIssue[] {
     return named.length === 0 ? [] : bad("not_allowed", `no computer names no ${named.join(" or ")}`, `Remove ${named.map((key) => `${field}.${key}`).join(" and ")}.`);
   }
   if (typeof value.provider !== "string" || value.provider === "") return bad("missing", `a ${kind} computer names its provider (Settings → Computers lists them)`);
+  if (isImageSpec(value.image) && kind !== "sandbox") return bad("not_allowed", `only a sandbox computer starts from an image built from a spec, not a ${kind} one`, `Give ${field}.image an image's name.`);
   const issues = Object.entries(OPTIONAL).flatMap(([key, { check }]) => (value[key] === undefined ? [] : check(value[key], `${field}.${key}`)));
   if (issues.length > 0 || value.persistent !== true) return issues;
+  if (isImageSpec(value.image)) return [{ field: `${field}.persistent`, reason: "not_allowed", message: "an agent's own computer, kept between its runs, starts from its provider's images, not one built from a spec", fix: `Remove ${field}.persistent, or give ${field}.image an image the provider offers.` }];
   return persistenceIssues(kind, value.provider, typeof value.image === "string" ? value.image : undefined, `${field}.persistent`);
 }
 
