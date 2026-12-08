@@ -660,7 +660,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
   };
   limit?: "usd" | "requests";
 };
@@ -1036,6 +1036,28 @@ export type Run = {
       kind: "runs_until";
       what: "compile" | "draft" | "check";
       n: number;
+    } | {
+      kind: "compile";
+      outcome: "kept";
+      workflow: string;
+      digest: string | null;
+    } | {
+      kind: "compile";
+      outcome: "kept_nothing";
+      drafts: number;
+    } | {
+      kind: "compile";
+      outcome: "refused";
+      reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+    } | {
+      kind: "compile";
+      outcome: "errored";
+    } | {
+      kind: "compile";
+      outcome: "not_due";
+      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+      runs?: number;
+      compile_after?: number;
     } | {
       kind: "learning_cost_usd";
       usd: number | null;
@@ -1505,7 +1527,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -4530,6 +4552,29 @@ export type ListComputersResponse = {
   }>;
 };
 
+/** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+export interface ListFalModelsParams {
+  q?: string;
+  category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+  cursor?: string;
+}
+export type ListFalModelsResponse = {
+  route: "gateway" | "direct" | "none";
+  models: Array<{
+    id: string;
+    price_usd?: number;
+    name?: string;
+    priced_by?: "length" | "count";
+    category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    featured?: true;
+    retires_at?: string;
+    replacement?: string;
+  }>;
+  pricing?: string;
+  next_cursor?: string;
+  note?: string;
+};
+
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
 export type ListGitHubRepositoriesResponse = {
   repositories: Array<{
@@ -6044,6 +6089,26 @@ export type GetRunLearningResponse = {
     promoted: boolean | null;
   } | null;
   draft_errors: Array<string>;
+  compile: {
+    outcome: "kept";
+    workflow: string;
+    digest: string | null;
+  } | {
+    outcome: "kept_nothing";
+    drafts: number;
+    first_error: string | null;
+  } | {
+    outcome: "refused";
+    reason: "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld" | "safety_bound";
+  } | {
+    outcome: "errored";
+    reason: string;
+  } | {
+    outcome: "not_due";
+    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+    runs?: number;
+    compile_after?: number;
+  } | null;
   used: {
     workflows: Array<{
       name: string;
@@ -7172,7 +7237,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -8814,6 +8879,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listComposioTriggers: {"method":"GET","path":"/settings/mcp-servers/{name}/composio/triggers","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerChoices: {"method":"GET","path":"/computers/{provider}/choices","pathParams":["provider"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputers: {"method":"GET","path":"/computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listFalModels: {"method":"GET","path":"/settings/fal/models","pathParams":[],"multiSegment":[],"query":["q","category","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listGitHubRepositories: {"method":"GET","path":"/integrations/github/repositories","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMarketplaceTemplates: {"method":"GET","path":"/marketplace/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServerNames: {"method":"GET","path":"/settings/mcp-server-names","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9197,6 +9263,8 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
+      /** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+      listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
       /** The marketplace's templates: every package on marketplace.agentrun.ai, each with the package here that it is (GET /marketplace/templates). */

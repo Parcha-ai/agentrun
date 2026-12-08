@@ -10,6 +10,7 @@ import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
+import { logLine } from "../../print.js";
 
 /** A WHERE condition on `runs`: the run is no built-in learning run (one a kept learning names, queued with it), which no
  *  list of runs names. */
@@ -144,7 +145,12 @@ export async function recordLedger(tx: Pick<SqliteExecutor, "run" | "all" | "get
   // a check's replay is its revision's check (on the key its launch names) whatever its end named; a run whose end named
   // no path is the agent's when its launch does not learn (learn/ledger.ts runEndOfLaunch).
   const body = (await readLaunch(tx, run.id).catch(() => undefined))?.body;
-  const { row, spend } = record(runEndOfLaunch(run, rounds, body));
+  const { row, spend, settled } = record(runEndOfLaunch(run, rounds, body));
+  // A job its round kept unknown (a request not metered yet when it answered) that the run's cost settles now: said once,
+  // when no row of the run held a job's figure before (its end's, or the heal of an unknown cost after it). A write of it
+  // again (a later end, a pass of the server's open) holds one already and says nothing.
+  const before = settled ? await tx.get<{ job_usd: number | null }>("SELECT job_usd FROM learning_ledger WHERE run_id = ?", run.id) : undefined;
+  if (settled && (before?.job_usd ?? null) === null) console.log(logLine("ledger_settled", { run: run.id, agent: run.agentId, job_usd: row.jobUsd! }));
   await tx.run(
     `INSERT INTO learning_ledger (run_id, agent_id, started_at, path, workflow, digest, not_served, job_usd, look_back_usd, cost, workflow_calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (run_id) DO UPDATE SET agent_id = excluded.agent_id, started_at = excluded.started_at, path = excluded.path, workflow = excluded.workflow, digest = excluded.digest,
@@ -176,6 +182,16 @@ const UNRECORDED_PAGE = `SELECT id FROM runs WHERE id > ? AND ${UNRECORDED} ORDE
  *  of learning_proposals' primary key (run_id, round) alone, one entry a kept round of a run that learned, so no run that
  *  never kept a second round, and no journal, is read. Whether each is final and not purged is read again in its page. */
 const REOPENED_PAGE = `SELECT DISTINCT run_id AS id FROM learning_proposals WHERE run_id > ? AND round > 1 ORDER BY run_id LIMIT ${BACKFILL_PAGE}`;
+
+/** A ledger row of an unknown job beside a known cost and a known look-back: one an earlier build wrote for a job its
+ *  round kept unknown (a request not metered yet when it answered) whose run's cost settled after (learn/ledger.ts
+ *  settledOf). This build's record never writes one (a known cost and look-back settle the job), so a pass that records
+ *  these again leaves none, and the next pass reads none. */
+const UNSETTLED_ROW = "cost = 'known' AND job_usd IS NULL AND look_back_usd IS NOT NULL";
+
+/** The next page of runs whose row is UNSETTLED_ROW, by id after `?`, and the run's read again in its page. */
+const UNSETTLED_PAGE = `SELECT run_id AS id FROM learning_ledger WHERE run_id > ? AND ${UNSETTLED_ROW} ORDER BY run_id LIMIT ${BACKFILL_PAGE}`;
+const UNSETTLED = `${FINAL_KEPT} AND EXISTS (SELECT 1 FROM learning_ledger WHERE learning_ledger.run_id = runs.id AND ${UNSETTLED_ROW})`;
 
 /** Whether a runner of an earlier build is there now: a runners row seen within RUNNER_STALE_MS on the deadlines' clock
  *  (fence.ts storeNow, as Runners.live reads it) that says no schema version it knows (a build before runners.knows) or
@@ -214,7 +230,8 @@ export async function ledgerPasses(connection: Pick<StoreConnection, "all" | "di
 
 /** The server's pass over the ledger on either store, at its open and on its timer until it answers true (server.ts):
  *  records every final run that has no ledger row (UNRECORDED), as its end would have (recordLedger), then marks the
- *  ledger whole (store_meta.ledger_backfilled), after which no pass reads those runs again; and records again every
+ *  ledger whole (store_meta.ledger_backfilled), after which no pass reads those runs again; records again, at each try,
+ *  every final run whose row an earlier build left with a settled job unknown (UNSETTLED); and records again every
  *  final run, not purged, whose learning kept more than one round (REOPENED_PAGE), whose row a build before this split
  *  (learn/ledger.ts roundsLooked) wrote with its job at its first round's figure. The row is the journal's, so it is
  *  recorded again, never read two ways. That second pass reads, before it starts, whether a runner of an earlier build
@@ -233,6 +250,9 @@ export async function ledgerPasses(connection: Pick<StoreConnection, "all" | "di
 export async function backfillLedger(connection: Pick<StoreConnection, "all" | "dialect" | "get" | "transaction">, now: () => number, floor: () => Promise<number>, claimedBefore: number): Promise<boolean> {
   const marks = await connection.get<{ whole: number; split: number }>("SELECT ledger_backfilled AS whole, ledger_rerecorded AS split FROM store_meta WHERE singleton = 1");
   if (Number(marks?.whole) !== 1) await recordEach(connection, now, UNRECORDED_PAGE, UNRECORDED, "ledger_backfilled");
+  // Every try records again the rows an earlier build left with a settled job unknown (UNSETTLED): no mark, as this build
+  // writes none, so a try after the first reads none, and one an earlier runner still ending runs left is read at the next.
+  await recordEach(connection, now, UNSETTLED_PAGE, UNSETTLED, undefined);
   if (Number(marks?.split) === 1) return true;
   const held = (await earlierRunnerThere(connection, now, await floor())) || (await claimHeldFrom(connection, now, claimedBefore));
   await recordEach(connection, now, REOPENED_PAGE, FINAL_KEPT, held ? undefined : "ledger_rerecorded");

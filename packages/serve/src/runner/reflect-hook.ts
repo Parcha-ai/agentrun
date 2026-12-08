@@ -7,6 +7,8 @@
 //     checked (`checkDraft`: the workflow checks, its dry run, the secret and hidden-character refusals) and committed
 //     directly, with the compiled record on the run's learning. A compile whose drafts all failed is recorded on the
 //     agent's promotion records (compile once: `compileFailed`), never silent.
+// What became of the compile, on a run whose end could ask one, is kept with its learning as `compile` (learning.ts
+// LearningCompile): kept, kept nothing, refused, errored (its facts' failure logged too) or not due, and why.
 // How it ended is kept beside the run's end (learning_proposals): merged with what it wrote (a correction it took kept
 // whole as `correction`, which its replays' check reads: runner/promotion.ts correctionOf), or dropped with its reason
 // and words. What the run must never learn (`refuse`: the host's secrets and what it was handed, its sign-in pointer
@@ -14,8 +16,8 @@
 // nothing.
 import { cutStrings } from "../key-refusal.js";
 import { type Problem, redactSecrets } from "../learn/index.js";
-import { type CompileAsk, type CompiledRecord, COMPILE_TIMEOUT_MS, compileTurn, type DraftChecked } from "../learn/compile.js";
-import type { LearnedFile } from "../learning.js";
+import { type CompileAsk, type CompiledRecord, COMPILE_TIMEOUT_MS, compileTurn, type DraftChecked, UNANSWERED } from "../learn/compile.js";
+import type { CompileSkip, LearnedFile, LearningCompile } from "../learning.js";
 import { type CorrectionApplies, correctionsCapOf, said, STOPPED } from "../learning-words.js";
 import type { AlsoRow, EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
 
@@ -55,8 +57,11 @@ export interface ReflectDeps {
   /** The compile turn's facts (learn/compile.ts CompileAsk), `refuse` cut from what they quote: undefined when the run
    *  compiles nothing (its job not due, a workflow that answered). `correction`: the owner's words this round takes as a
    *  line of corrections.md (checked already: a refused one is never given), told the compile beside the corrections it
-   *  knows. Absent, or a read that throws: no compile turn. */
-  readonly compileFacts?: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => Promise<CompileAsk | undefined>;
+   *  knows. Absent: no compile turn. A read that throws asks none, kept as the compile's `errored` and logged; one that
+   *  asks none says why through `skipped` (the compile's `not_due` with no reason when it says nothing). */
+  readonly compileFacts?: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string; skipped?: (why: CompileSkip) => void }) => Promise<CompileAsk | undefined>;
+  /** Where the step says what it would otherwise keep quiet: a compile's facts that failed. Absent: unsaid. */
+  readonly log?: (line: string) => void;
   /** When the correction a merge kept reaches the answers of a run of its job (learning-end.ts correctionAppliesOf), as
    *  its learning says it to the person who made it: `refuse`, what the run must never learn (the workflows it reads are
    *  cut as a claim's lay cuts them); `compiled`, what the round's own compile turn did (`kept` a draft, told the
@@ -142,7 +147,15 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     const read = deps.refuse ? await deps.refuse(input.runId).catch(() => "unreadable" as const) : [];
     if (read === "unreadable") return unasked(dropped("reflect_failed", said.stopped(STOPPED.refuseUnread)));
     const refuse = read;
-    const close = async (row: AlsoRow) => ({ also: [cutRow(row.table === "learning_proposals" ? keptRow({ ...(row.row.proposal as object), ...(await spent()) }) : row, refuse)] });
+    // What became of the compile (learning.ts LearningCompile): kept on the row the step closes with, once its end could
+    // ask one (`compileFacts`).
+    let outcome: LearningCompile | undefined;
+    const close = async (row: AlsoRow) => ({ also: [cutRow(row.table === "learning_proposals" ? keptRow({ ...(row.row.proposal as object), ...(await spent()), ...(outcome ? { compile: outcome } : {}) }) : row, refuse)] });
+    // An error the compile's row keeps is said in the log too, cut as the row is.
+    const errored = (reason: string) => {
+      outcome = { outcome: "errored", reason };
+      deps.log?.(`learning: run ${input.runId}: its compile errored: ${redactSecrets(reason, refuse, Number.POSITIVE_INFINITY)}`);
+    };
     // The owner's words: one line of corrections.md, checked against main now so a refused one never holds a draft back.
     const words = (await deps.feedback(input.runId).catch(() => [] as string[])).map((text) => text.trim()).filter(Boolean);
     const correction = words.length ? words.join(" ") : undefined;
@@ -153,7 +166,19 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // never one refused.
     const noRoom = facts.capReached ? "no_budget" : facts.capUsd !== undefined && facts.spentUsd === null ? "unknown_cost" : undefined;
     const workflowOnly = input.outcome === "completed" && deps.nothingNew !== undefined && (await deps.nothingNew(input.runId).catch(() => false));
-    const compile = !noRoom && deps.compileFacts ? await deps.compileFacts({ runId: input.runId, agentId: input.agentId, outcome: input.outcome, refuse, round, ...(taken !== undefined ? { correction: taken } : {}) }).catch(() => undefined) : undefined;
+    // Facts that fail ask no turn, never silently: their error is the compile's. Facts that ask none say why (`skipped`).
+    let compile: CompileAsk | undefined;
+    if (deps.compileFacts && noRoom) outcome = { outcome: "refused", reason: noRoom };
+    else if (deps.compileFacts) {
+      const skip: { why?: CompileSkip } = {};
+      try {
+        compile = await deps.compileFacts({ runId: input.runId, agentId: input.agentId, outcome: input.outcome, refuse, round, ...(taken !== undefined ? { correction: taken } : {}), skipped: (why) => void (skip.why = why) });
+        if (!compile && skip.why?.outcome === "errored") errored(skip.why.reason);
+        else if (!compile) outcome = skip.why ?? { outcome: "not_due" };
+      } catch (error) {
+        errored(`its facts could not be read: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     let draft: DraftCommit | undefined;
     let compiled: { record: CompiledRecord; draft_errors?: string[] } | undefined;
     // A draft the checks refused: their problems by rule (a draft never answered refused nothing).
@@ -164,12 +189,19 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
       // since), and it is the revised workflow's conflict base in every check of the turn.
       let revised = compile.mode === "revise" && compile.base ? { workflow: compile.workflow, base: compile.base } : undefined;
       let capped = false;
+      // Why the newest ask ended with no answer (its failure's words, a timeout, or what it threw).
+      let unanswered: string | undefined;
       await deps.compileStarts?.({ runId: input.runId, until: now() + (deps.compileDeadlineMs ?? COMPILE_TIMEOUT_MS) });
       const result = await compileTurn<DraftCommit>({
         ask: async (prompt, attempt, left) => {
           asked = true;
           const keep: Record<string, string | number | null> = { answered_at: answeredAt, job_cost_usd: job, ...(revised ? { compile_base: revised.base } : {}) };
-          const answer = await input.ask(prompt, { origin: "reflect", ...(round > 1 ? { round } : {}), deadlineMs: left, step: `compile-${attempt}`, keep });
+          const answer = await input.ask(prompt, { origin: "reflect", ...(round > 1 ? { round } : {}), deadlineMs: left, step: `compile-${attempt}`, keep }).catch((error: unknown) => {
+            unanswered = error instanceof Error ? error.message : String(error);
+            throw error;
+          });
+          if ("failed" in answer) unanswered = answer.failed.message;
+          else if ("timedOut" in answer) unanswered = "it timed out";
           if ("failed" in answer && CAP_REFUSAL.test(answer.failed.message)) capped = true;
           firstAsk(answer.kept);
           const base = answer.kept?.compile_base;
@@ -183,11 +215,20 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         now,
       });
       if (capped && !result.kept) {
+        outcome = { outcome: "refused", reason: "no_budget" };
         if (!taken) return close(dropped("no_budget", said.noBudget));
       } else if (result.kept) {
         draft = result.kept;
         compiled = { record: result.record! };
-      } else if (result.record) {
+        // Kept once it merges (below): the revision is its workflow at its digest.
+        outcome = { outcome: "kept", workflow: result.kept.name, digest: result.record?.digest ?? null };
+      } else if (!result.drafted || !result.record) errored(unanswered === undefined ? UNANSWERED : `${UNANSWERED}: ${unanswered}`);
+      else {
+        // Every draft failed its checks: how many answered, and the first one's first error.
+        const drafts = result.record.attempts.filter((one) => !one.ok && !(one.errors.length === 1 && one.errors[0] === UNANSWERED));
+        outcome = { outcome: "kept_nothing", drafts: drafts.length, first_error: drafts[0]?.errors[0] ?? null };
+      }
+      if (!capped && !result.kept && result.record) {
         compiled = { record: result.record, draft_errors: result.draftErrors };
         // Each error names its file already (checkDraftOf); one with no rule behind it (an answer the compile could not
         // read) is the workflow's.
@@ -196,7 +237,7 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         // name and errors are the model's words: cut of `refuse` as the proposal row is (cutRow) before they are saved
         // on the promotion record or logged, whose reads cut only the server's secrets, never this run's.
         const cut = (text: string) => redactSecrets(text, refuse, Number.POSITIVE_INFINITY);
-        if (result.drafted && deps.compileFailed) await deps.compileFailed({ runId: input.runId, agentId: input.agentId, compile, workflow: cut(result.record.workflow), errors: result.draftErrors.map(cut) }).catch(() => undefined);
+        if (result.drafted && deps.compileFailed) await deps.compileFailed({ runId: input.runId, agentId: input.agentId, compile, workflow: cut(result.record.workflow), errors: result.draftErrors.map(cut) }).catch((error: unknown) => deps.log?.(`learning: run ${input.runId}: its failed draft's promotion record was not written: ${cut(error instanceof Error ? error.message : String(error))}`));
       }
     }
     const compiledFields = compiled ? { compiled: compiled.record, ...(compiled.draft_errors?.length ? { draft_errors: compiled.draft_errors } : {}) } : {};
@@ -219,6 +260,8 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
         const applies = corrections && deps.correctionApplies ? await deps.correctionApplies({ runId: input.runId, agentId: input.agentId, refuse, ...(turned ? { compiled: turned } : {}) }).catch(() => undefined) : undefined;
         return close(keptRow({ state: "merged", reason: null, merged: done.commit, ...(workflows.length ? { workflows } : {}), ...(corrections ? { corrections, correction: taken } : {}), ...(dropped ? { dropped_lines: dropped } : {}), ...(applies ? { correction_applies: applies } : {}), ...(problems.length ? { problems } : {}), ...compiledFields, detail: said.merged(workflows, corrections, problems, dropped, applies) }));
       }
+      // A draft that passed but did not merge kept nothing: its compile is no `kept`.
+      if (draft) errored(`its draft passed its checks, but its merge was not written (${done.reason})`);
       if (done.reason === "unavailable") return close(dropped("reflect_failed", said.stopped(STOPPED.failed), compiledFields));
       // A run's purge came after this run's seed: nothing of its merge was written (learn/commit.ts `purged`).
       if (done.reason === "purged") return close(dropped("purged_since_seed", said.purgedSinceSeed, compiledFields));

@@ -130,11 +130,13 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
   // On claude-agent: run 1 corrected, run 2 compiles and its end starts the check (on run 2 and run 1), which promotes
   // the workflow once its replays end: run 3 is served by it.
   const one = await ran(api, "Compare the two invoices.");
-  assert.deepEqual(one.learning_receipt?.items, [{ kind: "runs_until", what: "compile", n: 1 }], JSON.stringify(one.learning_receipt));
+  assert.deepEqual(one.learning_receipt?.items, [{ kind: "compile", outcome: "not_due", reason: "runs", runs: 1, compile_after: 2 }, { kind: "runs_until", what: "compile", n: 1 }], JSON.stringify(one.learning_receipt));
   await corrected(api, one.run_id, FIRST);
   assert.equal((await learningAt(store, ID)).text("corrections.md"), `- ${FIRST}\n`);
   const two = await ran(api, "Compare the two quotes.");
-  assert.deepEqual(two.learning_receipt?.items, [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }], JSON.stringify(two.learning_receipt));
+  // The revision it kept: the workflow at its digest, its check started.
+  assert.deepEqual(two.learning_receipt?.items.map(({ digest: _, ...item }) => item), [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }, { kind: "compile", outcome: "kept", workflow: "answer" }], JSON.stringify(two.learning_receipt));
+  assert.match(two.learning_receipt.items[1].digest, /^[0-9a-f]{16}$/);
   const [check] = (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions;
   assert.deepEqual([check.decided, [...check.inputs].sort()], ["replaying", [one.run_id, two.run_id].sort()], JSON.stringify(check));
   await until(async () => (await api("GET", `/agents/${ID}/learning/promotions`)).body.promotions.map((record) => record.decided), (decided) => decided.includes("promote"), "its check promotes it with no further run");
@@ -195,12 +197,14 @@ test("an agent moved from claude-agent to codex to pi keeps its correction and i
     const { learning_receipt: receipt, learning_work: work } = (await api("GET", `/runs/${run.run_id}`)).body;
     const figures = figuresOf(run);
     assert.ok(figures.audited && figures.shadow_usd > 0, JSON.stringify(figures));
-    const [first, second, third] = receipt.items;
+    // Its compile was not due: the agent has its workflow (unsaid in the text).
+    const [compile, first, second, third] = receipt.items;
+    assert.deepEqual(compile, { kind: "compile", outcome: "not_due", reason: "has_workflow" }, JSON.stringify(receipt));
     assert.deepEqual(first, { kind: "workflow_served", workflow: "answer", served_usd: figures.cost_usd, by_hand_usd: line.by_hand.mean_usd }, JSON.stringify(receipt));
     assert.deepEqual(second, { kind: "workflow_audited", workflow: "answer", ended: true, agreed: true }, JSON.stringify(receipt));
     assert.equal(third.kind, "learning_cost_usd");
     assert.ok(Math.abs(third.usd - (figures.learning_usd + figures.share_usd)) < 1e-9, `${JSON.stringify(receipt)} against ${JSON.stringify(figures)}`);
-    assert.equal(receipt.items.length, 3);
+    assert.equal(receipt.items.length, 4);
     assert.match(receipt.text, /^Served by my workflow `answer`: .* by hand\. An audit reran this job and agreed with the answer\. Learning cost /);
     assert.deepEqual(work.shadow, { run_id: `audit.${run.run_id}`, state: "completed", agreed: true, cost_usd: figures.shadow_usd }, JSON.stringify(work));
   }
@@ -225,7 +229,7 @@ test("compile_after counts across a move: two runs on claude-agent and one on co
   assert.equal(two.learning_receipt.text, "1 more run until I write my workflow.");
   await move("codex");
   const three = await ran(api, "Compare the two bills.");
-  assert.deepEqual(three.learning_receipt.items, [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }], JSON.stringify(three.learning_receipt));
+  assert.deepEqual(three.learning_receipt.items.map(({ digest: _, ...item }) => item), [{ kind: "workflow_compiled", workflow: "answer", kept: true, check: "started" }, { kind: "compile", outcome: "kept", workflow: "answer" }], JSON.stringify(three.learning_receipt));
   const loop = (await api("GET", `/agents/${ID}/learning/loop`)).body;
   assert.deepEqual([loop.completed_runs, loop.compiles.map((one) => one.run_id)], [3, [three.run_id]], JSON.stringify(loop));
   // Its check started at the compiling run's end, on that run and the two before it, claude-agent's and codex's.

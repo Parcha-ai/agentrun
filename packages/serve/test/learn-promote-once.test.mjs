@@ -467,6 +467,9 @@ for (const [name, champion, heldText, refusing, keeping] of HELD_CASES) for (con
   assert.deepEqual(w.asks.get("run-1"), [], "refused: no revise asked at the run's end");
   assert.equal(first.metrics?.path, "agent", `nothing of it serves the run: ${JSON.stringify(first.metrics)}`);
   assert.doesNotMatch(sentFor(from), /say whether you are sure/, "neither the champion's text nor main's held text is in any of the run's requests");
+  // Its learning says the compile was refused for the host, whichever ask withheld it (the claim's or the end's).
+  const kept = (await w.server.learning.proposal("run-1"))?.proposal;
+  assert.deepEqual(kept?.compile, { outcome: "refused", reason: "hook_withheld" }, JSON.stringify(kept));
 
   answer = "keep";
   from = w.gw.requests.length;
