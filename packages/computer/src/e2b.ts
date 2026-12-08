@@ -280,6 +280,7 @@ class E2BHost implements MachineHost {
 		if (connect === "exec" && typeof TemplateSdk === "function" && typeof templates?.build === "function" && typeof templates.exists === "function") {
 			const builder = TemplateSdk as SdkTemplate;
 			this.buildImage = (spec, name, say, ctx) => this.#buildImage(builder, spec, name, say, ctx);
+			this.hasImage = (name, ctx) => builder.exists(name, this.#api(ctx.timeoutMs, ctx.signal));
 		}
 		this.#connection = connection;
 		this.#requestMs = requestMs;
@@ -406,6 +407,8 @@ class E2BHost implements MachineHost {
 
 	/** connect exec, with the SDK's Template alone: a caller's image E2B builds from a spec (MachineHost.buildImage). */
 	readonly buildImage?: MachineHost["buildImage"];
+	/** With buildImage: whether E2B still holds the template it built (Template.exists; MachineHost.hasImage). */
+	readonly hasImage?: MachineHost["hasImage"];
 
 	/**
 	 * A caller's image built by E2B (MachineHost.buildImage): the template `name` (the spec's digest's) FROM its ref, its

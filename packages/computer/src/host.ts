@@ -177,6 +177,12 @@ export interface MachineHost {
 	 * images.builds says it has it.
 	 */
 	buildImage?(spec: ImageSpec, name: string, say: (words: string) => void, ctx: HostCall): Promise<string>;
+	/**
+	 * Whether the vendor still holds `image`, one buildImage answered: false where it is gone (deleted, expired), so a
+	 * create from it fails and a caller that pinned it builds the spec again. Throws where the vendor can't say. A host
+	 * with buildImage has it.
+	 */
+	hasImage?(image: string, ctx: HostCall): Promise<boolean>;
 }
 
 /**

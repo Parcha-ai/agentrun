@@ -28,15 +28,26 @@ const DAEMON_PATH = join(DIR, "computerd-linux-amd64");
 writeFileSync(DAEMON_PATH, "a stand-in for computerd\n");
 test.after(() => rmSync(DIR, { recursive: true, force: true }));
 
-/** Modal's SDK slice: each build answers the next im- id; every image a create is handed is recorded, every create refused. */
-function recorder() {
+/** Modal's SDK slice: each build answers the next im- id (or fails, while `failing.build`); every image a create is
+ *  handed is recorded, every create refused; an id in `gone` is one Modal no longer has (fromId: NotFoundError). */
+function recorder({ gone = new Set(), failing = {} } = {}) {
   const builds = [];
   const opened = [];
   let made = 0;
-  const image = (from, lines = []) => ({ from, lines, dockerfileCommands: (more) => image(from, more), build: async () => (builds.push({ from, lines }), { imageId: `im-built${++made}` }) });
+  const build = async (from, lines) => {
+    builds.push({ from, lines });
+    if (failing.build) throw Object.assign(new Error("Image build for im-x failed with the exception: pip: no such package"), { name: "RemoteError" });
+    return { imageId: `im-built${++made}` };
+  };
+  const image = (from, lines = []) => ({ from, lines, dockerfileCommands: (more) => image(from, more), build: () => build(from, lines) });
+  const fromId = async (id) => {
+    opened.push(id);
+    if (gone.has(id)) throw Object.assign(new Error(`Could not find image with ID ${id}`), { name: "NotFoundError" });
+    return image(id);
+  };
   const sdk = {
     apps: { fromName: async (name) => ({ appId: `ap-${name}` }) },
-    images: { fromRegistry: (tag) => image(tag), fromId: async (id) => (opened.push(id), image(id)) },
+    images: { fromRegistry: (tag) => image(tag), fromId },
     sandboxes: {
       create: async () => {
         throw Object.assign(new Error("400: refused by the test's recorder"), { name: "InvalidError" });
@@ -47,8 +58,64 @@ function recorder() {
       list: () => ({ async *[Symbol.asyncIterator]() {} }),
     },
   };
-  return { sdk, builds, opened };
+  return { sdk, builds, opened, gone, failing };
 }
+
+/** A store with Modal's keys, and a claim of a Modal sandbox from SPEC over `sdk`, its first computer use made (each
+ *  create refused by the recorder): what the run is answered, in words. */
+async function claimer(t, sdk) {
+  const { store } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  await putSealedKey(store, sealKey, "MODAL_TOKEN_ID", "fake-test-modal-token-id-0001");
+  await putSealedKey(store, sealKey, "MODAL_TOKEN_SECRET", "fake-test-modal-token-secret-0001");
+  const lines = [];
+  const claim = async (runId) => {
+    const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
+    const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+      mode: 2, kinds: KINDS, sealKey,
+      providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
+      spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
+    });
+    try {
+      await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    } catch (error) {
+      return error.message;
+    }
+    assert.fail("the recorder refuses every create");
+  };
+  return { store, claim, lines };
+}
+
+test("a stale pin heals: a start whose pinned image the vendor no longer has drops the pin, builds the spec once more and starts from the new image; a failure with the image still there builds nothing; a rebuild that fails is said in words", async (t) => {
+  const sdk = recorder();
+  const { store, claim, lines } = await claimer(t, sdk);
+  await claim("01a1d0b9-3e8b-7352-9497-a407e2909f11");
+  assert.deepEqual([sdk.builds.length, sdk.opened], [1, ["im-built1"]]);
+
+  // The create fails for another reason, the pinned image still there: no rebuild, the pin kept.
+  const opened = sdk.opened.length;
+  await claim("01a1d0b9-3e8b-7352-9497-a407e2909f12");
+  assert.equal(sdk.builds.length, 1, "the image is there: nothing built");
+  assert.deepEqual(sdk.opened.slice(opened).filter((id) => id !== "im-built1"), [], "only the pinned image opened");
+  assert.equal((await pinnedImage(store.settings, "modal", SPEC)).id, "im-built1");
+
+  // The vendor lost it: the pin is dropped, the spec built once more, and the create starts from the new image.
+  sdk.gone.add("im-built1");
+  const healed = await claim("01a1d0b9-3e8b-7352-9497-a407e2909f13");
+  assert.equal(sdk.builds.length, 2, `one rebuild: ${lines.join("\n")}`);
+  assert.equal(sdk.opened.at(-1), "im-built2", "the create after it starts from the rebuilt image");
+  assert.equal((await pinnedImage(store.settings, "modal", SPEC)).id, "im-built2", "the new image pinned in its place");
+  assert.match(healed, /Modal could not start a sandbox computer/, "the recorder still refuses the create itself");
+  assert.ok(lines.some((line) => /im-built1 .*gone.*built again/.test(line)), `the heal on the runner's log: ${lines.join("\n")}`);
+
+  // Lost again, and the rebuild fails: the run is answered in words, once, and no pin is left to a gone image.
+  sdk.gone.add("im-built2");
+  sdk.failing.build = true;
+  const refused = await claim("01a1d0b9-3e8b-7352-9497-a407e2909f14");
+  assert.equal(sdk.builds.length, 3, "one rebuild tried, no more");
+  assert.match(refused, /no longer has the image .* built for this spec, and building it again failed/, refused);
+  assert.equal(await pinnedImage(store.settings, "modal", SPEC), undefined);
+});
 
 test("a sandbox's spec image: built by the provider at its run's first computer use, pinned by provider and spec digest with the account it was built in; the next claim starts from the pin with no build; another account builds again and the pin is its", async (t) => {
   const { store } = await storeOn(t);
@@ -85,7 +152,8 @@ test("a sandbox's spec image: built by the provider at its run's first computer 
 
   await claim("01a1d0b9-3e8b-7352-9497-a407e2909f02");
   assert.equal(sdk.builds.length, 1, "the pin: no second build");
-  assert.deepEqual(sdk.opened, ["im-built1", "im-built1"]);
+  // The create's open of it, then, the create refused, the check that Modal still holds it (the stale-pin heal's).
+  assert.deepEqual(sdk.opened, ["im-built1", "im-built1", "im-built1"]);
 
   await keysOf(2);
   await claim("01a1d0b9-3e8b-7352-9497-a407e2909f03");

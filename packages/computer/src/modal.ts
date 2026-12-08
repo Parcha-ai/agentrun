@@ -263,6 +263,20 @@ class ModalHost implements MachineHost {
 		return built.imageId;
 	}
 
+	/** Whether Modal still holds the image `id` (MachineHost.hasImage): images.fromId, which throws NotFoundError for one it lost. */
+	async hasImage(id: string, ctx: HostCall): Promise<boolean> {
+		void ctx;
+		const fromId = this.#sdk.images.fromId;
+		if (typeof fromId !== "function") throw new HostError("unsupported", "options.sdk has no images.fromId to read an image by: pass the SDK's own ModalClient");
+		try {
+			await fromId.call(this.#sdk.images, id);
+			return true;
+		} catch (error) {
+			if (codeOf(error) === "not_found") return false;
+			throw error;
+		}
+	}
+
 	/**
 	 * The seed's filesystem as an image (Sandbox.snapshotFilesystem), which creates open by its id (images.fromId), kept by
 	 * Modal for BAKE_TTL_MS: one whose process ended without forgetting it is dropped by Modal then.

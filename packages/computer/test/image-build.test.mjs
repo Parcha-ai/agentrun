@@ -267,3 +267,28 @@ test("E2B builds a spec as a template named by its digest: FROM the ref, its env
 	const refused = await new E2BProvider({ apiKey: "fake-test-key", Sandbox: none.Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" }).buildImage(SPEC);
 	assert.deepEqual([refused.ok, refused.error?.code], [false, "unsupported"]);
 });
+
+test("hasImage says whether the vendor still holds an image it built: Modal's fromId (NotFoundError: no, another failure is the read's), Daytona's snapshot by name (404 or failed: no), E2B's Template.exists", async () => {
+	const modalOf = (fromId) => new ModalProvider({ sdk: { ...modalSdk().sdk, images: { fromRegistry: () => assert.fail("no build"), fromId } }, app: "computers", daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	assert.equal(value(await modalOf(async (id) => ({ id })).hasImage("im-held")), true);
+	const lost = Object.assign(new Error("Could not find image with ID im-lost"), { name: "NotFoundError" });
+	assert.equal(value(await modalOf(async () => Promise.reject(lost)).hasImage("im-lost")), false);
+	const down = await modalOf(async () => Promise.reject(Object.assign(new Error("permission denied"), { name: "PermissionDeniedError" }))).hasImage("im-x");
+	assert.equal(down.ok, false, "a read that fails says nothing of the image");
+
+	const name = builtImageName(SPEC);
+	const path = `/api/snapshots/${name}`;
+	const daytonaHas = async (reply) => value(await daytonaApi({ [`GET ${path}`]: reply }).provider.hasImage(name));
+	assert.equal(await daytonaHas({ body: { id: "snap-1", name, state: "active" } }), true);
+	assert.equal(await daytonaHas({ status: 404, body: { statusCode: 404, message: `Snapshot ${name} not found` } }), false);
+	assert.equal(await daytonaHas({ body: { id: "snap-1", name, state: "build_failed" } }), false);
+
+	for (const held of [true, false]) {
+		const sdk = e2bSdk(held);
+		const e2b = new E2BProvider({ apiKey: "fake-test-key", Sandbox: sdk.Sandbox, Template: sdk.Template, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" });
+		assert.equal(value(await e2b.hasImage(name)), held);
+		assert.deepEqual(sdk.calls, [["exists", name, true]]);
+	}
+	const plain = await new E2BProvider({ apiKey: "fake-test-key", Sandbox: e2bSdk().Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" }).hasImage(name);
+	assert.deepEqual([plain.ok, plain.error?.code], [false, "unsupported"], "no Template: it can't say");
+});

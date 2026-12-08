@@ -159,6 +159,16 @@ export function daytonaImageBuild({ rest, target, pause }: { rest: Rest; target?
 	};
 }
 
+/** Whether Daytona still holds the snapshot `name` a caller's build made (MachineHost.hasImage): one it reads under the
+ *  name, in any state but a failed one. */
+export function daytonaImageHeld({ rest, pause }: { rest: Rest; pause: (ms: number) => Promise<void> }): NonNullable<MachineHost["hasImage"]> {
+	const { read } = snapshotCalls(rest, pause);
+	return async (name: string, ctx: HostCall): Promise<boolean> => {
+		const found = await read(name, ctx.signal);
+		return found !== undefined && found.state !== "error" && found.state !== "build_failed";
+	};
+}
+
 /**
  * The hook. scope: a hash of the API's address, the target and the key (never the key). fetch: the raw fetch the
  * storage put goes through, with none of Daytona's headers. pause: between two reads of a build's state. warmPool: the

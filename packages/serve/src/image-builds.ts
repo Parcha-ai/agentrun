@@ -30,6 +30,11 @@ export async function pinnedImage(settings: Pick<Settings, "get">, provider: str
   return pinOf(await settings.get(imageKey(provider, spec)));
 }
 
+/** The spec's pin on `provider` dropped, while it is still `pin`: its image is gone at the vendor (hasImage false). */
+export async function dropPin(settings: Pick<Settings, "removeIf">, provider: string, spec: ImageSpec, pin: PinnedImage): Promise<boolean> {
+  return settings.removeIf(imageKey(provider, spec), pin);
+}
+
 /**
  * `pin` kept for the spec on `provider`: put where none is; where `had` was read (another account's), replaced while it
  * still holds it. The pin kept after: this one, or one another claim put first for the same account, whose image is the

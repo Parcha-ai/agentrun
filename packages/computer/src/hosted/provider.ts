@@ -1439,6 +1439,13 @@ export class HostedProvider implements ComputerProvider {
 		return this.#call(`the build of the image ${name} (FROM ${image.from})`, (ctx) => build.call(this.host, image, name, say, ctx), BAKE_BUILD_MS, signal);
 	}
 
+	/** The provider contract's hasImage: the host's (MachineHost.hasImage), within requestMs; unsupported where it has none. */
+	async hasImage(image: string, { signal }: CallContext = {}): Promise<Result<boolean>> {
+		const has = this.host.hasImage;
+		if (has === undefined) return this.#fail("unsupported", `${this.#label} can't say whether it holds an image`);
+		return this.#call(`the read of the image ${image}`, (ctx) => has.call(this.host, image, ctx), this.#timeouts.requestMs, signal);
+	}
+
 	/** bakeOnce of key, its failure said on onNote; once it has its image, the old builds' images go (#sweepBakes). */
 	async #bake(key: string, image: string, read: DaemonRead) {
 		const { sha256 } = read;

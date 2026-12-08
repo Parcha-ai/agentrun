@@ -636,4 +636,6 @@ export interface ComputerProvider {
 	 * where the vendor reads it out. A provider whose descriptor's images.builds is true has it.
 	 */
 	buildImage?(image: ImageSpec, context?: CallContext & { onProgress?: (words: string) => void }): Promise<Result<string>>;
+	/** Whether the vendor still holds `image`, one buildImage answered: false where it is gone. Where buildImage is. */
+	hasImage?(image: string, context?: CallContext): Promise<Result<boolean>>;
 }

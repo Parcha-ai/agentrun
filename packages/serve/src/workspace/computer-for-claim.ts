@@ -58,7 +58,7 @@
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
 import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
-import { accountOf, pinImage, pinnedImage } from "../image-builds.js";
+import { accountOf, dropPin, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, runServerMatches } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
@@ -805,7 +805,8 @@ const launchPause = (ms: number, signal: AbortSignal | undefined): Promise<void>
  *  delete that fails ends the tries. A create it never answered that lands later is deleted by the provider as it lands. A
  *  computer that was made but did not connect is tried again only once its delete answered ok. A later try's create is
  *  cut where the launch's budget (`retry.totalMs`) ends. Each try that is tried again is one line on `log`, `secrets` (the provider's keys) cut from it.
- *  `request`: the first create's request, the claim's own unless given (pushRequestId). */
+ *  `request`: the first create's request, the claim's own unless given (pushRequestId). `heal`: a create refused, the
+ *  image it answers started from instead, once (ImageHeal), under the launch's whole budget again. */
 async function providerLaunch(
   provider: ComputerProvider,
   claim: { readonly runId: string; readonly epoch: number },
@@ -814,8 +815,11 @@ async function providerLaunch(
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
   log: (line: string) => void,
   stop: (words: string) => Promise<void>,
-  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, serverId }: { readonly request?: string; readonly serverId?: string | undefined; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver } = {},
+  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, serverId, heal }: { readonly request?: string; readonly serverId?: string | undefined; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly heal?: ImageHeal } = {},
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
+  // The spec a try creates from: the one given, or, once healed, the same with its rebuilt image.
+  let creating = spec;
+  let healed = false;
   const { writes, entry, keptGone } = interval;
   // The launch's step marks (step-marks.ts) on the runner's log; the provider's own steps of its create as
   // computer.vendor.<step>, under the provider's registry id.
@@ -825,7 +829,7 @@ async function providerLaunch(
   if (!interval.olderGone) mark("computer.release_older", at);
   const vendor = { vendor: entry };
   const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
-  const began = Date.now();
+  let began = Date.now();
   const aborted = (): boolean => signal?.aborted === true;
   const budgetLeft = (): number => began + retry.totalMs - Date.now();
   // What a failed create left under the claim's labels, deleted: "nothing" only once the provider's listing answers and
@@ -863,7 +867,7 @@ async function providerLaunch(
     };
     // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
     at = stepNow();
-    const ahead = await interval.meter?.before(entry, figuresOf(spec));
+    const ahead = await interval.meter?.before(entry, figuresOf(creating));
     mark("computer.meter", at);
     // The claim is the request: a retry of this launch under the same epoch gets the computer it made, never a second. A
     // try after one whose provider was not reached is a request of its own (retryRequestId).
@@ -871,20 +875,32 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await provider.create(spec, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
+    const created = await provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
     mark("computer.create", at, vendor);
     if (!created.ok) {
       void ahead?.drop();
       // Cut by the budget, not the claim: a provider not reached in time.
       const error: ComputerError = created.error.code === "aborted" && budget?.aborted && !aborted() ? { code: "timeout", message: `${created.error.message}; the computer's start ran past its ${Math.round(retry.totalMs / 1000)} s budget` } : created.error;
       if (await again(error, cleared)) continue;
+      // A create from an image this server built and pinned whose image the vendor no longer holds: built again once from
+      // its spec, then started from the new one (heal). Anything else is the create's own refusal.
+      if (heal && !healed && creating.image !== undefined) {
+        const fresh = await heal(creating.image, signal);
+        if (fresh !== undefined && !aborted() && (await cleared()) === "nothing") {
+          healed = true;
+          creating = { ...creating, image: fresh };
+          // The rebuild's time is not the start's: the try from the new image has the launch's whole budget.
+          began = Date.now();
+          continue;
+        }
+      }
       throw createRefusal(error, claim.runId, entry, log);
     }
     const ref = { id: created.value.id, name: created.value.name };
     // Its tripwire watched from here, before the connect: one that fails fast deletes it under the connect.
     const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, stop) : undefined;
     // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
-    const figures = figuresOf(spec, created.value.resources);
+    const figures = figuresOf(creating, created.value.resources);
     at = stepNow();
     await writes.opened(entry, ref.id, claim.runId, interval.kind, figures);
     mark("computer.interval", at);
@@ -904,6 +920,10 @@ async function providerLaunch(
     return { ...providerComputer(provider, ref, connected.value, ended, tripwire, attaches), releasedOlder };
   }
 }
+
+/** A create refused from `image`, healed: the image to start from instead (the spec it was built from, built again once
+ *  the vendor no longer holds it), or undefined where the refusal stands. A rebuild that fails throws its words. */
+type ImageHeal = (image: string, signal: AbortSignal | undefined) => Promise<string | undefined>;
 
 /** What a sandbox the claim made needs to be started again once its provider lost it (lostAware). */
 type Renewal = {
@@ -1506,6 +1526,8 @@ export async function computerForClaim(
       return undefined;
     }
   };
+  /** The images this claim started from as a pin answered them (builtImage), by image: what a create refused from one heals from. */
+  const fromPins = new Map<string, { readonly spec: ImageSpec; readonly pin: PinnedImage }>();
   /** The image `spec` builds on `entry` (ComputerProvider.buildImage), as this server pins it (image-builds.ts): a pin of
    *  this account's is the answer with no vendor call; else the provider builds it (the vendor finds one it holds by the
    *  spec's digest), the build said (onImageWait, then its progress as notes), and the first pin put for it kept. */
@@ -1513,12 +1535,39 @@ export async function computerForClaim(
     const settings = store.settings;
     const account = accountOf(entry.id, keys);
     const had = settings ? await pinnedImage(settings, entry.id, spec) : undefined;
-    if (had?.account === account) return had.id;
+    if (had?.account === account) {
+      fromPins.set(had.id, { spec, pin: had });
+      return had.id;
+    }
+    return buildPinned(entry, provider, spec, account, had, signal);
+  };
+  /** The spec built on `entry` and pinned, the first pin put for it kept: replacing `had` where that was a pin. */
+  const buildPinned = async (entry: ProviderEntry, provider: ComputerProvider, spec: ImageSpec, account: string, had: PinnedImage | undefined, signal: AbortSignal | undefined): Promise<string> => {
     if (provider.buildImage === undefined) throw ownWords(`${entry.label} builds no image from a spec`);
     deps.onImageWait?.("build", spec.from);
     const built = await provider.buildImage(spec, { ...(signal ? { signal } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}) });
     if (!built.ok) throw failed(built.error);
+    const settings = store.settings;
     return settings ? (await pinImage(settings, entry.id, spec, { id: built.value, account }, had)).id : built.value;
+  };
+  /** A create from a pinned image refused (providerLaunch's heal): where the vendor says it no longer holds that image
+   *  (ComputerProvider.hasImage false), its pin is dropped and the spec built once more, the new image answered. An image
+   *  no pin answered, one the vendor still holds or one it can't say of: undefined, the create's refusal stands. A
+   *  rebuild that fails: its words, thrown. */
+  const healOf = (entry: ProviderEntry, provider: ComputerProvider, keys: Readonly<Record<string, string>>): ImageHeal => async (image, signal) => {
+    const pinned = fromPins.get(image);
+    if (pinned === undefined || provider.hasImage === undefined) return undefined;
+    const held = await provider.hasImage(image, signal ? { signal } : {});
+    if (!held.ok || held.value) return undefined;
+    fromPins.delete(image);
+    tell.log(`run ${launch.runId}: ${entry.label}'s image ${image} built for this spec is gone; built again from the spec`);
+    const settings = store.settings;
+    if (settings) await dropPin(settings, entry.id, pinned.spec, pinned.pin);
+    try {
+      return await buildPinned(entry, provider, pinned.spec, accountOf(entry.id, keys), undefined, signal);
+    } catch (error) {
+      throw ownWords(`${entry.label} no longer has the image ${image} built for this spec, and building it again failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   };
   const specOf = async (entry: ProviderEntry, provider: ComputerProvider, kind: ComputerSettingKind, configuration: KindCapabilities, signal: AbortSignal | undefined, { gpu, size, image, keys }: { readonly gpu?: ComputerSpec["gpu"]; readonly size?: ComputerSize; readonly image?: CallerImage; readonly keys: Readonly<Record<string, string>> }): Promise<ComputerSpec> => {
     // A provider that declares it prepares its own image (its prepareImage(): its recipe built when the engine lacks it,
@@ -1668,7 +1717,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            fresh = await providerLaunch(provider, launch, { ...spec, labels: await createLabelsOf(provider) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), serverId, ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
+            fresh = await providerLaunch(provider, launch, { ...spec, labels: await createLabelsOf(provider) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), serverId, ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
           } catch (error) {
             throw await lazy.failure(error);
           }
@@ -1951,7 +2000,7 @@ export async function computerForClaim(
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
         const creating = pairedRow ? spec : { ...spec, labels: await createLabelsOf(provider) };
         const serverId = pairedRow ? undefined : await cleanupServer();
-        const fresh = await saying(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { serverId, ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }));
+        const fresh = await saying(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { serverId, ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
