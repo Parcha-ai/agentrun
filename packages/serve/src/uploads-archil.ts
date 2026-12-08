@@ -7,11 +7,11 @@
 // - Each file is files/<file_id>/ on it, as Mode 1 keeps <data>/files/<file_id>/ (uploads.ts): its bytes (`bytes`) and
 //   its record (`file.json`, the contract's File), the record written after the bytes, so a file with no record is none.
 //   Each run started with it leaves a mark, files/<file_id>/runs/<run id> (the time it was made), which retention reads.
-// - Each file a scoped request made (workspace-scope.ts) is named in its workspace's index too, files/workspaces/<the
-//   workspace's digest>/<file_id>, written before its record and removed after it, so a scoped list reads its own
-//   workspace's records alone (WorkspaceUploads.idsIn). The index is whole once files/workspaces/indexed is there: the
-//   first scoped list that finds it missing names every older file in its index (index), and lists by reading every
-//   record until then.
+// - Each file is named in the workspaces' index too, files/workspaces/<the workspace's digest, or "unscoped" for an
+//   unscoped request's (workspace-scope.ts)>/<file_id>, written before its record and removed after it, so a scoped list
+//   reads its own workspace's records alone (WorkspaceUploads.idsIn). The index is trusted once a process has made it
+//   whole (index): the first scoped list a process serves starts that, naming every file with no name (one made before
+//   the index, or by a server that keeps none, as after a rollback), and lists by reading every record until it ends.
 // - At a run's start with file_ids (placeRunFiles), before its row is written: the run's disk is resolved as its claim
 //   resolves it (workspace/run-disk.ts runDiskOf: the launch's, else its agent's, made when the agent has none), and each
 //   file is copied into the run's folder at work/inputs/<path> as a claim copies it in Mode 1 (uploads.ts
@@ -58,13 +58,18 @@ import { workspaceNow } from "./workspace-scope.js";
 export const UPLOADS_KEY = "files";
 const RECORD = "file.json";
 const BYTES = "bytes";
-/** The workspaces' index on the uploads disk, and the mark that it names every file a scoped request made. */
+/** The workspaces' index on the uploads disk: a folder per workspace, and one for unscoped requests' files. */
 const INDEX = "workspaces";
-const INDEXED = `${INDEX}/indexed`;
-/** Workspace `workspace`'s folder in the index: by its digest, a name the disk always takes. */
-const indexOf = (workspace: string): string => `${INDEX}/${createHash("sha256").update(workspace).digest("hex").slice(0, 32)}`;
-/** How many records the index's first pass reads at a time. */
+/** The folder in the index of `workspace`'s files: its digest (a name the disk always takes, never "unscoped"), or
+ *  "unscoped" for an unscoped request's. */
+const indexOf = (workspace: string | undefined): string =>
+  `${INDEX}/${workspace === undefined ? "unscoped" : createHash("sha256").update(workspace).digest("hex").slice(0, 32)}`;
+/** How many records an index pass reads at a time. */
 const INDEX_BATCH = 64;
+/** The uploads disks this process found its index whole on (WorkspaceUploads.index), by their stores' shared turns map:
+ *  one per disk per process (archilUploads turnsOf). A whole index is never taken on the disk's word, since a server
+ *  that keeps none (an older one, after a rollback) may have written files since. */
+const indexedHere = new WeakSet<Map<string, Promise<unknown>>>();
 /** Each file's marks of the runs started with it. */
 const MARKS = "runs";
 /** How many files the server copies into run folders at once, across every start: its one HTTP/2 connection to
@@ -180,7 +185,7 @@ export class WorkspaceUploads implements UploadStore {
       if (isWorkspaceError(error, "NOT_FOUND")) return [];
       throw error;
     });
-    return entries.filter((entry) => entry.kind === "dir" && ID.test(entry.name)).map((entry) => entry.name).sort().reverse();
+    return entries.filter((entry) => entry.kind === "dir" && entry.name !== INDEX && ID.test(entry.name)).map((entry) => entry.name).sort().reverse();
   }
 
   async remove(id: string): Promise<void> {
@@ -200,49 +205,53 @@ export class WorkspaceUploads implements UploadStore {
     await this.unindex(id, workspace).catch(() => undefined);
   }
 
-  /** File `id` named in `workspace`'s index (none for an unscoped request's file, which no scoped list shows). */
+  /** File `id` named in `workspace`'s folder of the index (the unscoped one for an unscoped request's file). */
   private async indexIn(id: string, workspace: string | undefined): Promise<void> {
-    if (workspace !== undefined) await this.write(`${indexOf(workspace)}/${id}`, "");
+    await this.write(`${indexOf(workspace)}/${id}`, "");
   }
 
-  /** File `id`'s name in `workspace`'s index, gone. */
+  /** File `id`'s name in `workspace`'s folder of the index, gone. */
   private async unindex(id: string, workspace: string | undefined): Promise<void> {
-    if (workspace !== undefined) await this.workspace.remove(`${indexOf(workspace)}/${id}`, { force: true });
+    await this.workspace.remove(`${indexOf(workspace)}/${id}`, { force: true });
   }
 
-  /** Every file's id in `workspace`'s index, newest first; undefined until the index names every file (INDEXED), when a
-   *  list reads every record instead. A name whose record is gone or another's reads as none (get). */
-  async idsIn(workspace: string): Promise<string[] | undefined> {
-    if (!(await this.has(INDEXED))) return undefined;
-    const entries = await this.workspace.list(indexOf(workspace)).catch((error: unknown) => {
+  /** The file ids named in `folder` of the index, a folder that is not there naming none. */
+  private async namesIn(folder: string): Promise<string[]> {
+    const entries = await this.workspace.list(folder).catch((error: unknown) => {
       if (isWorkspaceError(error, "NOT_FOUND")) return [];
       throw error;
     });
-    return entries.filter((entry) => entry.kind === "file" && ID.test(entry.name)).map((entry) => entry.name).sort().reverse();
+    return entries.filter((entry) => entry.kind === "file" && ID.test(entry.name)).map((entry) => entry.name);
   }
 
-  /** Names every file a scoped request made in its workspace's index, INDEX_BATCH records at a time, then marks the
-   *  index whole (INDEXED). Run as no request's (workspace-scope.ts outsideWorkspace): it reads every workspace's
-   *  records. A file made meanwhile is named by its own make; one deleted meanwhile may be named again, and reads as
-   *  none. */
+  /** Every file's id in `workspace`'s index, newest first; undefined until this process found the index whole (index),
+   *  when a list reads every record instead. A name whose record is gone or another's reads as none (get). */
+  async idsIn(workspace: string): Promise<string[] | undefined> {
+    if (!indexedHere.has(this.commits)) return undefined;
+    return (await this.namesIn(indexOf(workspace))).sort().reverse();
+  }
+
+  /** Makes the index whole, once a process: every file with no name in any folder of the index (one made before it, or by
+   *  a server that keeps none) is named by its record's workspace, INDEX_BATCH records at a time, and only those records
+   *  are read; the rest is lists. Run as no request's (workspace-scope.ts outsideWorkspace): it reads every workspace's
+   *  records. A file made meanwhile names itself; one deleted meanwhile may be named again, and reads as none. A name
+   *  whose file is gone is left: it reads as none, and one of a file being made may be there before its folder is. */
   async index(): Promise<void> {
-    if (await this.has(INDEXED)) return;
-    const ids = await this.ids();
-    for (let at = 0; at < ids.length; at += INDEX_BATCH) {
-      await Promise.all(ids.slice(at, at + INDEX_BATCH).map(async (id) => this.indexIn(id, (await this.kept(id))?.workspace)));
-    }
-    await this.write(INDEXED, "");
-  }
-
-  /** Whether `path` is on the uploads disk. */
-  private async has(path: string): Promise<boolean> {
-    try {
-      await this.workspace.read(path);
-      return true;
-    } catch (error) {
-      if (isWorkspaceError(error, "NOT_FOUND")) return false;
+    if (indexedHere.has(this.commits)) return;
+    const folders = (await this.workspace.list(INDEX).catch((error: unknown) => {
+      if (isWorkspaceError(error, "NOT_FOUND")) return [];
       throw error;
+    })).filter((entry) => entry.kind === "dir");
+    const named = new Set<string>();
+    for (const folder of folders) for (const id of await this.namesIn(`${INDEX}/${folder.name}`)) named.add(id);
+    const unnamed = (await this.ids()).filter((id) => !named.has(id));
+    for (let at = 0; at < unnamed.length; at += INDEX_BATCH) {
+      await Promise.all(unnamed.slice(at, at + INDEX_BATCH).map(async (id) => {
+        const record = await this.kept(id);
+        if (record) await this.indexIn(id, record.workspace);
+      }));
     }
+    indexedHere.add(this.commits);
   }
 
   async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
