@@ -1636,7 +1636,7 @@ const HELD_PICK = closed({
   demoted: { type: ["string", "null"], description: "Why it is offered last: it was measured with no conformance pass on record. Null for a pick that is not demoted." },
   isolation: { type: ["string", "null"], description: "How its configuration for these needs isolates a computer (its GPUs' where GPUs are asked)." },
   gpu: { ...NULLABLE(closedWith({ types: { type: "array", items: { type: "string" } }, max: { type: "integer", minimum: 1 } }, { isolation: { type: "string" }, images: { type: "array", items: { type: "string" } } })), description: "The GPUs it declares: their types and the most one computer has, and the images a GPU computer starts from where it takes no other (`images`). Null for none." },
-  images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone." },
+  images: { type: "array", items: { type: "string" }, description: "The images `needs.image` may name on it: the one this server's operator names first. Empty: the kind's default alone. A sized exact type (Daytona's `daytona-medium`) is a size, listed under `sizes.types` and asked as `needs.size`, not here." },
   sizes: HELD_SIZES,
   size: HELD_SIZE,
 });
