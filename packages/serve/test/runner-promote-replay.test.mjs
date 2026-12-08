@@ -562,10 +562,8 @@ test("a held replay's leftover run never runs once its revision replays again: o
 });
 
 test("a run pinned to an older revision, launched after the newest one's check started, never supersedes it: the champion serves it", { timeout: 180_000 }, async (t) => {
-  // Revision three's replay runs are held at their model request until released: its check is decided as soon as they
-  // end (runner/promotion.ts settleWhenEnded), so it stays replaying while the pinned run is claimed.
-  const w = await championWorld(t, { hold: (body) => body.includes("revision three") });
-  const { server, start, startPinned, logs, dir, replaysEnded, proxy } = w;
+  const w = await championWorld(t);
+  const { server, start, startPinned, logs, dir, replaysEnded } = w;
   // Revision two is on main (no claim laid it yet); revision three lands on top of it, and a run at main starts its check.
   const two = (await seedOf(dir, server, "agent-1")).sha;
   await landRevision(w, "compile-2", thirdFlow, two);
@@ -578,7 +576,6 @@ test("a run pinned to an older revision, launched after the newest one's check s
   const records = await promotionsOf(server.learning, "agent-1");
   assert.equal(records.filter((one) => one.digest === THIRD).at(-1)?.decided, "replaying", `revision three is still checked: ${JSON.stringify(records)}`);
   assert.deepEqual(records.filter((one) => one.digest === REVISED), [], "revision two starts nothing");
-  proxy.release();
   await replaysEnded(6);
 });
 

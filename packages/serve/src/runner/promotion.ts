@@ -796,7 +796,9 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     return;
   }
   log(`workflow-first: ${workflow.name} at ${digest} is new: ${said} before it serves`);
-  settleWhenEnded(deps, workflow, digest);
+  // The check of what the run wrote at its own end is decided as soon as its replays end: nothing else would until the
+  // agent's next run. A check a claim started is decided at a later claim, as before.
+  if (deps.own) settleWhenEnded(deps, workflow, digest);
 }
 
 /** How many of the agent's completed runs of `caller`'s own (lastOwnRuns: since its learning's reset, never an archived or
@@ -811,8 +813,8 @@ async function checkRunsOf(store: Store, agentId: string, n: number, caller: str
  *  learned workflow on one input, seconds), then less often, never more than the last. */
 const SETTLE_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 
-/** Decides a check the claim reserved as soon as its replay runs ended (settleCheck), never waiting for another claim:
- *  a passing check promotes the revision at once, so the agent's very next run is served by it. Runs beside the claim
+/** Decides a check a run's end reserved (checkWritten) as soon as its replay runs ended (settleCheck), never waiting for
+ *  another claim: a passing check promotes the revision at once, so the agent's very next run is served by it. Runs beside the claim
  *  in the runner's process, reading the check's record and runs until it is decided (here, by a claim, or by a read)
  *  or its deadline passed (REPLAY_DEADLINE_MS: settleCheck decides it then, the runs not ended failed); a read that
  *  fails ends it, and a later claim decides the check as before. Its reads take no claim's context (the claim ended). */
