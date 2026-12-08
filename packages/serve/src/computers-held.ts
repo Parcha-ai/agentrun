@@ -591,6 +591,15 @@ function needsOf(run: RunRead): Needs {
 /** The size attempt `run` got, as its label (WALK.sized) says it: null where none is known. */
 export const sizedOf = (run: RunRead): Json | null => labelObject(run.labels?.[WALK.sized]) ?? null;
 
+/** The image computer `run` started from, as the start's answer and its read say it: its run's, null for the kind's
+ *  default. One no image was asked of, whose size is an exact type's (WALK.sized via `configuration`), started from that
+ *  type's pinned image to have its size: that is said under its size alone, and its image is null, as asked. */
+const imageOf = (run: RunRead): string | null => {
+  const sized = sizedOf(run);
+  if (run.labels?.[WALK.image] === undefined && isObject(sized) && sized.via === "configuration") return null;
+  return run.computer?.image ?? null;
+};
+
 /** How a walk's first run differs from what a retry under its key asks (`kind`, `named` unless auto, `needs`), in words;
  *  undefined when it does not. Its GPUs are read off the run, the rest off its walk's labels (needsOf). */
 function differs(run: RunRead, ask: StartAsk): string | undefined {
@@ -797,7 +806,7 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
  *  that (size_file: SIZE_FILE, written here, sizeFileOf; null for none), why it was picked, and what was tried. */
 const upAnswer = async (call: Dispatch, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: had?.image ?? null, gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOf(call, at.run), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOf(call, at.run), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}). */
 const startingAnswer = (first: string, kind: string, at: Extract<Step, { state: "starting" }>): Json => ({ id: first, kind, state: "starting", provider: at.provider, tried: at.tried });
@@ -885,7 +894,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
 /** A held computer as GET /computers/held/{id} answers it. */
 const readOf = (run: RunRead): Json => ({
   id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null,
-  until: run.computer?.held?.until ?? null, image: run.computer?.image ?? null, gpu: run.computer?.gpu ?? null, size: sizedOf(run), run_status: run.status,
+  until: run.computer?.held?.until ?? null, image: imageOf(run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), run_status: run.status,
 });
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202

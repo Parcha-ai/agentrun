@@ -1648,7 +1648,7 @@ const HELD_TRIED = {
 const HELD_STARTING = closed({ id: ref("schemas/Id"), kind: HELD_KIND, state: { const: "starting" }, provider: { type: "string", description: "The provider trying now." }, tried: HELD_TRIED }, "The start, still on its way: GET /computers/held/{id} moves it on and reads where it is.");
 const HELD_GOT = {
   until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first." },
-  image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default." },
+  image: { type: ["string", "null"], description: "The image it started from, as its run reads it: null for the kind's default, and where no image was asked and its size is an exact type's (`size.via` `configuration`), whose pinned image it started from to have that size, said under `size` alone." },
   gpu: { ...NULLABLE(HELD_GPU), description: "Its GPUs, as its run reads them: null for none." },
   size: HELD_SIZE,
 };
