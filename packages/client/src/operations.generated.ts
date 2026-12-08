@@ -628,6 +628,7 @@ export type Cost = {
     rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
+  cut_at_end?: number;
   tokens?: {
     input: number;
     output: number;

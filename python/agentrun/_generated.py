@@ -3761,6 +3761,7 @@ class Cost(_CostRequired, total=False):
     credits_held: int
     limits: CostLimits
     unknown: Literal["booking_unread"]
+    cut_at_end: int
     tokens: CostTokens
     learning_usd: float | None
     tools_usd: float | None
