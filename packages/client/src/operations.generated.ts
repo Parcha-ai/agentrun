@@ -196,6 +196,8 @@ export type DefinitionInput = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     persistent?: boolean;
     surface?: "code" | "tools";
     exec?: boolean;
@@ -234,7 +236,7 @@ export type DefinitionInput = {
     };
     fal?: {
       permission?: "allow" | "ask" | "deny";
-      models?: Record<string, number>;
+      models?: Array<string> | Record<string, number>;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -370,6 +372,18 @@ export type RunList = {
   next_cursor: string | null;
   scope?: "active" | "review";
   observed_at?: string;
+  working?: Array<{
+    run_id: string;
+    agent_id: string;
+    status: "working";
+    state: string;
+    cost: {
+      usd: number | null;
+      cap_usd: number | null;
+    };
+    behind: boolean;
+    held: boolean;
+  }>;
 };
 
 export type RunSummary = {
@@ -392,6 +406,8 @@ export type RunSummary = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -516,7 +532,7 @@ export type RunSummary = {
   error?: RunError | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
     workflows?: Array<{
       file: string;
@@ -628,6 +644,7 @@ export type Cost = {
     rates?: Record<string, number>;
   };
   unknown?: "booking_unread";
+  cut_at_end?: number;
   tokens?: {
     input: number;
     output: number;
@@ -645,6 +662,18 @@ export type Cost = {
   shadow_usd?: number | null;
   check_usd?: number | null;
   share_usd?: number | null;
+  learning_spend?: {
+    room_usd: number | null;
+    billable_usd: number | null;
+    absorbed_usd: number | null;
+    bill_usd: number | null;
+    lines: Array<{
+      kind: "compile" | "followup" | "check" | "shadow";
+      usd: number | null;
+      billable_usd: number | null;
+      absorbed_usd: number | null;
+    }>;
+  };
   plan?: {
     requests: number;
     tokens: number;
@@ -660,7 +689,7 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "cap_cut" | "workflow_failed";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
   };
   limit?: "usd" | "requests";
 };
@@ -730,6 +759,7 @@ export type Run = {
   cost: Cost;
   poll_after_ms: number;
   existing?: true;
+  pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
     runtime: "claude-agent-sdk" | "codex-sdk" | "eve";
     model: string | null;
@@ -884,6 +914,8 @@ export type Run = {
       type: string;
       count: number;
     };
+    cpus?: number;
+    memory_mb?: number;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -895,7 +927,7 @@ export type Run = {
   };
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
     at: string;
     workflows?: Array<{
@@ -974,10 +1006,16 @@ export type Run = {
     deadline_at: string | null;
     dropped?: Array<{
       kind: "replay" | "shadow";
-      reason: "no_budget";
+      reason: "learning_bound" | "no_budget";
       at: string;
       detail: string;
     }>;
+    shadow?: {
+      run_id: string;
+      state: "running" | "completed" | "failed" | "cancelled" | "lost";
+      agreed: boolean | null;
+      cost_usd: number | null;
+    };
   };
   learning_receipt?: {
     text: string;
@@ -986,7 +1024,7 @@ export type Run = {
       why: "agent" | "server" | "use" | "other_disk";
     } | {
       kind: "dropped";
-      reason: "seed_failed" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
+      reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "crashed" | "reflect_failed" | "checker" | "reset" | "purged_since_seed";
     } | {
       kind: "corrections_added";
       count: number;
@@ -995,6 +1033,7 @@ export type Run = {
       workflow: string | null;
       kept: boolean;
       draft?: true;
+      check?: "started";
     } | {
       kind: "workflow_served";
       workflow: string;
@@ -1003,6 +1042,11 @@ export type Run = {
     } | {
       kind: "workflow_handed_back";
       workflow: string;
+    } | {
+      kind: "workflow_audited";
+      workflow: string;
+      ended: boolean;
+      agreed: boolean | null;
     } | {
       kind: "workflow_called";
       workflow: string;
@@ -1024,6 +1068,28 @@ export type Run = {
       kind: "runs_until";
       what: "compile" | "draft" | "check";
       n: number;
+    } | {
+      kind: "compile";
+      outcome: "kept";
+      workflow: string;
+      digest: string | null;
+    } | {
+      kind: "compile";
+      outcome: "kept_nothing";
+      drafts: number;
+    } | {
+      kind: "compile";
+      outcome: "refused";
+      reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+    } | {
+      kind: "compile";
+      outcome: "errored";
+    } | {
+      kind: "compile";
+      outcome: "not_due";
+      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+      runs?: number;
+      compile_after?: number;
     } | {
       kind: "learning_cost_usd";
       usd: number | null;
@@ -1331,7 +1397,7 @@ export type TimelineRow = {
   tool_result_text?: string | null;
   learning?: {
     state: "seeded" | "reflecting" | "merged" | "dropped";
-    reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+    reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
     detail: string | null;
   };
 };
@@ -1493,7 +1559,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -2094,7 +2160,7 @@ export type ListLearningAuditsResponse = {
     shadow_cost: number | null;
     at: string;
     turn?: string;
-    skipped?: "no allowance";
+    skipped?: "learning_bound" | "no allowance";
     parked?: true;
   }>;
 };
@@ -2937,6 +3003,14 @@ export type GetHeldComputerResponse = {
     type: string;
     count: number;
   } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_file: string | null;
   run_status: RunStatus;
   tried?: Array<{
     provider: string;
@@ -2961,6 +3035,32 @@ export type GetHeldComputerResponse = {
   }>;
 };
 
+/** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
+export type GetHeldComputerExecResponse = {
+  id: Id;
+  process_id: string;
+  running: boolean;
+  argv: Array<string>;
+  started_at: number;
+  ended_at: number | null;
+  exit_code: number | null;
+  signal: string | null;
+  ended_by: "itself" | "release" | null;
+  kept_until: number | null;
+  stdout: {
+    size: number;
+    from: number;
+    data: string;
+    encoding: "base64";
+  };
+  stderr: {
+    size: number;
+    from: number;
+    data: string;
+    encoding: "base64";
+  };
+};
+
 /** The computers held for you now (GET /computers/held). */
 export type ListHeldComputersResponse = {
   computers: Array<{
@@ -2969,6 +3069,13 @@ export type ListHeldComputersResponse = {
     kind: string | null;
     state: string;
     until: string | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   }>;
 };
 
@@ -2981,6 +3088,9 @@ export interface ListComputerProvidersParams {
   isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
   gpu_type?: string;
   gpu_count?: number;
+  size?: string;
+  cpus?: number;
+  memory_gb?: number;
 }
 export type ListComputerProvidersResponse = {
   kind: "sandbox" | "desktop" | "phone";
@@ -3004,6 +3114,45 @@ export type ListComputerProvidersResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    sizes: {
+      range: {
+        cpus: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb_per_cpu?: number;
+      } | null;
+      types: Array<{
+        name: string;
+        via: "type" | "configuration" | "default";
+        cpus: number;
+        memory_gb: number;
+        disk_gb?: number;
+      }>;
+      gpus: Array<{
+        type: string;
+        max: number;
+        per_gpu: {
+          cpus: number;
+          memory_gb: number;
+          disk_gb: number;
+        } | null;
+      }>;
+      unsized: string | null;
+    } | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   }>;
   skipped: Array<{
     provider: string;
@@ -3032,6 +3181,45 @@ export type ListComputerProvidersResponse = {
         images?: Array<string>;
       } | null;
       images: Array<string>;
+      sizes: {
+        range: {
+          cpus: {
+            least: number;
+            most: number;
+            whole: boolean;
+          };
+          memory_gb: {
+            least: number;
+            most: number;
+            whole: boolean;
+          };
+          memory_gb_per_cpu?: number;
+        } | null;
+        types: Array<{
+          name: string;
+          via: "type" | "configuration" | "default";
+          cpus: number;
+          memory_gb: number;
+          disk_gb?: number;
+        }>;
+        gpus: Array<{
+          type: string;
+          max: number;
+          per_gpu: {
+            cpus: number;
+            memory_gb: number;
+            disk_gb: number;
+          } | null;
+        }>;
+        unsized: string | null;
+      } | null;
+      size: {
+        via: "range" | "type" | "configuration" | "default";
+        name?: string;
+        cpus?: number;
+        memory_gb?: number;
+        disk_gb?: number;
+      } | null;
     }>;
     skipped: Array<{
       provider: string;
@@ -3045,6 +3233,12 @@ export type ReleaseHeldComputerResponse = {
   id: Id;
   released: true;
   run_status: RunStatus;
+  processes: Array<{
+    process_id: string;
+    exit_code: number | null;
+    signal: string | null;
+    ended_by: "itself" | "release" | null;
+  }>;
 };
 
 /** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
@@ -3058,11 +3252,13 @@ export type StartHeldComputerBody = {
     };
     image?: string;
     isolation?: "container" | "gvisor" | "microvm" | "vm" | "machine";
+    size?: string;
+    cpus?: number;
+    memory_gb?: number;
   };
   prefer?: "fast" | "cheap";
   region?: string;
   hold_minutes?: number;
-  max_cost_usd?: number;
   wait?: boolean;
 };
 export interface StartHeldComputerParams {
@@ -3078,6 +3274,14 @@ export type StartHeldComputerResponse = {
     type: string;
     count: number;
   } | null;
+  size: {
+    via: "range" | "type" | "configuration" | "default";
+    name?: string;
+    cpus?: number;
+    memory_gb?: number;
+    disk_gb?: number;
+  } | null;
+  size_file: string | null;
   why: {
     provider: string;
     unmeasured: boolean;
@@ -3098,6 +3302,45 @@ export type StartHeldComputerResponse = {
       images?: Array<string>;
     } | null;
     images: Array<string>;
+    sizes: {
+      range: {
+        cpus: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb: {
+          least: number;
+          most: number;
+          whole: boolean;
+        };
+        memory_gb_per_cpu?: number;
+      } | null;
+      types: Array<{
+        name: string;
+        via: "type" | "configuration" | "default";
+        cpus: number;
+        memory_gb: number;
+        disk_gb?: number;
+      }>;
+      gpus: Array<{
+        type: string;
+        max: number;
+        per_gpu: {
+          cpus: number;
+          memory_gb: number;
+          disk_gb: number;
+        } | null;
+      }>;
+      unsized: string | null;
+    } | null;
+    size: {
+      via: "range" | "type" | "configuration" | "default";
+      name?: string;
+      cpus?: number;
+      memory_gb?: number;
+      disk_gb?: number;
+    } | null;
   } | "named" | "replayed";
   tried: Array<{
     provider: string;
@@ -3423,6 +3666,8 @@ export type ListWorkspaceDiskFilesResponse = {
   truncated: boolean;
 };
 
+/** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+
 /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
 export type EnsureWorkspaceDiskResponse = {
   on: boolean;
@@ -3658,6 +3903,7 @@ export type GetAgentLearningResponse = {
       by: "person" | "run";
       at: string;
     };
+    needs_runs?: number;
   }>;
   log: {
     items: Array<{
@@ -4150,6 +4396,12 @@ export type GetLocalModelResponse = {
   refused: string | null;
 };
 
+/** The Composio identity of one saved MCP server (GET /settings/mcp-servers/{name}/composio-id). */
+export type GetMcpServerComposioIdResponse = {
+  name: string;
+  composio_server_id: string | null;
+};
+
 /** The model gateway in force: the environment's, the one saved here, or none (GET /settings/model-gateway). */
 export type GetModelGatewayResponse = {
   source: "env" | "console" | null;
@@ -4515,6 +4767,29 @@ export type ListComputersResponse = {
     host_tools?: Array<string>;
     shell_note?: string;
   }>;
+};
+
+/** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+export interface ListFalModelsParams {
+  q?: string;
+  category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+  cursor?: string;
+}
+export type ListFalModelsResponse = {
+  route: "gateway" | "direct" | "none";
+  models: Array<{
+    id: string;
+    price_usd?: number;
+    name?: string;
+    priced_by?: "length" | "count";
+    category?: "text-to-image" | "image-to-image" | "text-to-video" | "image-to-video" | "video-to-video" | "audio-to-video" | "text-to-audio" | "audio-to-audio" | "video-to-audio" | "text-to-speech" | "speech-to-speech" | "speech-to-text" | "audio-to-text" | "video-to-text";
+    featured?: true;
+    retires_at?: string;
+    replacement?: string;
+  }>;
+  pricing?: string;
+  next_cursor?: string;
+  note?: string;
 };
 
 /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
@@ -5996,7 +6271,7 @@ export type HandBackRunComputerResponse = {
 export type GetRunLearningResponse = {
   run: string;
   state: "seeded" | "reflecting" | "merged" | "dropped";
-  reason: "seed_failed" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
+  reason: "seed_failed" | "learning_bound" | "no_budget" | "unknown_cost" | "cancelled" | "crashed" | "reflect_failed" | "empty" | "checker" | "use" | "reset" | "purged_since_seed" | null;
   detail: string | null;
   at: string;
   seed: string | null;
@@ -6029,8 +6304,29 @@ export type GetRunLearningResponse = {
     }>;
     digest: string | null;
     promoted: boolean | null;
+    stopped?: "learning_bound";
   } | null;
   draft_errors: Array<string>;
+  compile: {
+    outcome: "kept";
+    workflow: string;
+    digest: string | null;
+  } | {
+    outcome: "kept_nothing";
+    drafts: number;
+    first_error: string | null;
+  } | {
+    outcome: "refused";
+    reason: "learning_bound" | "no_budget" | "unknown_cost" | "secret_in_prompt" | "hook_withheld";
+  } | {
+    outcome: "errored";
+    reason: string;
+  } | {
+    outcome: "not_due";
+    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+    runs?: number;
+    compile_after?: number;
+  } | null;
   used: {
     workflows: Array<{
       name: string;
@@ -6077,6 +6373,7 @@ export interface ListAllRunsParams {
   from?: string;
   to?: string;
   model?: string;
+  view?: "light";
 }
 export type ListAllRunsResponse = RunList;
 
@@ -6843,7 +7140,7 @@ export type GetTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -6969,7 +7266,7 @@ export type ImportTemplateResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7088,7 +7385,7 @@ export type ListTemplatesResponse = {
     tool_policy: {
       bash?: "read-only";
       fal?: {
-        models: Record<string, number>;
+        models: Array<string> | Record<string, number>;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7159,7 +7456,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter" | "onepassword";
+    id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     kind: "tool" | "model" | "vault";
     label: string;
     unlocks: Array<string>;
@@ -8723,8 +9020,9 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8747,6 +9045,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   ensureWorkspaceDisk: {"method":"POST","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   writeWorkspaceDiskFile: {"method":"PUT","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":{"required":true,"types":["application/json","application/octet-stream","*/*"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHarnessKeys: {"method":"GET","path":"/settings/harness-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8785,6 +9084,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getEmailAccount: {"method":"GET","path":"/settings/email","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getGitHubConnection: {"method":"GET","path":"/integrations/github","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getLocalModel: {"method":"GET","path":"/settings/local-model","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getMcpServerComposioId: {"method":"GET","path":"/settings/mcp-servers/{name}/composio-id","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getModelGateway: {"method":"GET","path":"/settings/model-gateway","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getPrices: {"method":"GET","path":"/settings/prices","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getSecretGrants: {"method":"GET","path":"/settings/secret-grants","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8801,6 +9101,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listComposioTriggers: {"method":"GET","path":"/settings/mcp-servers/{name}/composio/triggers","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerChoices: {"method":"GET","path":"/computers/{provider}/choices","pathParams":["provider"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputers: {"method":"GET","path":"/computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listFalModels: {"method":"GET","path":"/settings/fal/models","pathParams":[],"multiSegment":[],"query":["q","category","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listGitHubRepositories: {"method":"GET","path":"/integrations/github/repositories","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMarketplaceTemplates: {"method":"GET","path":"/marketplace/templates","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMcpServerNames: {"method":"GET","path":"/settings/mcp-server-names","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8864,7 +9165,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   handBackRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearning: {"method":"GET","path":"/runs/{run_id}/learning","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9022,6 +9323,8 @@ export function resources(call: Call) {
       exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
+      /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
+      getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
       /** The computers held for you now (GET /computers/held). */
       list: (options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
@@ -9076,6 +9379,8 @@ export function resources(call: Call) {
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
       ls: (params?: ListWorkspaceDiskFilesParams, options?: RequestOptions): Promise<ListWorkspaceDiskFilesResponse> => call("listWorkspaceDiskFiles", [], undefined, params, options),
+      /** EXPERIMENTAL: delete one file under desk/ or an agent's folder (DELETE /workspace/disk/files/{path}). */
+      rm: (path: string, options?: RequestOptions): Promise<void> => call("deleteWorkspaceDiskFile", [path], undefined, undefined, options),
       /** EXPERIMENTAL: make the workspace's own Archil disk, or lay it out again (POST /workspace/disk). */
       setup: (options?: RequestOptions): Promise<EnsureWorkspaceDiskResponse> => call("ensureWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: write one file under desk/ or an agent's folder (PUT /workspace/disk/files/{path}). */
@@ -9156,6 +9461,8 @@ export function resources(call: Call) {
       getGitHubConnection: (options?: RequestOptions): Promise<GetGitHubConnectionResponse> => call("getGitHubConnection", [], undefined, undefined, options),
       /** This machine, its Ollama, the free local model recommended for them, and the pull here (GET /settings/local-model). */
       getLocalModel: (options?: RequestOptions): Promise<GetLocalModelResponse> => call("getLocalModel", [], undefined, undefined, options),
+      /** The Composio identity of one saved MCP server (GET /settings/mcp-servers/{name}/composio-id). */
+      getMcpServerComposioId: (name: string, options?: RequestOptions): Promise<GetMcpServerComposioIdResponse> => call("getMcpServerComposioId", [name], undefined, undefined, options),
       /** The model gateway in force: the environment's, the one saved here, or none (GET /settings/model-gateway). */
       getModelGateway: (options?: RequestOptions): Promise<GetModelGatewayResponse> => call("getModelGateway", [], undefined, undefined, options),
       /** The prices this server meters computer time and browser time at, with where each comes from (GET /settings/prices). */
@@ -9184,6 +9491,8 @@ export function resources(call: Call) {
       listComputerChoices: (provider: string, options?: RequestOptions): Promise<ListComputerChoicesResponse> => call("listComputerChoices", [provider], undefined, undefined, options),
       /** Settings → Computers: the kinds of computer this server offers, each provider and whether its keys are saved (GET /computers). */
       listComputers: (options?: RequestOptions): Promise<ListComputersResponse> => call("listComputers", [], undefined, undefined, options),
+      /** The fal models an agent can pick: priced models alone, read-only; stores nothing (GET /settings/fal/models). */
+      listFalModels: (params?: ListFalModelsParams, options?: RequestOptions): Promise<ListFalModelsResponse> => call("listFalModels", [], undefined, params, options),
       /** The repositories this server's GitHub App is installed on (GET /integrations/github/repositories). */
       listGitHubRepositories: (options?: RequestOptions): Promise<ListGitHubRepositoriesResponse> => call("listGitHubRepositories", [], undefined, undefined, options),
       /** The marketplace's templates: every package on marketplace.agentrun.ai, each with the package here that it is (GET /marketplace/templates). */

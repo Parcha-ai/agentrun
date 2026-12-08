@@ -144,11 +144,22 @@ export function roundsSpentIn(proposals: readonly unknown[]): Answered | undefin
   return first ? { answered_at: first.answered_at, job_cost_usd: first.job_cost_usd, look_back_usd: look } : undefined;
 }
 
+/** A round's figures once its run's cost settled: a job the round kept unknown (a request of it not metered yet when the
+ *  end-of-run step read its cost, runner/reflect-hook.ts) is the run's cost (`rowUsd`, settled at its end or a heal of
+ *  it after) less the round's look-back, once both are known: the row holds the job and its look-back alone. Else as
+ *  kept: a job known when it answered, or one that can't be told from its look-back (either unknown), stays so. */
+export function settledOf(answered: Answered, rowUsd: number | null): Answered {
+  if (answered.job_cost_usd !== null || rowUsd === null || answered.look_back_usd === null) return answered;
+  return { ...answered, job_cost_usd: Math.max(0, Math.round((rowUsd - answered.look_back_usd) * 1e9) / 1e9) };
+}
+
 /** What a run's rounds kept as it answered, as its cost reads it: over every round (roundsLooked) for one a follow-up
- *  opened again, else its one round's; undefined for one that never answered. */
+ *  opened again, else its one round's, its job settled (settledOf); undefined for one that never answered. */
 export function lookedOf(proposals: readonly unknown[], rowUsd: number | null): Answered | undefined {
   const together = roundsSpentIn(proposals);
-  return together ? roundsLooked(together, rowUsd) : proposals.length ? answeredOf(proposals.at(-1)) : undefined;
+  if (together) return roundsLooked(together, rowUsd);
+  const one = proposals.length ? answeredOf(proposals.at(-1)) : undefined;
+  return one && settledOf(one, rowUsd);
 }
 
 /** The compile turns a run's rounds asked (each round's `look_back_usd`: the end-of-run step's only model turn is its
@@ -172,13 +183,15 @@ function compilesIn(rounds: readonly { readonly round: number; readonly proposal
  *  row's cost less every look-back, never under what it had cost when it answered (a later turn's spend is the job's
  *  too); its row's cost for a run that did not look back. Its compile turns are spend rows of the revision each drafted.
  *  A replay run's cost is its revision's check (one on a run's own model key, `replay.paid_by`, that run's), and an
- *  audit's shadow run's the run it audits: a spend row each, beside its own ledger row. */
-export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[] } {
+ *  audit's shadow run's the run it audits: a spend row each, beside its own ledger row. `settled`: the job its first
+ *  answer kept unknown reads the run's cost now (settledOf, roundsLooked), the late settle its writer says once. */
+export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settled?: true } {
   const metrics = objectOf(end.metrics);
   const cost: CostState = typeof end.costAtMostUsd === "number" ? "at_most" : end.costUsd === null ? "unknown" : "known";
   const rowUsd = cost === "known" ? end.costUsd : null;
   const rounds = [...end.rounds].sort((a, b) => a.round - b.round);
   const looked = lookedOf(rounds.map((one) => one.proposal), rowUsd);
+  const firstAnswer = rounds.map((one) => answeredOf(one.proposal)).find((one) => one !== undefined);
   const asAnswered = looked ? looked.job_cost_usd : rowUsd;
   const back = looked ? looked.look_back_usd : 0;
   // What the row holds past the answer and its look-back is a later turn's spend, unknown once the row's cost is; with the
@@ -206,7 +219,7 @@ export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[] } {
   const spend: SpendRow[] = compilesIn(rounds).map((one) => ({ ...base, round: one.round, kind: "compile", ofRun: null, workflow: one.workflow, digest: one.digest, usd: one.usd }));
   if (path === "replay") spend.push({ ...base, round: 0, kind: "check", ofRun: textOrNull(objectOf(metrics.replay).paid_by) ?? launched?.paidBy ?? null, workflow, digest, usd: rowUsd });
   if (audited) spend.push({ ...base, round: 0, kind: "audit", ofRun: textOrNull(audit.of) ?? end.auditOf ?? null, workflow, digest, usd: rowUsd });
-  return { row, spend };
+  return firstAnswer?.job_cost_usd === null && row.jobUsd !== null ? { row, spend, settled: true } : { row, spend };
 }
 
 /** An audit's shadow run of a run, as the reader finds it: `open` while it is queued or running (its cost not known yet),
@@ -215,7 +228,10 @@ export type Shadow = "open" | "ended";
 
 /** A run's figures (figuresOf), null when unknown: `series_*` are the cost series', the rest GET /runs/{id}'s.
  *  `check_usd` is the replays of a check it started on its own model key (`ofRun` check rows): its learning, as its
- *  shadow is, never their revision's; 0 for none. */
+ *  shadow is, never their revision's; 0 for none. `serving_usd` is the money rule's served side
+ *  (runner/workflow-first.ts costLineOf): what serving the run cost, the job and its look-back, `series_total_usd`
+ *  less its audit shadow and its check replays. Those are costs of checking a workflow, never of serving the run (the
+ *  by-hand side carries neither): they stay in every other figure here. */
 export type RunFigures = {
   readonly usd: number | null;
   readonly compile_usd: number | null;
@@ -225,6 +241,7 @@ export type RunFigures = {
   readonly share_usd: number | null;
   readonly series_learning_usd: number | null;
   readonly series_total_usd: number | null;
+  readonly serving_usd: number | null;
   readonly learning_usd: number | null;
   readonly all_in_usd: number | null;
 };
@@ -241,7 +258,7 @@ export function figuresOf(row: Pick<LedgerRow, "path" | "jobUsd" | "lookBackUsd"
   const learning = learns ? sumOf([followup, shadow, check, share]) : 0;
   return {
     usd: row.jobUsd, compile_usd: compile, followup_usd: followup, shadow_usd: shadow, check_usd: check, share_usd: learns ? share : 0,
-    series_learning_usd: seriesLearning, series_total_usd: sumOf([row.jobUsd, seriesLearning]),
+    series_learning_usd: seriesLearning, series_total_usd: sumOf([row.jobUsd, seriesLearning]), serving_usd: sumOf([row.jobUsd, back]),
     learning_usd: learning, all_in_usd: learns ? sumOf([row.jobUsd, learning]) : 0,
   };
 }

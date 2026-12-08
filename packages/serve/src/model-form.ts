@@ -12,30 +12,93 @@ import { PLAN_HARNESSES } from "./harness.js";
 // any process that loads model.ts (whose harness table imports it), so no module is added to its graph.
 import { CURSOR_DEFAULT_MODEL } from "./harness-cursor.js";
 
-/** The current models a person may pick, by vendor, in the vendor's own ids (Anthropic's dashes; OpenRouter's dotted name
- *  for the same model is derived, provider.ts openRouterName). The first is the example a refusal gives.
- *  A candidate a harness cannot run on this server (one pi-ai's catalog does not list) is dropped before it is served
- *  (harness.ts harnessOffers). */
-export const PICKABLE: readonly { vendor: string; ids: readonly string[] }[] = Object.freeze([
+/** The models the picker shows first, by vendor, in this order, in the vendor's own ids (Anthropic's dashes; OpenRouter's
+ *  dotted name for the same model is derived, provider.ts openRouterName). The first is the example a refusal gives, and a
+ *  refusal's likely id is taken from these. The rest of each vendor's current models come from pi-ai's catalog after them
+ *  (currentIds). A candidate a harness cannot run on this server (one the catalog does not list) is dropped before it is
+ *  served (harness.ts harnessOffers). */
+export const FEATURED: readonly { vendor: string; ids: readonly string[] }[] = Object.freeze([
   { vendor: "anthropic", ids: Object.freeze(["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"]) },
   { vendor: "openai", ids: Object.freeze(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]) },
+  { vendor: "google", ids: Object.freeze(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon"]) },
+  { vendor: "xai", ids: Object.freeze(["grok-4.7"]) },
+  { vendor: "deepseek", ids: Object.freeze(["deepseek-flash", "deepseek-v4-pro"]) },
   { vendor: "particle", ids: Object.freeze(["particle-1"]) },
 ]);
+
+/** An id pinned to a date (`claude-haiku-4-5-20251001`, `gpt-4o-2024-08-06`, `deep-research-preview-04-2026`, a `-0731`
+ *  snapshot): its undated id is the one to pick. */
+const DATED = /-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{4})$/;
+/** An id a vendor marks as not yet stable. */
+const PREVIEW = /(?:^|-)(?:preview|exp|experimental)(?:-|$)/;
+/** A dash segment that is a version (`5`, `6.2`, `v4`). */
+const VERSION = /^v?\d+(?:\.\d+)*$/;
+
+/** `id`'s family (its segments that are no version: `claude-opus`, `gpt-sol`, `gemini-flash-lite`) and its version (the
+ *  numbers of those that are, in order: [5, 5], [6, 2]). */
+export function familyOf(id: string): { family: string; version: number[] } {
+  const parts = id.split("-");
+  return {
+    family: parts.filter((part) => !VERSION.test(part)).join("-"),
+    version: parts.filter((part) => VERSION.test(part)).flatMap((part) => part.replace(/^v/, "").split(".").map(Number)),
+  };
+}
+
+/** Whether version `a` is later than `b`, number by number, a missing number read as 0 ([5, 5] after [5]). */
+function later(a: readonly number[], b: readonly number[]): boolean {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0, y = b[i] ?? 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+/** The current chat models of `ids` (one vendor's, in the catalog's order): neither dated nor a preview, nor an earlier
+ *  version of a family another id carries later (claude-opus-5 beside claude-opus-5-5, gemini-3.7-flash beside
+ *  gemini-3.8-flash). The catalog marks no model deprecated; a later version in the same family is what retires one. */
+export function currentIds(ids: readonly string[]): string[] {
+  const kept = ids.filter((id) => !DATED.test(id) && !PREVIEW.test(id));
+  const newest = new Map<string, number[]>();
+  for (const id of kept) {
+    const { family, version } = familyOf(id);
+    const seen = newest.get(family);
+    if (!seen || later(version, seen)) newest.set(family, version);
+  }
+  return kept.filter((id) => {
+    const { family, version } = familyOf(id);
+    return !later(newest.get(family)!, version);
+  });
+}
+
+/** The models a person may pick from `vendor` on this server, in its own ids: its featured ones first, then the rest of
+ *  the catalog's current ones (currentIds). */
+async function pickableOf(vendor: string): Promise<string[]> {
+  const featured = FEATURED.find((p) => p.vendor === vendor)?.ids ?? [];
+  const [{ builtinModels }, { withLocalModels }] = await Promise.all([import("@earendil-works/pi-ai/providers/all"), import("./local-models.js")]);
+  const listed = withLocalModels(builtinModels()).getModels(vendor as never).filter((model) => (model.type ?? "chat") === "chat").map((model) => model.id);
+  return [...new Set([...featured, ...currentIds(listed)])];
+}
 
 /** The vendors whose models `harness` runs on `env`: pi any; an adapter harness (its facts on the table, factsOf), its
  *  wire's vendor; one billed to its own plan, none of ours. */
 const vendorsOf = (env: NodeJS.ProcessEnv, harness: string): readonly string[] => {
   const facts = factsOf(env, harness);
-  if (!facts) return PICKABLE.map((p) => p.vendor);
+  if (!facts) return FEATURED.map((p) => p.vendor);
   const settings = wireOf(facts.wire);
   return settings ? [settings.vendor] : [];
 };
+
+/** A vendor's name in OpenRouter's ids where it is not the vendor's own. */
+const OPENROUTER_VENDOR: Readonly<Record<string, string>> = Object.freeze({ particle: "particle-ai", xai: "x-ai" });
+/** A model's id on OpenRouter where it is not the vendor's own (Anthropic's dotted names aside: openRouterName), by
+ *  `vendor/id`: DeepSeek's API names its current Flash `deepseek-flash`, OpenRouter by its version. */
+const OPENROUTER_ID: Readonly<Record<string, string>> = Object.freeze({ "deepseek/deepseek-flash": "deepseek-v4.1-flash" });
 
 /** `vendor`'s model `id` in the form this server runs it: `vendor/id` on the vendor's own key, or through OpenRouter
  *  (`openrouter/vendor/id`, Anthropic's id in OpenRouter's dotted name) when OpenRouter's key is the only one here. */
 export function formOf(env: NodeJS.ProcessEnv, vendor: string, id: string): string {
   const row = MODEL_KEYS.find((r) => r.id === vendor);
-  if (row && !env[row.field] && env.OPENROUTER_API_KEY) return `openrouter/${vendor === "particle" ? "particle-ai" : vendor}/${vendor === "anthropic" ? openRouterName(id) : id}`;
+  if (row && !env[row.field] && env.OPENROUTER_API_KEY) return `openrouter/${OPENROUTER_VENDOR[vendor] ?? vendor}/${vendor === "anthropic" ? openRouterName(id) : OPENROUTER_ID[`${vendor}/${id}`] ?? id}`;
   return `${vendor}/${id}`;
 }
 
@@ -43,7 +106,7 @@ export function formOf(env: NodeJS.ProcessEnv, vendor: string, id: string): stri
  *  (harness.ts harnessOffers drops those it does not run). Behind serve's gateway every id is the gateway's own string, so
  *  the host's tier models, and the harness's own default (harnessModelOf), stand for what it runs; with the faux model none
  *  is offered. */
-export function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): string[] {
+export async function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): Promise<string[]> {
   // A harness billed to its own plan (Cursor) runs its vendor's models, listed by its vendor for its owner's key alone: its
   // entry's default is offered (harness.ts harnessOffers' default_model), and none of ours.
   const facts = factsOf(env, harness);
@@ -54,7 +117,8 @@ export function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): strin
   const vendors = vendorsOf(env, harness);
   // Signed in to a ChatGPT plan, its models first for a harness that runs on it (`chatgpt/<model-id>`).
   const plan = PLAN_HARNESSES.includes(harness) && signedIn(env) ? (planOf(env)?.models ?? []).map((id) => `${PLAN_PROVIDER}/${id}`) : [];
-  return [...plan, ...PICKABLE.filter((p) => vendors.includes(p.vendor)).flatMap((p) => p.ids.map((id) => formOf(env, p.vendor, id)))];
+  const offered = await Promise.all(FEATURED.filter((p) => vendors.includes(p.vendor)).map(async (p) => (await pickableOf(p.vendor)).map((id) => formOf(env, p.vendor, id))));
+  return [...plan, ...offered.flat()];
 }
 
 /** A model a person may pick that runs at $0 (local-models.ts isFree, the kernel's freeModel on its catalog price: all
@@ -99,12 +163,12 @@ export function likelyModel(env: NodeJS.ProcessEnv, harness: string, given: stri
   const wanted = spelled(given);
   if (!wanted) return undefined;
   const vendors = vendorsOf(env, harness);
-  for (const { vendor, ids } of PICKABLE) {
+  for (const { vendor, ids } of FEATURED) {
     if (!vendors.includes(vendor)) continue;
     const id = ids.find((each) => spelled(each) === wanted || spelled(each).endsWith(`-${wanted}`));
     if (id) return formOf(env, vendor, id);
   }
-  const near = PICKABLE.filter(({ vendor }) => vendors.includes(vendor)).flatMap(({ vendor, ids }) =>
+  const near = FEATURED.filter(({ vendor }) => vendors.includes(vendor)).flatMap(({ vendor, ids }) =>
     ids.filter((each) => [spelled(each), spelled(each).replace(/^claude-/, "")].some((form) => oneEditApart(form, wanted))).map((id) => formOf(env, vendor, id)));
   return near.length === 1 ? near[0] : undefined;
 }
@@ -124,12 +188,12 @@ export function modelFormWhy(env: NodeJS.ProcessEnv, harness: string, named: str
  *  own form, `<harness>/<model id>`, a model its vendor lists for its owner's key, like its own default. */
 export function modelShape(env: NodeJS.ProcessEnv, harness: string): string {
   const facts = factsOf(env, harness);
-  const first = PICKABLE.find((p) => vendorsOf(env, harness).includes(p.vendor));
+  const first = FEATURED.find((p) => vendorsOf(env, harness).includes(p.vendor));
   const id = first?.ids[0];
   if (!first || !id) return `On ${harness}, a model is ${harness}/<model id> (one ${facts?.label ?? harness} lists for your key), like ${harness}/${CURSOR_DEFAULT_MODEL}`;
   const key = MODEL_KEYS.find((r) => r.id === first.vendor)?.field;
   const own = Boolean(key && env[key]);
   const router = Boolean(env.OPENROUTER_API_KEY);
-  const shown = [...(own || !router ? [`${first.vendor}/${id}`] : []), ...(router || !own ? [`openrouter/${first.vendor}/${first.vendor === "anthropic" ? openRouterName(id) : id}`] : [])];
+  const shown = [...(own || !router ? [`${first.vendor}/${id}`] : []), ...(router || !own ? [`openrouter/${OPENROUTER_VENDOR[first.vendor] ?? first.vendor}/${first.vendor === "anthropic" ? openRouterName(id) : id}`] : [])];
   return `On ${harness}, a model is <provider>/<model id>, like ${shown.join(" or ")}`;
 }

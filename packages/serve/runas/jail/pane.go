@@ -56,6 +56,10 @@
 //     descriptors (the server's own, inherited), refuses it too, by the kernel's answer (TIOCGPTN, TIOCGSID).
 //
 // It refuses, in words and with exit 126, when any layer or gate fails: no pane runs half-confined.
+//
+// With --network-only, for a CLI its caller would otherwise run without the jail (pane_network.go): no file rule and no
+// signal tier, so no --read or --write, and its network held as here, TCP to its --connect ports on loopback alone. Its
+// gate refuses where it can't hold that.
 package main
 
 import (
@@ -85,6 +89,8 @@ type panePolicy struct {
 	files   uint64
 	threads uint64
 	fsize   uint64
+	// networkOnly: no file rule and no signal tier, the pane's network alone held (--network-only).
+	networkOnly bool
 }
 
 const (
@@ -128,6 +134,11 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 		if args[0] == "--" {
 			args = args[1:]
 			break
+		}
+		if args[0] == "--network-only" {
+			p.networkOnly = true
+			args = args[1:]
+			continue
 		}
 		if len(args) < 2 {
 			return p, nil, usage(stderr)
@@ -198,6 +209,9 @@ func parsePane(args []string, stderr io.Writer) (panePolicy, []string, int) {
 	if p.fsize == 0 {
 		return refuse("--fsize 0 leaves the CLI no file to write")
 	}
+	if p.networkOnly && len(p.reads)+len(p.writes) > 0 {
+		return refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give")
+	}
 	return p, args, 0
 }
 
@@ -223,7 +237,7 @@ func cmdPane(args []string, stderr io.Writer) int {
 	sigs := make(chan os.Signal, 16)
 	signal.Notify(sigs, append(append([]os.Signal{}, paneEnd...), paneIgnore...)...)
 	env := keptEnv(p.keepEnv, os.Environ())
-	callerFd, held, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
+	callerFd, net, layers, warnings, err := confinePane(p, append([]string{program[0], self}, p.reads...))
 	for _, l := range layers {
 		if l.Layer == "gate" && l.OK {
 			say(stderr, "pane: %s", l.Detail)
@@ -237,12 +251,17 @@ func cmdPane(args []string, stderr io.Writer) int {
 		return exitRefused
 	}
 	// On this thread, which every layer holds: the child starts inside them, with SIGKILL when this thread ends.
-	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), held, stderr)
+	child, died, err := startPaneChild(self, program, env, childFiles(p.keepFds), net, stderr)
 	if err != nil {
 		say(stderr, "pane: starting %s: %v", program[0], err)
 		return exitRefused
 	}
-	return reapPane(child, callerFd, sigs, died, stderr)
+	kill := func() error { return killPane(callerFd) }
+	if net == netOnly {
+		// No signal tier: kill -1 would reach every process of the runner's uid. Its own descendants alone.
+		kill = killDescendants
+	}
+	return reapPane(child, kill, sigs, died, stderr)
 }
 
 // childFiles is the child's descriptor table: stdio, and each kept descriptor at its own number; every other closed.
@@ -263,7 +282,7 @@ func childFiles(keep []int) []uintptr {
 
 // reapPane waits for the CLI to end, for a signal that ends the pane, or for its sockets' listener to fail (`died`),
 // then kills what the pane left and reaps it all. It answers firstEnd's code.
-func reapPane(cli, callerFd int, sigs chan os.Signal, died <-chan struct{}, stderr io.Writer) int {
+func reapPane(cli int, kill func() error, sigs chan os.Signal, died <-chan struct{}, stderr io.Writer) int {
 	exited := make(chan syscall.WaitStatus, 1)
 	gone := make(chan struct{})
 	// Any thread reaps: wait4 takes the children of every thread of the process, the orphans it adopts included.
@@ -289,7 +308,7 @@ func reapPane(cli, callerFd int, sigs chan os.Signal, died <-chan struct{}, stde
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := killPane(callerFd); err != nil {
+		if err := kill(); err != nil {
 			say(stderr, "pane: %v", err)
 			return exitRefused
 		}
@@ -362,25 +381,27 @@ func callerReachable(pidfd int) bool {
 // signal), as the jail starts it. A filter already on is the host's (Docker's default stays on across every exec):
 // the pane's stacks on it, and the stricter answer of the two wins.
 func cmdPaneChild(args []string, stderr io.Writer) int {
-	handover, program, ok := childHandover(args)
+	handover, net, program, ok := childHandover(args)
 	if !ok || len(program) == 0 || !filepath.IsAbs(program[0]) {
 		return usage(stderr)
 	}
 	s, err := rowsStateNow()
 	if err == nil {
-		err = childRefused(s)
+		err = childRefused(s, net == netOnly)
 	}
 	if err != nil {
 		say(stderr, "pane-child runs only under pane: %v", err)
 		return exitUsage
 	}
-	abi, err := landlockABI()
-	if err == nil {
+	// Nested in the jail's domain, a network-only pane's too: so the CLI reads nothing of its jail's (a ptrace-mode read)
+	// and, at ABI 6, signals nothing outside its own domain.
+	var abi int
+	if abi, err = landlockABI(); err == nil {
 		err = nestDomain(abi)
 	}
 	listener := -1
 	if err == nil {
-		listener, err = paneSeccomp(handover >= 0)
+		listener, err = paneSeccomp(net)
 	}
 	if err == nil && handover >= 0 {
 		err = sendListener(handover, listener)
@@ -395,8 +416,8 @@ func cmdPaneChild(args []string, stderr io.Writer) int {
 }
 
 // childRefused is why pane-child won't go on: only past the jail's own layers. A filter may be on (the host's), never
-// strict mode (seccomp 1), where no filter loads.
-func childRefused(s rowsState) error {
+// strict mode (seccomp 1), where no filter loads. A network-only pane's Landlock handles no file (`networkOnly`).
+func childRefused(s rowsState, networkOnly bool) error {
 	switch {
 	case s.seccomp == 1:
 		return errors.New("seccomp's strict mode is on")
@@ -406,7 +427,7 @@ func childRefused(s rowsState) error {
 		return fmt.Errorf("effective capabilities %#x", s.capEff)
 	case s.deathSignal != int(syscall.SIGKILL):
 		return fmt.Errorf("no parent-death signal SIGKILL (%d)", s.deathSignal)
-	case s.readRoot != syscall.EACCES:
+	case !networkOnly && s.readRoot != syscall.EACCES:
 		return fmt.Errorf("the jail's Landlock is not on: reading / answered %s", errText(s.readRoot))
 	}
 	return idsRefused(s.uids, s.gids, s.groups)
@@ -579,9 +600,12 @@ func kernelRelease() string {
 // confinePane applies the pane's layers to this thread, in order, and stops at the first that fails. `reads` are the
 // paths it reads and runs (its program and the jail first). It answers its caller held by a pidfd, for the check before
 // the pane's end (killPane), and what the caller should hear but that stops nothing: a --read path the pane's own uid
-// owns (its mode and times stay the CLI's to change by descriptor). `held` is whether the jail holds the pane's sockets
-// to loopback (listenerGate): without, the pane's network is the port rule alone.
-func confinePane(p panePolicy, reads []string) (callerFd int, held bool, done []layer, warnings []string, err error) {
+// owns (its mode and times stay the CLI's to change by descriptor). `net` is how its network is held: its sockets held to
+// loopback (listenerGate), or, where the host can't give the jail its listener, the port rule alone.
+func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done []layer, warnings []string, err error) {
+	if p.networkOnly {
+		return confineNetworkOnly(p)
+	}
 	var abi int
 	var network string
 	callerFd, ownUID := -1, false
@@ -616,8 +640,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, held bool, done []
 			network = "network: TCP held to loopback"
 			if why := listenerGate(); why != nil {
 				network = "network: TCP by port, any address: " + why.Error()
-			} else {
-				held = true
+				net = netPortRule
 			}
 			// Held by a pidfd from here, then checked still its parent: the pidfd is that process, never a later one.
 			if callerFd, err = openPidfd(p.parent); err != nil {
@@ -673,10 +696,10 @@ func confinePane(p panePolicy, reads []string) (callerFd int, held bool, done []
 	}
 	for _, s := range steps {
 		if err := step(s.name, s.run); err != nil {
-			return callerFd, held, done, warnings, err
+			return callerFd, net, done, warnings, err
 		}
 	}
-	return callerFd, held, done, warnings, nil
+	return callerFd, net, done, warnings, nil
 }
 
 // endWithCaller is dieWithCaller with SIGTERM, which the jail handles: when its caller goes, it ends the pane as at
@@ -883,14 +906,25 @@ func paneLandlock(abi int, reads, writes []string, ports []uint16, ownUID bool) 
 	return fmt.Sprintf("ABI %d: read and execute beneath %d paths, write beneath %d, TCP connect to %v, %s", abi, len(reads), len(writes), ports, scope), owned, nil
 }
 
-// paneSeccomp loads the pane's filter on this thread. With `held`, it answers the listener the jail serves its sockets
-// from; without, the filter allows TCP sockets (the port rule alone) and there is none (-1).
-func paneSeccomp(held bool) (int, error) {
-	ins, err := paneFilter(native, uint32(os.Getpid()), held)
+// paneNet is how a pane's network is held: its TCP sockets the jail's, held to loopback, and Landlock's port rule
+// (netHeld); the port rule alone, where the host can't give the jail its listener (netPortRule); or held as in netHeld
+// in a network-only pane, whose Landlock handles the network alone (netOnly, pane_network.go).
+type paneNet int
+
+const (
+	netHeld paneNet = iota
+	netPortRule
+	netOnly
+)
+
+// paneSeccomp loads the pane's filter on this thread. Held (netHeld, netOnly), it answers the listener the jail serves
+// the pane's calls from; by the port rule, the filter allows TCP sockets and there is none (-1).
+func paneSeccomp(net paneNet) (int, error) {
+	ins, err := paneFilter(native, uint32(os.Getpid()), net)
 	if err != nil {
 		return -1, err
 	}
-	if !held {
+	if net == netPortRule {
 		if err := installFilter(ins); err != nil {
 			return -1, fmt.Errorf("the pane's filter: %w", err)
 		}
@@ -951,9 +985,9 @@ var paneGuarded = append(append([]string{}, selfOrCaller...), "setpriority", "io
 // clone3's ENOSYS, another process's limits, scheduling and priority, fcntl and personality), with the pane's own lists
 // and guards. Not a script's death-signal check: a pane's processes set their own (Codex's spawn does, and fails
 // without), and clearing one holds nothing back (a forked child starts with none).
-func paneFilter(a *arch, self uint32, held bool) ([]insn, error) {
+func paneFilter(a *arch, self uint32, net paneNet) ([]insn, error) {
 	sockets := "notify" // each TCP socket the jail's, held to loopback (pane_sockets.go)
-	if !held {
+	if net == netPortRule {
 		sockets = "allow" // the port rule alone
 	}
 	var p asm

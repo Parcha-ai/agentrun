@@ -125,7 +125,7 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
     try {
       const cwd = options.cwd ?? process.cwd();
       const settingsManager = SettingsManager.inMemory({
-        enableAnalytics: false, enableInstallTelemetry: false,
+        enableAnalytics: false,
         retry: { enabled: false }, compaction: { enabled: false },
       });
       const resourceLoader = new DefaultResourceLoader({

@@ -435,6 +435,21 @@ test("the attempts' store fault column (0042) is additive: the floor at 42 stays
   assert.equal(runnerOn({ version: 41, runnerFloor: floorAt(41) }, 42), "waits", "this build's runner on a store its server has not taken to 42");
 });
 
+// The workflow journal's key rewrite (0043) is breaking for runners: pi-durable 1.8 refuses the NUL a runner of an earlier
+// build joins a journal key and an effect id with, and the rewritten keys hold U+0001, which that runner never reads, so
+// the floor rises to 43 and that runner stops claiming.
+test("the effect key migration (0043) is breaking for runners: the floor rises to 43, and a runner that knows only 42 is refused", () => {
+  const all = migrationsIn();
+  const rekey = all.find((m) => m.version === 43);
+  assert.deepEqual([rekey?.name, rekey?.breaking], ["effect_key_separator", true], "0043_effect_key_separator.sql says \"-- runners: breaking\" in its leading comment");
+  assert.deepEqual(all.slice(-3).map((m) => m.version), [41, 42, 43], "0041, 0042 then 0043, in order");
+  assert.match(rekey.sql, /UPDATE pi_documents/);
+  const state = { version: 43, runnerFloor: floorAt(43) };
+  assert.equal(state.runnerFloor, 43);
+  assert.equal(runnerOn(state, 42), "refused", "a runner of the build before the rewrite, which joins its keys by NUL");
+  assert.equal(runnerOn(state, 43), "opens", "this build's runner");
+});
+
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {
   assert.ok(SCHEMA_VERSION > SQLITE_BEFORE_ROWS, `SCHEMA_VERSION (${SCHEMA_VERSION}) is past ${SQLITE_BEFORE_ROWS}, the version a runner before learning rows opens`);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-skew-sqlite-"));

@@ -16,11 +16,13 @@ import type { RunPatch, Store } from "../store/store.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { capSpendOf, learningEndOfRun } from "./learning-end.js";
+import { learningCeilingOf } from "../learning-work.js";
 import { AskOverCap, type AskRoute, bookedAsk } from "./sdk-ask.js";
 import { reflectRequestId, reflectRoundId } from "./end-of-run.js";
 import { journalEntries } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
 import { bookedSpend } from "./metrics.js";
+import { failureOf } from "./failure-of.js";
 import { stopEnd, type AlsoRow, type Claim, type EndOfRunAnswer, type EndOfRunKept, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from "./loop.js";
 import { mustHold } from "./redact.js";
@@ -95,7 +97,7 @@ export function createSdkLoop(
                 ...(take !== undefined ? { take: [{ command: take, effect: effect! }] } : {}),
               });
             const result = await journal.commit([writes], () => {}, ctx);
-            if (!result.stored) throw result.refused;
+            if (result.kind === "refused" && !result.stored) throw result.refused;
           };
           const keptOf = (entries: Awaited<ReturnType<typeof journalEntries>>, requestId: string, wholeRound = false): EndOfRunKept | undefined => {
             const asked = entries.find(entry => {
@@ -407,11 +409,13 @@ export function createSdkLoop(
                       ]);
                       await deps.flush();
                       try {
-                        // The run's cap now (a raise's, else its launch's), and its spend outside the ask's sessions as
-                        // every gate of the run reads it (capSpendOf): the job its backend reported, on the root, and its
-                        // audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
+                        // Learning's ceiling over the run's cap now (a raise's, else its launch's; learning-work.ts
+                        // learningCeilingOf: the cap bounds the job, never its learning), and its spend outside the ask's
+                        // sessions as every gate of the run reads it (capSpendOf): the job its backend reported, on the
+                        // root, and its audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
+                        const capNow = capNowOf(launch.maxCostUsd, recorded);
                         const cap = {
-                          capUsd: capNowOf(launch.maxCostUsd, recorded),
+                          capUsd: capNow === undefined ? undefined : learningCeilingOf(capNow),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),
                           // Its launch's rates, which a raise never changes: each charge at its provider's rate.
@@ -437,8 +441,9 @@ export function createSdkLoop(
                         ]);
                         return withKept({ ended: true, answer: answer.text });
                       } catch (error) {
-                        // Refused by the run's cap before it left: the compile is skipped in the cap's words
-                        // (reflect-hook.ts CAP_REFUSAL: no_budget), nothing sent, the job's figures kept.
+                        // Refused before it left, at learning's ceiling or the run's free-request limit: the compile is
+                        // dropped visibly in the refusal's words (reflect-hook.ts CAP_REFUSAL: learning_bound), nothing
+                        // sent, the job's figures kept.
                         if (error instanceof AskOverCap) return withKept({ failed: { code: "refused", message: error.message } });
                         return withKept({
                           failed: {
@@ -497,6 +502,8 @@ export function createSdkLoop(
                   data: {
                     state: cancelled ? "stopped" : "failed",
                     error: result.error ?? (launch.cli_learning ? "The source CLI prompt did not complete." : "The backend SDK run did not complete."),
+                    // Its class, kept on the end the run's error is served from: the SDK's own run said it failed.
+                    ...(cancelled ? {} : { cause: "harness_error" as const }),
                   },
                 },
               ],
@@ -512,7 +519,7 @@ export function createSdkLoop(
               ? { state: "stopped" as const }
               : {
                   state: "failed" as const,
-                  error: { code: launch.cli_learning ? "cli_failed" : "sdk_failed", message: result.error ?? (launch.cli_learning ? "Source CLI prompt failed." : "Backend SDK run failed.") },
+                  error: { code: launch.cli_learning ? "cli_failed" : "sdk_failed", message: result.error ?? (launch.cli_learning ? "Source CLI prompt failed." : "Backend SDK run failed."), cause: "harness_error" as const },
                 };
           } catch (error) {
             if (deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown")
@@ -532,13 +539,15 @@ export function createSdkLoop(
                 return { state: "stopped" as const };
               }
               const message = redacted(error instanceof Error ? error.message : String(error));
-              await append([{ kind: KINDS.end, data: { state: "failed", error: message } }], {
+              // Its class by what it caught (failure-of.ts), else the SDK's run's own.
+              const cause = failureOf(error, "harness_error");
+              await append([{ kind: KINDS.end, data: { state: "failed", error: message, cause } }], {
                 state: "failed",
                 outcome: null,
                 summary: message,
                 ...END_PATCH_UNKNOWN,
               }, droppedLearning(false));
-              return { state: "failed" as const, error: { code: "sdk_failed", message } };
+              return { state: "failed" as const, error: { code: "sdk_failed", message, cause } };
             } catch {
               return { state: "interrupted" as const };
             }

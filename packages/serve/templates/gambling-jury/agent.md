@@ -2,7 +2,7 @@
 name: gambling-jury
 display_name: Gambling payment jury
 version: 0.1.0
-description: Asks four decision models at once whether a card payment is for gambling, no agent loop. Jev and three OpenRouter decision models each give a probability; code takes the mean and the spread between the highest and the lowest. When they agree (spread within max_spread, mean at or above yes_at or below no_below) the answer is automatic; otherwise a person decides and sees all four votes. Needs OPENROUTER_API_KEY for the three OpenRouter jurors, so it names that key in its secrets and apply refuses without it; Jev runs on TYPESAFE_API_KEY, else on that same OpenRouter key.
+description: Asks four decision models at once whether a card payment is for gambling, no agent loop. Jev and three OpenRouter decision models each give a probability; code takes the mean and the spread between the highest and the lowest. When they agree (spread within max_spread, mean at or above yes_at or below no_below) the answer is automatic; otherwise a person decides and sees all four votes.
 license: Apache-2.0
 author: { name: Parcha Labs }
 repository: https://github.com/Parcha-ai/agentrun

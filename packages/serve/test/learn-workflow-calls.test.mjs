@@ -239,8 +239,8 @@ test("a call refused before any node ran is `refused`: it ran nothing, and the m
   assert.deepEqual(workflowCallsOf(platform).map((call) => [call.caller, call.outcome]), [["platform", "refused"]]);
   // Ten cheap served runs, and ten newer runs whose agent's call was refused at a by-hand-sized all-in: the workflow's
   // line is its ten served runs alone, under the by-hand cost, so it serves.
-  const served = (i) => ({ metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ workflow: "a", digest: D, caller: "platform", outcome: "answered", usd: 0.1 }] }, allInUsd: 0.1, startedAt: i });
-  const refused = (i) => ({ metrics: { path: "handed_back", workflow_calls: [{ workflow: "a", digest: D, caller: "agent", outcome: "refused", usd: 0 }] }, allInUsd: 1.9, startedAt: 100 + i });
+  const served = (i) => ({ metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ workflow: "a", digest: D, caller: "platform", outcome: "answered", usd: 0.1 }] }, servingUsd: 0.1, startedAt: i });
+  const refused = (i) => ({ metrics: { path: "handed_back", workflow_calls: [{ workflow: "a", digest: D, caller: "agent", outcome: "refused", usd: 0 }] }, servingUsd: 1.9, startedAt: 100 + i });
   const past = { runs: [...Array.from({ length: 10 }, (_, i) => served(i)), ...Array.from({ length: 10 }, (_, i) => refused(i))], by_hand: { runs: 20, mean_usd: 1 }, by_hand_unknown: 0 };
   assert.deepEqual(costLineOf(past, "a", D).served, { runs: 10, mean_usd: 0.1 });
   assert.deepEqual(workflowCostsOf(past).map(({ workflow, state, served }) => ({ workflow, state, served })), [{ workflow: "a", state: "serving", served: { runs: 10, mean_usd: 0.1 } }]);
@@ -251,12 +251,12 @@ test("a call refused before any node ran is `refused`: it ran nothing, and the m
 test("a run whose record keeps no calls is charged as its path says: a workflow stopped on runs from before calls were kept stays stopped", () => {
   const by_hand = { runs: 10, mean_usd: 1 };
   // Its served runs as the record of a run that ended before calls were kept reads: path, workflow and digest, no calls.
-  const old = (i, path = "workflow", over = {}) => ({ metrics: { path, workflow: "a", workflow_digest: D, ...over }, allInUsd: 2, startedAt: i });
+  const old = (i, path = "workflow", over = {}) => ({ metrics: { path, workflow: "a", workflow_digest: D, ...over }, servingUsd: 2, startedAt: i });
   const stopped = { runs: Array.from({ length: 10 }, (_, i) => old(i, i % 2 ? "workflow" : "handed_back")), by_hand, by_hand_unknown: 0 };
   assert.deepEqual(costLineOf(stopped, "a", D).served, { runs: 10, mean_usd: 2 });
   assert.deepEqual(workflowCostsOf(stopped).map(({ workflow, digest, state }) => [workflow, digest, state]), [["a", D, "needs_revision"]]);
   // Mixed: five old runs and five whose record keeps the platform's call: ten served runs, still over the line.
-  const kept = (i) => ({ metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ workflow: "a", digest: D, caller: "platform", outcome: "answered", usd: 0.5 }] }, allInUsd: 2, startedAt: 100 + i });
+  const kept = (i) => ({ metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ workflow: "a", digest: D, caller: "platform", outcome: "answered", usd: 0.5 }] }, servingUsd: 2, startedAt: 100 + i });
   const mixed = { runs: [...Array.from({ length: 5 }, (_, i) => old(i)), ...Array.from({ length: 5 }, (_, i) => kept(i))], by_hand, by_hand_unknown: 0 };
   assert.deepEqual(costLineOf(mixed, "a", D).served, { runs: 10, mean_usd: 2 });
   assert.deepEqual(workflowCostsOf(mixed).map(({ state }) => state), ["needs_revision"]);
@@ -268,7 +268,7 @@ test("a run whose record keeps no calls is charged as its path says: a workflow 
 
 test("whose run it is: one the platform served first counts for that workflow alone; one only the agent called counts for each workflow that ran", () => {
   const call = (workflow, caller, outcome = "answered") => ({ workflow, digest: D, caller, outcome, usd: 0.05 });
-  const runs = (calls, allIn = 1.2) => Array.from({ length: 10 }, (_, i) => ({ metrics: { path: "handed_back", workflow_calls: calls }, allInUsd: allIn, startedAt: i }));
+  const runs = (calls, allIn = 1.2) => Array.from({ length: 10 }, (_, i) => ({ metrics: { path: "handed_back", workflow_calls: calls }, servingUsd: allIn, startedAt: i }));
   const by_hand = { runs: 10, mean_usd: 1 };
   // The platform ran A first and handed back; the agent then called B: the run is A's.
   const both = { runs: runs([call("a", "platform", "handed_back"), call("b", "agent")]), by_hand, by_hand_unknown: 0 };
@@ -314,10 +314,10 @@ test("the ledger row keeps the run's calls, and the money rule counts a run whos
   assert.deepEqual(record({ id: "r2", agentId: "agent-1", startedAt: 2, costUsd: 1, costAtMostUsd: null, metrics: { path: "agent" }, rounds: [] }).row.workflowCalls, []);
   const past = {
     runs: [
-      { metrics: { path: "handed_back", workflow: "a", workflow_calls: [call] }, allInUsd: 1.5, startedAt: 3 },
-      { metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ ...call, caller: "platform", outcome: "answered" }] }, allInUsd: 0.5, startedAt: 2 },
+      { metrics: { path: "handed_back", workflow: "a", workflow_calls: [call] }, servingUsd: 1.5, startedAt: 3 },
+      { metrics: { path: "workflow", workflow: "a", workflow_digest: D, workflow_calls: [{ ...call, caller: "platform", outcome: "answered" }] }, servingUsd: 0.5, startedAt: 2 },
       // A run that named the workflow but kept no calls (one from before calls were kept) counts as its path says.
-      { metrics: { path: "handed_back", workflow: "a", workflow_digest: D }, allInUsd: 9, startedAt: 1 },
+      { metrics: { path: "handed_back", workflow: "a", workflow_digest: D }, servingUsd: 9, startedAt: 1 },
     ],
     by_hand: { runs: 1, mean_usd: 1 },
     by_hand_unknown: 0,

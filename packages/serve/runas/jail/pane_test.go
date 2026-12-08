@@ -22,7 +22,7 @@ import (
 func TestPaneFilterAnswersEachCallOnBothArchitectures(t *testing.T) {
 	for _, a := range []*arch{amd64, arm64} {
 		t.Run(a.name, func(t *testing.T) {
-			ins, err := paneFilter(a, self, true)
+			ins, err := paneFilter(a, self, netHeld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -189,7 +189,7 @@ func TestAPaneRefusesAKeptDescriptorNotOpenBeforeItsGate(t *testing.T) {
 func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
 	under := rowsState{seccomp: 2, noNewPrivs: 1, uids: [3]int{1001, 1001, 1001}, gids: [3]int{1001, 1001, 1001},
 		deathSignal: int(syscall.SIGKILL), readRoot: syscall.EACCES}
-	if err := childRefused(under); err != nil {
+	if err := childRefused(under, false); err != nil {
 		t.Errorf("under Docker's filter and the jail's layers: %v", err)
 	}
 	for name, change := range map[string]func(*rowsState){
@@ -202,7 +202,7 @@ func TestPaneChildTakesAnInheritedFilter(t *testing.T) {
 	} {
 		s := under
 		change(&s)
-		if childRefused(s) == nil {
+		if childRefused(s, false) == nil {
 			t.Errorf("%s: went on", name)
 		}
 	}
@@ -305,6 +305,8 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"--parent", "1", "--nope", "1", "--", "/bin/true"}, exitUsage, "usage"},
 		{[]string{"--parent", "1"}, exitUsage, "usage"},
 		{[]string{"--parent", "1", "--"}, exitUsage, "usage"},
+		{[]string{"--parent", "1", "--network-only", "--read", "/r", "--", "/bin/true"}, exitRefused, "--network-only confines no file"},
+		{[]string{"--network-only", "--parent", "1", "--write", "/w", "--", "/bin/true"}, exitRefused, "--network-only confines no file"},
 	} {
 		var stderr bytes.Buffer
 		_, _, code := parsePane(c.args, &stderr)
@@ -316,8 +318,12 @@ func TestParsePaneRefusesWhatItCannotConfine(t *testing.T) {
 	if code != 0 || p.parent != 7 || fmt.Sprint(p.reads, p.writes, p.connect, p.keepEnv, p.keepFds, p.cpu) != "[/r] [/w] [4000] [K] [3] 60" || fmt.Sprint(program) != "[/bin/cli -x]" {
 		t.Errorf("%+v %q %d", p, program, code)
 	}
-	if p.fsize != paneFsize || p.files != paneFiles || p.memory != paneMemory || p.threads != paneThreads {
+	if p.fsize != paneFsize || p.files != paneFiles || p.memory != paneMemory || p.threads != paneThreads || p.networkOnly {
 		t.Errorf("defaults: %+v", p)
+	}
+	p, program, code = parsePane([]string{"--parent", "7", "--network-only", "--connect", "4000", "--", "/bin/cli"}, io.Discard)
+	if code != 0 || !p.networkOnly || fmt.Sprint(p.connect, program) != "[4000] [/bin/cli]" {
+		t.Errorf("--network-only: %+v %q %d", p, program, code)
 	}
 }
 
@@ -499,7 +505,11 @@ func TestPaneRowsUnderThePanesLayers(t *testing.T) {
 // 3, its TCP sockets held to loopback or the port rule alone.
 func paneLayersHelper(args []string) int {
 	runtime.LockOSThread()
-	jail, scratch, held, rows := args[0], args[1], args[3] == "held", args[4:]
+	jail, scratch, rows := args[0], args[1], args[4:]
+	net := netHeld
+	if args[3] != "held" {
+		net = netPortRule
+	}
 	port, _ := strconv.Atoi(args[2])
 	// The descriptors this test process was started with (the go command's, the runner's) close at the exec, as the
 	// jail's own layer does.
@@ -527,7 +537,7 @@ func paneLayersHelper(args []string) int {
 		return 3
 	}
 	pid, _, err := startPaneChild(jail, append([]string{jail}, rows...), keptEnv([]string{"AGENTRUN_PANE_KEPT"}, os.Environ()),
-		[]uintptr{0, 1, 2, uintptr(null)}, held, os.Stderr)
+		[]uintptr{0, 1, 2, uintptr(null)}, net, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "panelayers: %v\n", err)
 		return 3

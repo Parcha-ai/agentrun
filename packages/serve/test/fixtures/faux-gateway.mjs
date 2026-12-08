@@ -3,7 +3,8 @@
 // and the JSON body) and answers the three APIs a gateway such as OpenRouter serves, each with its usage:
 //   POST /v1/responses          OpenAI Responses (pi's gateway, codex)
 //   POST /v1/messages           Anthropic Messages (claude-agent)
-//   POST /v1/chat/completions   OpenAI Chat Completions
+//   POST /v1/chat/completions   OpenAI Chat Completions (also at /chat/completions, as DeepSeek serves it)
+//   POST .../models/<id>:generateContent, :streamGenerateContent   Gemini's API (text answers only)
 // A base with a path (`/api/v1/...`, as OpenRouter serves them) is answered the same: the route is the path's end. Any
 // other path is recorded and answered 404, so a request sent to the wrong place shows in `requests` and fails its run.
 // A POST whose body is not JSON is answered 400 and not recorded. A GET under the API's paths (`/v1/models`) is recorded and
@@ -21,7 +22,7 @@
 //   await gateway.close();
 // `path` is without its query string, which `query` holds ("" for none): Claude's CLI asks `/v1/messages?beta=true`.
 import { createServer } from "node:http";
-import { chat, messages, messagesCall, responses, responsesCall } from "./gateway-answers.mjs";
+import { chat, gemini, messages, messagesCall, responses, responsesCall } from "./gateway-answers.mjs";
 import { graderAnswerOfBody } from "./faux-grader.mjs";
 import { stranger } from "./stranger.mjs";
 
@@ -110,7 +111,8 @@ export async function startFauxGateway(options = {}) {
     if (call && path.endsWith(ROUTES.messages)) return messagesCall(res, body, call, usage, stream);
     if (path.endsWith(ROUTES.responses)) return responses(res, body, textOf(request), usage, stream);
     if (path.endsWith(ROUTES.messages)) return messages(res, body, textOf(request), usage, stream);
-    if (path.endsWith(ROUTES.chat)) return chat(res, body, textOf(request), usage, stream);
+    if (path.endsWith("/chat/completions")) return chat(res, body, textOf(request), usage, stream);
+    if (/:(?:stream)?generateContent$/i.test(path)) return gemini(res, body, textOf(request), usage, path.endsWith(":streamGenerateContent"));
     res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: `no route ${path} here` } }));
   };
   await new Promise((resolve, reject) => server.once("error", reject).listen(options.port ?? 0, "127.0.0.1", resolve));

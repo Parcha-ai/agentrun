@@ -13,6 +13,10 @@ export const MARITIME = defineProvider({
 	label: "Maritime",
 	keys: [{ name: "MARITIME_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	// Each VM sized as asked, its create's vcpu and memoryMib (maritime.ts create): 1 to 16 whole vCPUs, 1 to 64 whole
+	// GiB. Source: maritime.sh/docs/ephemeral-sandboxes (size catalog 12-07; its preset names label vendor shapes the
+	// adapter never sends).
+	sizes: { sandbox: { range: { cpus: { least: 1, most: 16, whole: true }, memoryGb: { least: 1, most: 64, whole: true } } } },
 	// Its create answers the size the vendor runs the VM at (resources: S SandboxData's vcpu and memoryMib), which its
 	// time is priced by.
 	sized: true,

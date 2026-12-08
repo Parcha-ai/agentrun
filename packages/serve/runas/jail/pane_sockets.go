@@ -151,12 +151,12 @@ func ioctlValue(fd int, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 }
 
 // startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles).
-// With `held`, it takes the listener for its filter's sockets from it, and serves that listener for the life of the
-// jail: if the listener doesn't come, the child is killed and nothing runs, and `died` closes if the listener fails
-// while the pane runs (the pane must end then: reapPane). Without, the child's filter allows TCP sockets (the port rule
-// alone), and `died` never closes. The child dies with this thread (SIGKILL).
-func startPaneChild(jail string, program, env []string, files []uintptr, held bool, stderr io.Writer) (child int, died <-chan struct{}, err error) {
-	if !held {
+// Held (netHeld, netOnly), it takes the listener for its filter's sockets from it, and serves that listener for the life of the jail: if the listener doesn't come, the child is killed
+// and nothing runs, and `died` closes if the listener fails while the pane runs (the pane must end then: reapPane). By
+// the port rule (netPortRule), the child's filter allows TCP sockets, and `died` never closes. The child dies with this
+// thread (SIGKILL).
+func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+	if net == netPortRule {
 		child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--port-rule", "--"}, program...), &syscall.ProcAttr{
 			Env:   env,
 			Files: files,
@@ -174,7 +174,11 @@ func startPaneChild(jail string, program, env []string, files []uintptr, held bo
 	defer syscall.Close(pair[0])
 	handover := len(files)
 	files = append(append([]uintptr{}, files...), uintptr(pair[1]))
-	child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--sockets", strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
+	mode := "--sockets"
+	if net == netOnly {
+		mode = "--network-only"
+	}
+	child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", mode, strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
 		Env:   env,
 		Files: files,
 		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
@@ -346,18 +350,23 @@ func errnoOf(err error) syscall.Errno {
 	return syscall.EPERM
 }
 
-// childHandover parses pane-child's `--sockets FD --` prefix, the descriptor it hands its listener over on, or its
-// `--port-rule --` prefix (no listener: -1).
-func childHandover(args []string) (int, []string, bool) {
+// childHandover parses pane-child's `--sockets FD --` prefix (held: the descriptor it hands its listener over on), its
+// `--network-only FD --` (the same, for a network-only pane, whose Landlock handles no file), or its
+// `--port-rule --` (no listener: -1).
+func childHandover(args []string) (int, paneNet, []string, bool) {
 	if len(args) >= 2 && args[0] == "--port-rule" && args[1] == "--" {
-		return -1, args[2:], true
+		return -1, netPortRule, args[2:], true
 	}
-	if len(args) < 3 || args[0] != "--sockets" || args[2] != "--" {
-		return -1, nil, false
+	if len(args) < 3 || (args[0] != "--sockets" && args[0] != "--network-only") || args[2] != "--" {
+		return -1, 0, nil, false
 	}
 	fd, err := strconv.Atoi(args[1])
 	if err != nil || fd < 3 {
-		return -1, nil, false
+		return -1, 0, nil, false
 	}
-	return fd, args[3:], true
+	net := netHeld
+	if args[0] == "--network-only" {
+		net = netOnly
+	}
+	return fd, net, args[3:], true
 }

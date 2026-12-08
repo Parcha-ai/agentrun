@@ -113,12 +113,32 @@ test("a create the provider refuses for capacity fails the run computer_unavaila
   assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
 });
 
-test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
+// Prod, 12-08: a Daytona start not reached past its tries ended the run run_failed, its stop carried as the cap's refusal
+// for good (paid-calls.ts stopRun). It is a computer that could not be had: computer_unavailable, retryable, reason
+// unreached, and never the cap's end, which a caller (Grep) settles as a cap stop.
+test("a create whose provider was not reached past its tries fails the run computer_unavailable, retryable, reason unreached, never as the cap's stop; the provider's words on the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
-  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
-  assert.equal(run.served.error.retryable, false);
-  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: Docker couldn't be reached\. Try again, or pick another place in Settings\.$/);
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.", retryable: true, details: { reason: "unreached" } }, JSON.stringify(run.served.error));
+  assert.equal(run.served.status, "failed");
+  assert.notEqual(run.served.error.code, "spend_cap_reached");
+  assert.equal(run.served.error.limit, undefined, "no cap limit named");
+  assert.equal(run.served.stopped_for ?? null, null, "not stopped for its budget");
+  const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(run.served.error.message)));
+  assert.ok(rows.length > 0, `a Timeline row says why in the run's error's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary]))}`);
+  const refused = run.timeline.filter((row) => String(row.summary ?? "").startsWith("Not sent: "));
+  assert.deepEqual(refused.map((row) => row.summary), [], "the stop refuses no model request in the cap's words");
   assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
   const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+});
+
+test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
+  const run = await failedRun(t, { code: "denied", vendor: "docker", message: "Docker answered 401: the key was refused" });
+  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
+  assert.equal(run.served.error.retryable, false);
+  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: /);
+  assert.doesNotMatch(run.served.error.message, /couldn't be reached/);
+  assert.doesNotMatch(JSON.stringify(run.served), /the key was refused/, "nothing of the provider's words is served");
+  const line = run.logged.find((one) => one.includes(RUN) && one.includes("the key was refused"));
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
 });

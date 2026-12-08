@@ -14,6 +14,18 @@ export const RENDER = defineProvider({
 		{ name: "RENDER_WORKSPACE_ID", option: "ownerId", required: true },
 	],
 	metered: true,
+	// Its plans, the smallest of which that holds the CPUs and memory asked its create sends (render.ts planOf). Source:
+	// render.com/docs/sandboxes-limits (size catalog 12-07).
+	sizes: {
+		sandbox: {
+			types: [
+				{ name: "1c-2g", cpus: 1, memoryGb: 2, diskGb: 40 },
+				{ name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 },
+				{ name: "4c-8g", cpus: 4, memoryGb: 8, diskGb: 40 },
+				{ name: "8c-16g", cpus: 8, memoryGb: 16, diskGb: 40 },
+			],
+		},
+	},
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
 	// Its machines dial the server: Render's runs take no stdin, so nothing reaches into one.
