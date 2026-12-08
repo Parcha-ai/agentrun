@@ -366,8 +366,9 @@ function execParts(rest: string): [string, string, string] {
 /** An ended exec's result: its exit, and each stream's last bytes (EXEC_TAIL at most), as text when both streams' are
  *  UTF-8 from their first whole character, else as base64 of the bytes as they are, each one kept. A tail is cut further
  *  from its start, the longest first, until the answer fits MAX_TEXT whole (base64 and JSON escapes grow it), and the
- *  note names the first byte shown of each stream not shown whole. */
-function endedValue(read: ExecRead, processId: string): Json {
+ *  note names the first byte shown of each stream not shown whole. `endedBy`: how it ended, as its kept end says
+ *  (itself, or its computer's release). */
+function endedValue(read: ExecRead, processId: string, endedBy: string | null): Json {
   const names = ["stdout", "stderr"] as const;
   const asText = names.every((name) => textOf(read[name]) !== undefined);
   // The last `keep` bytes of a stream's tail, as text from its first whole character.
@@ -383,7 +384,7 @@ function endedValue(read: ExecRead, processId: string): Json {
     const field = (name: (typeof names)[number]) => shown[name].bytes.toString(asText ? "utf8" : "base64");
     const left = names.filter((name) => shown[name].from > 0);
     const value = {
-      process: processId, exitCode: read.exitCode, signal: read.signal,
+      process: processId, exitCode: read.exitCode, signal: read.signal, ended_by: endedBy,
       stdout: field("stdout"), stderr: field("stderr"), stdout_bytes: read.stdout.size, stderr_bytes: read.stderr.size, encoding: asText ? "utf8" : "base64",
       ...(left.length ? { note: `${left.map((name) => `${name} shown from byte ${shown[name].from} of ${read[name].size}`).join(" and ")}: read the rest with computers_call process.read {id: "${processId}", stream, offset}` } : {}),
     };
@@ -399,20 +400,26 @@ function endedValue(read: ExecRead, processId: string): Json {
   }
 }
 
-/** Process `processId`'s end as its computer's release kept it (GET /computers/held/{id}/exec/{process_id}), read once
- *  the computer is gone (`gone`): that end as readExec reads an ended process; `gone` again when none was kept. */
-async function keptRead(context: Context, computerId: string, processId: string, gone: ExecError): Promise<ExecRead> {
+/** An ended process's end as GET /computers/held/{id}/exec/{process_id} answers it: kept (by its computer's release, or
+ *  by this read, which keeps the end of one exec started), how it ended (ended_by) and until when it is read
+ *  (kept_until). `missing` when the route has no end of it. */
+type KeptEnd = { read: ExecRead; endedBy: string | null; keptUntil: number | null };
+async function keptRead(context: Context, computerId: string, processId: string, missing: ExecError): Promise<KeptEnd> {
   const answer = await context.call({ method: "GET", path: `/computers/held/${id(computerId)}/exec/${id(processId)}` });
   const body = answer.status === 200 && !answer.tooBig ? json(answer) : {};
-  if (answer.status !== 200 || body.running !== false) throw gone;
+  if (answer.status !== 200 || body.running !== false) throw missing;
   const stream = (one: unknown): StreamTail => {
     const read = isObject(one as Json) ? (one as Json) : {};
     return { size: Number(read.size ?? 0), from: Number(read.from ?? 0), tail: Buffer.from(String(read.data ?? ""), "base64") };
   };
   return {
-    id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
-    running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
-    stdout: stream(body.stdout), stderr: stream(body.stderr),
+    read: {
+      id: processId, argv: Array.isArray(body.argv) ? body.argv.map(String) : [], startedAt: Number(body.started_at), endedAt: typeof body.ended_at === "number" ? body.ended_at : null,
+      running: false, exitCode: typeof body.exit_code === "number" ? body.exit_code : null, signal: typeof body.signal === "string" ? body.signal : null,
+      stdout: stream(body.stdout), stderr: stream(body.stderr),
+    },
+    endedBy: typeof body.ended_by === "string" ? body.ended_by : null,
+    keptUntil: typeof body.kept_until === "number" ? body.kept_until : null,
   };
 }
 
@@ -420,16 +427,29 @@ async function keptRead(context: Context, computerId: string, processId: string,
 export const EXEC_TASKS: TaskKind = {
   async get(rest, context) {
     const [taskId, computerId, processId] = execParts(rest);
-    // Its computer let go: the end its release kept, else over.
-    const read = await asTask(taskId, () => readExec(processCall(context, computerId), processId).catch((error: unknown) => (error instanceof ExecError && error.kind === "gone" ? keptRead(context, computerId, processId, error) : Promise.reject(error))));
-    // Kept as long as its computer is held: no ttl of its own.
-    const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS };
-    if (read.running) {
+    // Running: read on the computer. Ended: its end as the route keeps it (read there, which keeps it for a day), so it
+    // says how it ended and how long it is kept. Its computer let go: the end its release kept, else over.
+    const end = await asTask(taskId, async () => {
+      let live: ExecRead;
+      try {
+        live = await readExec(processCall(context, computerId), processId);
+      } catch (error) {
+        if (error instanceof ExecError && error.kind === "gone") return keptRead(context, computerId, processId, error);
+        throw error;
+      }
+      return live.running ? live : keptRead(context, computerId, processId, new ExecError("failed", `process ${processId} on ${computerId} ended, and its end could not be read`));
+    });
+    const read = "read" in end ? end.read : end;
+    // ttlMs counts from the task's creation (its start), as the extension's Task says: to when its kept end goes. While
+    // it runs it is kept as long as its computer is held, so it has none yet.
+    const ttlMs = "read" in end && end.keptUntil !== null ? end.keptUntil - read.startedAt : null;
+    const task = { taskId, createdAt: new Date(read.startedAt).toISOString(), lastUpdatedAt: new Date(read.endedAt ?? Date.now()).toISOString(), ttlMs, pollIntervalMs: TASK_POLL_MS };
+    if (!("read" in end)) {
       // A running stream's end may be a character still being written: shown as near as it reads.
       const said = (name: string, stream: StreamTail) => (stream.size === 0 ? `no ${name}` : `${name} (${stream.size} bytes) ends: ${(textOf(stream) ?? new TextDecoder().decode(stream.tail)).trim()}`);
       return { ...task, status: "working", statusMessage: `Running for ${Math.round((Date.now() - read.startedAt) / 1000)} s: ${read.argv.join(" ")}. ${said("stdout", read.stdout)}. ${said("stderr", read.stderr)}.` };
     }
-    return { ...task, status: "completed", result: ownResult({ ok: true, value: endedValue(read, processId) }) };
+    return { ...task, status: "completed", result: ownResult({ ok: true, value: endedValue(read, processId, end.endedBy) }) };
   },
   // A process takes no input here: a response is to no request of its, and is ignored.
   async update(rest, _responses, context) {
@@ -502,7 +522,7 @@ export function computerTools(): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
+      description: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, ended_by ("itself", or "release" when computers_release killed it), stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte, encoding saying which; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown), its end kept from then for a day (ttlMs: from the task's createdAt to when that end goes); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run.`,
       inputSchema: {
         type: "object", required: ["id", "argv"],
         properties: {

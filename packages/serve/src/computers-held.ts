@@ -411,11 +411,15 @@ export async function execStarted(deps: ComputersDeps, runId: string, processId:
 }
 
 /** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
- *  and its last bytes (as readExec read them), base64, from offset `from`. */
+ *  and its last bytes (as readExec read them), base64 (its `encoding`, as a computers_call answer says its own), from
+ *  offset `from`. `kept_until`: null until keepEnd keeps it. */
 function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
-  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
-  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
+  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64"), encoding: "base64" });
+  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, kept_until: null, stdout: stream(read.stdout), stderr: stream(read.stderr) };
 }
+
+/** How long a kept end is read: EXEC_KEEP_MS, or a test's timing.execKeepMs. */
+const execKeepMs = (deps: ComputersDeps): number => deps.timing?.execKeepMs ?? EXEC_KEEP_MS;
 
 /** A kept row's end, if one was kept. */
 const keptEnd = (row: unknown): Json | undefined => (isObject(row as Json) && isObject((row as Json).end) ? ((row as Json).end as Json) : undefined);
@@ -428,7 +432,9 @@ async function keepEnd(deps: ComputersDeps, runId: string, processId: string, en
   if (!isObject(had as Json)) return undefined;
   const kept = keptEnd(had);
   if (kept) return kept;
-  if (await deps.walks.replaceIf(key, had, { ...(had as Json), end })) return end;
+  // Read until kept_until at least: the sweep takes it once its row is older than the keep.
+  const keeping = { ...end, kept_until: Date.now() + execKeepMs(deps) };
+  if (await deps.walks.replaceIf(key, had, { ...(had as Json), end: keeping })) return keeping;
   return keptEnd(await deps.walks.get(key));
 }
 
@@ -871,7 +877,7 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
   await Promise.all(
     execs.map(async (row) => {
       if (keptEnd(row.value) !== undefined) {
-        if (now - row.updatedAt > (deps.timing?.execKeepMs ?? EXEC_KEEP_MS)) await deps.walks.removeIf(row.key, row.value);
+        if (now - row.updatedAt > execKeepMs(deps)) await deps.walks.removeIf(row.key, row.value);
         return;
       }
       if (now - row.updatedAt <= keep) return;

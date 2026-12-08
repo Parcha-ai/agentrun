@@ -1606,13 +1606,14 @@ const HELD_PROCESS_ID = { name: "process_id", in: "path", required: true, descri
 /** What became of a command POST /computers/held/{id}/exec started, once its end was kept. */
 const HELD_ENDED_BY = { type: ["string", "null"], enum: ["itself", "release", null], description: "`itself`: it ended on its own (or by a signal you sent); `release`: the computer's release killed it, still running. Null while it runs." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
-const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." } });
+const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." }, encoding: { const: "base64", description: "How `data` is written: base64 of the bytes as they are (as a call's answer says its own `encoding`)." } });
 const HELD_EXEC_READ = closed({
   id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
   argv: { type: "array", items: { type: "string" } },
   started_at: { type: "number", description: "When it started, in ms since the epoch." },
   ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
   exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
+  kept_until: { type: ["integer", "null"], description: "When its kept end goes, in ms since the epoch: it is read here at least until then (a day after it was kept). Null while it runs, and for a process exec did not start (its end is not kept)." },
   stdout: HELD_STREAM, stderr: HELD_STREAM,
 }, "A command on the computer: running, or ended (its end as it was kept).");
 const HELD_RELEASED_PROCESSES = {
