@@ -2883,10 +2883,16 @@ export class HostedProvider implements ComputerProvider {
 		const found = await this.#own(ref, signal);
 		if (!found.ok) return found;
 		if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running`);
-		const relays = portCommands(port, this.#uid);
 		const opened = await this.#open(ref, signal);
 		if (!opened.ok) return this.#fail(opened.error.code, `the daemon in ${ref.name} was not reached to open port ${port}: ${opened.error.message}`);
+		let relays: ReturnType<typeof portCommands>;
 		try {
+			// port-in runs as the daemon's user, which a host that takes a spec's user makes the spec's: port-out is told the
+			// uid the daemon's own probe reads, never this provider's default, and never root's.
+			const read = await this.#probe(opened.value, ref.name, signal, []);
+			if (!read.ok) return this.#fail(read.error.code, `the user port ${port}'s relay in ${ref.name} runs as was not read: ${read.error.message}`);
+			if (read.value.uid === 0) return this.#fail("refused", `the daemon in ${ref.name} reads back as root, so no port of it is carried out`);
+			relays = portCommands(port, String(read.value.uid));
 			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
 			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);
 		} finally {

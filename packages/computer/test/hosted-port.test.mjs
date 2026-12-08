@@ -73,6 +73,24 @@ test("a port that is not a whole number from 1 to 65535, or a ref that is no com
 	assert.deepEqual(fake.tunnels, []);
 });
 
+// A host that takes a spec's user runs the computer's daemon, and so port-in, as that user: port-out is told the uid the
+// daemon's own probe reads, never the provider's default daemon user, which would refuse port-in's socket. A daemon
+// that reads back as root opens nothing.
+test("port-out is told the uid the computer's daemon runs as, read from inside: a computer made with user 1000 opens its port; a daemon read back as root opens none", async () => {
+	const { fake, provider } = setup({ facts: { daemon: "pid1", user: ["uid"] } });
+	const created = await provider.create({ ...SPEC, user: "1000:1000" }, { requestId: `req-${++requests}` });
+	assert.equal(created.ok, true, created.ok ? "" : created.error.message);
+	const m = only(fake);
+	const opened = await provider.port(created.value, 8000);
+	assert.equal(opened.ok, true, opened.ok ? "" : opened.error.message);
+	assert.deepEqual(m.portsOut, [{ port: 8000, socket: SOCKET, uid: "1000" }], "port-out for the computer's own user");
+	m.box.uid = 0;
+	const root = await provider.port(created.value, 8001);
+	assert.equal(root.error?.code, "refused");
+	assert.match(root.error.message, /root/);
+	assert.equal(m.portsOut.length, 1, "no port-out for a daemon read back as root");
+});
+
 test("a port something else in the machine listens on is refused in port-out's words, and no tunnel is asked; port-in that never served is port-out's refusal too", async () => {
 	const held = setup({ portOut: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" });
 	const ref = await computer(held.provider);
