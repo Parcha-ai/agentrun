@@ -111,14 +111,18 @@ const OWN_DIR = `cd -P "$d" 2>/dev/null && [ "$(pwd -P)" = "$(cd -P "\${d%/*}" &
 const ALIVE = 'alive=0; read -r pid start <pid 2>/dev/null && [ -r "/proc/$pid/stat" ] && s=$(cat "/proc/$pid/stat" 2>/dev/null) && set -- ${s##*") "} && [ "${20}" = "$start" ] && alive=1';
 /**
  * The output read ($1 the directory, $2 and $3 the first byte of stdout and of stderr not read yet, counted from 1):
- * `tail -f` of each file from there, until the recorded pid is gone and each file is read to its end. Each stream starts
- * with LEAD, which the host takes off: SandboxPlease drops a U+FEFF that starts a stream, and one that starts the
- * command's output is text like any other. With no directory the command was killed (its directory removed): exit 3.
+ * `tail -f` of each file from there, until the recorded pid is gone and each file is read to its end. First the bytes
+ * read already go back to the disk, a hole punched where fallocate can, so the files hold at most one read's output on
+ * disk and every offset stays as it was. Each stream starts with LEAD, which the host takes off: SandboxPlease drops a
+ * U+FEFF that starts a stream, and one that starts the command's output is text like any other. With no directory the
+ * command was killed (its directory removed): exit 3.
  */
 const READ_SCRIPT = [
 	'd=$1; [ -d "$d" ] || exit 3',
 	OWN_DIR,
 	"read -r pid start <pid || exit 3",
+	'[ "$2" -gt 1 ] && fallocate -p -o 0 -l $(($2 - 1)) out 2>/dev/null',
+	'[ "$3" -gt 1 ] && fallocate -p -o 0 -l $(($3 - 1)) err 2>/dev/null',
 	'{ printf .; tail -c "+$2" -f --pid="$pid" out; } & t=$!',
 	'{ printf . >&2; tail -c "+$3" -f --pid="$pid" err >&2; }',
 	'wait "$t"',
@@ -228,6 +232,8 @@ class SandboxPleaseHost implements MachineHost {
 	readonly #sandbox: string;
 	readonly #routing: Record<string, unknown> | undefined;
 	readonly #api: Rest;
+	/** The labels this host wrote or read, by sandbox: a paused sandbox's file can't be read until it runs again. */
+	readonly #known = new Map<string, Record<string, string>>();
 
 	constructor(options: { apiKey: string; apiUrl: string; sandbox: string; provider?: Record<string, unknown>; fetch?: typeof fetch }) {
 		this.#apiKey = options.apiKey;
@@ -280,25 +286,35 @@ class SandboxPleaseHost implements MachineHost {
 		if (!read.ok && read.error.code === "not_found") return {};
 		const labels = jsonOf(orThrow(read).bytes);
 		if (labels === null || typeof labels !== "object" || Array.isArray(labels)) return {};
-		return Object.fromEntries(Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+		const kept = Object.fromEntries(Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+		this.#known.set(id, { ...kept });
+		return kept;
 	}
 
 	async #writeLabels(id: string, labels: Record<string, string>, ctx: HostCall): Promise<void> {
 		const wrote = await this.#run(id, shellCommand(LABELS_SCRIPT, [JSON.stringify(labels)]), STEP_S, ctx);
 		if (wrote.exitCode !== 0) throw new Error(`writing the labels to ${LABELS_PATH} failed (exit ${wrote.exitCode}): ${wrote.stderr.trim().slice(0, 300)}`);
+		this.#known.set(id, { ...labels });
 	}
 
 	async #machineOf(sandbox: Sandbox, ctx: HostCall): Promise<Machine | undefined> {
 		const created = dateOf(sandbox.started_at);
 		const known = sandbox.status in STATES;
 		const state = known ? STATES[sandbox.status] : "stopped";
-		if (state === undefined) return undefined;
-		let labels: Record<string, string> = {};
+		if (state === undefined) {
+			this.#known.delete(sandbox.id);
+			return undefined;
+		}
+		// A paused one's labels are those this host last wrote or read; one it never did has none it can read.
+		let labels: Record<string, string> = { ...(this.#known.get(sandbox.id) ?? {}) };
 		try {
 			if (state === "running") labels = await this.#labels(sandbox.id, ctx);
 		} catch (error) {
 			// It ended between its read and its labels' (409 sandbox_ended): a killed sandbox, which is none.
-			if (error instanceof HostError && error.code === "gone") return undefined;
+			if (error instanceof HostError && error.code === "gone") {
+				this.#known.delete(sandbox.id);
+				return undefined;
+			}
 			throw error;
 		}
 		return {
@@ -354,7 +370,7 @@ class SandboxPleaseHost implements MachineHost {
 		return { id: made.id, machine: { id: made.id, labels: { ...req.labels }, state: "running", ...(created ? { createdAt: created } : {}), ...resourcesOf(made) } };
 	}
 
-	/** GET /v1/sandboxes/{id} and, while it runs, its labels; a killed sandbox's record is none. */
+	/** GET /v1/sandboxes/{id} and, while it runs, its labels (a paused one's as this host last knew them); a killed sandbox's record is none. */
 	async get(id: string, ctx: HostCall): Promise<Machine | undefined> {
 		return this.#machineOf(await this.#call<Sandbox>("GET", `/sandboxes/${encodeURIComponent(id)}`, undefined, ctx, { retry: true }), ctx);
 	}
@@ -362,12 +378,12 @@ class SandboxPleaseHost implements MachineHost {
 	/**
 	 * Every running sandbox of the key that carries these labels: SandboxPlease's listing has no filter, so each running
 	 * sandbox's labels are read, within ctx.timeoutMs in all. One whose read fails at its provider is left out of this
-	 * listing alone.
+	 * listing alone. A paused one is listed by the labels this host last wrote or read, as no file read reaches it.
 	 */
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
 		const until = Date.now() + ctx.timeoutMs;
 		const listed = await this.#call<{ data?: Sandbox[] }>("GET", "/sandboxes", undefined, ctx, { retry: true });
-		const running = (Array.isArray(listed?.data) ? listed.data : []).filter((one) => typeof one?.id === "string" && one.status === "running");
+		const running = (Array.isArray(listed?.data) ? listed.data : []).filter((one) => typeof one?.id === "string" && (one.status === "running" || (one.status === "paused" && this.#known.has(one.id))));
 		const machines: Machine[] = [];
 		for (const sandbox of running) {
 			const left = until - Date.now();
@@ -390,6 +406,7 @@ class SandboxPleaseHost implements MachineHost {
 	async delete(id: string, ctx: HostCall): Promise<void> {
 		const done = await this.#api.call("DELETE", this.#api.url(`/sandboxes/${encodeURIComponent(id)}`), { timeoutMs: ctx.timeoutMs, retry: true }, ctx.signal);
 		if (!done.ok && done.error.code !== "not_found" && done.error.code !== "gone") orThrow(done);
+		this.#known.delete(id);
 	}
 
 	/** argv to its end in one call, as the sandbox's command user, with no input. */
@@ -439,8 +456,8 @@ class SandboxPleaseHost implements MachineHost {
 	/**
 	 * The command's output from its start, then its exit code. Each read streams the two files from the bytes read so
 	 * far; when one ends, the command's state says whether to read on (it runs, or bytes are left), or it ended: its exit
-	 * code is read and its directory removed. Ends with no exit code once it was killed; throws once no read was
-	 * answered for READ_GIVE_UP_MS.
+	 * code is read and its directory removed. Ends with no exit code once it was killed; throws once no read gave output
+	 * or the command's state for READ_GIVE_UP_MS: a stream that opens and then fails is no answer.
 	 */
 	async *#events(command: Command): AsyncGenerator<FramedEvent> {
 		const { killed } = command;
@@ -449,7 +466,6 @@ class SandboxPleaseHost implements MachineHost {
 			try {
 				const body = { cmd: shellCommand(READ_SCRIPT, [command.dir, String(command.out + 1), String(command.err + 1)]), stream: true, timeout: READ_S };
 				const opened = orThrow(await this.#api.stream("POST", this.#api.url(`/sandboxes/${encodeURIComponent(command.sandbox)}/exec`), { json: body, timeoutMs: STEP_MS }, killed.signal));
-				answeredAt = Date.now();
 				const led = { stdout: false, stderr: false };
 				for await (const line of ndjson(opened.body)) {
 					const event = line as ExecEvent;
@@ -457,6 +473,7 @@ class SandboxPleaseHost implements MachineHost {
 						const text = led[event.type] ? event.data : event.data.slice(LEAD.length);
 						led[event.type] = true;
 						if (text === "") continue;
+						answeredAt = Date.now();
 						const bytes = Buffer.byteLength(text, "utf8");
 						if (event.type === "stdout") command.out += bytes;
 						else command.err += bytes;
@@ -466,6 +483,7 @@ class SandboxPleaseHost implements MachineHost {
 				const state = await this.#step(command.sandbox, STATE_SCRIPT, [command.dir], killed.signal);
 				if (state.exitCode === 3) return;
 				if (state.exitCode !== 0) throw new Error(`reading the command's state failed (exit ${state.exitCode}): ${state.stderr.trim().slice(0, 300)}`);
+				answeredAt = Date.now();
 				const [alive, out, err, code] = state.stdout.trim().split(" ");
 				if (alive === "1" || Number(out) > command.out || Number(err) > command.err) continue;
 				await this.#step(command.sandbox, DONE_SCRIPT, [command.dir]).catch(() => {});

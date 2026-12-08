@@ -3,7 +3,10 @@
 // exec, through the exec pre-check, against an API that runs each command on this machine (fake-sandboxplease.mjs). The
 // adapter's lifecycle is tested once, against its fake host (hosted-provider.test.mjs); SandboxPlease's own is proven live.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { localExec } from "./fake-sandboxplease.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -126,6 +129,28 @@ test("get reads the status and the labels file, a killed sandbox, or one that en
 	await assert.rejects(host.get("sbx_missing", CTX), (error) => error.code === "not_found");
 });
 
+test("a sandbox paused by hand keeps the labels this host wrote, so list finds it and release deletes it; another host, which never read them, lists it not and reads no file of it", async () => {
+	let status = "running";
+	const { calls, host, provider } = recorder((method, path) => {
+		if (method === "POST" && path === "/sandboxes") return [201, sandbox(ID, status)];
+		if (method === "POST" && path.endsWith("/exec")) return [200, { exit_code: 0, stdout: "", stderr: "" }];
+		if (path === "/sandboxes") return [200, { data: [sandbox(ID, status)] }];
+		if (path.startsWith(`/sandboxes/${ID}/files`)) return [409, { error: { code: "sandbox_paused", message: "The sandbox is paused." } }];
+		if (method === "DELETE" && path === `/sandboxes/${ID}`) return ((status = "killed"), [200, sandbox(ID, status)]);
+		if (path === `/sandboxes/${ID}`) return [200, sandbox(ID, status)];
+	});
+	const req = request();
+	await host.create(req, CTX);
+	status = "paused";
+	assert.deepEqual([(await host.get(ID, CTX)).labels, (await host.list({ "agentrun.computer": "1" }, CTX)).map((m) => [m.id, m.state])], [req.labels, [[ID, "stopped"]]]);
+	const other = recorder((method, path) => (path === "/sandboxes" ? [200, { data: [sandbox(ID, "paused")] }] : path === `/sandboxes/${ID}` ? [200, sandbox(ID, "paused")] : undefined));
+	assert.deepEqual([(await other.host.get(ID, CTX)).labels, await other.host.list({ "agentrun.computer": "1" }, CTX)], [{}, []]);
+	assert.ok(!other.calls.some((c) => c.path.includes("/files")), "no file read of a paused sandbox");
+	const released = await provider.release({ id: ID, name: NAME }, "delete");
+	assert.equal(released.ok, true, released.error?.message);
+	assert.ok(calls.some((c) => c.method === "DELETE" && c.path === `/sandboxes/${ID}`));
+});
+
 test("exec starts argv detached, reads its output from the byte read to after a read that ended early (each bounded under 300 s), writes stdin as base64, and reads the exit code once it ended", async () => {
 	const reads = [ndjson({ type: "stdout", data: ".\ufeffhé" }, { type: "stderr", data: ".e" }, { type: "exit", exit_code: 0 }), ndjson({ type: "stdout", data: ".llo" }, { type: "stderr", data: "." }, { type: "exit", exit_code: 0 })];
 	const states = ["1 6 1 -", "0 9 1 7"];
@@ -172,6 +197,82 @@ test("kill runs the shared pid kill as root and ends the output read at once; a 
 	assert.match(scriptOf(kill), /sudo -n/);
 	assert.match(kill.words.at(-1), /\/proc/, "the shared pid kill");
 	hold(ndjson());
+});
+
+test("a read whose stream opens and then fails every time is no answer: the output read gives up after 5 minutes and wait() says so", { timeout: 20_000 }, async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	let reads = 0;
+	const { host } = recorder((method, path, body) => {
+		if (!path.endsWith("/exec")) return undefined;
+		if (!body.stream) return [200, { exit_code: 0, stdout: "1 0 0 -\n", stderr: "" }];
+		reads += 1;
+		t.mock.timers.tick(2 * 60_000);
+		return new Response(new ReadableStream({ start: (controller) => controller.error(new TypeError("terminated")) }), { status: 200 });
+	});
+	const proc = await host.exec(ID, ["sleep", "600"], CTX);
+	await assert.rejects(proc.wait(), /answered no read of the output .* for 5 minutes/);
+	assert.equal(reads, 3);
+});
+
+test("each output read gives the bytes already read back to the disk, and the output still reads whole from the byte read to", { timeout: 60_000 }, async (t) => {
+	if (!HAS_PROC) return t.skip("no /proc here");
+	const probe = mkdtempSync(join(tmpdir(), "punch-"));
+	t.after(() => rmSync(probe, { recursive: true, force: true }));
+	writeFileSync(join(probe, "f"), Buffer.alloc(1 << 20, 1));
+	if (spawnSync("fallocate", ["-p", "-o", "0", "-l", String(1 << 19), join(probe, "f")]).status !== 0) return t.skip("no hole punch here");
+	const local = localExec();
+	t.after(local.close);
+	const size = 1 << 20;
+	const cut = 256 * 1024;
+	let dir;
+	let streams = 0;
+	let punched;
+	// While the process sleeps after its output, what its stdout file holds on disk once the second read started.
+	const watch = async () => {
+		for (let i = 0; i < 40; i += 1) {
+			const { blocks } = statSync(join(dir, "out"), { throwIfNoEntry: false }) ?? {};
+			if (blocks !== undefined) punched = Math.min(punched ?? Number.POSITIVE_INFINITY, blocks * 512);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	};
+	const fetch = async (url, init) => {
+		const { cmd, stream } = JSON.parse(init.body);
+		dir ??= wordsOf(cmd)[5];
+		const answer = await local.fetch(url, init);
+		if (!stream) return answer;
+		streams += 1;
+		if (streams === 2) void watch();
+		if (streams > 1) return answer;
+		// The first stream ends once it carried 256 KiB, as a stream SandboxPlease ends early does.
+		const reader = answer.body.getReader();
+		const decoder = new TextDecoder();
+		let carried = 0;
+		let lines = "";
+		return new Response(
+			new ReadableStream({
+				async pull(controller) {
+					const { value, done } = await reader.read();
+					if (done) return controller.close();
+					lines += decoder.decode(value, { stream: true });
+					const whole = lines.slice(0, lines.lastIndexOf("\n") + 1);
+					lines = lines.slice(whole.length);
+					for (const line of whole.split("\n").filter(Boolean)) {
+						const event = JSON.parse(line);
+						if (event.type === "stdout") carried += event.data.length;
+						controller.enqueue(new TextEncoder().encode(`${line}\n`));
+						if (carried >= cut) return controller.close();
+					}
+				},
+			}),
+			{ status: 200 },
+		);
+	};
+	const { host } = new SandboxPleaseProvider({ apiKey: KEY, apiUrl: API, fetch });
+	const proc = await host.exec(ID, ["sh", "-c", `head -c ${size} /dev/zero | tr '\\0' a; sleep 3`], CTX);
+	const out = Buffer.concat(await proc.stdout.toArray()).toString();
+	assert.equal(streams >= 2, true, "the output was read again after the first stream ended");
+	assert.deepEqual([out.length, /^a*$/.test(out), await proc.wait()], [size, true, 0]);
+	assert.ok(punched !== undefined && punched < size - cut / 2, `on disk ${punched} bytes of ${size} once the second read started`);
 });
 
 test("the exec pre-check passes against an API that runs each command here, a U+FEFF that starts its streams dropped as SandboxPlease drops it", { timeout: 120_000 }, async (t) => {

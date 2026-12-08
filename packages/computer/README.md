@@ -3919,6 +3919,11 @@ What SandboxPlease lacks or this host works around:
 - It keeps no labels: they are a root-owned file in the sandbox, so a listing reads each running sandbox once, and a
   sandbox whose create stopped before the labels were written is found by no listing (SandboxPlease's own timer still
   ends it at the backstop). A sandbox whose read fails at its provider (502) is left out of that listing alone.
+- A paused sandbox's files answer 409 `sandbox_paused`, so its labels are the ones this host last wrote or read: a
+  sandbox paused by hand stays listed and deletable by the process that made or read it, and is in no other process's
+  listing. SandboxPlease's `timeout` still kills a paused sandbox at the backstop (live, 2026-12-08).
+- Each output read first punches out of the stdout and stderr files the bytes already read (`fallocate -p`, where the
+  filesystem takes it), so a long session holds at most one read's output on disk.
 - The base template on E2B leaves `/usr/local`, `/usr/bin/envd` and `/etc/inittab` writable by other users, so they
   are `facts.rootOnly`, as on E2B's own provider.
 - A command runs as the sandbox's user, root or one with passwordless sudo (`user` on E2B), which the adapter's
