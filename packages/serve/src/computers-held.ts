@@ -5,7 +5,7 @@
 //   GET    /computers/providers        the router's picks for a kind, and why each other provider is skipped
 //   POST   /computers/held             a computer started: the walk over the picks (below), 201 once one is up, or 202
 //                                      at once with `wait: false`, the walk then advanced by GET
-//   GET    /computers/held             the ones still held
+//   GET    /computers/held             the ones still held, and those let go in the last day (`name`: by its name)
 //   GET    /computers/held/{id}        one; a walk's first run advances its walk one step
 //   POST   /computers/held/{id}/call   a protocol call (server.ts: the handler POST /runs/{id}/computer/call has)
 //   POST   /computers/held/{id}/exec   a command in the background, through that handler (computer-exec.ts execRoute)
@@ -48,16 +48,23 @@
 // under one is answered only when it is a computer these routes hold (heldStart): any other is refused, never released
 // or cancelled.
 //
-// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), its release, and the
-// janitor, which ends any computer past its deadline or whose run is over. No cap does (HELD_CAP_WORDS): a start that
-// asks one is refused.
+// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), its lifetime cap where its
+// start gave one (`limits.max_seconds`: its runner lets it go that long after the start, whatever runs on it, and a call
+// or exec past it is refused here first; runner/held-run.ts), its release, and the janitor, which ends any computer
+// past its deadline or whose run is over. No money cap does (HELD_CAP_WORDS): a start that asks one is refused.
+//
+// Every answer of a computer says its `name` (the caller's, a label: GET /computers/held?name= finds it), its `limits`,
+// `age_s` and `gpu_seconds` (its provider's create to its delete, times its GPUs: jobOf). A computer let go reads and
+// lists as `state: "ended"` with `ended_by` for a day after (ENDED_LISTED_MS), so a client that lost its ids finds what
+// ran, how it ended, and its GPU-seconds.
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, type ComputerSettingKind, configurationOf, type GpuSpec, imageChoicesOf, ISOLATION_NEEDS, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
-import { ExecError, type ExecRead, killExec, type ProcessCall, readExec, type StreamTail } from "./computer-exec.js";
-import { HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
+import { endOf, endsBefore, ExecError, type ExecRead, type ProcessCall, readExec } from "./computer-exec.js";
+import { type Agentless, HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { LONE_SURROGATE } from "./run-labels.js";
 import { isTerminalStatus } from "./run-status.js";
 import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
@@ -86,6 +93,12 @@ export interface ComputersDeps {
   /** The store's settings, where a walk's record is (walkKey): read, set and removed by compare-and-set alone, and swept
    *  by age (sweepWalks). */
   readonly walks: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "removeIf" | "all">;
+  /** The ends of the processes its owner started on computer `runId` that its runner kept as it let it go (at its cap or
+   *  its hold's idle minutes: the hold's released entry, computer-held.ts heldIn), by process id; none for any other. */
+  readonly runnerEnds: (runId: string) => Promise<Readonly<Record<string, Json>>>;
+  /** The computers run `runId` made, each from its provider's create (`startedAt`, ms) to its proven delete (`endedAt`,
+   *  null while none is) with its GPUs (the store's computer intervals): what gpu_seconds is read from. */
+  readonly intervals: (runId: string) => Promise<readonly { readonly startedAt: number; readonly endedAt: number | null; readonly gpuCount: number | null }[]>;
   /** How often a start and a release read the run while they wait, how long an attempt has to come up, a release to
    *  land and a whole start to end (defaults POLL_MS, START_MS, RELEASE_MS, walkMsOf): a test's. */
   readonly timing?: { readonly pollMs?: number; readonly startMs?: number; readonly releaseMs?: number; readonly walkMs?: number; readonly execKeepMs?: number };
@@ -118,6 +131,15 @@ export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as cons
  *  which an exact type's pinned image takes the place of on its run, and the size asked, as sizeAskOf writes it). Each
  *  attempt carries one more of its own, `sized`: the size its provider gives it (sizeJson), where one is known. */
 export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation", image: "agentrun.computer.image", size: "agentrun.computer.size", sized: "agentrun.computer.sized" } as const;
+/** The labels a start's own words put on every attempt of its walk: the caller's name for the computer (GET
+ *  /computers/held?name= finds it by it), and its lifetime cap in seconds. */
+export const JOB = { name: "agentrun.computer.name", maxSeconds: "agentrun.computer.max_seconds" } as const;
+/** The most characters of a computer's name, and the most seconds its `limits.max_seconds` may be (a week). */
+export const MAX_NAME = 64;
+export const MAX_SECONDS = 7 * 24 * 60 * 60;
+/** How long an ended computer is listed (GET /computers/held) and read after it ended: a day, as its commands' ends are
+ *  kept (EXEC_KEEP_MS). */
+const ENDED_LISTED_MS = 24 * 60 * 60_000;
 /** The held agent's instructions, and its run's input: no model reads them, since its agent is never started. */
 export const HELD_INSTRUCTIONS = "A computer held for its caller, who calls it through the held computers' routes; no agent runs on it.";
 /** The inline agent's version in its source: one more when its definition (below) changes, so a new revision is made. */
@@ -141,9 +163,10 @@ type RunRead = {
   run_id: string;
   status: string;
   created_at?: string;
+  ended_at?: string | null;
   error?: { code?: string; message?: string; details?: { reason?: string } } | null;
   labels?: Record<string, string>;
-  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; held?: { state?: string; until?: string; minutes?: number; agent?: boolean } };
+  computer?: { kind?: string; provider?: string; image?: string; gpu?: GpuSpec; cpus?: number; memory_mb?: number; held?: { state?: string; until?: string; minutes?: number; agent?: boolean; why?: string } };
 };
 
 /** A route's answer passed on as these routes' own (its refusal's envelope as it is), thrown out of the steps below and
@@ -223,14 +246,29 @@ const NEEDS_FIELDS: readonly string[] = ["gpu", "image", "isolation", "size", "c
 
 /** Why a held computer takes no `max_cost_usd`: a run's cap stops it at its next model request, and a held computer's
  *  run has no agent, so none ever comes, and its time goes on past any cap. Refused, never taken and left not to bite. */
-export const HELD_CAP_WORDS = "A held computer takes no max_cost_usd: a cap stops a run at its next model request, and a held computer's run has no agent, so its time would go on past the cap. Leave it out: the computer is let go once no call comes for hold_minutes, and by DELETE /v2/computers/held/{id} when you are done.";
+export const HELD_CAP_WORDS = `A held computer takes no max_cost_usd: a cap stops a run at its next model request, and a held computer's run has no agent, so its time would go on past the cap. Bound its time instead: limits.max_seconds (1 to ${MAX_SECONDS}) lets it go that many seconds after its start, whatever runs on it; it is also let go once no call comes for hold_minutes, and by DELETE /v2/computers/held/{id} when you are done.`;
+
+/** A computer's name as a start gives it and a list filters by it: text of 1 to MAX_NAME characters (code points), no
+ *  control character, whole characters (a label's value: run-labels.ts). */
+const nameIssue = (field: string, value: unknown): InputIssue | undefined =>
+  value === undefined || (typeof value === "string" && [...value].length >= 1 && [...value].length <= MAX_NAME && !/[\u0000-\u001f\u007f]/.test(value) && !LONE_SURROGATE.test(value))
+    ? undefined
+    : issue(field, "wrong_type", `${field} is text of 1 to ${MAX_NAME} characters with no control character: a name of your own for the computer`);
 
 /** What POST /computers/held asks: its body, checked (422 by field). */
-type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean };
+type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean; name?: string; maxSeconds?: number };
 function startAsk(body: Json): StartAsk {
   const needs = body.needs === undefined ? {} : body.needs;
+  const limits = body.limits === undefined ? {} : body.limits;
   const issues = [
     ...Object.keys(body).filter((key) => !START_FIELDS.includes(key)).map((key) => issue(key, "not_allowed", key === "max_cost_usd" ? HELD_CAP_WORDS : `The body keeps no field ${key}.`)),
+    nameIssue("name", body.name),
+    ...(isObject(limits)
+      ? [
+          ...Object.keys(limits).filter((key) => key !== "max_seconds").map((key) => issue(`limits.${key}`, "not_allowed", key === "max_cost_usd" ? HELD_CAP_WORDS : `limits keeps no field ${key}: max_seconds`)),
+          limits.max_seconds === undefined || (Number.isSafeInteger(limits.max_seconds) && (limits.max_seconds as number) >= 1 && (limits.max_seconds as number) <= MAX_SECONDS) ? undefined : issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${MAX_SECONDS}: the computer is let go that long after its start, whatever runs on it`),
+        ]
+      : [issue("limits", "wrong_type", "limits is an object: {max_seconds?}")]),
     kindIssue("kind", body.kind),
     textIssue("provider", body.provider),
     choiceIssue("prefer", body.prefer, PREFERS),
@@ -258,6 +296,8 @@ function startAsk(body: Json): StartAsk {
     ...(body.region === undefined ? {} : { region: body.region as string }),
     ...(body.hold_minutes === undefined ? {} : { minutes: body.hold_minutes as number }),
     wait: body.wait !== false,
+    ...(body.name === undefined ? {} : { name: body.name as string }),
+    ...((limits as Json).max_seconds === undefined ? {} : { maxSeconds: (limits as Json).max_seconds as number }),
   };
 }
 
@@ -342,18 +382,14 @@ async function sizeFileOnce(call: Dispatch, deps: ComputersDeps, run: RunRead, w
 // id: `{started_at}` once started, then with `end` once its end was kept. Its computer's release keeps the end of each
 // before it lets the computer go (one still running is killed first, its end said as the release's), and a GET of one
 // that finds it ended keeps it too. After the computer is gone, a task or a GET of the command reads that end, which the
-// computer no longer can, for EXEC_KEEP_MS; then it is swept (sweepWalks). A computer let go by its hold's minutes
-// (its runner's) keeps the ends only of the commands a GET read ended.
+// computer no longer can, for EXEC_KEEP_MS; then it is swept (sweepWalks). A computer its runner lets go, at its
+// `limits.max_seconds` or its hold's idle minutes, has the end of every process its owner started kept by the runner
+// first, in the run's journal (runner/held-run.ts, read through deps.runnerEnds), as long as the run is kept.
 const EXEC_PREFIX = "computers.exec.";
 /** How long a command's kept end is read after it was kept: a day, as an idempotency key is kept. */
 export const EXEC_KEEP_MS = 24 * 60 * 60_000;
-/** How long a release waits for a command it killed to read ended. */
-const KILL_SETTLE_MS = 3_000;
 const execPrefix = (runId: string): string => `${EXEC_PREFIX}${runId}.`;
 const execKey = (runId: string, processId: string): string => `${execPrefix(runId)}${processId}`;
-
-/** How a command's end came: it ended on its own (or by a signal of the caller's), or its computer's release killed it. */
-type EndedBy = "itself" | "release";
 
 /** Protocol calls on computer `runId` through its run's call route (POST /runs/{id}/computer/call, the caller's own):
  *  the computer's value; a computer or process it does not have is not_found, a computer let go gone. */
@@ -374,13 +410,6 @@ export async function execStarted(deps: ComputersDeps, runId: string, processId:
   await deps.walks.putIfAbsent(execKey(runId, processId), { started_at: Date.now() });
 }
 
-/** A command's read as its end is kept, and as GET /computers/held/{id}/exec/{process_id} answers it: each stream's size
- *  and its last bytes (as readExec read them), base64, from offset `from`. */
-function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
-  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
-  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
-}
-
 /** A kept row's end, if one was kept. */
 const keptEnd = (row: unknown): Json | undefined => (isObject(row as Json) && isObject((row as Json).end) ? ((row as Json).end as Json) : undefined);
 
@@ -396,53 +425,43 @@ async function keepEnd(deps: ComputersDeps, runId: string, processId: string, en
   return keptEnd(await deps.walks.get(key));
 }
 
-/** Before computer `runId` is let go, the end of each command exec started on it and not kept yet, read on the computer:
- *  one still running is killed (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as the
- *  release's. A command the computer can't read (it is gone, or has no such process) keeps none. */
+/** Before computer `runId` is let go, the end of each command exec started on it and not kept yet, read on the computer
+ *  (endsBefore: one still running killed, its end said as the release's). A command the computer can't read keeps none. */
 async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string): Promise<void> {
   const rows = await deps.walks.all({ prefix: execPrefix(runId) });
-  const on = runProcessCall(call, runId);
-  await Promise.all(
-    rows.filter((row) => keptEnd(row.value) === undefined).map(async (row) => {
-      const processId = row.key.slice(execPrefix(runId).length);
-      try {
-        let read = await readExec(on, processId);
-        let endedBy: EndedBy = "itself";
-        if (read.running) {
-          endedBy = "release";
-          await killExec(on, processId);
-          for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
-            await sleep(100);
-            read = await readExec(on, processId);
-          }
-        }
-        await keepEnd(deps, runId, processId, endOf(read, endedBy));
-      } catch (error) {
-        if (!(error instanceof ExecError)) throw error;
-      }
-    }),
-  );
+  const ids = rows.filter((row) => keptEnd(row.value) === undefined).map((row) => row.key.slice(execPrefix(runId).length));
+  const ends = await endsBefore(runProcessCall(call, runId), ids, "release");
+  await Promise.all(Object.entries(ends).map(([processId, end]) => keepEnd(deps, runId, processId, end)));
 }
 
-/** What became of each command exec started on computer `runId` whose end is kept: a release answer's `processes`. */
+/** The end of command `processId` on computer `runId` kept: by its release or a GET (deps.walks), else by its runner when
+ *  it let the computer go at its cap or its hold's idle minutes (deps.runnerEnds). */
+async function keptEndOf(deps: ComputersDeps, runId: string, processId: string): Promise<Json | undefined> {
+  return keptEnd(await deps.walks.get(execKey(runId, processId))) ?? (await deps.runnerEnds(runId))[processId];
+}
+
+/** What became of each command started on computer `runId` whose end is kept (keptEndOf): a release answer's and an
+ *  ended computer's `processes`. */
 async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
   const rows = await deps.walks.all({ prefix: execPrefix(runId) });
-  return rows
-    .flatMap((row) => {
-      const end = keptEnd(row.value);
-      return end ? [{ process_id: row.key.slice(execPrefix(runId).length), exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }] : [];
-    })
+  const ends = new Map<string, Json>(Object.entries(await deps.runnerEnds(runId)));
+  for (const row of rows) {
+    const end = keptEnd(row.value);
+    if (end) ends.set(row.key.slice(execPrefix(runId).length), end);
+  }
+  return [...ends]
+    .map(([process_id, end]) => ({ process_id, exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }))
     .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
 }
 
-/** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (by its computer's release, or a
- *  GET before) is answered as kept, the computer gone or not; else it is read on the computer: running, or ended (and
+/** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (keptEndOf: by its computer's
+ *  release, a GET before, or its runner as it let the computer go) is answered as kept, the computer gone or not; else it is read on the computer: running, or ended (and
  *  then kept, when exec started it). 404 for a process the computer does not have and with no end kept, the computer
  *  let go included. */
 async function execEndAnswer(call: Dispatch, deps: ComputersDeps, runId: string, processId: string): Promise<HeldAnswer> {
   const run = await heldRunOf(call, runId);
   const answer = (end: Json, running: boolean): HeldAnswer => ({ status: 200, body: { id: run.run_id, process_id: processId, running, ...end } });
-  const kept = keptEnd(await deps.walks.get(execKey(run.run_id, processId)));
+  const kept = await keptEndOf(deps, run.run_id, processId);
   if (kept) return answer(kept, false);
   let read: ExecRead;
   try {
@@ -585,6 +604,24 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
   };
 }
 
+/** The seconds of a walk's lifetime cap, from its labels (JOB.maxSeconds); undefined for none. */
+const maxSecondsOf = (labels: Record<string, string> | undefined): number | undefined => {
+  const seconds = Number(labels?.[JOB.maxSeconds]);
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+};
+/** When a computer is let go at its cap (ms), from its walk's labels: its `limits.max_seconds` after its start (the walk's
+ *  first run id's time, which every attempt of it shares); undefined for none. */
+const capAtOf = (labels: Record<string, string> | undefined): number | undefined => {
+  const seconds = maxSecondsOf(labels);
+  const first = labels?.[WALK.first];
+  return seconds === undefined || first === undefined ? undefined : uuidv7Ms(first) + seconds * 1000;
+};
+/** An attempt's create as a computer held with no agent (Call.agentless), with its walk's cap. */
+const agentlessOf = (labels: Record<string, string>): Agentless => {
+  const at = capAtOf(labels);
+  return at === undefined ? {} : { cap: { at, seconds: maxSecondsOf(labels)! } };
+};
+
 /** An attempt's labels: its walk's (`walk`), and the size it gets (WALK.sized) where one is known. */
 function attemptLabels(walk: Record<string, string>, got: SizeFit | undefined): Record<string, string> {
   const { [WALK.sized]: _, ...labels } = walk;
@@ -641,6 +678,13 @@ export async function heldRunOf(call: Dispatch, runId: string): Promise<RunRead>
   const run = await readRun(call, runId);
   if (!run || !heldStart(run)) throw notHeld(runId);
   return run;
+}
+
+/** A call or a command on computer `run` (heldRunOf's) at or past its cap, on `now`'s clock: refused (409
+ *  computer_not_live), whether or not its runner has let it go yet, so nothing starts on it past its limits.max_seconds. */
+export function refusePastCap(run: RunRead, now: number): void {
+  const at = capAtOf(run.labels);
+  if (at !== undefined && now >= at) throw new ApiError("computer_not_live", `computer ${run.run_id} reached its limits.max_seconds of ${maxSecondsOf(run.labels)} s and is let go: GET /v2/computers/held/${run.run_id} reads how it ended`);
 }
 
 /** A route's refusal's code. */
@@ -746,8 +790,10 @@ const imageOf = (run: RunRead): string | null => {
 function differs(run: RunRead, ask: StartAsk): string | undefined {
   const had: NonNullable<RunRead["computer"]> = run.computer ?? {};
   const needs = needsOf(run);
-  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && needs.image === ask.needs.image && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs);
-  return same ? undefined : computerWords(String(had.kind), String(had.provider), needs);
+  const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && needs.image === ask.needs.image && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs)
+    && run.labels?.[JOB.name] === ask.name && maxSecondsOf(run.labels) === ask.maxSeconds;
+  const job = `${run.labels?.[JOB.name] === undefined ? "" : ` named ${JSON.stringify(run.labels[JOB.name])}`}${maxSecondsOf(run.labels) === undefined ? "" : ` for at most ${maxSecondsOf(run.labels)} s`}`;
+  return same ? undefined : `${computerWords(String(had.kind), String(had.provider), needs)}${job}`;
 }
 
 /** What came of a walk's attempt that is not its last: the next was made, so it failed (its run's error) or was let go
@@ -933,7 +979,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     await recordDrop(deps, first, record);
     return words.unavailable([...all, { provider: next, outcome: `not tried: ${attempt.reason}`, left: "nothing" }]);
   }
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: true });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}) });
   // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
   // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
   if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {
@@ -967,16 +1013,55 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   return words.late(all, walkMs);
 }
 
-/** A computer up as a start answers it: its id, provider and kind, when it is let go if no call comes, what it got as its
- *  run reads it (image, gpu: null for the kind's default image, for no GPU), its size and where on it its programs read
- *  that (size_file: SIZE_FILE, written by the first read that finds it up, sizeFileOnce; null for none), why it was
- *  picked, and what was tried. */
+/** Why a computer was let go, as its run's hold says it (computer-held.ts heldIn `why`): by DELETE (`release`), at its
+ *  `limits.max_seconds` (`cap`), with no call for its hold_minutes (`idle`), or with the runner that held it (`lost`). */
+const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cap: "cap", timeout: "idle", lost: "lost" };
+
+/** Whether computer `run` was let go: its run ended, or its hold reads released. */
+const isEnded = (run: RunRead): boolean => isTerminalStatus(run.status) || run.computer?.held?.state === "released";
+
+/** When computer `run` is let go if nothing else lets it go first: its hold's until (when no call comes for its minutes),
+ *  or its cap's time (capAtOf) where that is sooner. Null once it was let go. */
+function untilOf(run: RunRead): string | null {
+  const held = run.computer?.held?.until;
+  const cap = capAtOf(run.labels);
+  if (isEnded(run) || held === undefined) return held ?? null;
+  return cap !== undefined && cap < Date.parse(held) ? new Date(cap).toISOString() : held;
+}
+
+/** What every answer of computer `run` says of it beside what it got: its name (null for none), its `limits` as its start
+ *  gave them (null for none), its age (age_s: whole seconds since its run was made) and its GPU-seconds (gpu_seconds:
+ *  for each computer its run made, from its provider's create to its proven delete, or to now while none is, times the
+ *  GPUs it was made with; whole seconds, 0 for none: live while it is held, final once it was deleted). Read from the
+ *  computers' intervals (deps.intervals), the time the provider bills, never the run's own times. */
+async function jobOf(deps: ComputersDeps, run: RunRead): Promise<Json> {
+  const now = deps.now().getTime();
+  const made = Date.parse(run.created_at ?? "");
+  const seconds = maxSecondsOf(run.labels);
+  const gpuMs = (await deps.intervals(run.run_id)).reduce((sum, one) => sum + Math.max(0, (one.endedAt ?? now) - one.startedAt) * (one.gpuCount ?? 0), 0);
+  return {
+    name: run.labels?.[JOB.name] ?? null,
+    limits: seconds === undefined ? null : { max_seconds: seconds },
+    age_s: Number.isFinite(made) ? Math.max(0, Math.floor((now - made) / 1000)) : null,
+    gpu_seconds: Math.round(gpuMs / 1000),
+  };
+}
+
+/** A computer let go, as every read of it says it: state "ended", why (ended_by: ENDED_BY's, null where its hold does not
+ *  say), and what became of each command started on it whose end is kept (processes: endsOf). */
+const endedOf = async (deps: ComputersDeps, run: RunRead): Promise<Json> => ({ state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null, processes: await endsOf(deps, run.run_id) });
+
+/** A computer up as a start answers it: its id, provider and kind, when it is let go if no call comes or at its cap
+ *  (untilOf), what it got as its run reads it (image, gpu: null for the kind's default image, for no GPU), its size and
+ *  where on it its programs read that (size_file: SIZE_FILE, written by the first read that finds it up, sizeFileOnce;
+ *  null for none), its name, limits, age and GPU-seconds (jobOf), why it was picked, and what was tried. */
 const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: had?.held?.until ?? null, image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, until: untilOf(at.run), image: imageOf(at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
 };
-/** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}). */
-const startingAnswer = (first: string, kind: string, at: Extract<Step, { state: "starting" }>): Json => ({ id: first, kind, state: "starting", provider: at.provider, tried: at.tried });
+/** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}), and
+ *  its name, limits, age and GPU-seconds (jobOf, its first attempt's run's: a computer being made may be paid for). */
+const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, ...(await jobOf(deps, first)), tried: at.tried });
 
 /** Steps walk `first` every pollMs until it ends: 201 with its computer up, or its refusal. */
 async function untilDone(call: Dispatch, deps: ComputersDeps, first: string, kind: string, whyOf: (provider: string) => Json | string | null, replay: boolean): Promise<HeldAnswer> {
@@ -997,11 +1082,12 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
   // A run no start made is never taken for one: answered, it would be let go once it did not read held.
   if (!walkFirst(run)) throw new ApiError("idempotency_mismatch", `the run under this key, ${made}, is no computer a start holds, so it was left as it is: send a new key for a computer`, { details: { id: made } });
   const other = differs(run, ask);
-  if (other !== undefined) throw new ApiError("idempotency_mismatch", `this key started ${other}, not ${ask.named === "auto" ? `a ${ask.kind} computer${needsWords(ask.needs)}` : computerWords(ask.kind, ask.named, ask.needs)}: send a new key for another computer`, { details: { id: made } });
+  const job = `${ask.name === undefined ? "" : ` named ${JSON.stringify(ask.name)}`}${ask.maxSeconds === undefined ? "" : ` for at most ${ask.maxSeconds} s`}`;
+  if (other !== undefined) throw new ApiError("idempotency_mismatch", `this key started ${other}, not ${ask.named === "auto" ? `a ${ask.kind} computer${needsWords(ask.needs)}` : computerWords(ask.kind, ask.named, ask.needs)}${job}: send a new key for another computer`, { details: { id: made } });
   if (!ask.wait) {
     const at = await stepOf(call, deps, made, true);
     if (at.state === "over") throw at.refusal;
-    return at.state === "up" ? { status: 201, body: await upAnswer(call, deps, at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: startingAnswer(made, ask.kind, at), headers: { "idempotent-replayed": "true" } };
+    return at.state === "up" ? { status: 201, body: await upAnswer(call, deps, at, ask.kind, "replayed"), headers: { "idempotent-replayed": "true" } } : { status: 202, body: await startingAnswer(deps, run, ask.kind, at), headers: { "idempotent-replayed": "true" } };
   }
   return untilDone(call, deps, made, ask.kind, () => "replayed", true);
 }
@@ -1036,6 +1122,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     [COMPUTER_LABEL.key]: COMPUTER_LABEL.value, [WALK.first]: first, [WALK.plan]: plan.join(" "), [WALK.route]: ask.named === "auto" ? ask.prefer : "named",
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
     ...(ask.needs.image === undefined ? {} : { [WALK.image]: ask.needs.image }), ...(sizeAsk === undefined ? {} : { [WALK.size]: sizeAsk }),
+    ...(ask.name === undefined ? {} : { [JOB.name]: ask.name }), ...(ask.maxSeconds === undefined ? {} : { [JOB.maxSeconds]: String(ask.maxSeconds) }),
   };
   // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
   // A named provider this server has none of starts what was asked, and its run refuses it in its words.
@@ -1043,7 +1130,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   const attempt = entry ? attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs) : undefined;
   if (attempt && "reason" in attempt) throw new ApiError("computer_unavailable", `${plan[0]} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${attempt.reason}`, { details: { provider: plan[0], reason: attempt.reason } });
   const setting: HeldSetting = attempt?.setting ?? { ...(ask.needs.image === undefined ? {} : { image: ask.needs.image }), ...(ask.needs.gpu === undefined ? {} : { gpu: ask.needs.gpu }) };
-  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: true, ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
+  const created = await call({ method: "POST", path: "/runs", body: attemptBody(ask.kind, plan[0]!, setting, ask.minutes, first, attemptLabels(labels, attempt?.got)), agentless: agentlessOf(labels), ...(key === undefined ? {} : { headers: { "idempotency-key": keyOf(key) } }) });
   if (created.status >= 400) {
     // Another start under the key made its walk first (each minted a first run of its own, so the bodies differ): this
     // start answers that walk, as a retry does, once its create has landed. A run under the key no start made is
@@ -1054,50 +1141,73 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     throw passed(created);
   }
   const whyOf = (provider: string): Json | string => candidates.find((one) => one.provider === provider)?.why ?? "named";
-  if (!ask.wait) return { status: 202, body: { id: first, kind: ask.kind, state: "starting", provider: plan[0]!, tried: [] }, headers: { location: `/v2/computers/held/${first}` } };
+  if (!ask.wait) {
+    const made: RunRead = { run_id: first, status: "queued", created_at: new Date(uuidv7Ms(first)).toISOString(), labels, ...(ask.needs.gpu ? { computer: { gpu: ask.needs.gpu } } : {}) };
+    return { status: 202, body: await startingAnswer(deps, made, ask.kind, { state: "starting", provider: plan[0]!, tried: [] }), headers: { location: `/v2/computers/held/${first}` } };
+  }
   return untilDone(call, deps, first, ask.kind, whyOf, false);
 }
 
 /** A held computer as GET /computers/held/{id} answers it: its size_file sizeFileOnce's, written by this read when it
- *  is the first to find the computer up (a start answered 202), never for one not up. */
+ *  is the first to find the computer up (a start answered 202), never for one not up; its name, limits, age and
+ *  GPU-seconds (jobOf); and once it was let go, state "ended", why and its commands' ends (endedOf). */
 const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promise<Json> => ({
-  id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null,
-  until: run.computer?.held?.until ?? null, image: imageOf(run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), size_file: await sizeFileOnce(call, deps, run, isUp(run)), run_status: run.status,
+  id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null, ended_by: null,
+  until: untilOf(run), image: imageOf(run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), size_file: await sizeFileOnce(call, deps, run, isUp(run)), ...(await jobOf(deps, run)), run_status: run.status,
+  ...(isEnded(run) ? await endedOf(deps, run) : {}),
 });
+
+/** Whether computer `run` came up and was let go: ended, its hold saying why (a release, its cap, its idle minutes, a
+ *  lost runner). An attempt that never came up has no hold to say it. */
+const cameUpAndWent = (run: RunRead): boolean => isEnded(run) && run.computer?.held?.why !== undefined;
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
  *  with where it is; once up, its computer's read (`id` the run of the provider it came up on) with `tried`; once over,
- *  its refusal. */
+ *  its refusal. A walk whose computer came up and was let go reads as that computer, ended. */
 async function getAnswer(call: Dispatch, deps: ComputersDeps, runId: string): Promise<HeldAnswer> {
   const run = await heldRunOf(call, runId);
   if (!walkFirst(run)) return { status: 200, body: await readOf(call, deps, run) };
+  const last = (await walkOf(call, runId)).attempts.at(-1)!;
+  if (cameUpAndWent(last)) return { status: 200, body: await readOf(call, deps, last) };
   const at = await stepOf(call, deps, runId, false);
   if (at.state === "over") throw at.refusal;
-  if (at.state === "starting") return { status: 202, body: startingAnswer(runId, String(run.computer?.kind ?? ""), at) };
+  if (at.state === "starting") return { status: 202, body: await startingAnswer(deps, run, String(run.computer?.kind ?? ""), at) };
   return { status: 200, body: { ...(await readOf(call, deps, at.run)), tried: at.tried } };
 }
 
-/** GET /computers/held: the computers these routes started that are still held (GET /runs by their label, then GET
- *  /runs/{id} for each not ended): each one's id, provider, kind, state (waiting while it is up for calls) and until. */
-async function listAnswer(call: Dispatch): Promise<HeldAnswer> {
+/** GET /computers/held: the computers these routes started that are still held, and those let go in the last day (GET
+ *  /runs by their label, or by their name's with `name`, then GET /runs/{id} for each): each one's id, provider, kind,
+ *  state (waiting while it is up for calls; ended once let go, with ended_by), until, size, name, limits, age_s and
+ *  gpu_seconds (jobOf), so a client that lost its ids finds what ran and its GPU-seconds. An attempt that never came up
+ *  is no computer here (cameUpAndWent). */
+async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchParams): Promise<HeldAnswer> {
+  const name = query.get("name") ?? undefined;
+  const bad = nameIssue("name", name);
+  if (bad) throw invalid([bad]);
+  const now = deps.now().getTime();
   const held: Json[] = [];
   // GET /runs pages by offset: a start made between two pages pushes the last row of one onto the next, so a run is
   // read once by its id.
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {
-    const answer = await call({ method: "GET", path: "/runs", query: { label: `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}`, limit: 100, ...(cursor ? { cursor } : {}) } });
+    const label = name === undefined ? `${COMPUTER_LABEL.key}:${COMPUTER_LABEL.value}` : `${JOB.name}:${name}`;
+    const answer = await call({ method: "GET", path: "/runs", query: { label, limit: 100, ...(cursor ? { cursor } : {}) } });
     if (answer.status >= 400) throw passed(answer);
     const page = bodyOf(answer) as { runs?: RunRead[]; next_cursor?: string | null };
-    // A run listed carries no computer field: each one not ended is read for its hold.
+    // A run listed carries no computer field: each one not ended, or ended within the day, is read for its hold.
     for (const listed of page.runs ?? []) {
-      if (isTerminalStatus(listed.status) || seen.has(listed.run_id)) continue;
+      if (seen.has(listed.run_id)) continue;
+      if (isTerminalStatus(listed.status) && !(now - Date.parse(listed.ended_at ?? listed.created_at ?? "") <= ENDED_LISTED_MS)) continue;
       seen.add(listed.run_id);
       const run = await readRun(call, listed.run_id).catch(() => undefined);
       const state = run?.computer?.held?.state;
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
-      if (!run || isTerminalStatus(run.status) || !heldStart(run) || state === undefined || state === "released") continue;
-      held.push({ id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, until: run.computer?.held?.until ?? null, size: sizedOf(run) });
+      if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
+      held.push({
+        id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), size: sizedOf(run), ...(await jobOf(deps, run)),
+        ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
+      });
     }
     cursor = page.next_cursor ?? undefined;
   } while (cursor);
@@ -1171,7 +1281,7 @@ export async function heldComputersRoute(name: (typeof HELD_OPERATIONS)[number],
       case "startHeldComputer":
         return await startAnswer(call, deps, request.body ?? {}, request.key);
       case "listHeldComputers":
-        return await listAnswer(call);
+        return await listAnswer(call, deps, request.query);
       case "getHeldComputer":
         return await getAnswer(call, deps, request.id!);
       case "releaseHeldComputer":
