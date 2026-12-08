@@ -240,3 +240,27 @@ test("a gone runner's pending repair is taken up by another runner's sweep, neve
   assert.ok(lines.some((line) => /event=end_repair .*state=gave_up .*left=metrics .*reason=.*gone/.test(line)), JSON.stringify(lines));
   repairs.stop();
 });
+
+test("a sweep never takes this runner's own pending mark: an end it is still finishing gets its full repair from start(), its metrics read", async () => {
+  const clock = movedClock();
+  const { store, settings, wrote } = repairStore({ epoch: 2 });
+  store.runners = { live: async () => [{ runner: "runner-b" }] };
+  // The journal still stalls: the cost is read again and again, never answered.
+  store.journal = () => {
+    throw new Error("the store stalls");
+  };
+  const repairs = endRepairs({ store, runner: "runner-b", delaysMs: [1_000, 1_000], timer: clock, now: clock.now, sweepMs: 30_000, sweepTimer: clock, log: () => {} });
+  await repairs.resume();
+  await settled();
+  // This runner's end commits its mark; a sweep comes before the runner hands the end's repair to start().
+  settings.rows.set(KEY, JSON.stringify({ ...endMark(2), runner: "runner-b", cost: true }));
+  clock.advance(30_000);
+  await settled();
+  repairs.start({ runId: "run-1", epoch: 2 }, { cost: true, metrics: true, metricsRead: async () => ({ path: "agent" }) });
+  await settled();
+  clock.advance(1_000);
+  await settled();
+  assert.deepEqual(wrote.map((one) => one.patch.metrics), [{ path: "agent" }], "the end's own repair read its metrics");
+  repairs.stop();
+  await repairs.idle();
+});
