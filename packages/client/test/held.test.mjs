@@ -8,7 +8,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, stat
 import { join } from "node:path";
 import { test } from "node:test";
 import { AgentRun, AgentRunRefused } from "../dist/index.js";
-import { CHUNK, CommandFailed, ComputerCallError, Computers, NotSupportedYet, filesHash, filesOf, gpuOf, tarOf } from "../dist/held.js";
+import { CHUNK, CommandFailed, ComputerCallError, ComputerEnded, Computers, NotSupportedYet, filesHash, filesOf, gpuOf, tarOf } from "../dist/held.js";
 import { FakeComputers, RING_BYTES } from "../dist/held-testing.js";
 import { listener } from "./helpers.mjs";
 
@@ -157,6 +157,20 @@ test("a volume outlives its computer and the next one reads it", async (t) => {
   await using b = await f.start({ volumes: { "/mnt/cache": "cache" } });
   assert.equal((await b.read("/mnt/cache/weights/w.bin")).toString(), "w");
   assert.equal(readFileSync(join(f.volume("cache"), "weights", "w.bin"), "utf8"), "w");
+});
+
+test("a start whose read finds its computer already ended (its cap between reads, a retry onto one let go) throws ComputerEnded with why, never hands back a dead computer", async () => {
+  const released = [];
+  const backend = {
+    start: async () => ({ id: "walk-1", kind: "sandbox", state: "starting", provider: "modal", tried: [] }),
+    get: async (id) => ({ id, provider: "modal", kind: "sandbox", state: "ended", ended_by: "cap", until: null, run_status: "cancelled", processes: [] }),
+    release: async (id) => (released.push(id), { id, released: true }),
+  };
+  await assert.rejects(new Computers(backend, { pollMs: 5 }).start({ maxSeconds: 30 }), (error) => {
+    assert.ok(error instanceof ComputerEnded, String(error));
+    assert.deepEqual([error.id, error.endedBy], ["walk-1", "cap"]);
+    return true;
+  });
 });
 
 test("maxSeconds ends the computer, its commands with it", async (t) => {

@@ -654,6 +654,26 @@ test("ends the hold takes past its bound are kept as they came: each read in tim
   assert.deepEqual([released.ends.p2.unread, released.ends.p2.ended_by, released.ends.p2.argv, released.ends.p2.exit_code], [true, "cap", ["sleep", "600"], null], "the unread one is said unread, ended by the cap");
 });
 
+test("a process whose end the hold's probe could not read, though the probe finished (its read timed out or failed: endsBefore skips it), is kept unread too, never left with no end", async () => {
+  const written = [];
+  let clock = 1_000;
+  // p1 reads; p2's read timed out, so the probe finishes with no end for it.
+  const ends = async (ids, by, into) => {
+    into.p1 = { argv: ["true"], started_at: 1, ended_at: 2, exit_code: 0, signal: null, ended_by: "itself" };
+  };
+  const held = journalHeld({ minutes: 30, cap: { at: 3_000, seconds: 2 } }, async (entries) => void written.push(...entries), () => clock, async (ids) => ids, ends, 5_000);
+  assert.equal(await held.up([]), "held");
+  held.ownerStarted("p1", ["true"]);
+  held.ownerStarted("p2", ["sleep", "600"]);
+  const waiting = held.untilStarted(new Promise(() => {}));
+  clock = 3_000;
+  assert.equal(await waiting, "moved");
+  const released = written.filter((one) => one.kind === "computer.held").at(-1).data;
+  assert.deepEqual(Object.keys(released.ends).sort(), ["p1", "p2"], JSON.stringify(released.ends));
+  assert.equal(released.ends.p1.exit_code, 0);
+  assert.deepEqual([released.ends.p2.unread, released.ends.p2.ended_by, released.ends.p2.argv], [true, "cap", ["sleep", "600"]]);
+});
+
 test("a held computer's start under its cap: none begun once the cap passed (CapSpent, nothing started), one still coming up at the cap cut and refused as the cap's, one up in time never cut after", async () => {
   let began = 0;
   assert.throws(() => startWithinCap({ at: 1_000, seconds: 1 }, undefined, async () => ++began, () => 1_000), (error) => error instanceof CapSpent && /limit of 1 seconds/.test(error.message));

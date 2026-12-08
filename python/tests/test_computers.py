@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from helpers import KEY, Listener, Reply, Request, json_answer
 
 from agentrun import AgentRun, AgentRunRefused, computers
-from agentrun.computers import CommandFailed, ComputerCallError, Computers, Image, NotSupportedYet, gpu_of
+from agentrun.computers import CommandFailed, ComputerCallError, ComputerEnded, Computers, Image, NotSupportedYet, gpu_of
 from agentrun.computers._core import CHUNK, JsonObject, _files_of, files_hash, tar_to
 from agentrun.computers.testing import RING_BYTES, FakeCall, FakeComputers, FakeResult
 
@@ -48,6 +48,22 @@ class StartTest(FakeTest):
         self.assertEqual(c.port(8000), {"url": f"https://{c.id}-8000.fake.invalid/", "auth": {"kind": "none"}}, "a URL that reaches nothing")
         c.release()
         self.assertEqual(fake.left(), [])
+
+    def test_a_start_whose_read_finds_its_computer_ended_raises_computer_ended_never_a_dead_handle(self) -> None:
+        class Ended:
+            def start(self, body: JsonObject, idempotency_key: str) -> JsonObject:
+                return {"id": "walk-1", "kind": "sandbox", "state": "starting", "provider": "modal", "tried": []}
+
+            def get(self, id: str) -> JsonObject:
+                return {"id": id, "provider": "modal", "kind": "sandbox", "state": "ended", "ended_by": "cap", "until": None, "run_status": "cancelled", "processes": []}
+
+            def release(self, id: str) -> JsonObject:
+                return {"id": id, "released": True}
+
+        with self.assertRaises(ComputerEnded) as raised:
+            Computers(backend=Ended(), poll_s=0.01).start(max_seconds=30)  # type: ignore[arg-type]
+        self.assertEqual((raised.exception.id, raised.exception.ended_by, raised.exception.kind), ("walk-1", "cap", "refused"))
+        self.assertIn("ended_by cap", str(raised.exception))
 
     def test_gpu_strings_as_launchers_write_them(self) -> None:
         self.assertEqual(gpu_of("H100"), {"type": "H100", "count": 1})
