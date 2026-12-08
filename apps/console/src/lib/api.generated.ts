@@ -8391,7 +8391,6 @@ export interface operations {
       prefer?: "fast" | "cheap";
       region?: string;
       hold_minutes?: number;
-      max_cost_usd?: number;
       wait?: boolean;
     };
     answer: {
