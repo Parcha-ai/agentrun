@@ -167,3 +167,54 @@ export async function readExec(call: ProcessCall, processId: string, { tail = EX
 export async function killExec(call: ProcessCall, processId: string): Promise<void> {
   await call("process.signal", { id: processId, signal: "KILL" });
 }
+
+/** How a command's end came: it ended on its own (or by a signal of the caller's), or its computer was let go while it
+ *  ran and killed it then: by the owner's release, at the computer's `limits.max_seconds` (`cap`), or by its hold's
+ *  idle minutes (`idle`). */
+export type EndedBy = "itself" | "release" | "cap" | "idle";
+
+/** A command's read as its end is kept: each stream's size and its last bytes (as readExec read them), base64, from
+ *  offset `from`. */
+export function endOf(read: ExecRead, endedBy: EndedBy | null): Json {
+  const stream = (one: StreamTail): Json => ({ size: one.size, from: one.from, data: one.tail.toString("base64") });
+  return { argv: [...read.argv], started_at: read.startedAt, ended_at: read.endedAt, exit_code: read.exitCode, signal: read.signal, ended_by: endedBy, stdout: stream(read.stdout), stderr: stream(read.stderr) };
+}
+
+/** How long the ends taken before a computer is let go wait for a command they killed to read ended. */
+export const KILL_SETTLE_MS = 3_000;
+
+/** The end kept of a process whose end could not be read before its computer was let go (the read outlived its bound):
+ *  the computer's delete killed it, `letGoBy`'s; what it wrote is not known (`unread`, its streams empty). */
+export function unreadEnd(argv: readonly string[], startedAt: number, letGoBy: Exclude<EndedBy, "itself">): Json {
+  const none = { size: 0, from: 0, data: "" };
+  return { argv: [...argv], started_at: startedAt, ended_at: null, exit_code: null, signal: null, ended_by: letGoBy, unread: true, stdout: none, stderr: none };
+}
+
+/** Before a computer is let go, the end of each of the processes `ids` on it (endOf): one still running is killed
+ *  (process.signal KILL) and read until it ended (KILL_SETTLE_MS), its end said as `letGoBy`'s; one that had ended, as
+ *  its own. A process the computer can't read (gone, or no such process) has none. Each by its id, put in `ends` as it
+ *  is read, so a caller that stops waiting keeps those read by then. `beforeKill`, awaited before each kill: what a
+ *  caller marks first so a reader after it knows the kill is the let-go's (computers-held.ts markKilling). */
+export async function endsBefore(call: ProcessCall, ids: readonly string[], letGoBy: Exclude<EndedBy, "itself">, ends: Record<string, Json> = {}, beforeKill?: (processId: string) => Promise<void>): Promise<Record<string, Json>> {
+  await Promise.all(
+    ids.map(async (processId) => {
+      try {
+        let read = await readExec(call, processId);
+        let endedBy: EndedBy = "itself";
+        if (read.running) {
+          endedBy = letGoBy;
+          await beforeKill?.(processId);
+          await killExec(call, processId);
+          for (const until = Date.now() + KILL_SETTLE_MS; read.running && Date.now() < until; ) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            read = await readExec(call, processId);
+          }
+        }
+        ends[processId] = endOf(read, endedBy);
+      } catch (error) {
+        if (!(error instanceof ExecError)) throw error;
+      }
+    }),
+  );
+  return ends;
+}

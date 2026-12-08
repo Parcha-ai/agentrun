@@ -3,7 +3,7 @@
 // the server's walk over its providers takes. With wait: false it is the route's own answer.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AgentRun, AgentRunRefused } from "../dist/index.js";
+import { AgentRun, AgentRunRefused, ComputerEnded } from "../dist/index.js";
 import { listener } from "./helpers.mjs";
 
 const JSON_TYPE = { "content-type": "application/json" };
@@ -47,6 +47,20 @@ test("computers.start with wait: false is the route's answer, 202 and all; a sta
   assert.deepEqual(await client.computers.start({ kind: "desktop", wait: false }), STARTING);
   assert.equal(server.requests.length, 1, "one POST, no read");
   await assert.rejects(client.computers.start({ kind: "desktop" }, undefined, { pollMs: 10 }), (error) => error instanceof AgentRunRefused && error.code === "computer_unavailable");
+});
+
+test("computers.start throws ComputerEnded for a computer its read finds already ended (its cap passed between reads, a retry onto one let go), never answers it as up", { timeout: 60_000 }, async (t) => {
+  const ended = { ...UP, state: "ended", ended_by: "cap", until: null, run_status: "cancelled", processes: [] };
+  const server = await heldServer(t, [[202, STARTING], [200, ended]]);
+  const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", timeoutMs: 1_000, maxRetries: 0 });
+  await assert.rejects(client.computers.start({ kind: "desktop" }, undefined, { pollMs: 10 }), (error) => {
+    assert.ok(error instanceof ComputerEnded, String(error));
+    assert.deepEqual([error.id, error.endedBy, error.kind], ["attempt-2", "cap", "refused"]);
+    assert.match(error.message, /attempt-2 ended .*ended_by cap/);
+    return true;
+  });
+  // A read of it as history is the route's own answer, ended and all.
+  assert.equal((await client.computers.get("walk-1")).state, "ended");
 });
 
 test("computers.start stops reading when its signal aborts, the start left as it is", { timeout: 60_000 }, async (t) => {

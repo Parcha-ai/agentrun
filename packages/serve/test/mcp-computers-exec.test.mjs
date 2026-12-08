@@ -349,6 +349,21 @@ test("an exec task: its output's ends while it runs; at its exit the last EXEC_T
   assert.deepEqual([dropped.result.structuredContent.value.signal, dropped.result.structuredContent.value.ended_by, dropped.ttlMs], ["KILL", "release", 6_000 + DAY]);
 });
 
+test("an exec task whose end its computer's hold could not read before it let the computer go at its cap is completed unread: its output unknown, never answered as empty", async () => {
+  const state = { listed: false, running: false, startedAt: Date.now() - 10_000, stdout: Buffer.from(""), stderr: Buffer.from("") };
+  const server = execServer(state);
+  server.setStatus(409);
+  // As GET /computers/held/{id}/exec/{process_id} answers an end its hold kept unread (computer-exec.ts unreadEnd).
+  const none = { size: 0, from: 0, data: "", encoding: "base64" };
+  state.kept = { id: "run-1", process_id: "p1", running: false, argv: ["sleep", "600"], started_at: state.startedAt, ended_at: null, exit_code: null, signal: null, ended_by: "cap", unread: true, kept_until: null, stdout: none, stderr: none };
+  const answered = await tasksExtension(new Map([["exec", EXEC_TASKS]])).answer("tasks/get", { taskId: "exec:run-1:p1" }, server.context, DECLARES);
+  assert.equal(answered.error, undefined, JSON.stringify(answered.error));
+  holds("GetTaskResult", { resultType: "complete", ...answered.result });
+  const { value } = answered.result.result.structuredContent;
+  assert.deepEqual([answered.result.status, value.ended_by, value.unread, value.exitCode], ["completed", "cap", true, null], JSON.stringify(value));
+  assert.match(value.note, /output is unknown/, "its empty streams are said not to be its output");
+});
+
 test("an exec task whose ended process its computer drops between the task's read and the route's (a full process table, a new start) answers the end it read: completed, kept by none", async () => {
   const state = { listed: true, running: false, evictAfterList: true, startedAt: Date.now() - 10_000, stdout: Buffer.from("built\n"), stderr: Buffer.from("") };
   const server = execServer(state);
