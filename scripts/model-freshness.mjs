@@ -1,14 +1,15 @@
 // Says when serve's model list falls behind, in one GitHub issue, every day (.github/workflows/model-freshness.yml):
+// - OpenRouter's public model list (no key), the first source: for the vendors serve's catalog covers
+//   (OPENROUTER_VENDORS), the chat models it listed in the last NEW_DAYS days under an id the pinned catalog lacks (those
+//   free or in preview apart); the catalog's OpenRouter models it prices otherwise than the catalog does; and those it
+//   says it will stop serving (an expiration date);
 // - pi-ai: the catalog serve pins against npm's latest, per provider, the chat models a newer release adds and drops (the
 //   picker reads that catalog, packages/serve/src/model-form.ts, so a release it lacks is models it does not offer);
 // - each vendor serve takes a key for (MODEL_KEYS), with that key in the job's environment: the chat ids its own models
 //   list serves that the pinned catalog does not list, and those the catalog lists that the vendor no longer serves;
 // - a model gateway (MODEL_GATEWAY_URL and MODEL_GATEWAY_KEY, LiteLLM's /model/info, else /v1/models): its chat models
 //   that serve's own price lookup (packages/serve's catalogPrice) finds no metered price for, which a run behind it is
-//   held and booked unpriced on;
-// - OpenRouter's public model list (no key): for the vendors serve's catalog covers (OPENROUTER_VENDORS), the chat models
-//   it listed in the last NEW_DAYS days under an id the pinned catalog lacks, and the catalog's OpenRouter models it
-//   prices otherwise than the catalog does.
+//   held and booked unpriced on.
 // A source with no key or URL is not checked, and the issue says so. A check that fails (a 401, a 5xx, a timeout) keeps
 // the issue open with the failure in it: only a run whose every configured check succeeds and finds nothing behind
 // closes it.
@@ -114,8 +115,8 @@ const MAX_CREATED = 1e10;
 /** A per-token USD price as OpenRouter writes it; `-1` is a router's, which has no fixed price. */
 const PRICE = /^(?:-1|\d{1,6}(?:\.\d{1,20})?(?:e-?\d{1,2})?)$/;
 
-/** OpenRouter's /api/v1/models answer as `[{ id, created, chat, openWeight, input, output }]` (input and output in USD per
- *  1M tokens, null for a router's), else an error that says what is wrong without repeating it. Its whole answer is
+/** OpenRouter's /api/v1/models answer as `[{ id, created, chat, openWeight, input, output, expires }]` (input and output
+ *  in USD per 1M tokens, null for a router's; `expires`, the day OpenRouter stops serving it, else null), else an error that says what is wrong without repeating it. Its whole answer is
  *  refused for one bad model: a list read in part could say a model is new that is not. */
 export function readOpenRouter(body) {
   const data = body?.data;
@@ -133,12 +134,14 @@ export function readOpenRouter(body) {
       if (!Number.isFinite(n) || (n < 0 && n !== -1)) throw new Error(`OpenRouter's ${id} has no valid price`);
       return n === -1 ? null : Number((n * 1e6).toPrecision(12));
     });
-    return { id, created: model.created, chat: out.length === 1 && out[0] === 'text', openWeight: model.is_open_weight === true, input, output };
+    const expires = model.expiration_date ?? null;
+    if (expires !== null && (typeof expires !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(expires))) throw new Error(`OpenRouter's ${id} has no valid expiration date`);
+    return { id, created: model.created, chat: out.length === 1 && out[0] === 'text', openWeight: model.is_open_weight === true, input, output, expires };
   });
 }
 
 /** OpenRouter's answer trimmed to what readOpenRouter reads, for the report's job to check again. */
-const trimOpenRouter = body => ({ data: body.data.map(model => ({ id: model.id, created: model.created, is_open_weight: model.is_open_weight, pricing: { prompt: model.pricing.prompt, completion: model.pricing.completion }, architecture: { output_modalities: model.architecture.output_modalities } })) });
+const trimOpenRouter = body => ({ data: body.data.map(model => ({ id: model.id, created: model.created, is_open_weight: model.is_open_weight, expiration_date: model.expiration_date, pricing: { prompt: model.pricing.prompt, completion: model.pricing.completion }, architecture: { output_modalities: model.architecture.output_modalities } })) });
 
 /** OpenRouter's public model list, read with no credential, within a deadline and a size: its answer, checked
  *  (readOpenRouter), and the trimmed JSON (`raw`) that `--openrouter-out` writes. */
@@ -166,15 +169,19 @@ export function modelKey(id) {
   return key.replace(/\./g, '-');
 }
 
+/** A free or preview listing: a `:free` variant, or both prices 0. Its price says nothing about the model's. */
+const isFree = model => model.id.endsWith(':free') || (model.input === 0 && model.output === 0);
+
 /** Same within a cent in a dollar (and a twentieth of a cent per 1M tokens): OpenRouter's prices are per token, so a
  *  catalog's $0.051 reads back as 0.050999…. */
 const samePrice = (a, b) => Math.abs(a - b) <= Math.max(0.0005, 0.01 * Math.max(a, b));
 
 /** OpenRouter's models (readOpenRouter) against the pinned catalog (`ids` per provider, `costs` its `openrouter` models'
  *  per-1M prices): `added`, the chat models from a vendor it covers listed in the last NEW_DAYS days that it lacks under
- *  any spelling (one per model, not one per variant); `repriced`, each of the catalog's OpenRouter models, from any
- *  vendor, whose list price OpenRouter gives otherwise. An open-weight model is not compared: OpenRouter prices it by
- *  whichever host serves it. */
+ *  any spelling (one per model, not one per variant), and `free`, those of them free or in preview (FREE); `repriced`,
+ *  each of the catalog's OpenRouter models, from any vendor, whose list price OpenRouter gives otherwise; `expiring`,
+ *  each of them OpenRouter gives a date it stops serving it, soonest first. An open-weight model is not compared on price: OpenRouter
+ *  prices it by whichever host serves it; nor is a free or preview listing. */
 export function diffOpenRouter(models, ids, costs, now = Date.now()) {
   const listed = new Set(ids.openrouter ?? []);
   const known = {};
@@ -182,20 +189,24 @@ export function diffOpenRouter(models, ids, costs, now = Date.now()) {
     known[prefix] = new Set([...providers.flatMap(provider => ids[provider] ?? []), ...[...listed].filter(id => id.replace(/^~/, '').startsWith(`${prefix}/`))].map(modelKey));
   }
   const since = now / 1000 - NEW_DAYS * 86_400;
-  const added = new Map(), repriced = [];
+  const added = new Map(), free = new Map(), repriced = [], expiring = [];
   for (const model of [...models].sort((a, b) => a.id.localeCompare(b.id))) {
     if (!model.chat) continue;
     const prefix = model.id.replace(/^~/, '').split('/')[0];
     const key = `${prefix}/${modelKey(model.id)}`;
     if (known[prefix] && model.created >= since && !listed.has(model.id) && !known[prefix].has(modelKey(model.id)) && !added.has(key)) {
-      added.set(key, { id: model.id, created: model.created, input: model.input, output: model.output });
+      // One line per model: a priced listing over a free or preview one of the same model.
+      const line = { id: model.id, created: model.created, input: model.input, output: model.output };
+      if (!isFree(model)) { added.set(key, line); free.delete(key); } else if (!free.has(key)) free.set(key, line);
     }
     const cost = costs[model.id];
-    if (cost && !model.openWeight && model.input !== null && model.output !== null && !(samePrice(model.input, cost.input) && samePrice(model.output, cost.output))) {
+    if (cost && model.expires) expiring.push({ id: model.id, expires: model.expires });
+    if (cost && !model.openWeight && !isFree(model) && model.input !== null && model.output !== null && !(samePrice(model.input, cost.input) && samePrice(model.output, cost.output))) {
       repriced.push({ id: model.id, listed: { input: model.input, output: model.output }, catalog: { input: cost.input, output: cost.output } });
     }
   }
-  return { added: [...added.values()], repriced };
+  expiring.sort((a, b) => a.expires.localeCompare(b.expires) || a.id.localeCompare(b.id));
+  return { added: [...added.values()], free: [...free.values()], repriced, expiring };
 }
 
 /** USD per 1M tokens as the report writes it. */
@@ -210,7 +221,24 @@ const listed = ids => `${ids.slice(0, SHOWN).map(id => `\`${id}\``).join(', ')}$
 export function report({ pinned, latest, release = {}, catalogFailed, vendors = {}, gateway, openrouter }) {
   const lines = [];
   let behind = false, failed = false;
-  lines.push('## pi-ai');
+  lines.push('## OpenRouter');
+  if (!openrouter) lines.push('Not checked.');
+  else if (openrouter.failed) { failed = true; lines.push(`The check failed (${openrouter.failed}).`); }
+  else {
+    const { added = [], free = [], repriced = [], expiring = [] } = openrouter;
+    if (!added.length && !free.length && !repriced.length && !expiring.length) lines.push(`No new model in the last ${NEW_DAYS} days that serve's catalog lacks, none of its models expiring, and every one it prices at the catalog's price.`);
+    else behind = true;
+    const each = (title, list, line) => {
+      if (!list.length) return;
+      lines.push(title, ...list.slice(0, SHOWN).map(m => `- \`${m.id}\`: ${line(m)}. https://openrouter.ai/${m.id}`));
+      if (list.length > SHOWN) lines.push(`- and ${list.length - SHOWN} more.`);
+    };
+    each(`New in the last ${NEW_DAYS} days, and not in serve's catalog:`, added, m => `${usd(m.input)} in, ${usd(m.output)} out per 1M tokens, listed ${day(m.created)}`);
+    each('Free or preview, not priced:', free, m => `listed ${day(m.created)}`);
+    each("Expiring on OpenRouter, though serve's catalog lists them:", expiring, m => `expires ${m.expires}`);
+    each("Priced otherwise than serve's catalog says (open-weight models, priced by their host, are not compared):", repriced, m => `OpenRouter ${usd(m.listed.input)} in, ${usd(m.listed.output)} out per 1M tokens; the catalog ${usd(m.catalog.input)} in, ${usd(m.catalog.output)} out`);
+  }
+  lines.push('', '## pi-ai');
   if (catalogFailed) { failed = true; lines.push(`serve pins ${PI_AI} ${pinned}. npm's latest could not be read: ${catalogFailed}.`); }
   else if (!latest || latest === pinned) lines.push(`serve pins ${PI_AI} ${pinned}, npm's latest.`);
   else {
@@ -233,23 +261,6 @@ export function report({ pinned, latest, release = {}, catalogFailed, vendors = 
   else if (gateway.failed) { failed = true; lines.push(`The check failed (${gateway.failed}).`); }
   else if (!gateway.unpriced.length) lines.push(`serve's catalog prices each of its ${gateway.count} chat models.`);
   else { behind = true; lines.push(`Of its ${gateway.count} chat models, serve's catalog has no metered price for ${gateway.unpriced.length}, so a run on one is unpriced unless the server sets one (AGENT_MODEL_PRICE): ${listed(gateway.unpriced)}.`); }
-  lines.push('', '## OpenRouter');
-  if (!openrouter) lines.push('Not checked.');
-  else if (openrouter.failed) { failed = true; lines.push(`The check failed (${openrouter.failed}).`); }
-  else if (!openrouter.added.length && !openrouter.repriced.length) lines.push(`No new model in the last ${NEW_DAYS} days that serve's catalog lacks, and every catalog model it prices is at the catalog's price.`);
-  else {
-    behind = true;
-    if (openrouter.added.length) {
-      lines.push(`New in the last ${NEW_DAYS} days, and not in serve's catalog:`);
-      for (const m of openrouter.added.slice(0, SHOWN)) lines.push(`- \`${m.id}\`: ${usd(m.input)} in, ${usd(m.output)} out per 1M tokens, listed ${day(m.created)}. https://openrouter.ai/${m.id}`);
-      if (openrouter.added.length > SHOWN) lines.push(`- and ${openrouter.added.length - SHOWN} more.`);
-    }
-    if (openrouter.repriced.length) {
-      lines.push('Priced otherwise than serve\'s catalog says (open-weight models, priced by their host, are not compared):');
-      for (const m of openrouter.repriced.slice(0, SHOWN)) lines.push(`- \`${m.id}\`: OpenRouter ${usd(m.listed.input)} in, ${usd(m.listed.output)} out per 1M tokens; the catalog ${usd(m.catalog.input)} in, ${usd(m.catalog.output)} out. https://openrouter.ai/${m.id}`);
-      if (openrouter.repriced.length > SHOWN) lines.push(`- and ${openrouter.repriced.length - SHOWN} more.`);
-    }
-  }
   return { behind, failed, text: lines.join('\n') };
 }
 
@@ -352,6 +363,12 @@ if (isMain(import.meta)) {
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
   };
+  let openrouter;
+  try {
+    openrouter = diffOpenRouter(readUntrusted(argOf(args, '--openrouter'), '--openrouter-out', readOpenRouter), current, openRouterCosts(models));
+  } catch (error) {
+    openrouter = { failed: error.message };
+  }
   let latest, release = {}, catalogFailed;
   try {
     const read = readUntrusted(argOf(args, '--catalog'), '--catalog-out', readCatalog, against ? ['--against', against] : []);
@@ -359,12 +376,6 @@ if (isMain(import.meta)) {
     if (latest !== pinned) release = diffCatalogs(current, read.ids);
   } catch (error) {
     catalogFailed = error.message;
-  }
-  let openrouter;
-  try {
-    openrouter = diffOpenRouter(readUntrusted(argOf(args, '--openrouter'), '--openrouter-out', readOpenRouter), current, openRouterCosts(models));
-  } catch (error) {
-    openrouter = { failed: error.message };
   }
   const vendors = {};
   for (const [vendor, { key, list }] of Object.entries(VENDORS)) {

@@ -198,6 +198,8 @@ test('a free or preview listing (an id ending :free, or a price of 0) is told on
   const { added, free, repriced } = diffOpenRouter(readOpenRouter(OPENROUTER), CATALOG, COSTS, NOW);
   assert.deepEqual(free.map(m => m.id), ['meta/muse-ember-1.2:free', 'openai/gpt-7-preview']);
   assert.ok(!added.some(m => free.some(f => f.id === m.id)));
+  const both = diffOpenRouter(readOpenRouter({ data: [orModel('meta/muse-ember-2:free', 1, '0', '0'), orModel('meta/muse-ember-2', 1, '0.0000002', '0.000001')] }), CATALOG, COSTS, NOW);
+  assert.deepEqual([both.added.map(m => m.id), both.free], [['meta/muse-ember-2'], []], 'a model listed priced and free is told once, priced');
   assert.ok(!repriced.some(m => m.id === 'google/gemma-5-it'), 'a catalog model OpenRouter lists at 0 is no price mismatch');
   const { text } = report({ pinned: '1.8.0', latest: '1.8.0', openrouter: { added, free, repriced, expiring: [] } });
   assert.match(text, /^Free or preview, not priced:\n- `meta\/muse-ember-1\.2:free`: listed 2026-12-07\. https:\/\/openrouter\.ai\/meta\/muse-ember-1\.2:free\n- `openai\/gpt-7-preview`: listed 2026-12-06\. https:\/\/openrouter\.ai\/openai\/gpt-7-preview$/m);

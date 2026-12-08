@@ -1,10 +1,11 @@
 name: Model freshness daily
 
-# Says when serve's model list falls behind (scripts/model-freshness.mjs), every day: pi-ai's catalog against npm's
-# latest, OpenRouter's public model list (new models and list prices), each model vendor's own list where its key is a
-# secret here, and the model gateway's list where its URL is. Report only: what is behind goes in one issue, opened or
-# rewritten each day and closed once nothing is, instead of a red run. A vendor or gateway with no secret is not
-# checked, and the issue says so; a check that fails keeps the issue open.
+# Says when serve's model list falls behind (scripts/model-freshness.mjs), every day. The source is OpenRouter's public
+# model list, read with no key: its new models, list prices and expiration dates against the pinned pi-ai catalog. Then
+# pi-ai's catalog against npm's latest. Each model vendor's own list, and the model gateway's, are checked only where
+# their secret is set here; without it they are not checked, and the issue says so. Report only: what is behind goes in
+# one issue, opened or rewritten each day and closed once nothing is, instead of a red run. A check that fails keeps the
+# issue open.
 on:
   schedule:
     - cron: '23 6 * * *'
