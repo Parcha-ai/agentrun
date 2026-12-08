@@ -221,8 +221,9 @@ export const readFalOpenApi = (fetchFn: typeof fetch = fetch): FalSchemaReader =
   }
 };
 
-/** The length rules read from fal's OpenAPI, kept per endpoint. */
-export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived> };
+/** The length rules read from fal's OpenAPI, kept per endpoint: `ruleFor` reads one that is not kept; `known`, the one
+ *  kept for an endpoint, or none, never reading. */
+export type FalLengthRules = { ruleFor(endpoint: string, signal: AbortSignal): Promise<FalDerived>; known(endpoint: string): FalDerived | undefined };
 
 /** Length rules over `read`, each endpoint's reading (a rule or why none) kept `ttlMs`, at most `max` endpoints (the
  *  oldest read goes first). A read that fails is not kept: its words say so, and the next job reads again. Jobs that ask
@@ -267,6 +268,7 @@ export function falLengthRules({ read = readFalOpenApi(), now = Date.now, ttlMs 
     });
   };
   return {
+    known,
     async ruleFor(endpoint, signal) {
       for (;;) {
         const hit = known(endpoint);
