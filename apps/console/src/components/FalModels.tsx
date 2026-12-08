@@ -17,6 +17,8 @@ export function falIdsOf(settings: ToolSettings): string[] {
   if (models && typeof models === "object") return Object.keys(models);
   return [];
 }
+/** The single entry that lets the agent run any fal model the server can price (["*"]); it stands alone. */
+export const ANY_FAL = "*";
 /** Whether the agent's fal models are still in the shape before, with prices beside the ids. */
 export const falPricedBefore = (settings: ToolSettings): boolean => {
   const models = (settings.fal as { models?: unknown } | undefined)?.models;
@@ -87,7 +89,9 @@ export function FalModels({ settings, onChange, search }: {
     ).finally(() => { if (!controller.signal.aborted) setMore(false); });
   };
   const set = (next: string[]) => onChange(withFalIds(settings, next));
-  const add = (id: string) => { if (!ids.includes(id)) set([...ids, id]); };
+  const any = ids.length === 1 && ids[0] === ANY_FAL;
+  // "*" stands alone: picking a model in its place lists that model alone, and choosing any model replaces the list.
+  const add = (id: string) => { if (any) set([id]); else if (!ids.includes(id)) set([...ids, id]); };
   const remove = (id: string) => set(ids.filter((x) => x !== id));
 
   const gateway = route === "gateway";
@@ -115,9 +119,11 @@ export function FalModels({ settings, onChange, search }: {
               const price = prices.get(id);
               return (
                 <li key={id} className="flex flex-wrap items-center gap-2 px-3 py-2" data-listed={id}>
-                  <span className="min-w-0 flex-[1_1_16rem] truncate font-mono text-small" title={id}>{id}</span>
+                  {id === ANY_FAL
+                    ? <span className="min-w-0 flex-[1_1_16rem] text-small">Any fal model this server can price, each job priced at fal's rate for its input</span>
+                    : <span className="min-w-0 flex-[1_1_16rem] truncate font-mono text-small" title={id}>{id}</span>}
                   {gateway && price !== undefined && <Chip tone="plain">{perJob(price)}</Chip>}
-                  {gateway && price === undefined && <Chip tone="muted">priced when it runs</Chip>}
+                  {gateway && price === undefined && id !== ANY_FAL && <Chip tone="muted">priced when it runs</Chip>}
                   {direct && <Chip tone="muted">fal's list price</Chip>}
                   <Button type="button" variant="ghost" size="xs" aria-label={`Remove ${id}`} onClick={() => remove(id)}><X aria-hidden /></Button>
                 </li>
@@ -125,6 +131,7 @@ export function FalModels({ settings, onChange, search }: {
             })}
           </ul>
         )}
+      {!any && <Button type="button" size="sm" variant="ghost" onClick={() => set([ANY_FAL])}>Any fal model (priced at fal's rate)</Button>}
       {search && (
         <div className="space-y-2">
           <form className="flex max-w-3xl flex-wrap items-start gap-2" role="search" aria-label="Search fal models" onSubmit={(e) => { e.preventDefault(); setQuery((q) => ({ ...q, q: text.trim() || undefined })); }}>

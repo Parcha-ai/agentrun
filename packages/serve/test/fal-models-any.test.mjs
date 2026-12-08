@@ -121,13 +121,13 @@ test("POST /agents and the definition's update keep [\"*\"]; a mixed list is ref
   const definition = (models) => ({ name: "Any fal", description: "Makes media.", instructions: "Make it.", harness: "pi", tools: ["read", "fal"], tool_settings: { fal: { models } }, learning: false });
   const made = await api("POST", "/agents", { definition: definition(["*"]) });
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const read = await api("GET", `/agents/${made.body.id}`);
+  const read = await api("GET", `/agents/${made.body.agent_id}`);
   assert.deepEqual(read.body.definition.tool_settings.fal.models, ["*"]);
   const mixed = await api("POST", "/agents", { definition: definition(["*", FLUX]) });
   assert.equal(mixed.status, 422, JSON.stringify(mixed.body));
   assert.match(JSON.stringify(mixed.body), /\\"\*\\" stands alone/);
-  const updated = await api("PUT", `/agents/${made.body.id}/definition`, { definition: definition([FLUX]) });
+  const updated = await api("PUT", `/agents/${made.body.agent_id}/definition`, { definition: definition([FLUX]) });
   assert.ok([200, 201].includes(updated.status), JSON.stringify(updated.body));
-  const back = await api("PUT", `/agents/${made.body.id}/definition`, { definition: definition(["*"]) });
+  const back = await api("PUT", `/agents/${made.body.agent_id}/definition`, { definition: definition(["*"]) });
   assert.ok([200, 201].includes(back.status), JSON.stringify(back.body));
 });

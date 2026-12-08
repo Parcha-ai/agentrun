@@ -20,7 +20,9 @@ import { textUpTo } from "./answer-text.js";
 import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { FAL_KEY_ENV, falRouteOf, falStartWords } from "./fal-gateway.js";
-import { FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
+import { FAL_FEATURED, FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
+
+export { FAL_FEATURED } from "./fal-gateway-models.js";
 import { falPricedBy } from "./fal-price.js";
 
 /** fal's public model catalog. */
@@ -51,18 +53,6 @@ export type FalCatalogModel = { id: string; name: string; category: string; feat
 export type FalOfferedModel = FalCatalogModel & { priced_by: "length" | "count" };
 export type FalCatalogPage = { models: FalCatalogModel[]; next_cursor?: string };
 
-/** The featured order, led by the picker on a server's own fal key: one or two of each kind, every one fal lists and serve
- *  prices end to end: its unit is decided in fal-price.ts's table or read in its test, and a minimal job of it is held. A choice of what to show first, nothing more: any model
- *  fal's catalog offers whose rate is decided can be picked. */
-export const FAL_FEATURED: readonly Omit<FalCatalogModel, "featured">[] = [
-  { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image" },
-  { id: "fal-ai/nano-banana-2", name: "Nano Banana 2", category: "text-to-image" },
-  { id: "fal-ai/nano-banana-2/edit", name: "Nano Banana 2", category: "image-to-image" },
-  { id: "fal-ai/veo3.1/fast", name: "Veo 3.1 Fast", category: "text-to-video" },
-  { id: "fal-ai/kling-video/v3/pro/image-to-video", name: "Kling Video v3 Image to Video [Pro]", category: "image-to-video" },
-  { id: "fal-ai/elevenlabs/music", name: "Elevenlabs Music", category: "text-to-audio" },
-  { id: "fal-ai/elevenlabs/tts/eleven-v3", name: "Elevenlabs Tts Eleven V3", category: "text-to-audio" },
-];
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown, max: number): string | undefined => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined);

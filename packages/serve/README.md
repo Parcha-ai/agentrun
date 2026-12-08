@@ -2738,7 +2738,9 @@ holds the fal key, charges the run's key for the job, and bills it beside the ru
 is used in its place.
 
 - **The agent's models.** An agent lists the models it may use in its own tool settings,
-  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). A model not listed is refused unsent. Each
+  `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`), or as `["*"]` for any fal model the server
+  can price: each job of one is priced from its input, or refused unsent, as a listed model's is. `"*"` stands alone; a
+  list that names it beside an id is refused at its save. A model not listed is refused unsent. Each
   id reaches its own route alone (`/fal-submit/<model>`): an id with `%`, a dot or empty segment, a query or a trailing
   slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,

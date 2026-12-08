@@ -46,7 +46,7 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { clip, URL_MAX } from "@parcha/agentrun-web/server";
 import { extensionOf, typeOf } from "./file-types.js";
-import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
+import { FAL_FEATURED, FAL_PRICES_ENV, FAL_TOOL, falAnyModel, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import type { InputIssue } from "./errors.js";
 import { falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -201,6 +201,8 @@ const OTHERS_NAMED = 20;
  *  operator price list does not read, none), in words a refusal ends with, so the next call can pick one that runs; none,
  *  undefined. */
 function othersWords(deps: FalJobDeps, model: string): string | undefined {
+  // An agent that may run any model has no list of others to name.
+  if (falAnyModel(deps.models)) return undefined;
   const others = listed(deps.models).filter((id) => id !== model && (deps.route === "direct" || typeof operatorPrice(deps.prices, id) !== "object"));
   if (!others.length) return undefined;
   const named = others.slice(0, OTHERS_NAMED).join(", ");
@@ -464,7 +466,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const idIssue = falModelIdIssue(given.model);
   if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
   const list = listed(deps.models);
-  if (!list.includes(model)) {
+  // ["*"]: any model this server can price; the pricer below prices each job or refuses it unsent.
+  if (!falAnyModel(deps.models) && !list.includes(model)) {
     return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
   }
   if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL) a run's key may go to, which fal runs through. Nothing was sent." };
@@ -638,7 +641,9 @@ export function falDescription(models: FalJobDeps["models"], route: FalRoute = "
     const usd = operatorPrice(prices, id);
     return typeof usd === "number" ? `${id} (${money(usd)})` : usd ? `${id} (no price on this server: refused)` : `${id} (fal's price for its input)`;
   };
-  const names = list.length ? list.map(priceOf).join(", ") : "none: this agent lists no fal models, so every call is refused";
+  const names = falAnyModel(models)
+    ? `any fal model this server can price (an image, video or audio model whose price it can work out from the job's input; GET /v2/settings/fal/models lists them), such as ${FAL_FEATURED.map((model) => model.id).join(", ")}`
+    : list.length ? list.map(priceOf).join(", ") : "none: this agent lists no fal models, so every call is refused";
   const how = route === "direct"
     ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent"
     : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request, at fal's price for its input unless the model's price of one job is named below, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent";

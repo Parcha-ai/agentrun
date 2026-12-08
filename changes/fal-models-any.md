@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+An agent's fal models can now be `["*"]`: any fal model the server can price. With `tool_settings.fal.models: ["*"]`, the `fal` tool takes any model id. Each job is still priced from its input at fal's price (or the operator's price where one is set), and a job whose price can't be worked out is refused before anything is sent, so the run's cap and holds work as they do for a listed model. `"*"` must stand alone: a list such as `["*", "fal-ai/flux/schnell"]` is refused when the agent is saved, with the reason. Creating or updating an agent, an inline run's agent, a template's `tool_policy.fal.models` and a package export all keep `["*"]` as written. The tool's description says the agent may use any model the server can price, names the featured models as examples, and points to `GET /v2/settings/fal/models` rather than listing every id. In the console, the fal section offers "Any fal model (priced at fal's rate)", which saves `["*"]`; picking a specific model afterwards replaces it.

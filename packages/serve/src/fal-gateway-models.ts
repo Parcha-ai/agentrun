@@ -6,6 +6,27 @@ import type { InputIssue } from "./errors.js";
 
 /** The built-in tool that makes one fal job through the model gateway on the run's own model key (fal-gateway.ts). */
 export const FAL_TOOL = "fal";
+/** The single entry of an agent's fal models that stands for any fal model this server can price (["*"]): its tool admits
+ *  any model id, and each job is priced, or refused unsent, as a listed model's is. It stands alone, never beside ids. */
+export const FAL_ANY_MODEL = "*";
+/** Whether `models` is the single entry FAL_ANY_MODEL. */
+export const falAnyModel = (models: unknown): boolean => Array.isArray(models) && models.length === 1 && models[0] === FAL_ANY_MODEL;
+/** Why a list that names FAL_ANY_MODEL beside anything else is refused. */
+const anyAlone = (at: string): string => `${at}: "*" stands alone, for any fal model this server can price: write ["*"], or list fal model ids without it`;
+
+/** The featured order, led by the picker on a server's own fal key: one or two of each kind, every one fal lists and serve
+ *  prices end to end: its unit is decided in fal-price.ts's table or read in its test, and a minimal job of it is held. A choice of what to show first, nothing more: any model
+ *  fal's catalog offers whose rate is decided can be picked. */
+export const FAL_FEATURED: readonly { id: string; name: string; category: string }[] = [
+  { id: "fal-ai/flux/schnell", name: "FLUX.1 [schnell]", category: "text-to-image" },
+  { id: "fal-ai/nano-banana-2", name: "Nano Banana 2", category: "text-to-image" },
+  { id: "fal-ai/nano-banana-2/edit", name: "Nano Banana 2", category: "image-to-image" },
+  { id: "fal-ai/veo3.1/fast", name: "Veo 3.1 Fast", category: "text-to-video" },
+  { id: "fal-ai/kling-video/v3/pro/image-to-video", name: "Kling Video v3 Image to Video [Pro]", category: "image-to-video" },
+  { id: "fal-ai/elevenlabs/music", name: "Elevenlabs Music", category: "text-to-audio" },
+  { id: "fal-ai/elevenlabs/tts/eleven-v3", name: "Elevenlabs Tts Eleven V3", category: "text-to-audio" },
+];
+
 /** The most models an agent lists. */
 export const FAL_MODELS_MAX = 200;
 /** The most one job may be priced at, in USD: a price past it is a typo, not a model. */
@@ -41,6 +62,7 @@ export const FAL_PRICES_MAX = 1000;
 export function falModelsIssues(value: unknown, at: string): InputIssue[] {
   const example = `["fal-ai/flux/schnell"]`;
   if (Array.isArray(value)) {
+    if (value.includes(FAL_ANY_MODEL)) return value.length === 1 ? [] : [{ field: at, reason: "not_an_option", message: anyAlone(at) }];
     if (value.length === 0) return [{ field: at, reason: "not_an_option", message: `${at} lists at least one model, such as ${example}; leave it out for none` }];
     if (value.length > FAL_MODELS_MAX) return [{ field: at, reason: "not_an_option", message: `${at} lists at most ${FAL_MODELS_MAX} models` }];
     return value.flatMap((id, index): InputIssue[] => {
@@ -50,6 +72,7 @@ export function falModelsIssues(value: unknown, at: string): InputIssue[] {
     });
   }
   if (typeof value !== "object" || value === null) return [{ field: at, reason: "wrong_type", message: `${at} is a list of fal model ids, such as ${example}` }];
+  if (Object.hasOwn(value, FAL_ANY_MODEL)) return [{ field: at, reason: "not_an_option", message: anyAlone(at) }];
   const entries = Object.entries(value);
   if (entries.length === 0) return [{ field: at, reason: "not_an_option", message: `${at} lists at least one model, such as ${example}; leave it out for none` }];
   if (entries.length > FAL_MODELS_MAX) return [{ field: at, reason: "not_an_option", message: `${at} lists at most ${FAL_MODELS_MAX} models` }];
