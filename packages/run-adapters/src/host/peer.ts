@@ -16,7 +16,8 @@
 //    that is anything else, a child that has exec'd and kept it included, is refused at once.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
-//    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
+//    (this process and its parents aside, and the processes its launcher started beside it, named by that launcher and
+//    pinned: trustHostPeers). A pin of another session that hides its files counts: it could be the caller.
 //  - No holder at all is a refusal.
 //
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
@@ -439,6 +440,56 @@ async function hostChain(): Promise<ProcessPin[]> {
   return chain;
 }
 
+/** The processes this host's launcher started beside it, each pinned as it was when the host took them in
+ *  (trustHostPeers): none until then. */
+let hostPeers: readonly ProcessPin[] = [];
+
+/** The most processes a launcher may name (launcherPeers). */
+const LAUNCHER_PEERS_MOST = 8;
+
+/**
+ * `pids`, named by this process's launcher (the parent of its parent) as processes it started beside this one, each
+ * pinned by its start time, or why they are refused. Each must have started no later than this process (a process
+ * started after it, such as a session's own, can't be one), and its parent must be the launcher or another of `pids`,
+ * whose own parent leads back to the launcher: a branch the launcher started. The pins are read from /proc here, never
+ * taken from whoever named the pids.
+ */
+export async function launcherPeers(pids: readonly number[]): Promise<{ pins: ProcessPin[] } | { refused: string }> {
+  if (pids.length === 0 || pids.length > LAUNCHER_PEERS_MOST) return { refused: `${pids.length} pids, not 1 to ${LAUNCHER_PEERS_MOST}` };
+  if (pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 1) || new Set(pids).size < pids.length) return { refused: "a pid that is not a process's, or one named twice" };
+  const own = await statOf(process.pid);
+  const parent = own ? await statOf(own.ppid) : undefined;
+  if (!own || !parent) return { refused: "this process's own parents can't be read" };
+  const launcher = parent.ppid;
+  if (pids.includes(process.pid) || pids.includes(own.ppid) || pids.includes(launcher)) return { refused: "a pid of this process's own chain" };
+  const stats = new Map<number, { ppid: number; start: string }>();
+  for (const pid of pids) {
+    const stat = await statOf(pid);
+    if (!stat) return { refused: `${pid} can't be read` };
+    if (BigInt(stat.start) > BigInt(own.start)) return { refused: `${pid} started after this process` };
+    stats.set(pid, stat);
+  }
+  for (const pid of pids) {
+    // Up through the named pids to the launcher; a parent outside them and not the launcher, or a loop, refuses.
+    let at = pid;
+    for (let hops = 0; ; hops += 1) {
+      const up = stats.get(at)!.ppid;
+      if (up === launcher) break;
+      if (!stats.has(up) || hops >= pids.length) return { refused: `${pid} is not a branch the launcher started` };
+      at = up;
+    }
+  }
+  // Read again: a pid that ended and was taken by another process while these were read is not the one first read.
+  for (const pid of pids) if ((await statOf(pid))?.start !== stats.get(pid)!.start) return { refused: `${pid} changed while it was read` };
+  return { pins: pids.map((pid) => ({ pid, start: stats.get(pid)!.start })) };
+}
+
+/** The processes beside this one the check may let hide their files, as this one and its parents (hostChain): each
+ *  matched by its pid and its start time at every verdict, so a later process that takes the pid is not it. */
+export function trustHostPeers(pins: readonly ProcessPin[]): void {
+  hostPeers = pins.map(({ pid, start }) => ({ pid, start }));
+}
+
 /** O_CLOEXEC, in the octal flags /proc/<pid>/fdinfo/<fd> shows. */
 const O_CLOEXEC = 0o2000000;
 
@@ -539,8 +590,8 @@ export interface PeerVerdict {
   readonly holders: readonly ProcessPin[];
   /** The processes of the user that hide their files and are no pin and not the host (step unreadable-unknown-pid). */
   readonly unknown: readonly ProcessPin[];
-  /** The host the check let hide its files: this process and each of its parents, as read for this verdict (step
-   *  unreadable-unknown-pid). */
+  /** The host the check let hide its files: this process and each of its parents, as read for this verdict, then the
+   *  processes its launcher started beside it (trustHostPeers) (step unreadable-unknown-pid). */
   readonly host?: readonly ProcessPin[];
   /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
   readonly rescans?: number;
@@ -727,7 +778,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   const close = await scan(true);
   if (close.stranger) return refused(close.held);
   if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
-  const host = await hostChain();
+  const host = [...(await hostChain()), ...hostPeers];
   const trusted = [...live, ...host];
   const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
   if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, host, ...looked() };

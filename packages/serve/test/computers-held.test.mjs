@@ -83,6 +83,7 @@ test("POST /computers/held falls back past a provider at capacity, saying what i
   const ran = await server.api("POST", `/computers/held/${got.id}/call`, { method: "exec.run", params: { argv: ["sh", "-c", "echo hi"], timeoutMs: 5_000 } });
   assert.equal(ran.status, 200, JSON.stringify(ran.body));
   assert.deepEqual([ran.body.ok, Buffer.from(ran.body.value.stdout, "base64").toString()], [true, "ran sh -c echo hi\n"], "the computer's answer verbatim");
+  assert.deepEqual(seam.boxes.at(-1).calls.filter(([method]) => method === "exec.run").at(-1)?.[1], { argv: ["sh", "-c", "echo hi"], timeoutMs: 5_000 }, "an unsized computer's call goes as sent: no size env");
   const unknown = await server.api("POST", `/computers/held/${got.id}/call`, { method: "no.such" });
   assert.equal(unknown.status, 422, "a method the protocol does not have");
 
@@ -456,8 +457,9 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   assert.deepEqual(plain.modal.sizes.gpus.find((one) => one.type === "T4"), { type: "T4", max: 8, per_gpu: null }, "Modal's GPU computer: its CPUs and memory the range's");
   assert.deepEqual(plain.daytona.sizes.gpus, [{ type: "H100", max: 1, per_gpu: { cpus: 16, memory_gb: 100, disk_gb: 400 } }]);
   assert.deepEqual(plain.daytona.sizes.types.map((one) => [one.name, one.via, one.cpus, one.memory_gb]), [["daytona-small", "configuration", 1, 1], ["daytona-medium", "configuration", 2, 4], ["daytona-large", "configuration", 4, 8], ["default", "default", 1, 1]]);
+  assert.deepEqual(plain.daytona.images, [], "a sized exact type is a size, said under sizes alone: its pinned snapshot is no image to choose");
   assert.deepEqual(plain.e2b.sizes, { range: null, types: [], gpus: [], unsized: "an E2B sandbox has the size its template was built with, and its create takes no other" });
-  assert.deepEqual([plain.modal.size, plain.e2b.size, plain.daytona.size], [null, null, { via: "default", name: "default", cpus: 1, memory_gb: 1 }], "none asked: the provider's own, where it is known");
+  assert.deepEqual([plain.modal.size, plain.e2b.size, plain.daytona.size], [{ via: "default", name: "default", cpus: 2, memory_gb: 4 }, null, { via: "default", name: "default", cpus: 1, memory_gb: 1 }], "none asked: the provider's own, where it is known");
 
   const big = await ask({ kind: "sandbox", cpus: "8", memory_gb: "16" });
   assert.deepEqual(big.picks.map((one) => [one.provider, one.size]), [["modal", { via: "range", cpus: 8, memory_gb: 16 }]]);
@@ -559,6 +561,35 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
   assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
+  // Daytona's default snapshot: 1 CPU, 1 GB (descriptors/daytona.ts sizes.sandbox.default). Modal's create with no
+  // CPUs or memory asked: 2 CPUs, 4 GiB (modal.ts create, DEFAULT_CPUS and DEFAULT_MEMORY_MB).
+  for (const [provider, size] of [["daytona", { via: "default", name: "default", cpus: 1, memory_gb: 1 }], ["modal", { via: "default", name: "default", cpus: 2, memory_gb: 4 }]]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider } });
+    assert.deepEqual([got.status, got.body.provider, got.body.size, got.body.size_file], [201, provider, size, SIZE_FILE], `${provider}: ${JSON.stringify(got.body)}`);
+    assert.deepEqual(routes.computerCalls.map((one) => [one.method, one.params.path, JSON.parse(Buffer.from(one.params.data, "base64").toString())]), [["files.write", SIZE_FILE, size]], `${provider}: its default size, written once`);
+    assert.deepEqual(sizeEnv(got.body.size), { AGENTRUN_CPUS: String(size.cpus), AGENTRUN_MEMORY_MB: String(size.memory_gb * 1024), AGENTRUN_SIZE: "default" }, `${provider}: its commands' env follows it`);
+    const read = (await routes.route("getHeldComputer", { id: got.body.id })).body;
+    assert.deepEqual([read.size, read.size_file], [size, SIZE_FILE], `${provider}: its read says it too`);
+  }
+  // A Modal GPU computer with no size asked: its create sizes it as any other (modal.ts create sets cpus and memory from
+  // DEFAULT_CPUS and DEFAULT_MEMORY_MB before it looks at the GPU), and its range sizes GPU computers too (no per_gpu).
+  const gpu = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const t4 = await gpu.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { gpu: { type: "T4", count: 1 } } } });
+  const modalDefault = { via: "default", name: "default", cpus: 2, memory_gb: 4 };
+  assert.deepEqual([t4.status, t4.body.gpu, t4.body.size, t4.body.size_file], [201, { type: "T4", count: 1 }, modalDefault, SIZE_FILE], `a Modal GPU computer: ${JSON.stringify(t4.body)}`);
+  assert.deepEqual(gpu.bodies[0].definition.computer, { kind: "sandbox", provider: "modal", gpu: { type: "T4", count: 1 } }, "nothing asked of its create: the default is what it makes");
+  assert.deepEqual(gpu.computerCalls.map((one) => JSON.parse(Buffer.from(one.params.data, "base64").toString())), [modalDefault], "its default size, written");
+  // Daytona's GPU computer keeps the size its GPU snapshot fixes (per_gpu), not the sandbox default.
+  const daytonaGpu = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
+  const h100 = await daytonaGpu.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { gpu: { type: "H100", count: 1 } } } });
+  assert.deepEqual(h100.body.size, { via: "default", name: "1xH100", cpus: 16, memory_gb: 100, disk_gb: 400 }, JSON.stringify(h100.body));
+  const e2b = fakeRoutes({ script: { e2b: [UP] }, kind: "sandbox", ready: ["e2b"], providers: async () => PROVIDERS, table: [] });
+  const plain = await e2b.route("startHeldComputer", { body: { kind: "sandbox", provider: "e2b" } });
+  assert.deepEqual([plain.body.size, plain.body.size_file, e2b.computerCalls.length], [null, null, 0], "E2B declares no size it gives: none said, nothing written");
 });
 
 test("a sized start answered 202 (wait: false) gets its size file once: the first read that finds it up writes it (a GET of its id, or a retry under its key, as computers_start's), and every read after answers size_file and writes nothing", async () => {
@@ -670,7 +701,7 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
   const plain = await ask({ kind: "sandbox" });
   const images = Object.fromEntries(plain.picks.map((one) => [one.provider, one.images]));
-  assert.deepEqual([images.e2b, images.daytona, images.modal], [["my-template"], ["my-snapshot", "daytona-small", "daytona-medium", "daytona-large"], []], JSON.stringify(images));
+  assert.deepEqual([images.e2b, images.daytona, images.modal], [["my-template"], ["my-snapshot"], []], `the operator's snapshot an image, the sized types sizes alone: ${JSON.stringify(images)}`);
   assert.deepEqual(plain.picks.find((one) => one.provider === "daytona").gpu.images, ["daytona-gpu", "default"], "the images its GPU computers start from");
   const template = await ask({ kind: "sandbox", image: "my-template" });
   assert.deepEqual(template.picks.map((one) => [one.provider, one.isolation, one.images]), [["e2b", "microvm", ["my-template"]]], JSON.stringify(template));

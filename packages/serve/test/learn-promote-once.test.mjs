@@ -674,13 +674,13 @@ test("AQ-20 (i): a correction after the promotion holds `answer`: run-3 goes to 
   const revised = await revisedBy(w, "run-3");
   assert.match(revised ?? "", /^[0-9a-f]{16}$/, "run-3 kept the revision");
   assert.notEqual(revised, DIGEST);
-  // The revision is checked first: the agent keeps the runs until its replays decide it.
-  const fourth = await w.start("run-4", "What is three times fourteen");
-  assert.equal(fourth.metrics?.path, "agent", `the revision is not served before its replay: ${JSON.stringify(fourth.metrics)}`);
-  assert.equal((await recordAt(w, revised)).decided, "replaying");
+  // The revision is checked first, from run-3's end (runner/promotion.ts checkWritten): replayed, and decided once its
+  // replays end, with no other run; the next run is the revision's.
+  assert.ok(["replaying", "promote"].includes((await recordAt(w, revised))?.decided), "its check started at run-3's end");
   await w.replaysEnded(10);
-  const fifth = await w.start("run-5", "What is fourteen times three");
-  assert.deepEqual([fifth.metrics?.path, fifth.metrics?.workflow_digest], ["workflow", revised], `the revision serves once its replay passed: ${JSON.stringify(fifth.metrics)}`);
+  await until(async () => (await recordAt(w, revised))?.decided === "promote", "the revision promoted once its replays passed");
+  const fourth = await w.start("run-4", "What is three times fourteen");
+  assert.deepEqual([fourth.metrics?.path, fourth.metrics?.workflow_digest], ["workflow", revised], `the revision serves once its replay passed: ${JSON.stringify(fourth.metrics)}`);
   assert.deepEqual((await decisions(w.server)).slice(-4), [[DIGEST, "promote"], [DIGEST, "hold"], [revised, "replaying"], [revised, "promote"]]);
 });
 

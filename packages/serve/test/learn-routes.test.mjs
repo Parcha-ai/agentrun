@@ -54,8 +54,9 @@ test("a person sees what the agent learned and controls it: the view, the log by
   assert.equal((await api("GET", `/runs/${plainRun}/learning/diff`)).status, 404);
   assert.equal((await api("GET", "/agents/nobody/learning")).status, 404);
 
-  // Run 1 compiles the job into a workflow draft; run 2, the draft kept, has nothing new to keep.
-  await made(api, learner(id, { learning: { compile_after: 1 } }));
+  // Run 1 compiles the job into a workflow draft; run 2, the draft kept, has nothing new to keep. The draft's check waits
+  // for serve_after 3 runs (draft_after under it), so no check of it runs here and none asks a recompile.
+  await made(api, learner(id, { learning: { draft_after: 1, serve_after: 3 } }));
   const one = await started(api, id);
   const first = await ended(api, one);
   settled(first.view, first.rows, "merged");
@@ -71,7 +72,7 @@ test("a person sees what the agent learned and controls it: the view, the log by
   assert.equal(view.main, main1);
   assert.equal(view.corrections, "");
   const size = async (path) => Buffer.byteLength(await textOf(path), "utf8");
-  assert.deepEqual(view.workflows, [{ name: "answer", file: FLOW, readme: README, description: DESCRIPTION, status: "checking", run: one, bytes: await size(FLOW), etag: await blob(README), last_change: { kind: "learned", by: "run", at: view.workflows[0]?.last_change?.at } }]);
+  assert.deepEqual(view.workflows, [{ name: "answer", file: FLOW, readme: README, description: DESCRIPTION, status: "checking", run: one, bytes: await size(FLOW), etag: await blob(README), needs_runs: 1, last_change: { kind: "learned", by: "run", at: view.workflows[0]?.last_change?.at } }]);
   assert.ok(!Number.isNaN(Date.parse(view.workflows[0].last_change.at)));
   assert.deepEqual(view.log.items.map((item) => [item.by, item.commit, item.files]), [[{ run: one }, main1, [README, FLOW]]]);
   assert.equal(view.log.total, 1);
@@ -155,7 +156,7 @@ test("a person sees what the agent learned and controls it: the view, the log by
 test("a restarted server counts an agent's runs that tried to learn from the store, as GET /stats does: its view's counts read with runs/ unreadable", { timeout: 180_000 }, async (t) => {
   const first = await serve(t, { learning: "on", faux: LEARN });
   const { data } = first;
-  await made(first.api, learner("counted", { learning: { compile_after: 1 } }));
+  await made(first.api, learner("counted", { learning: { draft_after: 1, serve_after: 3 } }));
   const merged = await ended(first.api, await started(first.api, "counted"));
   settled(merged.view, merged.rows, "merged");
   // The second run, its draft kept, has nothing new to keep: its learning is dropped as empty.

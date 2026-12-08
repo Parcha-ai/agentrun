@@ -266,16 +266,18 @@ function startAsk(body: Json): StartAsk {
 /** What a provider offers a computer of `kind` with `needs`, as its configuration the needs' image selects declares it:
  *  its isolation (its GPUs' where GPUs are asked and they say one), its GPUs (types and the most one computer has, and
  *  the images a GPU computer starts from where the provider takes no other; null for none) and the images `image` may
- *  name (imageChoicesOf: the operator's here first; none, the kind's default alone).
+ *  name (imageChoicesOf: the operator's here first; none, the kind's default alone), less a sized exact type's pinned
+ *  image (Daytona's daytona-medium snapshot), which is a size, said under `sizes` alone.
  *  `entry` as this server has it (namedImage: the image its operator names, selecting as no image does). */
 function offersOf(entry: ProviderEntry | undefined, kind: ComputerSettingKind, needs: Needs): Json {
   const serving = (entry?.capabilities ?? []).filter((one) => servingRefusals(one, kind).length === 0);
   const configuration = configurationOf(serving, entry ? selectingImage(entry, needs.image) : needs.image, entry?.defaultImage?.[kind]);
   const gpu = configuration?.gpu;
+  const imaged = serving.filter((one) => one.type === undefined || one.size === undefined);
   return {
     isolation: (needs.gpu !== undefined ? gpu?.isolation : undefined) ?? configuration?.isolation ?? null,
     gpu: gpu === undefined ? null : { types: [...gpu.types], max: gpu.max, ...(gpu.isolation === undefined ? {} : { isolation: gpu.isolation }), ...(gpu.images === undefined ? {} : { images: [...gpu.images] }) },
-    images: entry ? imageChoicesOf(entry, serving, kind) : [],
+    images: entry ? imageChoicesOf(entry, imaged, kind) : [],
     sizes: entry ? sizesOf(entry, kind, needs.image) : null,
   };
 }
@@ -295,7 +297,8 @@ function sizeJson(fit: SizeFit | undefined): Json | null {
  *  calls run as that user, and /etc is root's. */
 export const SIZE_FILE = `${WORK}/.agentrun/size`;
 
-/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec):
+/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec, and a
+ *  call's exec.run and process.start, computer-exec.ts sizedCall):
  *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
  *  and AGENTRUN_SIZE (its name), each where the size says it; none for none known. */
 export function sizeEnv(size: Json | null): Record<string, string> {
@@ -559,7 +562,8 @@ function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
 /** The size a computer of `kind` on `entry` gets for `needs`: the router's fit (`fit`) where a size is asked; else the
  *  size of the exact type its image selected (`type`, the router's setting), where it declares one; else its provider's
  *  own default, where its catalog says it: a GPU computer's, what comes with its GPUs where the provider fixes that
- *  (perGpu), else none known; any other's, the catalog's default size. */
+ *  (perGpu), else the catalog's default size where its range sizes GPU computers too, else none known; any other's, the
+ *  catalog's default size. */
 function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fit: SizeFit | undefined, type: string | undefined): SizeFit | undefined {
   if (fit !== undefined || asksSize(needs) || !isSized(kind)) return fit;
   const typed = type === undefined ? undefined : entry.capabilities.find((one) => one.type === type)?.size;
@@ -568,7 +572,9 @@ function gotOf(entry: ProviderEntry, kind: ComputerSettingKind, needs: Needs, fi
   const { gpu } = needs;
   if (gpu === undefined) return catalog.types.find((one) => one.via === "default");
   const per = catalog.gpus?.find((one) => one.type === gpu.type)?.perGpu;
-  return per === undefined ? undefined : { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  if (per !== undefined) return { via: "default", name: `${gpu.count}x${gpu.type}`, cpus: per.cpus * gpu.count, memoryGb: per.memoryGb * gpu.count, diskGb: per.diskGb * gpu.count };
+  // A provider whose range sizes its GPU computers too (Modal) makes one asked no size at its default, as any other.
+  return catalog.range === undefined ? undefined : catalog.types.find((one) => one.via === "default");
 }
 
 /** What an attempt on `entry` starts, for `needs` (offerOf, as the router read it): the image and GPUs its run names (an
