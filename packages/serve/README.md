@@ -6452,11 +6452,12 @@ AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
 Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
 deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:
 
-- An agentic agent's `output_schema` may name, in the root keyword `x-artifact`, one root string field. A Markdown string
+- An agentic agent's `output_schema` may name, in the root keyword `x-artifact`, one string field: a root property, or
+  one under object properties named with dots (`film.path`), never one inside an array. A Markdown string
   (`contentMediaType: "text/markdown"`) is the report itself; any other string is the path of one of the run's files
   (`"x-artifact": "video_path"` with `video_path: "media/launch.mp4"`). Without it, the first Markdown field is the
   report, and a schema with none names nothing (`main` null: its fields are the answer). A save refuses an `x-artifact`
-  that names no root string property (`422`, field `definition.output_schema.x-artifact`).
+  that names no string property (`422`, field `definition.output_schema.x-artifact`).
 - An agent with no `output_schema`: its `final_answer` is the report (`field` `final_answer`).
 - A workflow: its terminal artifact node's file (`field` `artifact`), else its report node's `report_markdown`.
 

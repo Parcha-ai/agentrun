@@ -9,8 +9,9 @@ import { typeOf } from "./file-types.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The output-schema annotation naming the root field that holds the run's main artifact: a Markdown string
- *  (`contentMediaType: text/markdown`), the report itself, or any other string, the path of one of the run's files. */
+/** The output-schema annotation naming the field that holds the run's main artifact: a Markdown string
+ *  (`contentMediaType: text/markdown`), the report itself, or any other string, the path of one of the run's files. The
+ *  field is a root property, or one under object properties named with dots (`film.path`); never inside an array. */
 export const X_ARTIFACT = "x-artifact";
 
 /** What a console renders a main artifact as. A closed set: a new kind is a change to the schema, never a new value. */
@@ -48,14 +49,36 @@ const SLIDES = /\.(pptx|ppt|key|odp)$/i;
 const stringTyped = (shape: unknown): boolean => isObject(shape) && (shape.type === "string" || (Array.isArray(shape.type) && shape.type.includes("string")));
 const markdownTyped = (shape: unknown): boolean => isObject(shape) && shape.contentMediaType === MARKDOWN;
 
-/** Why `schema`'s `x-artifact` is not the name of one root string property; undefined when it is, or absent. */
+/** The steps from the root to field `named`: the root property of that very name, else its dotted parts. */
+const stepsOf = (properties: Record<string, unknown>, named: string): string[] => (Object.hasOwn(properties, named) ? [named] : named.split("."));
+
+/** The schema of field `named` (artifactProblem's grammar): undefined when an object property on the way has none. */
+function shapeAt(schema: Record<string, unknown>, named: string): unknown {
+  let shape: unknown = schema;
+  for (const step of stepsOf(isObject(schema.properties) ? schema.properties : {}, named)) {
+    const properties = isObject(shape) && isObject(shape.properties) ? shape.properties : undefined;
+    if (properties === undefined || !Object.hasOwn(properties, step)) return undefined;
+    shape = properties[step];
+  }
+  return shape;
+}
+
+/** The value of field `named` in `output`, read as shapeAt reads the schema. */
+function valueAt(output: Record<string, unknown>, schema: Record<string, unknown>, named: string): unknown {
+  let value: unknown = output;
+  for (const step of stepsOf(isObject(schema.properties) ? schema.properties : {}, named)) value = isObject(value) ? value[step] : undefined;
+  return value;
+}
+
+/** Why `schema`'s `x-artifact` is not the name of one string property (at the root, or under object properties, with
+ *  dots: `film.path`); undefined when it is, or absent. */
 export function artifactProblem(schema: Record<string, unknown>): string | undefined {
   const named = schema[X_ARTIFACT];
   if (named === undefined) return undefined;
-  if (typeof named !== "string" || named === "") return "is the name of one of the root's properties";
-  const properties = isObject(schema.properties) ? schema.properties : {};
-  if (!Object.hasOwn(properties, named)) return `names ${JSON.stringify(named)}, which the root's properties have no field for`;
-  return stringTyped(properties[named]) ? undefined : `names ${JSON.stringify(named)}, which is not a string: it holds a report's Markdown or a run file's path`;
+  if (typeof named !== "string" || named === "") return "is the name of one of the output's properties (film.path for one under film)";
+  const shape = shapeAt(schema, named);
+  if (shape === undefined) return `names ${JSON.stringify(named)}, which the schema's properties have no field for`;
+  return stringTyped(shape) ? undefined : `names ${JSON.stringify(named)}, which is not a string: it holds a report's Markdown or a run file's path`;
 }
 
 /** The kind a run file at `path` renders as, by its extension. */
@@ -189,12 +212,13 @@ export function runArtifactOf(run: { readonly kind: "agentic" | "workflow"; read
   // The report the run's other deliverables are embedded in: the named field when it is Markdown, else the first
   // Markdown field.
   const named = typeof schema[X_ARTIFACT] === "string" && artifactProblem(schema) === undefined ? (schema[X_ARTIFACT] as string) : undefined;
-  const markdownField = named !== undefined && markdownTyped(properties[named]) ? named : Object.keys(properties).find((name) => markdownTyped(properties[name]));
-  const text = markdownField !== undefined && typeof out[markdownField] === "string" ? (out[markdownField] as string) : undefined;
+  const markdownField = named !== undefined && markdownTyped(shapeAt(schema, named)) ? named : Object.keys(properties).find((name) => markdownTyped(properties[name]));
+  const markdownText = markdownField === undefined ? undefined : valueAt(out, schema, markdownField);
+  const text = typeof markdownText === "string" ? markdownText : undefined;
   const embeds = text ? embedsOf(text) : [];
-  const title = (name: string) => (isObject(properties[name]) ? (properties[name] as Record<string, unknown>).title : undefined);
+  const title = (name: string) => { const shape = shapeAt(schema, name); return isObject(shape) ? shape.title : undefined; };
   if (named !== undefined && named !== markdownField) {
-    const { main, problem } = fileArtifact(out[named], named, title(named));
+    const { main, problem } = fileArtifact(valueAt(out, schema, named), named, title(named));
     return { main, embeds, problem };
   }
   if (markdownField !== undefined && text !== undefined && text.trim() !== "") return { main: report(markdownField, title(markdownField)), embeds, problem: null };

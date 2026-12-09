@@ -19,14 +19,27 @@ const VIDEO = {
   [X_ARTIFACT]: "video_path",
 };
 const NONE = { main: null, embeds: [], problem: null };
+/** A schema whose finished file is under an object property, film.path, beside its parts in an array. */
+const FILM = {
+  type: "object",
+  properties: {
+    film: { type: "object", properties: { path: { type: ["string", "null"], title: "The film" }, seconds: { type: "number" } } },
+    files: { type: "array", items: { type: "object", properties: { saved_path: { type: "string" } } } },
+    report_markdown: { type: "string", contentMediaType: "text/markdown" },
+  },
+};
 
-test("x-artifact names one root string property: anything else is refused, said in words", () => {
+test("x-artifact names one string property, at the root or under object properties (film.path): anything else is refused, said in words", () => {
   assert.equal(artifactProblem(VIDEO), undefined);
   assert.equal(artifactProblem({ ...VIDEO, [X_ARTIFACT]: undefined }), undefined, "absent is fine");
   assert.equal(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "report_markdown" }), undefined, "a Markdown field: the report itself");
-  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "" }), /is the name of one of the root's properties/);
-  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: ["video_path"] }), /is the name of one of the root's properties/);
-  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "clip" }), /names "clip", which the root's properties have no field for/);
+  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "" }), /is the name of one of the output's properties/);
+  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: ["video_path"] }), /is the name of one of the output's properties/);
+  assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "clip" }), /names "clip", which the schema's properties have no field for/);
+  assert.equal(artifactProblem({ ...FILM, [X_ARTIFACT]: "film.path" }), undefined, "a string under an object property, by its dotted name");
+  assert.match(artifactProblem({ ...FILM, [X_ARTIFACT]: "film.seconds" }), /names "film.seconds", which is not a string/);
+  assert.match(artifactProblem({ ...FILM, [X_ARTIFACT]: "film.nope" }), /no field for/);
+  assert.match(artifactProblem({ ...FILM, [X_ARTIFACT]: "files.saved_path" }), /no field for/, "never inside an array");
   assert.match(artifactProblem({ ...VIDEO, [X_ARTIFACT]: "files" }), /names "files", which is not a string/);
   assert.match(artifactProblem({ type: "object", [X_ARTIFACT]: "video_path" }), /no field for/, "a schema with no properties names none");
 });
@@ -75,6 +88,14 @@ test("x-artifact naming a path: that run file, titled by its field, with the rep
     embeds: ["media/launch.mp4", "media/poster.png"],
     problem: null,
   });
+});
+
+test("x-artifact naming a path under an object property (film.path): that run file, titled by its field; empty, said so", () => {
+  const schema = { ...FILM, [X_ARTIFACT]: "film.path" };
+  const output = { film: { path: "media/film.mp4", seconds: 30 }, files: [{ saved_path: "media/clip-1.mp4" }], report_markdown: "# Film\n\n![The film](media/film.mp4)" };
+  assert.deepEqual(runArtifactOf({ kind: "agentic", schema, output, finalAnswer: "…" }), { main: { kind: "video", path: "media/film.mp4", content_type: "video/mp4", field: "film.path", title: "The film" }, embeds: ["media/film.mp4"], problem: null });
+  assert.deepEqual(runArtifactOf({ kind: "agentic", schema, output: { ...output, film: { path: null, seconds: null } }, finalAnswer: "…" }).problem, { code: "unset", field: "film.path", path: null });
+  assert.deepEqual(runArtifactOf({ kind: "agentic", schema, output: { ...output, film: null }, finalAnswer: "…" }).problem, { code: "unset", field: "film.path", path: null }, "a missing parent is an empty field");
 });
 
 test("a path x-artifact names that isn't shown says why, never another file in its place", () => {
