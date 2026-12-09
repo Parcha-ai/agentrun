@@ -158,8 +158,8 @@ prerequisite for connecting the CLI.
 2. **Connect the CLI.** Check the command and complete device sign-in as described below. The person approves the
    device code for the intended workspace; the CLI saves the credential privately.
 3. **Create or deploy an agent.** After verifying the connected workspace, continue with the appropriate path below.
-   The shared workflow presents relevant live partner free-credit offers with the agent options before asking
-   the person to choose. Claim controls follow explicit confirmation of that agent's exact plan. Account
+   The shared workflow presents relevant live partner free-credit offers alongside the agent options in the
+   host's question tool. Claim controls follow explicit confirmation of that agent's exact plan. Account
    connection, plan confirmation, claiming an offer and starting paid work are distinct actions.
 
 Check the installed CLI before reusing it. Read `~/.agentrun/bin/agentrun help` and confirm it lists `api`, `login`
