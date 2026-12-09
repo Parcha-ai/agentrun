@@ -37,7 +37,7 @@ test("the header's form and its refusals: a run's start alone, from a server tok
 
 test("past the run's limit a send is refused in the limit's words and the meter goes on answering; the run's earlier claims' sends count; with no limit nothing is refused", async () => {
   const entries = [];
-  const { meter, counts, seed } = meterOf({ limits: { per_run: 2 } }, entries);
+  const { meter, counts } = meterOf({ limits: { per_run: 2 } }, entries);
   assert.equal(meter.holds, true, "a meter with a limit holds the browser's sends");
   assert.equal(await meter.admit({ host: "forum.example" }), undefined);
   assert.equal(await meter.admit({ host: "forum.example" }), undefined);
@@ -49,12 +49,11 @@ test("past the run's limit a send is refused in the limit's words and the meter 
   const again = meterOf({ limits: { per_run: 2 } });
   again.seed(entries);
   assert.equal(await again.meter.admit({ host: "forum.example" }), WORDS, "the run's limit holds across its claims");
-  void seed;
 
   // Two sends weighed at once never pass the limit together.
   const raced = meterOf({ limits: { per_run: 1 } });
   const answers = await Promise.all([raced.meter.admit({ host: "a.example" }), raced.meter.admit({ host: "a.example" })]);
-  assert.deepEqual(answers.sort(), [WORDS, undefined].sort());
+  assert.deepEqual(answers.sort(), [WORDS.replace("2 per run", "1 per run"), undefined].sort());
 
   // The operator's note follows the words.
   const noted = meterOf({ limits: { per_run: 1, note: "Ask your admin to raise it." } });
