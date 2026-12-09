@@ -43,6 +43,9 @@ export interface RouteRequest {
 	readonly cpus?: number;
 	readonly memoryGb?: number;
 	readonly persistent?: boolean;
+	/** true: the computer mounts named volumes of its provider's account (ComputerSpec.volumes), so only a configuration
+	 *  that declares volumes gives it. */
+	readonly volumes?: boolean;
 	/** fast: least boot time, then least round trip. cheap: least price an hour (an unknown one after every known), then least boot time. */
 	readonly prefer: "fast" | "cheap";
 	readonly region?: string;
@@ -271,6 +274,8 @@ export function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?
 	}
 	// An agent's own computer starts from its provider's images: one kept between runs is never the caller's build.
 	if (request.persistent === true && caller !== undefined) return { reason: `${entry.label}'s ${kind} kept for an agent between runs starts from its own images, not ${JSON.stringify(caller)}` };
+	if (request.volumes === true && configuration.volumes === undefined) return { reason: `${entry.label}'s ${kind} mounts no named volumes: it declares none` };
+	if (request.volumes === true && configuration.volumes?.refused !== undefined) return { reason: configuration.volumes.refused };
 	return {
 		...(configuration.type !== undefined && configuration.image !== undefined ? { setting: { type: configuration.type, image: configuration.image } } : {}),
 		...(fit === undefined ? {} : { size: fit }),

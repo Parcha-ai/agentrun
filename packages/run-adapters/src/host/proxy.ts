@@ -24,7 +24,7 @@ import { type BilledRequest, CACHE_WARM_MS } from "./overhead.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
 import { providerRefusalOf } from "./responses-end.js";
-import { holderNote, peerCheckable, peerOf, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
+import { holderNote, peerCheckable, peerOf, peerOutcome, pinOf, socketInodeNow, type PeerMode, type PeerVerdict, type ProcessPin } from "./peer.js";
 import { toolCallsIn, toolCallsInBody, type TurnBudget, type TurnSpan } from "../process/turn-budget.js";
 import { capCutOf, capCutTicketOf } from "../process/cap-cuts.js";
 
@@ -932,7 +932,9 @@ export interface ModelProxyOptions {
    *  process that calls the provider), read from Linux's /proc by the connection's socket (peer.ts). The key alone can't
    *  tell them from another process of the same user, which can read the harness's environment. `mode`: `log` (the
    *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
-   *  403. Either way each such connection is logged once, with `session`, and never with a key. `runUid`: the user the
+   *  403. A connection the check can't attribute (no holder can be read, and another process of the user hides its files
+   *  too) is admitted under either mode and logged `unattributed` (peerOutcome). Each such connection is logged once,
+   *  with `session`, and never with a key. `runUid`: the user the
    *  session's processes run as when the host starts them as another user than its own; a socket of that user is admitted
    *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused (under
    *  `log`, logged and admitted). A host that runs its proxy as one user and the harness as another must name that user
@@ -1694,10 +1696,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ? { ok: false, step: "inode-not-found", holders: [], unknown: [] }
           : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, uid, runUid ?? uid)
             .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
-        if (verdict.ok) return true;
-        // One line per connection: the session, the step that refused it, and what /proc said. No key, no header, no body.
-        say(`model proxy (${policy.id}): ${mode === "enforce" ? "refused" : "would refuse"} the session's key from a process that is not the session's (${verdict.step})`, {
-          event: "model_proxy.peer", verdict: mode === "enforce" ? "refused" : "would_refuse", reason: verdict.step,
+        const outcome = peerOutcome(verdict, mode);
+        if (outcome === "admitted") return true;
+        // One line per connection: the session, the outcome and its step, and what /proc said. No key, no header, no body.
+        say(outcome === "unattributed"
+          ? `model proxy (${policy.id}): admitted the session's key from a process the check can't name (${verdict.step})`
+          : `model proxy (${policy.id}): ${outcome === "refused" ? "refused" : "would refuse"} the session's key from a process that is not the session's (${verdict.step})`, {
+          event: "model_proxy.peer", verdict: outcome, reason: verdict.step,
           ...(session !== undefined ? { session } : {}),
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
           holders: await Promise.all(verdict.holders.map(holderNote)),
@@ -1708,7 +1713,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ...(verdict.host ? { host: await Promise.all(verdict.host.map(holderNote)) } : {}),
           ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
         });
-        return mode !== "enforce";
+        return outcome !== "refused";
       })();
       checked.set(socket, admitted);
     }

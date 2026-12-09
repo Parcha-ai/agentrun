@@ -375,6 +375,12 @@ Route: `POST /computers/held/{id}/call`.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 
+### `agentrun computers delete-volume NAME`
+
+Delete a named volume and its files.
+
+Route: `DELETE /computers/volumes/{name}`.
+
 ### `agentrun computers exec ID`
 
 Start a command in the background on a held computer.
@@ -431,6 +437,19 @@ Route: `GET /computers/providers`.
 - `--size STRING` (string): A sandbox's size by name: only providers that have one of that name are picked.
 - `--cpus NUMBER` (number): A sandbox's or a desktop's CPUs at least: only providers whose sizes hold them are picked, each pick's `size` the one it gives.
 - `--memory-gb NUMBER` (number): A sandbox's or a desktop's memory in GB at least, picked as `cpus` is.
+- `--volumes STRING` (string): `true`: only providers that mount named volumes (a start's `needs.volumes`) are picked, every other skipped saying so.
+
+### `agentrun computers push ID`
+
+Push a folder of files onto a held computer.
+
+Route: `POST /computers/held/{id}/push`.
+
+- `--to STRING` (string, required): The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing. It is cleaned (`.` parts, repeated and trailing slashes dropped), so `/app`, `/app/` and `/app/.` are one folder, and the answer's `to` is the cleaned path; one that cleans to `/` is refused.
+- `--ignore STRING` (string): Patterns of names to leave out, comma-separated (`node_modules,*.pyc`), up to 100; the parameter may be repeated too.
+- `--force true|false` (string, one of these): `true`: push even when files_hash is the last push's.
+- `--body JSON|@FILE|-` (application/x-tar, application/gzip, application/octet-stream, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/x-tar, application/gzip, application/octet-stream; any other than JSON is sent as given.
 
 ### `agentrun computers release ID`
 
@@ -454,6 +473,12 @@ Route: `POST /computers/held`.
 - `--name STRING` (string): A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character.
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
+
+### `agentrun computers volumes`
+
+The named volumes computers here mounted.
+
+Route: `GET /computers/volumes`.
 
 ## connectors
 

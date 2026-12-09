@@ -29,12 +29,12 @@ test("agent computer publication compares the exact hold for every prior record 
       for (const changed of [undefined, { ...expected, id: "take-2" }, { ...expected, until: "2026-11-08T05:16:00Z" }]) {
         if (changed === undefined) await store.settings.remove(HOLD);
         else await store.settings.put(HOLD, changed);
-        assert.equal(await store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(expected), next), false);
+        assert.equal(await store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(expected), { kind: "publish", value: next }), false);
         assert.deepEqual(await read(), unchanged);
       }
       await store.settings.put(HOLD, expected);
       clock.now += 1;
-      assert.equal(await store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(expected), next), true);
+      assert.equal(await store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(expected), { kind: "publish", value: next }), true);
       assert.deepEqual(await read(), { value: JSON.stringify(next), updated_at: clock.now });
     }
   }
@@ -42,9 +42,9 @@ test("agent computer publication compares the exact hold for every prior record 
   const exact = (await sql.get("SELECT value FROM settings WHERE key = ?", HOLD)).value;
   const spaced = exact.replace('{"v":1,', '{ "v":1.0, ');
   await sql.run("UPDATE settings SET value = ? WHERE key = ?", spaced, HOLD);
-  assert.equal(await store.settings.moveAgentComputerRecord(AGENT, exact, record("held")), false);
+  assert.equal(await store.settings.moveAgentComputerRecord(AGENT, exact, { kind: "publish", value: record("held") }), false);
   assert.deepEqual(await read(), unchanged);
-  assert.equal(await store.settings.moveAgentComputerRecord(AGENT, spaced, record("held")), true);
+  assert.equal(await store.settings.moveAgentComputerRecord(AGENT, spaced, { kind: "publish", value: record("held") }), true);
 });
 
 test("agent computer publication holds the writer lock through the record write", { timeout: 15_000 }, async (t) => {
@@ -72,7 +72,7 @@ test("agent computer publication holds the writer lock through the record write"
     return transaction.call(this, (tx) => apply({ ...tx, get: pauseAfterHoldRead(tx.get.bind(tx)) }), options);
   });
   const next = record("held");
-  const publishing = store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(held), next);
+  const publishing = store.settings.moveAgentComputerRecord(AGENT, JSON.stringify(held), { kind: "publish", value: next });
   try {
     await Promise.race([checked.promise, publishing.then(() => { throw new Error("publication finished before the hold read was paused"); })]);
     if (onPostgres) {
