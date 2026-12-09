@@ -1846,6 +1846,7 @@ class SqliteStore implements Store {
           // The run, its origin and its launch, in the same transaction as the agent and the revision.
           const row = await tx.get<RunRecord>(insert, run.id, mapped.id, revisionId, labelsColumn(run.labels), launchDiskOf(launch), at);
           if (run.fetchGroup !== undefined) await tx.run("UPDATE runs SET fetch_group = ? WHERE id = ?", run.fetchGroup, run.id);
+          if (run.workspace !== undefined) await tx.run("UPDATE runs SET workspace = ? WHERE id = ?", run.workspace, run.id);
           if (run.origin) await tx.run("INSERT INTO run_origins (key, run_id, fingerprint, created_at) VALUES (?, ?, ?, ?)", run.origin.key, run.id, run.origin.fingerprint ?? null, at);
           await writeLaunch(tx, run.id, launch, at);
           return runOf(row!);

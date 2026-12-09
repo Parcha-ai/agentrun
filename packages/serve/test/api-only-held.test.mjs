@@ -95,7 +95,7 @@ test("on an API-only server, a workspace starts, calls, lists, reads and lets go
   // W2: every route on W1's computer is the 404 an id no computer has gets, never the profile's refusal, and lists none.
   const calls = () => seam.boxes[0].calls.length;
   const before = calls();
-  const tar = tarOf([{ path: "a.txt", data: Buffer.from("hi") }]);
+  const tar = tarOf([{ name: "a.txt", type: "file", mode: 0o644, body: Buffer.from("hi") }]);
   for (const [method, path, body, options] of [
     ["GET", `/v2/computers/held/${id}`], ["DELETE", `/v2/computers/held/${id}`],
     ["POST", `/v2/computers/held/${id}/call`, { method: "ping" }], ["POST", `/v2/computers/held/${id}/exec`, { argv: ["true"] }],

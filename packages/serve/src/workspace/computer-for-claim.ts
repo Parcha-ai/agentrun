@@ -389,10 +389,16 @@ export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; 
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
 
 /** The owner of the run's named volumes: its agent's workspace (a run is its agent's workspace's, store Runs.workspace),
- *  null for an agent in none or a run of no agent (a computer POST /computers/held started). An agent the store no longer
- *  has is refused: whose volumes they are can't be told, and none is mounted as anyone's. */
-async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents">): Promise<VolumeOwner> {
-  if (launch.agentId === undefined) return null;
+ *  null for an agent in none. A run of no agent (a computer POST /computers/held started) is its own run's workspace's
+ *  (Runs.workspace): the workspace its start was made in, whose volume row the held routes keyed (computers-held.ts
+ *  ownerNow), null for one made unscoped. An agent or a run the store no longer has is refused: whose volumes they are
+ *  can't be told, and none is mounted as anyone's. */
+async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<VolumeOwner> {
+  if (launch.agentId === undefined) {
+    const workspace = await store.runs?.workspace(launch.runId);
+    if (workspace === undefined) throw unavailable(`This computer names volumes, and its run ${launch.runId} can't be read here, so whose they are can't be told: none is mounted.`);
+    return workspace;
+  }
   const workspace = await store.agents.workspace(launch.agentId);
   if (workspace === undefined) throw unavailable(`This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
   return workspace;
@@ -1464,7 +1470,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
