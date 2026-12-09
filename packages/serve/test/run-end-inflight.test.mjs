@@ -236,10 +236,22 @@ test("a compaction that has not answered when the end's bound passes is booked c
   assert.ok(got.warned.some((line) => /1 model request\(s\) still out at the run's end, booked cut at their hold/.test(line)), `the runner says so: ${JSON.stringify(got.warned)}`);
 });
 
-test("a compaction that answers while the end's cut reads the bookings is booked once, at what it reported, never cut beside it", { timeout: 120_000 }, async (t) => {
+async function answerCompactionAtCutRead(t, { rejectBooking = false } = {}) {
   let release;
-  const got = await endedRun(t, {
-    answer: () => new Promise((resolve) => (release = resolve)),
+  const bookingStarted = Promise.withResolvers();
+  const rejectBookingNow = Promise.withResolvers();
+  const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+  return endedRun(t, {
+    answer: () => {
+      hooks.beforeBooking = async () => {
+        bookingStarted.resolve();
+        if (rejectBooking) {
+          await rejectBookingNow.promise;
+          throw new Error("forced booking fault at the cut-read barrier");
+        }
+      };
+      return new Promise((resolve) => (release = resolve));
+    },
     cap: 5,
     over: (spec) => ({
       ...shortBound(spec),
@@ -248,10 +260,18 @@ test("a compaction that answers while the end's cut reads the bookings is booked
       // proxy sees the stream's end at once) before the cut goes on.
       endCutRead: async () => {
         release();
-        await sleep(1_000);
+        await bookingStarted.promise;
+        // The cut's continuation is a microtask. Reject in the next turn, after that continuation has filtered this booking
+        // while it is absent from openTurns, so the post-settle recut is an independently pinned transition.
+        if (rejectBooking) setImmediate(rejectBookingNow.resolve);
       },
+      hooks,
     }),
   });
+}
+
+test("a compaction that answers while the end's cut reads the bookings is booked once, at what it reported, never cut beside it", { timeout: 120_000 }, async (t) => {
+  const got = await answerCompactionAtCutRead(t);
   ranWithCompaction(got);
   const booked = bookingOf(got.entries);
   for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
@@ -262,6 +282,21 @@ test("a compaction that answers while the end's cut reads the bookings is booked
   assert.equal(got.view.cost.cut_at_end, undefined, "the end cut nothing");
   const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
   assert.equal(order.at(-1), "agentrun.end", `its booking lands before the end: ${JSON.stringify(order)}`);
+});
+
+test("a compaction whose own booking is rejected while the end cuts is returned to the cut and booked once at its hold", { timeout: 120_000 }, async (t) => {
+  const got = await answerCompactionAtCutRead(t, { rejectBooking: true });
+  ranWithCompaction(got);
+  const booked = bookingOf(got.entries);
+  for (const one of booked) assert.equal(one.turns.length, 1, `each request is booked once: ${JSON.stringify(one)}`);
+  const summary = booked.find((one) => one.request?.turn === 4);
+  assert.ok(summary, `the compaction is present: ${JSON.stringify(booked)}`);
+  assert.equal(summary.turns[0].endCut, true, "the rejected writer returned the request to the end's cut");
+  assert.equal(summary.turns[0].bookedUsd, summary.request.heldUsd, "the cut books the most the request could have cost");
+  assert.equal(got.view.cost.upper_bound, true, `the run's cost says it is a bound: ${JSON.stringify(got.view.cost)}`);
+  assert.equal(got.view.cost.cut_at_end, 1, "the run says why its cost is a bound");
+  const order = got.entries.filter((e) => e.kind === "runner.turn" || e.kind === "agentrun.end").map((e) => e.kind);
+  assert.equal(order.at(-1), "agentrun.end", `the fallback booking lands before the end: ${JSON.stringify(order)}`);
 });
 
 test("an end whose cut cannot finish goes on past its bound: the run ends, and says so", { timeout: 120_000 }, async (t) => {
