@@ -67,8 +67,14 @@ for (const [gate, rejects] of Object.entries(gates)) {
 }
 
 test("the source gate rejects URL passwords beyond HTTP", () => {
-  for (const scheme of ["postgresql", "redis", "ssh", "mongodb+srv"]) {
-    const fixture = [scheme, "://fixture:", word(16), "@db.example.invalid/example"].join("");
+  for (const [scheme, password] of [
+    ["postgresql", word(16)],
+    ["redis", word(16)],
+    ["ssh", word(16)],
+    ["mongodb+srv", word(16)],
+    ["postgresql", ["pa", "$", "$", "word"].join("")],
+  ]) {
+    const fixture = [scheme, "://fixture:", password, "@db.example.invalid/example"].join("");
     assert.equal(gates.source(fixture), true, `${scheme} URL password`);
   }
 });
