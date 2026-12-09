@@ -1,7 +1,7 @@
 /** Hosted CLI observation protocol. A connector's receipts, session views and counters commit in one CAS.
  * Observation never launches a run, imports credentials, creates a runnable definition or enables learning. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { SECRET_SHAPES, shapeKinds } from "../redact/match.js";
+import { SECRET_SHAPES, asciiLower, shapeKinds } from "../redact/match.js";
 import { SHAPE_ROWS } from "../redact/shapes.js";
 import type { Store } from "../store/store.js";
 import { NATIVE_OBSERVATION_HARNESSES, nativeObservationProtocol, type NativeObservationHarness } from "../native/runtimes.js";
@@ -157,7 +157,7 @@ const asciiWord = (v: string | undefined) => v !== undefined && /[A-Za-z0-9_]/.t
 // Full formats use the redactor's matcher. These table-derived prefixes retain the earlier short-marker refusals.
 const legacyLabelSecret = (value: string) => SHAPE_ROWS.some((row) => {
   if (row.kind !== "format") return false;
-  const text = value.toLowerCase();
+  const text = asciiLower(value);
   return row.prefixes.some((raw) => {
     const spellings = row.id === "sk-key" ? [raw, `${raw.slice(0, -1)}_`] : [raw];
     return spellings.some((spelling) => {

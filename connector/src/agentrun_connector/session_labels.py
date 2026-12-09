@@ -11,6 +11,15 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://", re.IGNORECASE | re.ASCII)
 _PATH = re.compile(r'''(?:^|[\s"'=(])(?:/\S|~[/\\]|[A-Za-z]:[/\\]|\\\\)''')
 _ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
+_ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_CREDENTIAL_NAMES = frozenset(
+    f"{head}{separator}{tail}"
+    for head, tail in (("api", "key"), ("access", "token"), ("auth", "token"),
+                       ("id", "token"), ("refresh", "token"), ("client", "secret"))
+    for separator in ("", "_", "-")
+) | frozenset(("x-amz-signature", "x-amz-security-token", "x-goog-signature",
+               "token", "secret", "password", "passwd", "signature", "sig"))
 
 
 def _formats():
@@ -26,7 +35,8 @@ _FORMATS = _formats()
 
 
 def _legacy_secret(value, row):
-    text = value.lower()
+    # Only ASCII case folds are relevant to the prefixes, and preserve offsets into value.
+    text = value.translate(_ASCII_LOWER)
     for raw in row["prefixes"]:
         for spelling in ([raw, raw[:-1] + "_"] if row["id"] == "sk-key" else [raw]):
             prefix = spelling.lower(); at = text.find(prefix)
@@ -56,20 +66,27 @@ def _format_secret(value, row, tail):
     for prefix in row["prefixes"]:
         for match in re.finditer(re.escape(prefix), value, flags):
             at = match.start(); after = match.end(); scan = row["scan"]
-            if scan == "run" and (not row.get("nonAlnumStart") or at == 0 or not _ASCII_WORD.match(value[at - 1])):
+            if scan == "run" and (not row.get("nonAlnumStart") or at == 0 or not _ASCII_ALNUM.match(value[at - 1])):
                 if re.match(_RUN[row["chars"]] + "{" + str(row["min"]) + ",}", value[after:], re.ASCII):
                     return True
             elif scan == "fixed" and re.match(_FIXED[row["chars"]] + "{" + str(row["count"]) + "}", value[after:], re.ASCII):
                 return True
-            elif scan == "credential" and tail.match(value[after:]):
-                return True
+            elif scan == "credential":
+                previous_is_alnum = at > 0 and _ASCII_ALNUM.match(value[at - 1])
+                escaped_boundary = at >= 2 and value[at - 2] == "\\" and value[at - 1] in "nrt"
+                if not previous_is_alnum or escaped_boundary:
+                    body = value[after:after + row["look"]]
+                    if tail.match(body): return True
             elif scan == "named":
-                if row["id"] == "private-key-block" and re.match(r"(?: [A-Z0-9]+)* PRIVATE KEY-----", value[after:], re.ASCII): return True
+                if row["id"] == "private-key-block" and re.match(r"(?=.{0,140}-----)(?: [A-Z0-9]+)* PRIVATE KEY(?: [A-Z0-9]+)*-----", value[after:], re.ASCII): return True
                 if row["id"] == "agentrun-api-key":
                     body = re.match(r"[A-Za-z0-9_-]{43,}", value[after:], re.ASCII)
                     if body and re.search(r"[A-Z0-9]", body.group()): return True
                 if row["id"] == "jwt" and re.match(r"[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", value[after:], re.ASCII): return True
                 if row["id"] == "webhook-secret" and re.match(r"[A-Za-z0-9+/]{24,}={0,2}", value[after:], re.ASCII): return True
+                if row["id"] == "url-credential":
+                    parameter = re.match(r"([A-Za-z_-]{1,21})=([^\s&#\"'`<>\\\[\]]{16,})", value[after:], re.ASCII)
+                    if parameter and parameter.group(1).lower() in _CREDENTIAL_NAMES: return True
     return False
 
 

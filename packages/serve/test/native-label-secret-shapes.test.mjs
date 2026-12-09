@@ -29,7 +29,7 @@ const samples = [
   ["slack-app-token", `token xapp-${"Ab7-".repeat(10)}`],
   ["aws-secret-access-key", `AWS_SECRET_ACCESS_KEY=${"Ab7/".repeat(10)}`],
   ["quoted-credential-assignment", `api_key = "${"Ab7_".repeat(8)}"`],
-  ["http-url-password", `open https://user:${"Ab7".repeat(5)}@example.test/path`],
+  ["http-url-password", ["open https", "://user:", "Ab7".repeat(5), "@example.test/path"].join("")],
 ];
 assert.equal(samples.length, 22);
 assert.ok(samples.every(([, value]) => typeof value === "string"));
@@ -70,7 +70,7 @@ const expanded = [
 const formats = [...samples.filter(([id]) => !contextual.has(id)), ...expanded];
 const allSamples = [...samples, ...expanded];
 
-async function serveResults(field) {
+async function serveResults(field, rows = allSamples) {
   const settings = new Map();
   const observer = new Observations({ settings: {
     async get(key) { return settings.get(key); },
@@ -94,7 +94,7 @@ async function serveResults(field) {
     selections: [{ source_id: "example", harness: "codex", mode: "harness", external_session_id: null, include_future_sessions: true }],
   });
   const rejected = new Set();
-  for (const [index, [id, value]] of allSamples.entries()) {
+  for (const [index, [id, value]] of rows.entries()) {
     try {
       await observer.events(connector.id, credential, { selections_revision: 1, events: [{
         event_id: randomUUID(), source_id: "example", external_session_id: `fixture-${index}`, sequence: 1,
@@ -109,14 +109,14 @@ async function serveResults(field) {
   return rejected;
 }
 
-function connectorResults(project) {
+function connectorResults(project, rows = allSamples) {
   const source = fileURLToPath(new URL("../../../connector/src/", import.meta.url));
   return new Set(JSON.parse(execFileSync("python3", ["-IB", "-c", `
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from agentrun_connector.session_labels import label
 json.dump([name for name, value in json.load(sys.stdin) if label(value, project=${project ? "True" : "False"}) is None], sys.stdout)
-`, source], { input: JSON.stringify(allSamples), encoding: "utf8" })));
+`, source], { input: JSON.stringify(rows), encoding: "utf8" })));
 }
 
 function assertFormats(rejected, reader, project = false) {
@@ -131,4 +131,32 @@ test("native label readers share the portable credential-format boundary", async
   assertFormats(await serveResults("project_name"), "Serve project name", true);
   assertFormats(connectorResults(false), "connector title");
   assertFormats(connectorResults(true), "connector project name", true);
+});
+
+test("native label readers share format starts and named-format boundaries", async () => {
+  const secret = "A7b9".repeat(8);
+  const rejected = [
+    ["unicode-before-legacy", `İ Bearer private-token`],
+    ["url-credential-without-url", `Review ?token=${secret}`],
+    ["armored-private-key", "-----BEGIN PGP PRIVATE KEY BLOCK-----"],
+    ["underscore-before-sk", `_sk-${secret}`],
+  ];
+  const ordinary = [
+    ["word-before-format", `myhf_${secret}`],
+    ["short-url-credential", "Review ?token=short"],
+    ["private-key-words", "Review PGP PRIVATE KEY handling"],
+  ];
+  const rows = [...rejected, ...ordinary];
+  for (const [field, project] of [["display_name", false], ["project_name", true]]) {
+    const serve = await serveResults(field, rows);
+    const connector = connectorResults(project, rows);
+    for (const [id] of rejected) {
+      assert.equal(serve.has(id), true, `Serve rejects ${id}`);
+      assert.equal(connector.has(id), true, `connector rejects ${id}`);
+    }
+    for (const [id] of ordinary) {
+      assert.equal(serve.has(id), false, `Serve keeps ${id}`);
+      assert.equal(connector.has(id), false, `connector keeps ${id}`);
+    }
+  }
 });
