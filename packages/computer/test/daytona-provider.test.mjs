@@ -870,6 +870,36 @@ test("exec reads the log stream's prefixed lines as stdout and stderr, drops an 
 	assert.equal(live.seen.deleted.length, 1, "the session is removed");
 });
 
+test("exec reads a daemon's long line from the toolbox's 1 KiB frames by joining its pieces once, at its end: never the whole line again at each frame", async () => {
+	const live = liveCommand();
+	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 5_000 });
+	const read = [];
+	proc.stdout.on("data", (chunk) => read.push(chunk));
+	const ended = new Promise((done) => proc.stdout.once("end", done));
+	await live.opened;
+	// A line just under the 1 MiB limit, as computerd's answer to a files.read or a tar.pull.read comes: in frames of 1 KiB
+	// or less, as the toolbox reads the command's log (internal/util/log_reader.go).
+	const line = Buffer.concat([frame(1, ""), Buffer.alloc(1000 * 1024, 0x61), Buffer.from("\n")]);
+	const realConcat = Buffer.concat;
+	let joined = 0;
+	Buffer.concat = (list, length) => {
+		const out = realConcat(list, length);
+		joined += out.length;
+		return out;
+	};
+	try {
+		for (let at = 0; at < line.length; at += 1024) live.send(line.subarray(at, at + 1024));
+	} finally {
+		Buffer.concat = realConcat;
+	}
+	// Joined again at each frame, the line's bytes were copied about a thousand times over (half a GiB).
+	assert.ok(joined <= 2 * line.length, `${joined} bytes joined for a line of ${line.length}`);
+	live.end(0);
+	await ended;
+	assert.equal(await proc.wait(), 0);
+	assert.deepEqual(Buffer.concat(read), line.subarray(3), "the whole line, read once, its prefix taken off");
+});
+
 test("exec's stdin goes to Daytona in whole lines, since its input call ends each with a newline; end() sends what is left, and kill removes the session", async () => {
 	const live = liveCommand();
 	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 1_000 });

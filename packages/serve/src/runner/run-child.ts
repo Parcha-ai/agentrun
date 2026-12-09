@@ -168,7 +168,11 @@ channel.expose("loop", async (method, args) => {
         channel.post("runner", "live", [state, keeps]);
       }, LIVE_POLL_MS);
       try {
-        return await startAnswer(loop.start(init.claim), () => refusal);
+        const end = await startAnswer(loop.start(init.claim), () => refusal);
+        // An end's repair crosses the channel as what its end wrote unknown, never its read of the metrics: this process
+        // ends with its run, so its runner reads the cost again from the journal and says the metrics stay unknown.
+        if ("endRepair" in end && end.endRepair?.metricsRead) return { ...end, endRepair: { cost: end.endRepair.cost, metrics: end.endRepair.metrics } };
+        return end;
       } finally {
         clearInterval(poll);
       }

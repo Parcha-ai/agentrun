@@ -738,22 +738,40 @@ class DaytonaHost implements MachineHost {
 			command.ended = true;
 			command.wake();
 		};
-		let rest: Buffer = Buffer.alloc(0);
+		// The line not yet ended, as the pieces it came in: the toolbox sends its log in frames of 1 KiB or less, so a line
+		// of a daemon's answer (up to MAX_LINE_BYTES) comes in a thousand of them. Each frame's bytes alone are searched
+		// for its end, and a line's pieces joined once, at it: joining and searching the whole line at each frame took
+		// time quadratic in its length, on the runner's event loop, and a backlog of frames read at once held the loop
+		// (its claims' renewals with it) for seconds.
+		let pending: Buffer[] = [];
+		let pendingBytes = 0;
+		const emit = (line: Buffer) => {
+			if (line.subarray(0, 3).equals(ERR)) command.output.push({ stream: "stderr", text: line.subarray(3).toString("utf8") });
+			else {
+				const text = (line.subarray(0, 3).equals(OUT) ? line.subarray(3) : line).toString("utf8");
+				if (!ECHO.test(text.slice(0, 64))) command.output.push({ stream: "stdout", text });
+			}
+		};
 		const lines = (bytes: Buffer, last: boolean) => {
-			rest = rest.length === 0 ? bytes : Buffer.concat([rest, bytes]);
-			let at: number;
-			while ((at = rest.indexOf(0x0a)) >= 0 || (last && rest.length > 0)) {
-				const end = at >= 0 ? at + 1 : rest.length;
-				const line = rest.subarray(0, end);
-				rest = rest.subarray(end);
-				if (line.subarray(0, 3).equals(ERR)) command.output.push({ stream: "stderr", text: line.subarray(3).toString("utf8") });
-				else {
-					const text = (line.subarray(0, 3).equals(OUT) ? line.subarray(3) : line).toString("utf8");
-					if (!ECHO.test(text.slice(0, 64))) command.output.push({ stream: "stdout", text });
-				}
+			let start = 0;
+			for (let at = bytes.indexOf(0x0a); at >= 0; at = bytes.indexOf(0x0a, start)) {
+				const piece = bytes.subarray(start, at + 1);
+				emit(pending.length === 0 ? piece : Buffer.concat([...pending, piece], pendingBytes + piece.length));
+				pending = [];
+				pendingBytes = 0;
+				start = at + 1;
+			}
+			if (start < bytes.length) {
+				pending.push(bytes.subarray(start));
+				pendingBytes += bytes.length - start;
+			}
+			if (last && pending.length > 0) {
+				emit(Buffer.concat(pending, pendingBytes));
+				pending = [];
+				pendingBytes = 0;
 			}
 			command.wake();
-			if (rest.length > MAX_LINE_BYTES + 8) {
+			if (pendingBytes > MAX_LINE_BYTES + 8) {
 				ended(new Error("the process sent a line over the 1 MiB limit"));
 				socket.close(1000);
 			}

@@ -69,11 +69,13 @@ import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, ag
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
-import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
+import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
+import { publicMedia } from "./fal-price.js";
+import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -970,6 +972,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
   // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
   { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
+  // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
+  { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
   { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
   { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
   // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
@@ -2652,9 +2656,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
     // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
     // `bill_usd` takes the job's `billable_usd` at most up to the cap: a cache miss can book the job alone past it.
+    // An end whose cost or metrics its runner still reads again (`repair: "pending"`, runner/end-repair.ts) splits nothing
+    // yet: what the repair writes may still move it, so its bill is held (null) until the repair lands, never $0.
     const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
     const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
-    const learning_spend = learningSpendOf({ capUsd, usd: cost.upper_bound === true ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
+    const held = cost.upper_bound === true || (cost as { repair?: unknown }).repair === "pending";
+    const learning_spend = learningSpendOf({ capUsd, usd: held ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
     return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
   // The agents accessor the routes call, over the one store (module A): the agents-store functions, with the run-row reads
@@ -7726,6 +7733,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         req.once("close", () => controller.abort());
         return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
       }
+      case "quoteFalJob": {
+        // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
+        // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
+        if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
+        const body = await bodyOf(req);
+        const done = new AbortController();
+        res.once("close", () => done.abort());
+        // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
+        const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
+        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal }), { "cache-control": "no-store" });
+      }
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
         // With what runs last heard each model key's provider say of it (key-refusals.ts), from its one store row.
@@ -8647,14 +8665,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const by: Record<string, string> = byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {};
         log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by, ...requestLevel(res.statusCode) }));
       });
+      // A client that left before its answer began, while its body came in or while it waited (its own timeout): its line
+      // says so, with how long it waited. A stream's client leaves after its answer began, and a stop closes every
+      // connection itself: neither is one.
+      res.once("close", () => {
+        if (!res.headersSent && !stopping.signal.aborted) log(logLine("request", { method, path, closed: "client", ms: Math.round(performance.now() - started) }));
+      });
     }
     const fail = (error: unknown) => {
       // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
-      // and no Sentry issue, and no answer, which would go nowhere. One request line says the client closed it.
-      if (clientGone(error, req)) {
-        if (log && !quiet) log(logLine("request", { method: req.method ?? "GET", path: (req.url ?? "/").split("?")[0]!, closed: "client" }));
-        return void res.destroy();
-      }
+      // and no Sentry issue, and no answer, which would go nowhere. Its request line says the client closed it (above).
+      if (clientGone(error, req)) return void res.destroy();
       if (res.headersSent) return void res.end();
       // A request cut before its body was read (push-handler.ts readCapped): its socket goes once the answer is out.
       if (error instanceof HookCut) res.once("finish", () => req.socket.destroy());

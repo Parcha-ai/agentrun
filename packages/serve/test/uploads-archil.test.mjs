@@ -51,6 +51,38 @@ test("a file sent in one call is kept on the uploads disk at files/<id>/, its by
   await assert.rejects(uploads.remove(a.file_id), (error) => error instanceof ApiError && error.code === "not_found");
 });
 
+test("a file sent to a disk that makes no parent for a put: its folders are put first, its bytes are sent once, its record last, and its first run's mark is one put", async () => {
+  const { disk, uploads, send } = uploadsOn();
+  disk.parentless = true;
+  await send("first.txt", Buffer.from("first"));
+  const callsOf = async (work) => {
+    disk.calls.length = 0;
+    const file = await work();
+    return { file, calls: disk.calls.map(({ op, key, prefix }) => `${op} ${(key ?? prefix).replaceAll(file.file_id, "<id>")}`) };
+  };
+  const sent = await callsOf(() => send("b.txt", Buffer.from("b")));
+  assert.deepEqual(sent.calls, ["putObject files/<id>/", "putObject files/workspaces/unscoped/<id>", "putObject files/<id>/bytes", "putObject files/<id>/runs/", "putObject files/<id>/file.json"]);
+  const reserved = await callsOf(async () => (await uploads.reserve({ path: "c.txt", size_bytes: 1 })).file);
+  assert.deepEqual(reserved.calls, ["putObject files/<id>/", "putObject files/workspaces/unscoped/<id>", "putObject files/<id>/file.json", "putObject files/<id>/runs/"]);
+  const marked = await callsOf(async () => (await uploads.mark([sent.file.file_id], "run-a"), sent.file));
+  assert.deepEqual(marked.calls, ["putObject files/<id>/runs/run-a"]);
+  assert.deepEqual(await uploads.ids(), [reserved.file.file_id, sent.file.file_id, (await uploads.ids()).at(-1)], "the folders are no files of their own");
+});
+
+test("a file whose index name can't be written is refused once its folder's put has ended, and leaves nothing", async () => {
+  const { disk, send } = uploadsOn();
+  const put = disk.putObject.bind(disk);
+  disk.putObject = async (key, ...rest) => {
+    if (key.startsWith("files/workspaces/")) throw Object.assign(new Error("no"), { status: 403 });
+    // The folder's put ends well after the index name was refused.
+    await new Promise((done) => setTimeout(done, 20));
+    return put(key, ...rest);
+  };
+  await assert.rejects(send("a.txt", Buffer.from("a")));
+  await new Promise((done) => setTimeout(done, 40));
+  assert.deepEqual([...disk.files.keys(), ...disk.dirs].filter((key) => key !== "files"), [], "nothing of it is on the disk");
+});
+
 test("files sent in one millisecond still list newest first: each id sorts after the one before it", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
   const { send, uploads } = uploadsOn();
