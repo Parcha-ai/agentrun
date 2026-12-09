@@ -201,6 +201,19 @@ export async function admitDay(settings: Pick<Settings, "get" | "putIfAbsent" | 
   throw new Error("the day's browser send count kept moving under this runner");
 }
 
+/** Gives back one send of account `scope`'s count on the UTC day of `at`: a send counted and then not made (its journal
+ *  did not keep it). Never below zero. Throws when the store cannot be read or written. */
+export async function releaseDay(settings: Pick<Settings, "get" | "replaceIf">, scope: string, at: number = Date.now()): Promise<void> {
+  const key = dayKey(utcDay(at), scope);
+  for (let tries = 0; tries < DAY_TRIES; tries++) {
+    const was = await settings.get(key);
+    const kept = (was as { sent?: unknown } | null | undefined)?.sent;
+    if (was === undefined || typeof kept !== "number" || kept <= 0) return;
+    if (await settings.replaceIf(key, was, { sent: kept - 1, mark: randomUUID() })) return;
+  }
+  throw new Error("the day's browser send count kept moving under this runner");
+}
+
 /** Removes the day counts of the days before yesterday, once a process a day. */
 async function prune(settings: Pick<Settings, "all" | "remove">, day: string): Promise<void> {
   if (pruned === day) return;
@@ -215,13 +228,18 @@ async function prune(settings: Pick<Settings, "all" | "remove">, day: string): P
 export type DayAnswer = "admitted" | "refused" | "skipped";
 
 /** On a runner: the day count of one send of run `runId`, under the account its store names (Runs.fetchScope), held to
- *  `limit`. Skipped, with its log line, when the run has no account or the store fails. */
-export async function runnerSendDay(store: { readonly runs: { fetchScope(id: string): Promise<RunFetchScope | null | undefined> }; readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "all" | "remove"> }, runId: string, limit: number, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`)): Promise<DayAnswer> {
+ *  `limit`; with `back`, that count given back (releaseDay). Skipped, with its log line, when the run has no account or
+ *  the store fails. */
+export async function runnerSendDay(store: { readonly runs: { fetchScope(id: string): Promise<RunFetchScope | null | undefined> }; readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "all" | "remove"> }, runId: string, limit: number, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), back = false): Promise<DayAnswer> {
   try {
     const scope = await store.runs.fetchScope(runId);
     if (!scope) {
       log(logLine(BROWSER_SENDS_DAY_SKIPPED, { run: runId, why: "no_account" }));
       return "skipped";
+    }
+    if (back) {
+      await releaseDay(store.settings, scope.name);
+      return "admitted";
     }
     return (await admitDay(store.settings, scope.name, limit)) ? "admitted" : "refused";
   } catch {
@@ -230,18 +248,20 @@ export async function runnerSendDay(store: { readonly runs: { fetchScope(id: str
   }
 }
 
-/** Where a run's process asks its runner for a send's day count (run-child.ts): unset, the run's own store is asked. */
-let dayAsker: (() => Promise<DayAnswer>) | undefined;
+/** Where a run's process asks its runner for a send's day count, or to give one back (`back`) (run-child.ts): unset, the
+ *  run's own store is asked. */
+let dayAsker: ((back: boolean) => Promise<DayAnswer>) | undefined;
 /** A run's own process asks its runner, which reads the run's limit and account itself (run-child-host.ts
  *  "browserSendDay"); an answer that is none of the three is a failure, and the day is skipped. */
-export function askBrowserSendDayVia(ask: () => Promise<unknown>): void {
-  dayAsker = async () => {
-    const said = await ask().catch(() => "skipped");
+export function askBrowserSendDayVia(ask: (back: boolean) => Promise<unknown>): void {
+  dayAsker = async (back) => {
+    const said = await ask(back).catch(() => "skipped");
     return said === "admitted" || said === "refused" ? said : "skipped";
   };
 }
-/** The day count of a send, as this process asks it: its runner, in a run's own process; else `local`. */
-export const sendDayVia = (local: () => Promise<DayAnswer>): (() => Promise<DayAnswer>) => () => (dayAsker ?? local)();
+/** The day count of a send (and its give-back, `back`), as this process asks it: its runner, in a run's own process;
+ *  else `local`. */
+export const sendDayVia = (local: (back: boolean) => Promise<DayAnswer>): ((back?: boolean) => Promise<DayAnswer>) => (back = false) => (dayAsker ?? local)(back);
 
 /** The server's meter of one run's sends (pi-browser's SendMeter): each send weighed against the run's limit, then the
  *  day's (`day`), one at a time, recorded on the run's root (`record`), and refused in refusalWords past either. With no
@@ -250,7 +270,8 @@ export const sendDayVia = (local: () => Promise<DayAnswer>): (() => Promise<DayA
 export function browserSendMeter(options: {
   readonly runId: string;
   readonly limits?: BrowserSendLimits;
-  readonly day?: () => Promise<DayAnswer>;
+  /** The day's count of a send; with `back` true, a count given back. */
+  readonly day?: (back?: boolean) => Promise<DayAnswer>;
   readonly record: (send: { host: string; refused?: true }) => Promise<void>;
   readonly log?: (line: string) => void;
 }): { readonly meter: { readonly holds: boolean; admit(send: { host: string }): Promise<string | undefined> }; seed(entries: readonly EntryLike[]): void; counts(): SendCounts; line(): string | undefined } {
@@ -263,7 +284,12 @@ export function browserSendMeter(options: {
   let queue: Promise<unknown> = Promise.resolve();
   const weigh = async (host: string): Promise<string | undefined> => {
     let refused = limits.per_run !== undefined && counts.count >= limits.per_run;
-    if (!refused && limits.per_day !== undefined && options.day) refused = (await options.day()) === "refused";
+    let dayCounted = false;
+    if (!refused && limits.per_day !== undefined && options.day) {
+      const answer = await options.day();
+      refused = answer === "refused";
+      dayCounted = answer === "admitted";
+    }
     // Recorded before it is counted or let go: a send the journal does not keep would be missing from the run's count at
     // its next claim. Under a limit an unrecorded send is refused (the throw: pi-browser fails it as unweighed); with none
     // it goes, counted here alone.
@@ -277,7 +303,11 @@ export function browserSendMeter(options: {
       counts.count += 1;
       countHost(counts.hosts, host);
     }
-    if (unrecorded && holds && !refused) throw new Error("the run's journal did not keep this send");
+    if (unrecorded && holds && !refused) {
+      // Not made, so the account's day gets its count back.
+      if (dayCounted) await options.day?.(true).catch(() => undefined);
+      throw new Error("the run's journal did not keep this send");
+    }
     return refused ? words : undefined;
   };
   return {

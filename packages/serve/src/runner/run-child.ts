@@ -62,7 +62,7 @@ reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Num
 // workspace, which it reads itself, and answers whether the read may go.
 askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 // A browser send's day count is the runner's to keep (browser-sends.ts): it reads the run's account and day limit itself.
-askBrowserSendDayVia(() => channel.call("runner", "browserSendDay", []));
+askBrowserSendDayVia((back) => channel.call("runner", "browserSendDay", [back === true]));
 
 /** The first of the claim's journal calls refused, a commit past the channel's frame (commitWithin) or a read with no
  *  room for its answer (heldReads): the claim's start answers for it (startAnswer). */

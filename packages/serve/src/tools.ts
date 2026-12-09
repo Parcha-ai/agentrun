@@ -758,7 +758,7 @@ const browserTool: ToolEntry = {
     const sends = browserSendMeter({
       runId,
       ...(host.browserSends ? { limits: host.browserSends } : {}),
-      day: sendDayVia(async () => (perDay !== undefined && host.store ? runnerSendDay(host.store, runId, perDay) : "skipped")),
+      day: sendDayVia(async (back) => (perDay !== undefined && host.store ? runnerSendDay(host.store, runId, perDay, undefined, back) : "skipped")),
       record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
       log: runLog,
     });

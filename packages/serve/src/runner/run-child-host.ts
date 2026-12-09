@@ -2287,7 +2287,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // A browser send's day count (browser-sends.ts): under the run's account and its launch's day limit, as
                 // this runner reads them, never as the process names them.
                 const perDay = read?.browserSends?.per_day;
-                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log);
+                return perDay === undefined ? "skipped" : runnerSendDay(deps.store, claim.runId, perDay, log, args[0] === true);
               }
               case "keyHeard": {
                 // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
