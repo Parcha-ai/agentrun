@@ -141,6 +141,17 @@ test("the loop watch's busy time is all its holds within its window, a hold stil
   assert.equal(watch.busyMs(), 0, "out of the window");
 });
 
+test("the loop watch's busy time counts only the part of a hold within its window", () => {
+  let now = 0;
+  const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const advance = (ms) => ((now += ms), watch.tick());
+  advance(250 + 3_000);
+  assert.equal(now, 3_250);
+  while (now < 6_000) advance(250);
+  // The hold ran from 250 ms to 3,250 ms; the window is now 1,000 ms to 6,000 ms.
+  assert.equal(watch.busyMs(), 2_250);
+});
+
 test("the loop watch's lag is the 99th percentile of its ticks' lateness over its window, a hold still going among them", () => {
   let now = 0;
   const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
@@ -237,6 +248,12 @@ test("a read an MCP tool makes in process gives its place back when it is refuse
     assert.doesNotMatch(text, /as many reads under way/, `call ${id} is the run's refusal, not the bound's`);
   }
   assert.equal((await as(undefined)("GET", "/runs")).status, 200, "the host's place is free");
+});
+
+test("a route's own read in process shares its request's place: a host with one place still reads the computers' providers", { timeout: 60_000 }, async (t) => {
+  const { as } = await heldServer(t, { ...DEFAULT_SHED, hostReads: 1 });
+  const providers = await answer(await as(undefined)("GET", "/computers/providers"));
+  assert.equal(providers.status, 200, JSON.stringify(providers.body));
 });
 
 test("while the loop is behind, reads are 503 before they start; the health checks, a write and the host's light list of working runs are served", { timeout: 60_000 }, async (t) => {

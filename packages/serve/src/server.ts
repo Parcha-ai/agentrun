@@ -113,7 +113,7 @@ import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refuseP
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
-import { agentlessCall, inProcess } from "./in-process.js";
+import { agentlessCall, inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -6676,7 +6676,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
     // A read past what the server can serve now is refused here, its credential checked and nothing of it read
     // (load-shed.ts). Every other method goes on.
-    if (shed && (req.method === "GET" || req.method === "HEAD")) shedRead(shed, req, res, found.name, url);
+    // A route's own call in process shares the admission of the request that made it (in-process.ts ROUTE_CALL): counted
+    // again, it could wait on a place its own caller holds. An MCP tool's call is checked as the tool's read.
+    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";

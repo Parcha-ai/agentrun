@@ -113,7 +113,10 @@ export class LoopWatch {
   busyMs(): number {
     const at = this.#now();
     this.#forget(at);
-    return this.#holds.reduce((sum, hold) => sum + hold.ms, Math.max(0, at - this.#last - this.#tickMs));
+    const from = at - this.#windowMs;
+    // A hold ended at its tick and began `ms` before it; only its part within the window counts.
+    const within = (end: number, ms: number) => Math.max(0, end - Math.max(end - ms, from));
+    return this.#holds.reduce((sum, hold) => sum + within(hold.at, hold.ms), within(at, Math.max(0, at - this.#last - this.#tickMs)));
   }
 
   answer(): Live {
