@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SERVE_PACKAGE } from "./serve-package.mjs";
 
 const NAME = "agentrun-cli";
 const SOURCE = fileURLToPath(new URL(`../skills/${NAME}`, import.meta.url));
@@ -100,7 +101,7 @@ const SHA = /^[a-f0-9]{64}$/;
 const USE_CASES = ["coding", "media", "gtm", "productivity", "more"];
 const CREATION_FILES = ["SKILL.md", "references/build-host.md", "references/coding-agent.md", "references/local-server.md", ...USE_CASES.map(name => `use-cases/${CREATION}-${name}/SKILL.md`)].sort();
 const digest = value => createHash("sha256").update(value).digest("hex");
-const creationSource = () => join(dirname(createRequire(import.meta.url).resolve("@parcha/agentrun-serve/package.json")), "skills", CREATION);
+const creationSource = () => join(dirname(createRequire(import.meta.url).resolve(`${SERVE_PACKAGE}/package.json`)), "skills", CREATION);
 
 /** Every file read is regular and lies below this release without following a link. */
 function regularFile(root, relative) {
