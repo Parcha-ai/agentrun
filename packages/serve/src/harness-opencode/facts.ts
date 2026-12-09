@@ -11,8 +11,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "openai-responses",
   // A message that comes mid-turn waits for the turn's end.
   steer: false,
-  // A call OpenCode started is never run again: one cut off is reported interrupted, never repeated.
-  rerunsStarted: false,
+  // A call OpenCode started and the log ended is answered from it, never run again. One cut off before its end runs again
+  // only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is reported
+  // interrupted, never repeated. So rerunsStarted is not false.
   // An answer cut at the model's output limit ends OpenCode's turn, as pi's does: no later answer in the turn goes on.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (host.ts): OpenCode's server beside the run's process.

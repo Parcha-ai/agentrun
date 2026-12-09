@@ -240,11 +240,14 @@ test("side requests land on the routed model: codex's and opencode's policies se
   assert.deepEqual(ollama.got.chat.map((sent) => sent.model), [TOOLS, TOOLS, TOOLS], "every request reached Ollama on the routed model");
 });
 
-test("the wire decides: codex and opencode on Responses get an Ollama model's provider as the route's origin with no key, its tag the model, priced at its own entry; no other provider is routed, nor a plan's harness", async (t) => {
+test("the wire decides: codex and opencode on Responses get an Ollama model's provider as the route's origin with no key, its tag the model, priced at its own entry; no direct vendor's model is routed, nor OpenAI's on OpenRouter, nor a plan's harness", async (t) => {
   const { env } = await onOllama(t);
   assert.equal(routed(RESPONSES, ollamaRef(TOOLS)), true);
   assert.equal(routed("plan", ollamaRef(TOOLS)), false, "a harness on its own plan: no route of ours");
-  for (const provider of ["openai", "openrouter", "anthropic"]) assert.equal(routed(RESPONSES, { provider }), false, provider);
+  for (const provider of ["openai", "anthropic"]) assert.equal(routed(RESPONSES, { provider }), false, provider);
+  // OpenRouter's models are, but OpenAI's own there, which OpenRouter's Responses API serves untranslated.
+  assert.equal(routed(RESPONSES, { provider: "openrouter", modelId: "openai/gpt-6.2-sol" }), false, "openrouter/openai/...");
+  assert.equal(routed(RESPONSES, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }), true, "openrouter/anthropic/...");
   assert.ok(RESPONSES in WIRES);
   // Any harness on the wire alike, built in or not: the harness's id is never asked.
   for (const id of ["codex", "opencode", "a-module-on-responses"]) {

@@ -95,13 +95,25 @@ async function runnerLook(fx, claim = CLAIM) {
   return { look, hashed: install.treeProbe.hashed - before };
 }
 
+/** `path`'s times put back to the fixture's whole second until its change time is no longer `was`. The kernel stamps a
+ *  change time from a coarse clock, so a set in the same tick as the last change (the fixture's seal, a write just
+ *  before) leaves it as it was, and a look that trusts its stat would read nothing. */
+async function moveChangeTime(path, was) {
+  for (let tries = 0; tries < 1_000; tries += 1) {
+    utimesSync(path, WHOLE, WHOLE);
+    if (lstatSync(path, { bigint: true }).ctimeNs !== was) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.fail(`${path}'s change time never moved`);
+}
+
 /** `path` written with `text` (the same size as before), its times put back to the fixture's whole second, to the
  *  nanosecond: its inode, size and modification time are as they were, and only its change time moved. */
-function rewriteKeepingTimes(path, text) {
+async function rewriteKeepingTimes(path, text) {
   const was = lstatSync(path, { bigint: true });
   assert.equal(BigInt(Buffer.byteLength(text)), was.size, "the same size");
   writeFileSync(path, text);
-  utimesSync(path, WHOLE, WHOLE);
+  await moveChangeTime(path, was.ctimeNs);
   const now = lstatSync(path, { bigint: true });
   assert.deepEqual([now.ino, now.size, now.mtimeNs], [was.ino, was.size, was.mtimeNs], "the same inode, size and modification time");
   assert.notEqual(now.ctimeNs, was.ctimeNs, "its change time moved");
@@ -128,7 +140,7 @@ test("a same-size write since the runner's look, its modification time put back,
   const fx = await fixture(t);
   const { look } = await runnerLook(fx);
   const text = readFileSync(fx.file, "utf8");
-  rewriteKeepingTimes(fx.file, text.replace("part = 0", "part = 9"));
+  await rewriteKeepingTimes(fx.file, text.replace("part = 0", "part = 9"));
   assert.deepEqual(processCheck(fx, look).found, { why: SEALED });
 });
 
@@ -197,7 +209,7 @@ test("a write landing while the runner reads a file is refused at the runner: no
   const fx = await fixture(t);
   const text = readFileSync(fx.file, "utf8");
   // Its times set again as they were: its bytes the seal's, its change time new, so the runner's look reads it.
-  utimesSync(fx.file, WHOLE, WHOLE);
+  await moveChangeTime(fx.file, lstatSync(fx.file, { bigint: true }).ctimeNs);
   let landed = false;
   install.treeProbe.afterRead = (path) => {
     if (path !== fx.file || landed) return;
@@ -235,7 +247,7 @@ test("the runner's pass of the harness's binary rides with a look that holds, an
   assert.deepEqual(vouched, [fx.at], "asked of the install the look found");
   assert.match(look.vouch, /^vouch-of-/);
   assert.equal(processCheck(fx, look).vouch, look.vouch);
-  rewriteKeepingTimes(fx.file, readFileSync(fx.file, "utf8").replace("part = 0", "part = 6"));
+  await rewriteKeepingTimes(fx.file, readFileSync(fx.file, "utf8").replace("part = 0", "part = 6"));
   assert.equal(processCheck(fx, look).vouch, null, "a look that no longer holds hands on no pass");
   const refused = await sides().runnerHarnessLook(harness, { ...CLAIM, epoch: 9 }, fx.env);
   assert.equal(refused.vouch, undefined, "a look the runner refuses asks for no pass");

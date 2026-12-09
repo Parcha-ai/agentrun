@@ -79,6 +79,8 @@
  *   `turn/start` is answered, as Codex does (it answers first);
  * - `FAKE_CODEX_LAG=1` writes a call's `function_call` line only after the
  *   drive answered it (Codex's rollout writer is asynchronous);
+ *   `FAKE_CODEX_LAG_MS` writes it that many ms after the call was asked, the
+ *   drive's answer or not (a rollout writer behind a slow disk);
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -95,6 +97,8 @@
  * - `FAKE_CODEX_FRAMES` appends every line it receives to a file, whole, as
  *   one JSON line with when it came and this process's pid
  *   (`{ at, pid, frame }`).
+ * - `die`: once the turn has started and its user message is in the rollout,
+ *   app-server SIGKILLs itself, as a kill or the kernel's OOM kill ends it.
  */
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -404,6 +408,14 @@ async function runTurn(turnId, clientId, text) {
   // `FAKE_CODEX_TAMPER=shrink|replace`: every turn tampers (a model under danger-full-access that keeps at it).
   const tamper = /^tamper\s+(shrink|replace)$/.exec(trimmed) ?? (process.env.FAKE_CODEX_TAMPER ? [null, process.env.FAKE_CODEX_TAMPER] : null);
   const lag = process.env.FAKE_CODEX_LAG === '1';
+  const lagMs = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
+  /** The call's line now, or `lagMs` from now (the drive's answer to it does not wait for it). */
+  const lineOf = (callLine) => (lagMs > 0 ? void setTimeout(callLine, lagMs) : callLine());
+  if (trimmed === 'die') {
+    await sleep(thinkMs);
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   if (process.env.FAKE_CODEX_MODEL === 'responses') {
     last = await modelTurn(turnId);
     if (last === INTERRUPTED) {
@@ -441,7 +453,7 @@ async function runTurn(turnId, clientId, text) {
     const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
     const cmd = shell ? shell[1] : `apply_patch <<'PATCH'\n*** Add File: ${patch[1]}\n+${patch[2]}\n*** End Patch\nPATCH`;
     const callLine = () => write('response_item', { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd, login: true }), call_id: callId });
-    if (!lag) callLine();
+    if (!lag) lineOf(callLine);
     const item = shell
       ? { type: 'commandExecution', id: callId, command: `/bin/bash -lc '${cmd}'`, cwd: thread.cwd, status: 'inProgress', commandActions: [{ type: 'unknown', command: cmd }] }
       : { type: 'fileChange', id: callId, changes: [{ path: join(thread.cwd, patch[1]), kind: { type: 'add' }, diff: patch[2] }], status: 'inProgress' };
@@ -505,6 +517,16 @@ async function runTurn(turnId, clientId, text) {
     last = `${shell ? 'shell' : 'apply_patch'} ${done.status}: ${output.slice(0, 200)}`;
     await sleep(thinkMs);
     await say(turnId, last);
+  } else if (/^search\s+/.test(trimmed)) {
+    // The provider's own web search, as Codex reports one: a `webSearch` item that starts with no query yet and completes
+    // with its action, and a `web_search_call` in the rollout. Nothing runs here: the provider searched.
+    const query = trimmed.replace(/^search\s+/, '');
+    const id = `ws_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+    notify('item/started', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query: '', action: null } });
+    write('response_item', { type: 'web_search_call', id, status: 'completed', action: { type: 'search', query } });
+    notify('item/completed', { threadId: thread.id, turnId, item: { type: 'webSearch', id, query, action: { type: 'search', query, queries: [query] } } });
+    last = `Searched for ${query}.`;
+    await say(turnId, last);
   } else if (trimmed.startsWith('[Recovery]')) {
     last = 'Recovered from the log. I will check the actual state before repeating anything.';
     await say(turnId, last);
@@ -520,7 +542,7 @@ async function runTurn(turnId, clientId, text) {
       await say(turnId, `Calling ${tool}.`);
       const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       const callLine = () => write('response_item', { type: 'function_call', name: tool, arguments: JSON.stringify(args), call_id: callId });
-      if (!lag) callLine();
+      if (!lag) lineOf(callLine);
       notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
       const params = { threadId: thread.id, turnId, callId, namespace: null, tool, arguments: args };
       // `twice`: the same call asked again at once, as a redelivery does; both are answered, and the tool answers one.
@@ -559,6 +581,14 @@ async function handle(m) {
   const reply = (result) => send({ id: m.id, result });
   const fail = (code, message) => send({ id: m.id, error: { code, message } });
   const p = m.params ?? {};
+  // `FAKE_CODEX_DIE_ON` (`<method> <file>`): the first request of that method across processes (its file not there yet:
+  // made now) is never answered: app-server SIGKILLs itself with the request pending.
+  const [dieOn, dieOnce] = (process.env.FAKE_CODEX_DIE_ON ?? '').split(' ');
+  if (dieOn && m.method === dieOn && !existsSync(dieOnce)) {
+    writeFileSync(dieOnce, '');
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
   switch (m.method) {
     case 'initialize':
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).

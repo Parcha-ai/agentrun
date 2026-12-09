@@ -1,12 +1,12 @@
 // The route's translation of an OpenRouter model onto Gemini's API (runner/gemini-chat-fetch.ts; wires.ts TRANSLATED:
-// openrouter onto gemini-generate alone): Gemini's generateContent, streamed or whole, answered through OpenRouter's chat
+// openrouter onto gemini-generate, and onto Messages and Responses): Gemini's generateContent, streamed or whole, answered through OpenRouter's chat
 // completions. Against a stand-in OpenRouter on loopback: the request each way (system, text, images, tools and their
 // schemas, the calling mode, the generation settings, thinking), the answer's chunks (text, thoughts, whole tool calls, the
 // finish and the usage the Gemini proxy books from), the thought signature that carries OpenRouter's reasoning_details
 // back, a function's response matched to its call, a refusal and a stream's error as Gemini's errors with the key cut, and
 // the client's abort reaching OpenRouter. Then the wiring: providerFor, agyModel and agy's harness entry (a caller whose proxy forwards
 // with the route's fetch, with no gateway), the kernel's model proxy under agy's Gemini policy forwarding through it, and the
-// routes of Codex, pi and Claude Code for OpenRouter models byte-identical with and without openrouter in TRANSLATED.
+// routes of Codex, pi and Claude Code for OpenRouter models: the vendor's own on its wire unchanged, another vendor's on the route.
 // Nothing leaves this machine.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -363,8 +363,11 @@ test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the
   const env = { OPENROUTER_API_KEY: KEY };
   const model = { provider: "openrouter", modelId: "google/gemini-4-neon" };
   assert.equal(routed("gemini-generate", model), true);
-  for (const wire of ["anthropic-messages", "openai-responses"]) assert.equal(routed(wire, model), false, `openrouter is never translated onto ${wire}`);
-  assert.deepEqual(TRANSLATED.openrouter, ["gemini-generate"]);
+  // On Messages and Responses too (wires.ts TRANSLATED), but for the vendor whose own API OpenRouter serves on that wire.
+  for (const wire of ["anthropic-messages", "openai-responses"]) assert.equal(routed(wire, model), true, `a Gemini model on ${wire}`);
+  assert.equal(routed("anthropic-messages", { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }), false);
+  assert.equal(routed("openai-responses", { provider: "openrouter", modelId: "openai/gpt-6.2-sol" }), false);
+  assert.deepEqual(TRANSLATED.openrouter, ["anthropic-messages", "openai-responses", "gemini-generate"]);
 
   const provider = providerFor("gemini-generate", env, model, "agy", { forwardsRoute: true });
   assert.deepEqual({ origin: provider.origin, auth: provider.auth, modelId: provider.modelId, priceModel: provider.priceModel }, { origin: ROUTE_ORIGIN, auth: "x-api-key", modelId: "gemini-4-neon", priceModel: model });
@@ -372,7 +375,8 @@ test("providerFor: with no gateway, a Gemini model OpenRouter serves goes on the
   assert.equal(await provider.credential(), ROUTE_WORD, "the proxy holds no key of OpenRouter's");
 
   assert.equal(providerFor("gemini-generate", env, model, "agy").modelId, "gemini-4-neon", "agy's ACP harness forwards it too (its facts' forwardsRoute)");
-  assert.throws(() => providerFor("gemini-generate", env, model, "codex"), (e) => e instanceof HarnessUnavailable && /doesn't forward/.test(e.message), "a harness whose entry doesn't run it, asked without forwardsRoute");
+  // Codex runs it too, over Responses (TRANSLATED); Cursor, on its own plan, does not forward the route.
+  assert.throws(() => providerFor("gemini-generate", env, model, "cursor"), (e) => e instanceof HarnessUnavailable && /doesn't forward/.test(e.message), "a harness whose entry doesn't run it, asked without forwardsRoute");
   assert.throws(() => providerFor("gemini-generate", {}, model, "agy", { forwardsRoute: true }), (e) => e instanceof HarnessUnavailable && /OPENROUTER_API_KEY/.test(e.message));
   assert.throws(() => providerFor("gemini-generate", env, { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, "agy", { forwardsRoute: true }), (e) => e instanceof HarnessUnavailable && /google\/gemini-/.test(e.message));
   const gateway = providerFor("gemini-generate", { ...env, AGENT_MODEL_BASE_URL: "https://gateway.invalid", AGENT_MODEL_API_KEY: "gw" }, { provider: "agent-model", modelId: "gemini-4-neon" }, "agy", { forwardsRoute: true });
@@ -443,17 +447,27 @@ test("agy's Gemini policy on the kernel's model proxy forwards through the route
   assert.equal(booked[0].inputTokens ?? booked[0].input, 30, JSON.stringify(booked[0]));
 });
 
-test("Codex's, pi's and Claude Code's routes for OpenRouter models are byte-identical with and without openrouter in TRANSLATED", () => {
+test("Codex's, pi's and Claude Code's routes for OpenRouter models: the vendor's own model on its wire, the defaults and pi's are byte-identical with OpenRouter on Messages and Responses and without; another vendor's model, refused before, goes on the route", () => {
   const probe = fileURLToPath(new URL("./fixtures/openrouter-routes-probe.mjs", import.meta.url));
-  const run = (strip) => {
-    const out = spawnSync(process.execPath, [probe], { env: { PATH: process.env.PATH, HOME: process.env.HOME ?? "/nonexistent", TMPDIR: process.env.TMPDIR ?? "/tmp", ...(strip ? { PROBE_STRIP_OPENROUTER: "1" } : {}) }, encoding: "utf8", timeout: 120_000 });
+  const run = (before) => {
+    const out = spawnSync(process.execPath, [probe], { env: { PATH: process.env.PATH, HOME: process.env.HOME ?? "/nonexistent", TMPDIR: process.env.TMPDIR ?? "/tmp", ...(before ? { PROBE_OPENROUTER_GEMINI_ONLY: "1" } : {}) }, encoding: "utf8", timeout: 120_000 });
     assert.equal(out.status, 0, out.stderr);
     return JSON.parse(out.stdout);
   };
-  const withIt = run(false);
-  const without = run(true);
-  assert.deepEqual(withIt.translated, { ollama: ["anthropic-messages", "openai-responses"], openrouter: ["gemini-generate"] });
-  assert.deepEqual(without.translated, { ollama: ["anthropic-messages", "openai-responses"] }, "the probe ran without it");
-  assert.ok(Object.keys(withIt.routes).length >= 6, Object.keys(withIt.routes).join(", "));
-  assert.equal(JSON.stringify(withIt.routes), JSON.stringify(without.routes));
+  const now = run(false);
+  const before = run(true);
+  assert.deepEqual(now.translated, { ollama: ["anthropic-messages", "openai-responses"], openrouter: ["anthropic-messages", "openai-responses", "gemini-generate"] });
+  assert.deepEqual(before.translated, { ollama: ["anthropic-messages", "openai-responses"], openrouter: ["gemini-generate"] }, "the probe ran with the entry as it was");
+  const crossed = ["codex sonnet", "codex gemini", "claude gpt", "claude gemini"];
+  const isCrossed = (name) => crossed.some((pair) => name === `providerFor ${pair}` || name === `modelOn ${pair}`);
+  const same = Object.keys(now.routes).filter((name) => !isCrossed(name));
+  assert.ok(same.length >= 10, same.join(", "));
+  for (const name of same) assert.equal(JSON.stringify(now.routes[name]), JSON.stringify(before.routes[name]), name);
+  for (const pair of crossed) {
+    assert.match(before.routes[`providerFor ${pair}`].throws ?? "", /HarnessUnavailable: (codex runs OpenAI|claude-agent runs Anthropic) models/, `${pair} was refused`);
+    const provider = now.routes[`providerFor ${pair}`];
+    assert.equal(provider.origin, ROUTE_ORIGIN, `${pair} goes on the route: ${JSON.stringify(provider)}`);
+    assert.equal(provider.credentialValue, ROUTE_WORD, `${pair}'s proxy holds no key of OpenRouter's`);
+    assert.equal(provider.fetch, "[function]");
+  }
 });

@@ -43,13 +43,14 @@ async function everyItem(api, path) {
 
 /** Each listed item against the item main's list built from the run's view (summaryOfView of the run's own read, read
  *  just after), field by field, its keys too. The run's read alone adds what learning spent for it to its cost
- *  (learning_usd, all_in_usd and its parts: server.ts allInViewOf), what its paid tool calls cost (tools_usd: store-view.ts
- *  toolsUsdOverStore) and what it bills (billable_usd: store-view.ts billableUsdOf), which no list item carries. */
+ *  (learning_usd, all_in_usd and its parts, and their split at the cap, learning_spend: server.ts allInViewOf), what its
+ *  paid tool calls cost (tools_usd: store-view.ts toolsUsdOverStore) and what it bills (billable_usd: store-view.ts
+ *  billableUsdOf), which no list item carries. */
 async function sameAsViews(api, items, why) {
   for (const item of items) {
     const { status, body: view } = await api("GET", `/runs/${item.run_id}`);
     assert.equal(status, 200, JSON.stringify(view));
-    const cost = Object.fromEntries(Object.entries(view.cost).filter(([key]) => !["learning_usd", "all_in_usd", "compile_usd", "followup_usd", "shadow_usd", "check_usd", "share_usd", "tools_usd", "billable_usd"].includes(key)));
+    const cost = Object.fromEntries(Object.entries(view.cost).filter(([key]) => !["learning_usd", "all_in_usd", "compile_usd", "followup_usd", "shadow_usd", "check_usd", "share_usd", "learning_spend", "tools_usd", "billable_usd"].includes(key)));
     const expected = summaryOfView({ ...view, cost });
     assert.deepEqual(Object.keys(item).sort(), Object.keys(expected).sort(), `${why}: ${item.run_id} (${expected.status}) lists the same fields`);
     for (const key of Object.keys(expected)) assert.deepEqual(item[key], expected[key], `${why}: ${item.run_id} (${expected.status}) lists ${key} as its read says it`);
@@ -428,7 +429,7 @@ test("an approval that lands between a background build's read of the agent's le
   assert.deepEqual(listedItem(row.listing, deps.origin, null, []), read, "the list says what its learning says now: the workflow no longer waits");
 });
 
-test("an approval that lands between a list's own build of a run's listing (its read of the agent's learning) and its write is read by the lister's next pass: the next list says what its learning says now", { timeout: 120_000 }, async (t) => {
+test("a first list sees an approval during held-listing enrollment and the next pass keeps the current learning", { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-list-rows-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const data = join(dir, "agents");
@@ -487,7 +488,7 @@ test("an approval that lands between a list's own build of a run's listing (its 
   armed = true;
   const built = await everyItem(api, "/runs");
   assert.ok(approved, "the approval landed during the list's build");
-  assert.match(String(built[0].learning?.detail ?? ""), /Waiting for your OK/, "the list built the run's listing from its learning as it read it");
+  assert.match(String(built[0].learning?.detail ?? ""), /Learned the workflow/, "the first build could not publish before enrollment, so the retry sees the approval");
   // The lister's pass after it: no write moved the run since.
   await server.listingSettled();
   await sameAsViews(api, await everyItem(api, "/runs"), "the list says what its learning says now: the workflow no longer waits");

@@ -4,7 +4,7 @@
 import type { DriveContext as KernelDriveContext } from "@parcha/agentrun-kernel/kernel";
 
 export type { EffectRecord, HostTool, ReplayPolicy, SessionState, Submission } from "@parcha/agentrun-kernel/kernel";
-export { Unavailable } from "@parcha/agentrun-kernel/kernel";
+export { Restart, Unavailable } from "@parcha/agentrun-kernel/kernel";
 
 /** A drive context; `docs` is a sandbox's documents reader, which a local session has none of. */
 export type DriveContext = KernelDriveContext & {

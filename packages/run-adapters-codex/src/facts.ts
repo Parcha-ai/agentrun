@@ -1,6 +1,7 @@
 // What codex is, as its adapter states it (AdapterFacts): a host reads these and never branches on its name. They describe
 // the harness; none renames or reshapes what its model sees, and none turns its built-ins, sandbox or session machine on.
 import type { AdapterFacts } from "@parcha/agentrun-kernel";
+import { codexRunsCodeMode } from "./catalog.js";
 import { codexPolicy } from "./host/policy.js";
 import { codexSchemaProblems } from "./schema.js";
 import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./versions.js";
@@ -14,8 +15,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   wire: "openai-responses",
   // A message that comes mid-turn waits for the turn's end.
   steer: false,
-  // A call that started is never run again (the harness answers it from the log); only the model calls again.
-  rerunsStarted: false,
+  // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
+  // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
+  // answered interrupted. So rerunsStarted is not false.
   // An answer its output limit cut ends the turn: the harness ends it there, before Codex asks for the answer again.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process, which
@@ -23,8 +25,10 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   runMib: 256,
   // OpenAI's reasoning efforts stop at xhigh.
   thinking: Object.freeze(["low", "medium", "high", "xhigh"] as const),
-  // Codex's own live search, booked per call.
+  // Codex's own live search, booked per call. Not on a model its catalog runs in code mode: the pinned Codex's code mode
+  // offers the model no web search, live or not (test/web-search-models.test.mjs, on the binary).
   webSearch: "live",
+  webSearchOff: (model: string) => (codexRunsCodeMode(model) ? "Codex runs this model in its code mode, which offers no web search of its own" : undefined),
   ownModel: false,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.
   forwardsRoute: true,

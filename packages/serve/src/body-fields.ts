@@ -50,8 +50,12 @@ export const BODY_FIELDS = {
   callRunComputer: ["method", "params"],
   releaseRunComputer: NONE,
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
-  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "max_cost_usd", "wait"],
+  startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait", "name", "limits"],
   callHeldComputer: ["method", "params"],
+  // A command in the background on a held computer (computer-exec.ts execParams).
+  execHeldComputer: ["argv", "cwd", "env"],
+  // A port of a held computer through its provider's tunnel (computer-ports.ts portOf).
+  openHeldComputerPort: ["port"],
   putWorkspaceArchil: ["region", "s3Url", "image", "keys"],
   saveToolKey: ["values"],
   saveHarnessKey: ["value"],
@@ -89,6 +93,8 @@ export const BODY_FIELDS = {
   sdkRunEvents: SDK_EVENTS_FIELDS,
   cliLearningEvents: SDK_EVENTS_FIELDS,
   applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
+  // A fal job's price (fal-quote.ts falQuoteBody).
+  quoteFalJob: ["endpoint", "input", "price"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its

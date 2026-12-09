@@ -291,7 +291,7 @@ export async function releaseOlderBrowsers(
 export function planeBrowser(provider: ComputerProvider, run: BrowserRun | undefined): ClaimBrowser {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
   const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
-  return claimBrowser(provider, spec).browser;
+  return claimBrowser(provider, spec, run?.server).browser;
 }
 
 /** The plane's browser for a run's claim (planeBrowser), over `provider`, the plane's vendor: with `sweep` (the default,

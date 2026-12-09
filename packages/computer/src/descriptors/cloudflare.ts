@@ -9,6 +9,15 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 /** The relay's routes and rows this package speaks: the relay template's RELAY_VERSION; testConnection refuses another. */
 export const CLOUDFLARE_RELAY_VERSION = 1;
 
+const CLOUDFLARE_SIZES = {
+	types: [
+		{ name: "standard-1", cpus: 0.5, memoryGb: 4, diskGb: 8 },
+		{ name: "standard-2", cpus: 1, memoryGb: 6, diskGb: 12 },
+		{ name: "standard-3", cpus: 2, memoryGb: 8, diskGb: 16 },
+		{ name: "standard-4", cpus: 4, memoryGb: 12, diskGb: 20 },
+	],
+};
+
 export const CLOUDFLARE = defineProvider({
 	id: "cloudflare",
 	label: "Cloudflare",
@@ -17,6 +26,10 @@ export const CLOUDFLARE = defineProvider({
 		{ name: "CLOUDFLARE_RELAY_TOKEN", option: "relayToken", required: true },
 	],
 	metered: true,
+	// Its standard instance types, the smallest of which that holds the CPUs and memory asked its create sends the relay
+	// (cloudflare.ts create: instanceOf), a sandbox's and a desktop's alike. Source:
+	// developers.cloudflare.com/containers/platform/limits (size catalog 12-07).
+	sizes: { sandbox: CLOUDFLARE_SIZES, desktop: CLOUDFLARE_SIZES },
 	// Its containers dial the server: Cloudflare has no REST call that reaches into one.
 	connect: "dial",
 	// None: a machine that dials takes no Archil mount (mountsOf).

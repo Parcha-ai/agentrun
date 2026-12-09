@@ -1,24 +1,21 @@
-// A call that never ran (the gate denied it before its intent) streams its end with NO start, exactly as the door's
-// stream says it: the live view infers nothing from a commit's writes, so a task that never ran gets no
-// tool_execution_start (a stub that synthesizes one for a task first seen ended fails here). Checked against the door's
-// stream of the same run with the same gate, recorded (fixtures/door-denied-call.json, live-support.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { collect, liveWorld, recorded, recordedShape, RUN, SCRIPT, settled, shape, until } from "./live-support.mjs";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
+import { liveWorld, RUN, SCRIPT } from "./live-support.mjs";
 
-const { watchRun } = await import("../dist/live/stream.js");
+const deps = { serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}) };
 
-test("a denied call streams its end with no start, as the door's stream of the same run says it", async (t) => {
-  const script = SCRIPT;
-  const doorTypes = recordedShape(recorded("door-denied-call").events);
-  assert.equal(doorTypes.includes("tool_execution_start"), false, `the door says no start for a call that never ran: ${JSON.stringify(doorTypes)}`);
-  assert.ok(doorTypes.some((type) => type.startsWith("tool_execution_end")), "and says its end");
-  const w = await liveWorld(t);
-  const stream = await watchRun(w.server, RUN, { pollMs: 20 });
-  t.after(() => stream.stop());
-  const got = collect(stream);
-  await w.run(script, { deny: true });
-  await w.ended("ended");
-  await until(() => settled(got.types()), "the run on the stream");
-  assert.deepEqual(shape(got.events()), doorTypes, "the same events as the door's: the denied call's end, no start");
+test("the served timeline shows a refused tool that never ran", { timeout: 40_000 }, async (t) => {
+  const { server, run, ended, tools } = await liveWorld(t);
+  await run(SCRIPT, { deny: true });
+  await ended("ended");
+  assert.equal(tools.ran.read, 0, "the denied tool never executes");
+  const rows = await servedTimelineRows(deps, server, RUN, BACKGROUND_CONTEXT);
+  const visible = rows.filter((row) => row.kind === "final_answer" || (row.kind === "tool_result" && row.tool_name === "read"));
+  assert.deepEqual(visible.map((row) => row.kind), ["tool_result", "final_answer"], "one refusal before the answer");
+  const [result, answer] = visible;
+  assert.equal(result.refused, true);
+  assert.match(result.summary, /^Refused:/);
+  assert.equal(answer.text, "done");
 });

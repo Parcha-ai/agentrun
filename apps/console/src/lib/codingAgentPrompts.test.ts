@@ -293,6 +293,23 @@ describe("coding-agent handoffs", () => {
     expect(prompt).toContain("Start once");
   });
 
+  it("hands off the run bar's exact request on the selected server", () => {
+    const body = { input: { content: "Summarize", limit: 3 }, revision: "rev-2", effort: "high", max_cost_usd: 0.5 };
+    const prompt = runAgentPrompt("https://console.example.test", "support/a", { kind: "prepared", body });
+    expect(prompt).toContain("POST https://console.example.test/v2/agents/support%2Fa/runs");
+    expect(prompt.endsWith(JSON.stringify(body, null, 2))).toBe(true);
+    expect(prompt).toContain("approval to execute");
+    expect(prompt).toContain("submit once using an idempotency key");
+    expect(prompt).toContain("reconcile that same request");
+  });
+
+  it("lets a run without a typed cap use the agent's default", () => {
+    const body = { input: { content: "Summarize" }, revision: "rev-2" };
+    const prompt = runAgentPrompt("https://console.example.test", "support/a", { kind: "prepared", body });
+    expect(prompt.endsWith(JSON.stringify(body, null, 2))).toBe(true);
+    expect(prompt).not.toContain("max_cost_usd");
+  });
+
   it("hands off exactly the playground's prepared body, including files and pinned revision", () => {
     const body = { input: { content: "Read my files.\nKeep their order." }, revision: "rev-2", file_ids: ["file-2", "file-1"], effort: "high", max_cost_usd: 0.5 };
     const before = JSON.stringify(body);

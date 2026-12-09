@@ -4,13 +4,16 @@
 //     promotion serving it and the answer it audits, `turn`: the id of the run's newest answer row now), then starts its
 //     shadow run: the same agent and revision on the same input with learning off (no seed, no compile turn), marked as the
 //     audit of the served run (launch.audit), no row of the run list, billed to the agent as learning cost. Its cap is
-//     what the served run's cap left (the two together never pass it; the served run's later gates count it beside them,
-//     learning-end.ts shadowBesideOf); none left, no shadow (`skipped: "no allowance"`). A shadow never waits on a person: where
+//     what the served run's learning bound left (learning-end.ts auditRoomOf: the run's cap bounds its agent's work, never
+//     its learning, so a run that spent its whole cap is still audited, what the shadow spends past that cap the server's;
+//     the served run's later gates count it beside them, learning-end.ts shadowBesideOf); only with that runaway bound
+//     spent too is no shadow started (`skipped: "learning_bound"`, logged). A shadow never waits on a person: where
 //     it would park (an approval its owner's setting asks, a raise of that cap, a question) it ends at once in
 //     AUDIT_PARKED's words (AdapterRunSpec.neverWaits, the gate untouched: nothing is let through, no one is asked to
-//     answer), and its row is `parked`. Only a run started over the API (no trigger: its context is never rebuilt for a
-//     shadow) of an agent every tool of which only reads (learn/audit.ts auditWriterOf, the replay's readOnlyHint rule): a
-//     shadow never writes again.
+//     answer), and its row is `parked`. Only a run whose whole context is its input (learn/audit.ts auditableLaunch: over
+//     the API, or a schedule's or a plain webhook's; any other trigger's context is never rebuilt for a shadow), of an
+//     agent every tool of which only reads (learn/audit.ts auditWriterOf): a shadow never writes again. The shadow's
+//     launch carries no trigger and no origin: it is no run of the trigger, so it never answers through it.
 //   settleAudits: each open started line (no result row yet) whose two runs, read by id, ended writes its row (agreed:
 //     the audited answer, its `turn`'s, judged against the shadow's as the check judges a draft against the agent's
 //     answer, runner/promotion.ts answerJudged: on the served run's revision's agree_on, learning-setting.ts agreeOnOf,
@@ -21,7 +24,9 @@
 //     hold the workflow (a promotion hold carrying `audit`, with those rows, each text cut of the host's secrets before
 //     it is shortened, learn/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
 //     (runner/learning-end.ts compileAskOf), which S3a's check decides on its inputs plus the disagreeing ones. A second
-//     hold within stop_window served runs of the first stops it: no compile, the stop said on the record.
+//     hold within stop_window served runs of the first stops it: no compile, the stop said on the record. A step-down
+//     (learn/step-down.ts) has each of its first STEP_DOWN_AUDITED served runs drawn, and one disagreement among them
+//     holds it; its hold asks no compile and never stops: the revision it stepped down from serves again.
 //   gradeRow: an owner's grade on a run the workflow answered alone is a row too (source grade): agreed = the grade's
 //     verdict on the served answer, except a wrong one under agree_on with an expected answer, judged on those fields
 //     against it (answerJudged). A graded run is counted by its grade row alone (learn/audit.ts
@@ -42,7 +47,8 @@ import { FINAL_STATES, type RunRow, type Store, StoreConstraint, StoreLaunchMiss
 import { openRunLaunch, sealHandedLaunch } from "../store/seal.js";
 import { type AtRunEnd, LEARNING_CHILD_MS, noteLearningChild, RUN_CAP_MIN_USD } from "../learning-work.js";
 import { isObject, type Json } from "../validate.js";
-import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, auditEveryOf, auditDrawn, auditsOffWords, auditWriterOf, holdOf, type LedgerLine, ledgerOf, lineKey, openAudits, rowsOf, shadowRunId } from "../learn/audit.js";
+import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, auditEveryOf, auditDrawn, auditsOffWords, auditWriterOf, holdOf, type LedgerLine, ledgerOf, lineKey, openAudits, rowsOf, shadowRunId, windowOf } from "../learn/audit.js";
+import { STEP_DOWN_AUDITED, STEP_DOWN_BACK } from "../learn/step-down.js";
 import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
 import { excerptShown } from "../learn/secrets.js";
@@ -53,6 +59,8 @@ import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
 import { held, heldEndOfRun } from "./held.js";
+import { endRepairPending } from "./end-repair.js";
+import { endRepairMs } from "./loop.js";
 
 /** What the audit reads and writes at a claim (or the server's grade): the agent, the run claimed (none for a grade),
  *  its revision (whose definition holds the numbers) and launch, the host's secrets as a
@@ -137,7 +145,8 @@ const servedRuns = async (store: Pick<Store, "runs" | "settings">, agentId: stri
 };
 
 /** How many of the newest stop_window runs `workflow` at `digest` served were not auditable (auditableLaunch: a trigger
- *  started them): what the promotions read counts beside the audit line. */
+ *  other than a schedule or a plain webhook started them, or they were handed files): what the promotions read counts
+ *  beside the audit line. */
 export async function notAuditableOf(store: Pick<Store, "runs" | "settings">, agentId: string, workflow: string, digest: string, loop: Pick<AuditLoop, "stop_window">): Promise<number> {
   return (await servedRuns(store, agentId, loop.stop_window, workflow, digest)).filter((row) => (metricsOf(row) as { not_auditable?: unknown }).not_auditable === true).length;
 }
@@ -188,16 +197,17 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
 }
 
 /** Starts the shadow of run `runId`, at its end, when the learned workflow `serve` served it first and its id is drawn:
- *  never for a replay or a shadow, a run that does not learn, one not auditable (auditableLaunch: a trigger started it,
- *  or it was handed files), nor a run of an agent that can call a tool that writes (auditWriterOf). A capped run's shadow
- *  is capped at what its cap leaves (`room`, read now: the served run spent all it will under it), so the two never
- *  spend past the served run's cap; with less than a run's smallest cap left (or a spend not known), no shadow is started
- *  and its row says `skipped: "no allowance"`. Its started line is appended first: a shadow is created only once the
+ *  never for a replay or a shadow, a run that does not learn, one not auditable (auditableLaunch: a trigger whose context
+ *  is more than its input started it, or it was handed files), nor a run of an agent that can call a tool that writes (auditWriterOf). A capped run's shadow
+ *  is capped at what its learning bound leaves (`room`, read now: learning-end.ts auditRoomOf, the served run's cap and
+ *  its learning's runaway bound less all it spent), never at what its cap leaves: a run that spent its whole cap is
+ *  audited all the same. Only with less than a run's smallest cap left of that bound is no shadow started: its row says
+ *  `skipped: "learning_bound"`, its learning work names the drop, and the log says why. Its started line is appended first: a shadow is created only once the
  *  ledger names it (settlement finds it there, never in a window of runs), and one whose line could not be written is
  *  never created. Idempotent: one line and one shadow per run. A run the agent's learning reads no more starts none, as
  *  it adds no grade row (gradeRow): one before its learning's reset (sinceReset), ended again after it by a follow-up,
  *  or one on a named disk (learn/learning-of.ts). */
-export async function startAudit(deps: AuditDeps & { readonly runId: string; readonly launch: RunLaunch; readonly room?: () => Promise<number | null> }, serve: Pick<WorkflowFirst, "name" | "digest" | "replay"> | undefined): Promise<void> {
+export async function startAudit(deps: AuditDeps & { readonly runId: string; readonly launch: RunLaunch; readonly room?: () => Promise<number> }, serve: Pick<WorkflowFirst, "name" | "digest" | "replay"> | undefined): Promise<void> {
   const { store, agentId, runId, launch, log } = deps;
   if (!serve || serve.replay || launch.replay || launch.audit || !launch.learning || !auditableLaunch(launch)) return;
   // A shadow is a run of its own the runner starts: on the served run's own key while its claim holds it, else on the
@@ -220,28 +230,31 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       log(`workflow-first: ${serve.name} at ${serve.digest} serves this run, never audited: ${auditsOffWords(writer)}`);
       return;
     }
-    // Drawn at the rate the run's start asked to learn with, else its revision's (runLearningOf).
+    // Drawn at the rate the run's start asked to learn with, else its revision's (runLearningOf). A step-down's first
+    // STEP_DOWN_AUDITED served runs are each drawn (learn/step-down.ts).
     const loop = auditLoopOf(runLearningOf(launch, revision?.body));
-    const before = (await servedRuns(store, agentId, loop.audit_later_after, serve.name, serve.digest, (row) => row.id !== runId)).length;
-    const k = auditEveryOf(loop, before);
+    const records = await promotionsOf(store.learning, agentId);
+    const down = promotionOf(records, serve.name, serve.digest)?.step_down !== undefined;
+    const before = (await servedRuns(store, agentId, down ? Math.max(loop.audit_later_after, STEP_DOWN_AUDITED) : loop.audit_later_after, serve.name, serve.digest, (row) => row.id !== runId)).length;
+    const k = down && before < STEP_DOWN_AUDITED ? 1 : auditEveryOf(loop, before);
     if (!auditDrawn(runId, k)) return;
     const id = shadowRunId(runId);
     // Once per run: an end after a follow-up finds its shadow made, or its row written (skipped, or settled). A started
     // line with no shadow (a crash between the two) is made now.
     if (await store.runs.get(id)) return;
     if ((await readLedger(deps)).some((line) => line.run === runId && line.source === "shadow")) return;
-    const promoted = promotionStartOf(await promotionsOf(store.learning, agentId), serve.name, serve.digest);
+    const promoted = promotionStartOf(records, serve.name, serve.digest);
     // The answer audited: the run's newest answer now, at the end that drew it, kept by its row's id so a follow-up's
     // answer since is never the one compared.
     const turn = turnOf((await answerRowOf(store, runId, deps.context))?.id);
-    // What the served run's cap leaves its shadow (none for an uncapped run), to a millionth, never above it.
+    // What the served run's learning bound leaves its shadow (none for an uncapped run), to a millionth, never above it.
     const room = deps.room ? await deps.room() : undefined;
-    const allowance = room === undefined || room === null ? room : Math.floor(room * 1e6 + 1e-6) / 1e6;
-    if (allowance === null || (allowance !== undefined && allowance < RUN_CAP_MIN_USD)) {
-      const skipped: AuditRow = { run: runId, shadow_run: null, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, source: "shadow", agreed: null, served_cost: null, shadow_cost: null, ...turn, skipped: "no allowance", at: iso((deps.now ?? Date.now)()) };
+    const allowance = room === undefined ? room : Math.floor(room * 1e6 + 1e-6) / 1e6;
+    if (allowance !== undefined && allowance < RUN_CAP_MIN_USD) {
+      const skipped: AuditRow = { run: runId, shadow_run: null, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, source: "shadow", agreed: null, served_cost: null, shadow_cost: null, ...turn, skipped: "learning_bound", at: iso((deps.now ?? Date.now)()) };
       await addLines(deps, [skipped]);
-      await noteLearningChild(store.settings, runId, { run: null, kind: "shadow", at: (deps.now ?? Date.now)(), ...(deps.keyed?.() ? { keyed: true as const } : {}), dropped: "no_budget" });
-      log(`workflow-first: ${serve.name} at ${serve.digest} served this run, drawn for its audit (1 in ${k}); no shadow: ${allowance === null ? "what it spent under its cap is not known" : `its cap leaves $${allowance}, under a run's smallest cap`} (no allowance)`);
+      await noteLearningChild(store.settings, runId, { run: null, kind: "shadow", at: (deps.now ?? Date.now)(), ...(deps.keyed?.() ? { keyed: true as const } : {}), dropped: "learning_bound" });
+      log(`workflow-first: ${serve.name} at ${serve.digest} served this run, drawn for its audit (1 in ${k}); no shadow: its learning bound (its cap and learning's runaway bound past it) leaves $${allowance}, under a run's smallest cap (learning_bound)`);
       return;
     }
     // Its start, and its deadline from it (learning-work.ts LEARNING_CHILD_MS): its runner cancels it there.
@@ -268,7 +281,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       // (runner/child-learning.ts), read from this launch, as its process reads no other run's.
       audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS, ...(launch.learning?.settings ? { settings: launch.learning.settings } : {}) },
     };
-    const started: AuditStarted = { source: "started", run: runId, shadow_run: id, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, ...turn, at: iso((deps.now ?? Date.now)()) };
+    const started: AuditStarted = { source: "started", run: runId, shadow_run: id, workflow: serve.name, digest: serve.digest, promoted_at: promoted?.at ?? null, ...turn, ...(row ? { epoch: row.epoch } : {}), at: iso((deps.now ?? Date.now)()) };
     // The ledger after (`all`, never `added`): a started line already there (a crash between it and its shadow) is in it,
     // and its shadow is made now. None there: the append refused it, as a purge took the digest since the draw (or the
     // run), and settleAudits would never settle a shadow with no line, so none is made.
@@ -290,9 +303,38 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       throw error;
     }
     log(`workflow-first: ${serve.name} at ${serve.digest} serves this run; drawn for its audit (1 in ${k}): its shadow run ${id} runs the agent on the same input`);
+    settleWhenShadowEnded(deps, runId, id, row?.epoch);
   } catch (error) {
     log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }
+}
+
+/** How long a shadow's watcher waits between reads of its two runs: soon at first, then less often. */
+const SHADOW_WAITS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
+
+/** Writes the audit row of served run `runId` as soon as its shadow run `shadow` ended and the claim that ended the
+ *  served run let it go (its epoch moved past `epoch`, the one the claim held), never waiting for the agent's next claim:
+ *  the served run's learning_work reads the shadow's verdict once it is known. A follow-up that reopened the served run
+ *  since holds nothing back: the row is of the turn the audit drew. Runs beside the claim in the runner's process until
+ *  then or the shadow's deadline passed (LEARNING_CHILD_MS, its runner cancels it there); a read that fails ends it, and
+ *  the next claim writes the row as before. Its reads take no claim's context (the claim ended). A settle that left the
+ *  row unwritten (an end repair of either run still pending, or an older audit that holds it back in served order) is
+ *  tried again on the same waits, until the row is written or an end repair's deadline past the shadow's
+ *  (end-repair.ts endRepairMs) passed. */
+export function settleWhenShadowEnded(deps: AuditDeps, runId: string, shadow: string, epoch: number | undefined): void {
+  const ports: AuditDeps = { ...deps, context: BACKGROUND_CONTEXT };
+  const now = deps.now ?? Date.now;
+  const until = now() + LEARNING_CHILD_MS + SHADOW_WAITS_MS.at(-1)! + endRepairMs();
+  void (async () => {
+    for (let i = 0; now() <= until; i++) {
+      await new Promise((resolve) => setTimeout(resolve, SHADOW_WAITS_MS[Math.min(i, SHADOW_WAITS_MS.length - 1)]).unref());
+      const [served, audit] = await Promise.all([ports.store.runs.get(runId), ports.store.runs.get(shadow)]);
+      if (!served || !audit) return;
+      if (!(ended(audit) && (ended(served) || (epoch !== undefined && served.epoch > epoch)))) continue;
+      await settleAudits(ports);
+      if (!openAudits(await readLedger(ports)).some((line) => line.run === runId && line.shadow_run === shadow)) return;
+    }
+  })().catch((error: unknown) => deps.log(`workflow-first: the audit of this run is written at a later claim (${(error as Error)?.message ?? error})`));
 }
 
 /** The per_run MCP credentials run `from` was handed, and its own model key when `keyed`, sealed for shadow run `id`
@@ -307,8 +349,9 @@ async function handedTo(deps: Pick<AuditDeps, "store" | "sealKey">, from: string
   return sealed;
 }
 
-/** Writes the row of each open audit (a started line with no row yet) whose two runs, read by id, ended, the batch
- *  oldest served run first (the ledger's tail is its newest); a run that is gone (its shadow never created, say) ends it
+/** Writes the row of each open audit (a started line with no row yet) whose shadow run, read by id, ended, oldest served
+ *  run first and only while no older audit's shadow is still at work, nor its served run's end uncommitted (the ledger's
+ *  tail is its newest); a run that is gone (its shadow never created, say) ends it
  *  with no verdict. Then applies the hold rule over the ledger as it is now, rows added or not: the hold is a function of
  *  the ledger, so one a crash or a failed write lost after the rows were committed is made at the next claim. */
 export async function settleAudits(deps: AuditDeps): Promise<void> {
@@ -318,17 +361,34 @@ export async function settleAudits(deps: AuditDeps): Promise<void> {
     if (!(await promotionsOf(store.learning, deps.agentId)).length) return;
     const lines = await readLedger(deps);
     const now = (deps.now ?? Date.now)();
+    const open = await Promise.all(openAudits(lines).map(async (line) => {
+      const [servedRow, shadow] = [await store.runs.get(line.run), await store.runs.get(line.shadow_run)];
+      return { line, servedRow, shadow, at: servedRow?.startedAt ?? 0 };
+    }));
+    open.sort((a, b) => a.at - b.at || (a.line.run < b.line.run ? -1 : a.line.run > b.line.run ? 1 : 0));
+    // Rows go in in served order, never in the order shadows end: the hold window (windowOf) is the ledger's tail, the
+    // newest served runs. So a shadow still at work holds back every newer audit's row until it ends (its runner cancels
+    // it at LEARNING_CHILD_MS), and so does a served run whose end that drew its audit is not committed yet (at the
+    // line's epoch): its row reads its cost, known once that end is, a moment later. A served run a follow-up reopened
+    // since (at work at a later epoch) holds nothing back: its row is of the turn it audited (the line's turn). A line
+    // written before it kept an epoch waits for its served run to end, as it did then.
     const rows: { row: AuditRow; at: number }[] = [];
-    for (const open of openAudits(lines)) {
-      const [servedRow, shadow] = [await store.runs.get(open.run), await store.runs.get(open.shadow_run)];
+    for (const { line, servedRow, shadow, at } of open) {
+      if (shadow && !ended(shadow)) break;
       // Its shadow is created after its line, at the served run's claim: one missing once the served run ended never ran.
-      if ((servedRow && !ended(servedRow)) || (shadow && !ended(shadow))) continue;
+      // One missing while the served run is at work may still be made: it waits, and holds nothing back, since the row
+      // of a shadow that never ran has no verdict, which the hold window never counts.
+      if (!shadow && servedRow && !ended(servedRow)) continue;
+      if (servedRow && !ended(servedRow) && !(line.epoch !== undefined && servedRow.epoch > line.epoch)) break;
+      // One whose end's cost or metrics its runner still reads again (end-repair.ts): its row waits for them, as for an
+      // end not committed yet, and holds every newer row back with it (served order), so it never keeps a cost or a
+      // verdict an unknown the repair is about to fill. A repair of an end the run left since (a later epoch) is none.
+      if ((servedRow && (await endRepairPending(store.settings, servedRow, now))) || (shadow && (await endRepairPending(store.settings, shadow, now)))) break;
       // One that ended where it would wait on a person (AUDIT_PARKED: an approval, a raise of its cap, a question), or
       // once its cost passed its cap (the kernel's overCapEnd: it would wait on a raise), has no answer: `parked`.
       const parked = shadow?.state === "failed" && ((shadow.summary ?? "").startsWith(AUDIT_PARKED) || overCapMessage(shadow.summary) !== undefined);
-      rows.push({ at: servedRow?.startedAt ?? 0, row: { run: open.run, shadow_run: open.shadow_run, workflow: open.workflow, digest: open.digest, promoted_at: open.promoted_at, source: "shadow", agreed: null, served_cost: servedRow?.costUsd ?? null, shadow_cost: shadow?.costUsd ?? null, ...turnOf(open.turn), ...(parked ? { parked: true as const } : {}), at: iso(now) } });
+      rows.push({ at, row: { run: line.run, shadow_run: line.shadow_run, workflow: line.workflow, digest: line.digest, promoted_at: line.promoted_at, source: "shadow", agreed: null, served_cost: servedRow?.costUsd ?? null, shadow_cost: shadow?.costUsd ?? null, ...turnOf(line.turn), ...(parked ? { parked: true as const } : {}), at: iso(now) } });
     }
-    rows.sort((a, b) => a.at - b.at || (a.row.run < b.row.run ? -1 : a.row.run > b.row.run ? 1 : 0));
     const { all, added } = rows.length ? await addLines(deps, rows.map(({ row }) => row), async (row) => {
       const shadow = await store.runs.get(row.shadow_run!);
       const served = await store.runs.get(row.run);
@@ -416,9 +476,18 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
   const records = await promotionsOf(store.learning, agentId);
   const current = promotionOf(records, workflow, digest);
   if (current?.decided !== "promote") return;
-  const hold = holdOf(rows, workflow, digest, promotionStartOf(records, workflow, digest)?.at ?? null, loop);
+  const promotedAt = promotionStartOf(records, workflow, digest)?.at ?? null;
+  // A step-down (learn/step-down.ts): one disagreement on any of the first STEP_DOWN_AUDITED served runs of its promotion
+  // the ledger names (each drawn, in the order their audits began), whenever its row lands, holds it; past them, the
+  // agent's own bar. Its hold is never a stop, and asks no recompile: the revision it stepped down from serves again.
+  const down = current.step_down !== undefined;
+  const firstRuns = down ? new Set([...new Set((await readLedger(deps)).filter((line) => line.workflow === workflow && line.digest === digest && line.promoted_at === promotedAt).map((line) => line.run))].slice(0, STEP_DOWN_AUDITED)) : undefined;
+  const early = firstRuns ? windowOf(rows, workflow, digest, promotedAt, { hold_window: Number.POSITIVE_INFINITY }).filter((row) => firstRuns.has(row.run)) : [];
+  const heavy = early.some((row) => row.agreed === false) ? { rows: early, disagreed: early.filter((row) => row.agreed === false) } : undefined;
+  const hold = heavy ?? holdOf(rows, workflow, digest, promotedAt, loop);
   if (!hold) return;
-  const first = records.findLast((one) => one.workflow === workflow && one.decided === "hold" && one.audit !== undefined);
+  // The workflow's newest audit hold of a compiled revision: a step-down's says nothing of what compiles.
+  const first = down ? undefined : records.findLast((one) => one.workflow === workflow && one.decided === "hold" && one.audit !== undefined && !one.step_down);
   const since = first ? Date.parse(first.at) : undefined;
   const servedSince = since === undefined ? 0 : (await servedRuns(store, agentId, loop.stop_window, workflow, undefined, (row) => row.startedAt >= since)).length;
   const stopped = first !== undefined && servedSince < loop.stop_window;
@@ -436,11 +505,13 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
     const expected = row.source === "grade" ? comparedGrade(grades.find((one) => one.run === row.run))?.expected : undefined;
     disagreements.push({ run: row.shadow_run ?? row.run, served: row.run, input: cut(input), agent: agent === null ? null : cut(agent), draft: draft === null ? null : cut(draft), ...(row.source === "grade" ? { graded: true as const } : {}), ...(expected ? { expected: cut(JSON.stringify(expected)) } : {}) });
   }
-  const said = `it disagreed with the known answer on ${hold.disagreed.length} of its last ${hold.rows.length} audited runs (the bar: ${loop.hold_disagree} of ${loop.hold_window})`;
-  const reason = stopped ? STOPPED_TWICE : `held: ${said}; the agent's next run recompiles it once with them`;
+  const said = heavy
+    ? `it disagreed with the known answer on ${hold.disagreed.length} of its first ${hold.rows.length} audited runs (the bar for a fast-answer revision: 1 of its first ${STEP_DOWN_AUDITED})`
+    : `it disagreed with the known answer on ${hold.disagreed.length} of its last ${hold.rows.length} audited runs (the bar: ${loop.hold_disagree} of ${loop.hold_window})`;
+  const reason = stopped ? STOPPED_TWICE : down ? `held: ${said}; ${STEP_DOWN_BACK}` : `held: ${said}; the agent's next run recompiles it once with them`;
   const record: PromotionRecord = {
     workflow, digest, at: iso((deps.now ?? Date.now)()), decided: "hold", reason,
-    audit: { window: loop.hold_window, disagree: loop.hold_disagree, rows: hold.rows.length, disagreements, ...(stopped ? { stopped: true as const } : {}) },
+    audit: { window: heavy ? STEP_DOWN_AUDITED : loop.hold_window, disagree: heavy ? 1 : loop.hold_disagree, rows: hold.rows.length, disagreements, ...(stopped ? { stopped: true as const } : {}) },
     ...(current.commit ? { commit: current.commit } : {}),
   };
   const kept = await recordPromotion(store.learning, agentId, record, (was) => was?.decided === "promote" && was.at === current.at);

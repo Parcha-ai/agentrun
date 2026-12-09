@@ -9,8 +9,8 @@
 // the machine's own token, which stays in the sandbox's env. The rest of the computer is the shared machine-host
 // adapter's (./hosted/provider.ts).
 //
-// Render's sandboxes carry no labels: a sandbox's name (computer-<12 hex>-r<run hash>-e<epoch>) gives the adapter's own
-// two and says whose run and epoch it may be, and create writes every label to a file in the sandbox, root's alone, which
+// Render's sandboxes carry no native labels. The name identifies the computer, run and epoch, and a versioned name
+// also carries the server ID. Create writes the labels to a file in the sandbox, root's alone, which
 // get and list read back through runs/sync where a label asked is not the name's, and keep for the whole process: a
 // computer's labels never change (Render moves no timeout, so there is no extend). That read needs a healthy guest, so
 // one that fails, or has no answer within the call's own bound, gives get the name's two: enough for release to find and
@@ -34,7 +34,7 @@ import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, N
 import { allPages, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import { EPOCH_LABEL, RUN_LABEL, RUN_START_LABEL, runHashOf, RUN_SERVER_LABEL } from "./labels.js";
+import { EPOCH_LABEL, RUN_LABEL, RUN_START_LABEL, runHash, runHashOf, RUN_SERVER_LABEL } from "./labels.js";
 import type { CallContext, ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -136,12 +136,18 @@ const BUILD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
  * so is one of its computers.
  */
 const SANDBOX_NAME = /^(computer-[0-9a-f]{12})(?:-r([a-z2-7]{16}))?(?:-e(0|[1-9][0-9]{0,15}))?$/;
+// Computer name (21), version and separators (6), run hash (16), epoch (11), server (10).
+const SERVER_SANDBOX_NAME = /^(computer-[0-9a-f]{12})-v([23])-([a-z2-7]{16})-([0-9a-z]{1,11})-([0-9a-z]{1,10})$/;
+const SERVER_ID = /^[0-9a-f]{12}$/;
+const MAX_SERVER_ID = 0xffffffffffff;
 
 /** The run's hash a sandbox of these labels is named with (runHashOf: its run's, with its server's and its run's start
  *  where it carries them): "" for none. */
 function runPart(labels: Record<string, string>): string {
 	const run = labels[RUN_LABEL];
-	return typeof run === "string" && run !== "" ? runHashOf(run, labels[RUN_SERVER_LABEL], labels[RUN_START_LABEL]) : "";
+	if (typeof run !== "string" || run === "") return "";
+	const start = labels[RUN_START_LABEL];
+	return start === undefined ? runHash(run) : runHashOf(run, labels[RUN_SERVER_LABEL], start);
 }
 
 /** The server and start labels of `labels` that a name hashed with its run proves (runHashOf: a start only beside a
@@ -163,6 +169,11 @@ function epochPart(labels: Record<string, string>): string {
 function sandboxName({ name, labels }: Pick<MachineRequest, "name" | "labels">): string {
 	const run = runPart(labels);
 	const epoch = epochPart(labels);
+	const server = labels[RUN_SERVER_LABEL];
+	if (server !== undefined) {
+		if (!SERVER_ID.test(server) || run === "" || epoch === "" || !Number.isSafeInteger(Number(epoch))) throw new HostError("invalid", "a marked sandbox needs a server id, a run and a safe epoch");
+		return `${name}-v${labels[RUN_START_LABEL] === undefined ? 2 : 3}-${run}-${Number(epoch).toString(36)}-${Number.parseInt(server, 16).toString(36)}`;
+	}
 	return `${name}${run === "" ? "" : `-r${run}`}${epoch === "" ? "" : `-e${epoch}`}`;
 }
 
@@ -173,6 +184,8 @@ function sandboxName({ name, labels }: Pick<MachineRequest, "name" | "labels">):
 function wholeName(labels: Record<string, string>): string | undefined {
 	const name = labels[NAME_LABEL];
 	if (name === undefined || runPart(labels) === "" || epochPart(labels) === "") return undefined;
+	const server = labels[RUN_SERVER_LABEL];
+	if (server !== undefined && (!SERVER_ID.test(server) || !Number.isSafeInteger(Number(labels[EPOCH_LABEL])))) return undefined;
 	return sandboxName({ name, labels });
 }
 
@@ -183,14 +196,24 @@ function wholeName(labels: Record<string, string>): string | undefined {
  */
 function misnamed(parts: NonNullable<ReturnType<typeof nameParts>>, file: Record<string, string>): string | undefined {
 	const found: string[] = [];
-	if ((parts.run ?? "") !== runPart(file)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[RUN_SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
+	const run = file[RUN_LABEL];
+	const hash = parts.scoped ? runPart({ ...file, [RUN_SERVER_LABEL]: parts.server! }) : run === undefined ? "" : runHash(run);
+	if ((parts.run ?? "") !== hash) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[RUN_SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
 	if ((parts.epoch ?? "") !== epochPart(file)) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(file[EPOCH_LABEL])}`);
 	return found.length === 0 ? undefined : found.join("; ");
 }
 
 /** What a sandbox's name says: the adapter's name, the run's hash and the epoch; undefined for a sandbox not named as a computer. */
-function nameParts(name: unknown): { computer: string; run?: string; epoch?: string } | undefined {
-	const match = typeof name === "string" ? SANDBOX_NAME.exec(name) : null;
+function nameParts(name: unknown): { computer: string; run?: string; epoch?: string; server?: string; scoped?: boolean } | undefined {
+	if (typeof name !== "string") return undefined;
+	const marked = SERVER_SANDBOX_NAME.exec(name);
+	if (marked !== null) {
+		const epoch = Number.parseInt(marked[4]!, 36);
+		const server = Number.parseInt(marked[5]!, 36);
+		if (marked[0] !== name || !Number.isSafeInteger(epoch) || epoch.toString(36) !== marked[4] || server > MAX_SERVER_ID || server.toString(36) !== marked[5]) return undefined;
+		return { computer: marked[1]!, run: marked[3]!, epoch: String(epoch), server: server.toString(16).padStart(12, "0"), scoped: marked[2] === "3" };
+	}
+	const match = SANDBOX_NAME.exec(name);
 	if (match === null) return undefined;
 	return { computer: match[1] as string, ...(match[2] ? { run: match[2] } : {}), ...(match[3] !== undefined ? { epoch: match[3] } : {}) };
 }
@@ -206,7 +229,19 @@ function nameParts(name: unknown): { computer: string; run?: string; epoch?: str
 function mayCarry(parts: NonNullable<ReturnType<typeof nameParts>>, labels: Record<string, string>): boolean {
 	const name = labels[NAME_LABEL];
 	const epoch = labels[EPOCH_LABEL];
-	return (name === undefined || parts.computer === name) && (labels[RUN_LABEL] === undefined || parts.run === runPart(labels)) && (epoch === undefined || parts.epoch === epoch);
+	const server = labels[RUN_SERVER_LABEL];
+	const start = labels[RUN_START_LABEL];
+	const run = labels[RUN_LABEL];
+	const hash = run === undefined ? undefined : parts.scoped ? (start === undefined ? undefined : runPart(labels)) : runHash(run);
+	return (name === undefined || parts.computer === name) && (hash === undefined || parts.run === hash) &&
+		(epoch === undefined || parts.epoch === epoch) && (server === undefined || parts.server === server) &&
+		(start === undefined || parts.scoped === true);
+}
+
+/** The server comes from the vendor's name. A verified scoped name also binds the run start. */
+function labelsWithName(labels: Record<string, string>, own: Record<string, string>, scoped: boolean): Record<string, string> {
+	const { [RUN_SERVER_LABEL]: _, [RUN_START_LABEL]: start, ...carried } = labels;
+	return { ...carried, ...(scoped && start !== undefined ? { [RUN_START_LABEL]: start } : {}), ...own };
 }
 /** S, sandboxPlan: the sizes a sandbox takes, smallest first. */
 const PLANS = [
@@ -347,7 +382,7 @@ function explain({ status, bytes, what }: { status: number; bytes: Uint8Array; w
 /** The last words of a run's output, for a failure: its stderr, else its stdout. */
 const lastWords = ({ stdout, stderr }: RunAnswer) => (stderr.trim() || stdout.trim()).slice(-300);
 
-/** Render Sandboxes as a dial MachineHost (../host.ts): no exec, no upload. */
+/** Render Sandboxes as a dial MachineHost (./host.ts): no exec, no upload. */
 class RenderHost implements MachineHost {
 	readonly descriptor = RENDER;
 	readonly facts: HostFacts = {
@@ -367,7 +402,7 @@ class RenderHost implements MachineHost {
 		connect: RENDER.connect,
 		// A sandbox's name carries its run's hash and its epoch (sandboxName): a create's sweeps for the sandbox it made ask
 		// for both, so list asks Render for the whole name rather than reading the workspace's every page.
-		labels: { named: true },
+		labels: { named: true, runServerInName: true },
 	};
 	readonly #api: Rest;
 	readonly #apiKey: string;
@@ -436,9 +471,11 @@ class RenderHost implements MachineHost {
 	async #labelsOf(found: RenderSandbox, ctx: HostCall, end: number, need?: Record<string, string>, whole = false): Promise<{ labels: Record<string, string>; unread?: string }> {
 		const parts = nameParts(found.name);
 		if (parts === undefined) return { labels: {} };
+		const named: Record<string, string> = { [COMPUTER_LABEL]: "1", [NAME_LABEL]: parts.computer };
+		if (parts.server !== undefined) Object.assign(named, { [RUN_SERVER_LABEL]: parts.server, [EPOCH_LABEL]: parts.epoch });
 		const known = this.#labels.get(found.id);
-		if (known !== undefined) return { labels: known };
-		const own: Record<string, string> = { [COMPUTER_LABEL]: "1", [NAME_LABEL]: parts.computer, ...(whole && need ? { [RUN_LABEL]: need[RUN_LABEL] as string, ...hashedWithRun(need), [EPOCH_LABEL]: need[EPOCH_LABEL] as string } : {}) };
+		if (known !== undefined && (parts.server === undefined || misnamed(parts, known) === undefined)) return { labels: labelsWithName(known, named, parts.scoped === true) };
+		const own: Record<string, string> = { ...named, ...(whole && need ? { [RUN_LABEL]: need[RUN_LABEL] as string, ...hashedWithRun(need), [EPOCH_LABEL]: need[EPOCH_LABEL] as string } : {}) };
 		if ((need !== undefined && Object.keys(need).every((key) => key in own)) || found.status !== "running" || this.#ending.has(found.id)) return { labels: own };
 		const late = { labels: own, unread: `no answer within ${seconds(ctx.timeoutMs)}` };
 		const left = end - Date.now();
@@ -454,7 +491,7 @@ class RenderHost implements MachineHost {
 		if (file === undefined) return { labels: own };
 		const differs = misnamed(parts, file);
 		if (differs !== undefined) return { labels: own, unread: `the labels file of ${found.id} does not match its name ${found.name}: ${differs}` };
-		const labels = { ...file, ...own };
+		const labels = labelsWithName(file, own, parts.scoped === true);
 		this.#labels.set(found.id, labels);
 		return { labels };
 	}
@@ -595,9 +632,8 @@ class RenderHost implements MachineHost {
 	/**
 	 * GET /v1/sandboxes?ownerId (S, list-sandboxes: terminated ones left out unless asked), every page by its last item's
 	 * cursor while a page is full. Render filters by an exact name alone, and a sandbox's name carries its run and epoch
-	 * beside the adapter's: a listing that asks all three (wholeName, as a create's sweeps for the sandbox it made and its
-	 * first look after its POST do) asks Render for that name, and the name's labels hold all three, so no file is read;
-	 * any other is matched here, over every page (MAX_PAGES at most, then it fails): a create's first check and the
+	 * beside the adapter's. A create that knows the name version or a lookup with the server marker asks Render for the
+	 * exact name. Other listings search both formats, over every page (MAX_PAGES at most, then it fails): a create's first check and the
 	 * convergence that settles it, so a create reads the workspace's pages twice. Only sandboxes named as computers whose name may carry the
 	 * labels asked (mayCarry: the adapter's name, the run's hash with the server and run start asked, and the epoch), so
 	 * another server's sandbox of the run id is never read by a listing by the run and this server; a label asked that is
@@ -614,12 +650,14 @@ class RenderHost implements MachineHost {
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
 		const end = Date.now() + ctx.timeoutMs;
 		const whole = wholeName(labels);
+		const exact = ctx.exactName || labels[RUN_START_LABEL] !== undefined ? whole : undefined;
+		const recovery = ctx.recovery;
 		// Only what was kept before the listing began is let go: a sandbox made while it ran may not be on its pages.
 		const kept = [...new Set([...this.#labels.keys(), ...this.#ending])];
 		const listed = orThrow(
 			await allPages<RenderSandbox>(
 				async (cursor) => {
-					const query = { limit: String(PAGE), ...(whole === undefined ? {} : { name: whole }), ...(cursor === undefined ? {} : { cursor }) };
+					const query = { limit: String(PAGE), ...(exact === undefined ? {} : { name: exact }), ...(cursor === undefined ? {} : { cursor }) };
 					const page = await this.#api.json("GET", this.#api.url(this.#owned("/v1/sandboxes", query)), { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal);
 					if (!page.ok) return page;
 					if (!Array.isArray(page.value)) return vendorFail(RENDER.id, "GET /v1/sandboxes answered no list");
@@ -633,13 +671,14 @@ class RenderHost implements MachineHost {
 			),
 		);
 		const live = listed.filter((found) => found.status !== "terminated");
-		if (whole === undefined) {
+		if (exact === undefined) {
 			const shown = new Set(live.map(({ id }) => id));
 			for (const id of kept) if (!shown.has(id)) this.#forget(id);
 		}
 		const ours = live.filter((found) => {
 			const parts = nameParts(found.name);
-			return parts !== undefined && mayCarry(parts, labels);
+			return parts !== undefined && mayCarry(parts, labels) &&
+				(!recovery || (parts.server === recovery.serverId && parts.run !== undefined && recovery.runHashes.has(parts.run)));
 		});
 		const read = await eachAtMost(ours, LABEL_READS, async (found) => ({ found, ...(await this.#labelsOf(found, ctx, end, labels, whole !== undefined)) }));
 		const unread = read.flatMap(({ found, unread: why }) => (why === undefined ? [] : [`${found.id}: ${why}`]));

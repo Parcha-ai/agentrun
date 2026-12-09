@@ -268,5 +268,5 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
 export async function claimPlaneBrowsers(deps: PlaneKeysDeps, revision: Revision, claim: BrowserRun, claimed: NodeJS.ProcessEnv): Promise<PlaneBrowsers> {
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, deps.redact ? { redact: deps.redact } : {});
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, { ...(deps.redact ? { redact: deps.redact } : {}) });
 }

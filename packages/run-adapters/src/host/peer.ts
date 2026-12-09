@@ -12,11 +12,21 @@
 //    every holder that is no pin is a pin's own child still running the pin's own program (not exec'd yet, so only the
 //    pin's code has run in it), or is in the middle of its exec: the kernel gives it the new program before it closes
 //    its close-on-exec descriptors, and until the new program's words are laid out (/proc/<pid>/cmdline reads empty)
-//    only the kernel has run in it. A child that still holds it then (a fork that keeps it) is refused, and a holder
-//    that is anything else, a child that has exec'd and kept it included, is refused at once.
+//    only the kernel has run in it. The kernel clears the close-on-exec marks before it closes those descriptors (64 at
+//    a time, then each one), so a copy it has yet to close can read as not close-on-exec: the pin's own copy at the same
+//    number, which the child's exec doesn't touch, says what the child's was. A child that still holds it then (a fork
+//    that keeps it) is refused, and a holder that is anything else, a child that has exec'd and kept it included, is
+//    refused at once.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
-//    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
+//    (this process and its parents aside, and the processes its launcher started beside it, named by that launcher and
+//    pinned: trustHostPeers). A pin of another session that hides its files counts: it could be the caller. When
+//    another process of the user hides its files too, the check can't say which of them holds the socket: that verdict
+//    (unreadable-unknown-pid) is unattributed, logged and never refused (peerOutcome). Where every program the user runs
+//    is unreadable (an image whose binaries are exec-only), no holder is ever read, and any second session, or a pin's
+//    own child still running, would otherwise refuse the session's own requests. Such a process is not dumpable, so no
+//    other process of the user can read the key in its environment, which is what the check is for. Where programs are
+//    readable, the check reads the holders and refuses on what it reads.
 //  - No holder at all is a refusal.
 //
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
@@ -164,10 +174,12 @@ interface TcpRow {
   readonly inode: string;
 }
 
-/** Every row of this network namespace's TCP tables. */
+/** Every row of this network namespace's TCP tables. A host of thousands of sockets writes thousands of rows: they are
+ *  read in slices, the event loop let run between them (SCAN_SLICE_MS), as a walk of /proc is. */
 async function tcpRows(): Promise<TcpRow[]> {
   const little = endianness() === "LE";
   const rows: TcpRow[] = [];
+  const turn = slicer();
   for (const table of ["/proc/self/net/tcp", "/proc/self/net/tcp6"]) {
     let text: string;
     try {
@@ -175,7 +187,13 @@ async function tcpRows(): Promise<TcpRow[]> {
     } catch {
       continue;
     }
-    for (const line of text.split("\n").slice(1)) {
+    const lines = text.split("\n");
+    for (let at = 1; at < lines.length; at += 1) {
+      if (at % SCAN_LINKS === 0) {
+        const due = turn();
+        if (due) await due;
+      }
+      const line = lines[at]!;
       // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode ...
       const f = line.trim().split(/\s+/);
       if (f.length < 10) continue;
@@ -259,6 +277,40 @@ function holdsIn(dir: string, link: string): boolean | undefined | null {
   return false;
 }
 
+/** holdsIn, for a walk: the same reads, the event loop let run between slices of a long table (`turn`). `held` is called
+ *  on the read that finds `link`, in the same synchronous step, before anything else can run: a holder is judged as it
+ *  was read, not after an await that lets it close the socket first. */
+async function holdsInSliced(dir: string, link: string, turn: () => Promise<void> | undefined, held: () => void): Promise<boolean | undefined | null> {
+  // Before each table too: a process of hundreds of threads has as many short tables, read one after another.
+  const due = turn();
+  if (due) await due;
+  let fds: string[];
+  try {
+    fds = readdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return code === "EACCES" || code === "EPERM" ? undefined : null;
+  }
+  for (let at = 0; at < fds.length; at += 1) {
+    if (at % SCAN_LINKS === SCAN_LINKS - 1) {
+      const due = turn();
+      if (due) await due;
+    }
+    let target: string;
+    try {
+      target = readlinkSync(`${dir}/${fds[at]}`);
+    } catch {
+      // Closed while it was read.
+      continue;
+    }
+    if (target === link) {
+      held();
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Whether `pid` has exited and holds nothing open (a zombie, or dead), from its state in /proc/<pid>/stat. */
 function exited(pid: number): boolean {
   try {
@@ -269,29 +321,51 @@ function exited(pid: number): boolean {
   }
 }
 
-/** The processes a scan reads before it lets the event loop run: each read is a short system call, so a few dozen
- *  processes take well under a millisecond, and a host of thousands still answers its other connections between them. */
-const SCAN_CHUNK = 32;
+/** The most a walk of /proc reads before it lets the event loop run, in milliseconds. Each read is a short system call,
+ *  but a host of a thousand processes of the user, each with dozens of open files, takes over a second to walk: the
+ *  proxy's host (a terminal pane's pty host among them) shares the loop, and runs between slices. */
+const SCAN_SLICE_MS = 4;
+
+/** How many links of one fd table a walk reads between looks at the clock: a process with thousands of open files is
+ *  read a slice at a time too. */
+const SCAN_LINKS = 64;
+
+/** The walk's turn: a promise that lets the event loop run once SCAN_SLICE_MS has passed since it last did, else
+ *  undefined (await it only when it is a promise: an await of undefined runs no I/O, only the microtasks). */
+function slicer(): () => Promise<void> | undefined {
+  let since = performance.now();
+  return () => {
+    if (performance.now() - since < SCAN_SLICE_MS) return undefined;
+    return new Promise<void>((resolve) => setImmediate(() => {
+      since = performance.now();
+      resolve();
+    }));
+  };
+}
 
 /** The most processes treeOf reads. */
 const TREE_MAX = 4096;
 
 /** `roots` and the processes below them, breadth first, from each thread's /proc/<pid>/task/<tid>/children (a child is
  *  listed under the thread that started it). Only `roots` where the kernel doesn't list children. Like holdersOf, it
- *  lets the event loop run after each SCAN_CHUNK processes. */
-async function treeOf(roots: readonly number[]): Promise<number[]> {
+ *  lets the event loop run every SCAN_SLICE_MS (`turn`). */
+async function treeOf(roots: readonly number[], turn: () => Promise<void> | undefined): Promise<number[]> {
   const seen = new Set<number>();
   const queue = [...roots];
   for (let at = 0; at < queue.length && seen.size < TREE_MAX; at += 1) {
     const pid = queue[at]!;
     if (seen.has(pid)) continue;
     seen.add(pid);
-    if (seen.size % SCAN_CHUNK === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const due = turn();
+    if (due) await due;
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
+      // Between threads too: a process of hundreds of threads is as many reads.
+      const next = turn();
+      if (next) await next;
       try {
         for (const child of readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8").split(" ")) {
           if (/^\d+$/.test(child)) queue.push(Number(child));
@@ -306,8 +380,8 @@ async function treeOf(roots: readonly number[]): Promise<number[]> {
 
 /** The processes of `uid` that hold socket `inode`, and those whose open files can't be read. `threads`: each thread's own
  *  table read too (a thread started without CLONE_FILES has one), for when the answer rests on what can't be seen. Read
- *  with plain system calls, a chunk of processes at a time: one asynchronous call per open file would queue tens of
- *  thousands of them on libuv's few threads. `first` (the session's pins) and the processes below them are read before
+ *  with plain system calls, the event loop let run every SCAN_SLICE_MS, within one process's table too: one asynchronous
+ *  call per open file would queue tens of thousands of them on libuv's few threads. `first` (the session's pins) and the processes below them are read before
  *  any other: they are the ones a copy of the socket goes to (a child holds every descriptor of its parent's from fork),
  *  and a walk of every process of a busy host takes long enough for one read late in it to have let go already. */
 async function holdersOf(
@@ -323,37 +397,40 @@ async function holdersOf(
   const kept: number[] = [];
   let pids: number[];
   try {
-    pids = readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map(Number);
+    // Listed off the event loop: on a host of a couple thousand processes, the list alone takes ~10 ms of system time.
+    pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name)).map(Number);
   } catch {
     return { holders, unreadable, kept };
   }
-  const tree = await treeOf(first);
+  const turn = slicer();
+  const tree = await treeOf(first, turn);
   const early = new Set(tree);
   pids = [...tree, ...pids.filter((pid) => !early.has(pid))];
-  // A holder is judged by keptNow as soon as it is read holding the socket: one that lets go of it later in the walk was
-  // still read with it.
+  // A holder is judged by keptNow as soon as it is read holding the socket, in the same synchronous step as that read
+  // (holdsInSliced's `held`): one that lets go of it later in the walk, or the moment after, was still read with it.
   const holding = (pid: number) => {
     holders.push(pid);
     if (keptNow(pid)) kept.push(pid);
   };
-  const one = (pid: number) => {
+  const one = async (pid: number) => {
     if (!runsAs(pid, uid)) return;
-    const held = holdsIn(`/proc/${pid}/fd`, link);
+    const held = await holdsInSliced(`/proc/${pid}/fd`, link, turn, () => holding(pid));
     // A zombie's files are closed: it can't be read, and it holds nothing.
     if (held === undefined && !exited(pid)) return void unreadable.push(pid);
-    if (held) return void holding(pid);
+    if (held) return;
     if (!threads || held === null) return;
     let tids: string[] = [];
     try {
       tids = readdirSync(`/proc/${pid}/task`);
     } catch {}
     for (const tid of tids) {
-      if (tid !== String(pid) && holdsIn(`/proc/${pid}/task/${tid}/fd`, link)) return void holding(pid);
+      if (tid !== String(pid) && await holdsInSliced(`/proc/${pid}/task/${tid}/fd`, link, turn, () => holding(pid))) return;
     }
   };
-  for (let at = 0; at < pids.length; at += SCAN_CHUNK) {
-    for (const pid of pids.slice(at, at + SCAN_CHUNK)) one(pid);
-    if (at + SCAN_CHUNK < pids.length) await new Promise<void>((resolve) => setImmediate(resolve));
+  for (const pid of pids) {
+    const due = turn();
+    if (due) await due;
+    await one(pid);
   }
   return { holders, unreadable, kept };
 }
@@ -372,14 +449,66 @@ async function hostChain(): Promise<ProcessPin[]> {
   return chain;
 }
 
+/** The processes this host's launcher started beside it, each pinned as it was when the host took them in
+ *  (trustHostPeers): none until then. */
+let hostPeers: readonly ProcessPin[] = [];
+
+/** The most processes a launcher may name (launcherPeers). */
+const LAUNCHER_PEERS_MOST = 8;
+
+/**
+ * `pids`, named by this process's launcher (the parent of its parent) as processes it started beside this one, each
+ * pinned by its start time, or why they are refused. Each must have started no later than this process (a process
+ * started after it, such as a session's own, can't be one), and its parent must be the launcher or another of `pids`,
+ * whose own parent leads back to the launcher: a branch the launcher started. The pins are read from /proc here, never
+ * taken from whoever named the pids.
+ */
+export async function launcherPeers(pids: readonly number[]): Promise<{ pins: ProcessPin[] } | { refused: string }> {
+  if (pids.length === 0 || pids.length > LAUNCHER_PEERS_MOST) return { refused: `${pids.length} pids, not 1 to ${LAUNCHER_PEERS_MOST}` };
+  if (pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 1) || new Set(pids).size < pids.length) return { refused: "a pid that is not a process's, or one named twice" };
+  const own = await statOf(process.pid);
+  const parent = own ? await statOf(own.ppid) : undefined;
+  if (!own || !parent) return { refused: "this process's own parents can't be read" };
+  const launcher = parent.ppid;
+  if (pids.includes(process.pid) || pids.includes(own.ppid) || pids.includes(launcher)) return { refused: "a pid of this process's own chain" };
+  const stats = new Map<number, { ppid: number; start: string }>();
+  for (const pid of pids) {
+    const stat = await statOf(pid);
+    if (!stat) return { refused: `${pid} can't be read` };
+    if (BigInt(stat.start) > BigInt(own.start)) return { refused: `${pid} started after this process` };
+    stats.set(pid, stat);
+  }
+  for (const pid of pids) {
+    // Up through the named pids to the launcher; a parent outside them and not the launcher, or a loop, refuses.
+    let at = pid;
+    for (let hops = 0; ; hops += 1) {
+      const up = stats.get(at)!.ppid;
+      if (up === launcher) break;
+      if (!stats.has(up) || hops >= pids.length) return { refused: `${pid} is not a branch the launcher started` };
+      at = up;
+    }
+  }
+  // Read again: a pid that ended and was taken by another process while these were read is not the one first read.
+  for (const pid of pids) if ((await statOf(pid))?.start !== stats.get(pid)!.start) return { refused: `${pid} changed while it was read` };
+  return { pins: pids.map((pid) => ({ pid, start: stats.get(pid)!.start })) };
+}
+
+/** The processes beside this one the check may let hide their files, as this one and its parents (hostChain): each
+ *  matched by its pid and its start time at every verdict, so a later process that takes the pid is not it. */
+export function trustHostPeers(pins: readonly ProcessPin[]): void {
+  hostPeers = pins.map(({ pid, start }) => ({ pid, start }));
+}
+
 /** O_CLOEXEC, in the octal flags /proc/<pid>/fdinfo/<fd> shows. */
 const O_CLOEXEC = 0o2000000;
 
 /** What /proc shows of a holder that runs another program than its pin: the bytes its cmdline reads (undefined: not read),
- *  whether each of its descriptors of the socket is close-on-exec, and whether it is in this process's user namespace. */
+ *  whether each of its descriptors of the socket is close-on-exec, whether the pin holds the socket at each one's number
+ *  close-on-exec (`pinned`, in the same order), and whether it is in this process's user namespace. */
 export interface ExecProbe {
   readonly cmdline: number | undefined;
   readonly cloexec: readonly boolean[];
+  readonly pinned?: readonly boolean[];
   readonly userNs: boolean;
 }
 
@@ -389,14 +518,30 @@ export interface ExecProbe {
  * descriptors, and lays out the new program's words only after that: until then its cmdline reads empty. A process
  * cannot empty its own words once its program runs without a capability (prctl PR_SET_MM, or PR_SET_MM_MAP in a user
  * namespace of its own), so the holder must be in this process's user namespace too. Every copy of the socket it holds
- * must be close-on-exec: a copy that is not survives the exec.
+ * must be close-on-exec: a copy that is not survives the exec. The kernel clears the marks of the descriptors it closes
+ * (Linux's do_close_on_exec: a word of 64 at a time, before it closes each of them), so a copy it has yet to close reads
+ * as not close-on-exec: such a copy counts as close-on-exec when the pin holds the socket at the same number
+ * close-on-exec. The child was forked with the pin's marks, and its exec doesn't touch the pin's, so only the pin's own
+ * code could have made them differ.
  */
 export function midExec(probe: ExecProbe): boolean {
-  return probe.cmdline === 0 && probe.userNs && probe.cloexec.length > 0 && probe.cloexec.every(Boolean);
+  return probe.cmdline === 0 && probe.userNs && probe.cloexec.length > 0
+    && probe.cloexec.every((own, at) => own || probe.pinned?.[at] === true);
 }
 
-/** The ExecProbe of `pid` for the socket `link` (socket:[inode]), read from /proc at once. */
-function execProbe(pid: number, link: string): ExecProbe {
+/** Whether `pid`'s descriptor `fd` is `link`, close-on-exec, from /proc (undefined: it is not `link`, or can't be read). */
+function cloexecOf(pid: number, fd: string, link: string): boolean | undefined {
+  try {
+    if (readlinkSync(`/proc/${pid}/fd/${fd}`) !== link) return undefined;
+    const flags = /^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, "utf8"))?.[1];
+    return flags !== undefined && (Number.parseInt(flags, 8) & O_CLOEXEC) !== 0;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The ExecProbe of `pid`, a child of the pin `parent`, for the socket `link` (socket:[inode]), read from /proc at once. */
+function execProbe(pid: number, parent: number, link: string): ExecProbe {
   let cmdline: number | undefined;
   try {
     cmdline = readFileSync(`/proc/${pid}/cmdline`).length;
@@ -404,24 +549,23 @@ function execProbe(pid: number, link: string): ExecProbe {
     cmdline = undefined;
   }
   const cloexec: boolean[] = [];
+  const pinned: boolean[] = [];
   let fds: string[] = [];
   try {
     fds = readdirSync(`/proc/${pid}/fd`);
   } catch {}
   for (const fd of fds) {
-    try {
-      if (readlinkSync(`/proc/${pid}/fd/${fd}`) !== link) continue;
-      const flags = /^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, "utf8"))?.[1];
-      cloexec.push(flags !== undefined && (Number.parseInt(flags, 8) & O_CLOEXEC) !== 0);
-    } catch {
-      // Closed while it was read.
-    }
+    const own = cloexecOf(pid, fd, link);
+    // Not the socket, or closed while it was read.
+    if (own === undefined) continue;
+    cloexec.push(own);
+    pinned.push(cloexecOf(parent, fd, link) === true);
   }
   let userNs = false;
   try {
     userNs = readlinkSync(`/proc/${pid}/ns/user`) === readlinkSync("/proc/self/ns/user");
   } catch {}
-  return { cmdline, cloexec, userNs };
+  return { cmdline, cloexec, pinned, userNs };
 }
 
 /** The waits, in milliseconds, before each look again at a socket a pin's own child holds too: about a second in all, for
@@ -445,7 +589,8 @@ export type PeerStep =
   /** A process that holds the client's socket is not a pin of the session (another process, a pin's child, a pid taken
    *  again by a later process). */
   | "pid-chain"
-  /** No holder can be read, and a process of the user that is no pin and not the host hides its files. */
+  /** No holder can be read, and a process of the user that is no pin and not the host hides its files: unattributed,
+   *  admitted and logged (peerOutcome). */
   | "unreadable-unknown-pid"
   /** No process holds the client's socket, or none that could be the session's. */
   | "no-holder";
@@ -456,6 +601,7 @@ interface ChildCheck extends ProcessPin {
   layoutEqual?: boolean;
   cmdlineBytes?: number | null;
   allCloseOnExec?: boolean;
+  pinCloseOnExec?: boolean;
   userNs?: boolean;
   kept?: boolean;
 }
@@ -472,6 +618,9 @@ export interface PeerVerdict {
   readonly holders: readonly ProcessPin[];
   /** The processes of the user that hide their files and are no pin and not the host (step unreadable-unknown-pid). */
   readonly unknown: readonly ProcessPin[];
+  /** The host the check let hide its files: this process and each of its parents, as read for this verdict, then the
+   *  processes its launcher started beside it (trustHostPeers) (step unreadable-unknown-pid). */
+  readonly host?: readonly ProcessPin[];
   /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
   readonly rescans?: number;
   /** Checks observed for a refused holder that was a direct child of a pin. */
@@ -570,11 +719,12 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     shortSettle.set(child.pid, child.start);
     return true;
   };
-  const readExec = (pid: number): boolean => {
-    const probe = execProbe(pid, `socket:[${inode}]`);
+  const readExec = (pid: number, parent: number): boolean => {
+    const probe = execProbe(pid, parent, `socket:[${inode}]`);
     const check = childChecks.get(pid)!;
     check.cmdlineBytes = probe.cmdline ?? null;
     check.allCloseOnExec = probe.cloexec.length > 0 && probe.cloexec.every(Boolean);
+    check.pinCloseOnExec = probe.pinned !== undefined && probe.pinned.length > 0 && probe.pinned.every(Boolean);
     check.userNs = probe.userNs;
     return midExec(probe);
   };
@@ -598,7 +748,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       }
       let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
       if (holds === true) {
-        if (readExec(pid)) {
+        if (readExec(pid, parent.pid)) {
           if (shortSettle.get(pid) === stat.start) limit = SAME_PROGRAM_RESCANS;
           continue;
         }
@@ -621,7 +771,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const parent = live.find((own) => own.pid === stat.ppid);
     if (!parent) return false;
     if (canSettle({ pid, start: stat.start }, parent, imageNow(pid), imageNow(stat.ppid))) return false;
-    if (readExec(pid)) return false;
+    if (readExec(pid, parent.pid)) return false;
     // Its exec may have closed the socket since it was read: only one that holds it still kept it.
     const kept = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`) === true;
     childChecks.get(pid)!.kept = kept;
@@ -657,9 +807,10 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
   const close = await scan(true);
   if (close.stranger) return refused(close.held);
   if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
-  const trusted = [...live, ...(await hostChain())];
+  const host = [...(await hostChain()), ...hostPeers];
+  const trusted = [...live, ...host];
   const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
-  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, ...looked() };
+  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, host, ...looked() };
   return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [], ...looked() };
 }
 
@@ -672,4 +823,18 @@ export type PeerMode = "log" | "enforce";
 /** The mode `env` asks for: `enforce` only when PEER_CHECK_ENV says exactly that, `log` otherwise. */
 export function peerModeOf(env: Readonly<Record<string, string | undefined>>): PeerMode {
   return env[PEER_CHECK_ENV] === "enforce" ? "enforce" : "log";
+}
+
+/** What the proxy does with a connection, by its verdict: `admitted`, with no line; `unattributed`, admitted under either
+ *  mode with one line: no holder of the socket could be read, and a process of the user that is no pin and not the host
+ *  hides its files as well, so the check can't say which of them sent the key (unreadable-unknown-pid); `refused` under
+ *  `enforce`, `would_refuse` under `log`, one line: every other verdict, each one that read the socket's holders or found
+ *  none (pid-chain, no-holder, wrong-user, inode-not-found). */
+export type PeerOutcome = "admitted" | "unattributed" | "refused" | "would_refuse";
+
+/** The outcome of `verdict` under `mode` (PeerOutcome). */
+export function peerOutcome(verdict: Pick<PeerVerdict, "ok" | "step">, mode: PeerMode): PeerOutcome {
+  if (verdict.ok) return "admitted";
+  if (verdict.step === "unreadable-unknown-pid") return "unattributed";
+  return mode === "enforce" ? "refused" : "would_refuse";
 }

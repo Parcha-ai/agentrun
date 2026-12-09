@@ -73,7 +73,7 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   assert.equal(sdk.created.length, 0, "the claim asked for no sandbox: it starts at the run's first tool call that uses it");
   await assert.rejects(
     bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()),
-    (error) => error.message === "Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
+    (error) => error.message === "computer_unavailable: Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
   );
   assert.equal(lines.filter((line) => /refused by the test's recorder/.test(line)).length, 1, "the recorder's words on one runner log line");
   assert.ok(lines.every((line) => !line.includes(TOKEN)), "no mount token on the log");

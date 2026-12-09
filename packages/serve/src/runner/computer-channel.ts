@@ -3,38 +3,45 @@
 // (channelCallOf), and the call run on the computer behind the person's hold (runChannelCall), which answers what the
 // computer said and the call's record. The adapter loop writes that record as a computer.call entry, whose commit takes
 // the row with the answer. Another loop, or another door to the channel, uses these three as they are.
-import type { ComputerClient, HelloResult } from "@parcha/agentrun-computer";
+import type { ComputerClient, HelloResult, PortOpen, Result } from "@parcha/agentrun-computer";
 import { type ComputerCallRecord, callRecordOf, unrecorded } from "../computer-calls.js";
-import { type ComputerAnswer, type ComputerCall, PROTOCOL_METHODS } from "../computer-channel.js";
+import { type ComputerAnswer, type ComputerCall, PORT_OPEN, PROTOCOL_METHODS } from "../computer-channel.js";
 import type { ComputerHold, HeldComputer } from "../workspace/computer-hold.js";
 import type { RunComputer } from "../workspace/run-tools.js";
 import type { Command } from "./loop-contract.js";
 
+/** A port of the run's computer opened through its provider's tunnel (ClaimComputer.port). */
+export type OpenPort = (port: number, signal?: AbortSignal) => Promise<Result<PortOpen>>;
+
 /** The run's computer as the loop drives it: its kind, the client of the computer its claim made and the hello it
- *  connected with, and, on a desktop or a phone, the person's hold on it (workspace/computer-hold.ts). A browser is none:
- *  it speaks CDP, not the protocol. */
+ *  connected with, on a desktop or a phone the person's hold on it (workspace/computer-hold.ts), and its provider's
+ *  port where it opens one (PORT_OPEN). A browser is none: it speaks CDP, not the protocol. */
 export type LoopComputer = {
   readonly kind: "sandbox" | "desktop" | "phone";
   readonly client: ComputerClient;
   readonly hello?: HelloResult;
   readonly hold?: ComputerHold;
+  readonly port?: OpenPort;
 };
 
-/** The loop's computer for a claim's (computerForClaim's `computer` and `held`): none for no computer or a browser. */
-export function loopComputerOf(computer: RunComputer | undefined, held: HeldComputer | undefined): LoopComputer | undefined {
+/** The loop's computer for a claim's (computerForClaim's `computer`, `held` and `port`): none for no computer or a
+ *  browser. */
+export function loopComputerOf(computer: RunComputer | undefined, held: HeldComputer | undefined, port?: OpenPort): LoopComputer | undefined {
   if (!computer || computer.kind === "browser") return undefined;
   return {
     kind: computer.kind,
     client: computer.computer.client,
     ...("hello" in computer ? { hello: computer.hello } : {}),
     ...(held && held.kind === computer.kind ? { hold: held.hold } : {}),
+    ...(port ? { port } : {}),
   };
 }
 
-/** A computer_call row's call, or why it is refused (a row the server wrote is always one; a hand-made one may not be). */
+/** A computer_call row's call, or why it is refused (a row the server wrote is always one; a hand-made one may not be):
+ *  a protocol method, or PORT_OPEN. */
 export function channelCallOf(command: Pick<Command, "body">): ComputerCall | { readonly refused: string } {
   const body = (command.body ?? {}) as { method?: unknown; params?: unknown };
-  if (typeof body.method !== "string" || !PROTOCOL_METHODS.includes(body.method)) return { refused: `${JSON.stringify(body.method ?? null)} is not a computer protocol method.` };
+  if (typeof body.method !== "string" || !(PROTOCOL_METHODS.includes(body.method) || body.method === PORT_OPEN)) return { refused: `${JSON.stringify(body.method ?? null)} is not a computer protocol method.` };
   // The params come as one JSON text (computer-channel.ts callComputer): an object, or none.
   let params: unknown = {};
   if (body.params !== undefined) {
@@ -46,6 +53,14 @@ export function channelCallOf(command: Pick<Command, "body">): ComputerCall | { 
   }
   if (!params || typeof params !== "object" || Array.isArray(params)) return { refused: "The call's params are not a JSON object's text." };
   return { method: body.method, params: params as Record<string, unknown> };
+}
+
+/** PORT_OPEN's answer: the provider's port, as a call's answer (`{ url, auth }`), or its refusal's code and words. A
+ *  computer whose provider opens none is refused unsupported. */
+async function portAnswer(computer: LoopComputer, port: unknown, signal: AbortSignal): Promise<ComputerAnswer> {
+  if (!computer.port) return { ok: false, error: { code: "unsupported", message: "This run's computer opens no port: only a sandbox, a desktop or a phone its provider made here does, on a provider that declares ports." } };
+  const opened = await computer.port(port as number, signal);
+  return opened.ok ? { ok: true, value: opened.value } : { ok: false, error: { code: opened.error.code, message: opened.error.message } };
 }
 
 /** What one call came to: the computer's answer, the call's record, and when it ended (ms). */
@@ -71,7 +86,7 @@ export async function runChannelCall(computer: LoopComputer, call: ComputerCall,
   let leave: (() => void) | undefined;
   try {
     leave = computer.hold ? await computer.hold.enter(signal) : undefined;
-    answer = (await unrecorded(() => computer.client.call(call.method as never, call.params as never, { signal }))) as ComputerAnswer;
+    answer = call.method === PORT_OPEN ? await portAnswer(computer, call.params.port, signal) : ((await unrecorded(() => computer.client.call(call.method as never, call.params as never, { signal }))) as ComputerAnswer);
     // A client answers its signal's abort with an error answer of its own (the daemon client's), never a throw: the same
     // `timeout` as a wait the signal cut.
     if (!answer.ok && signal.aborted) answer = cutAnswer(signal, ended) ?? { ok: false, error: { code: "timeout", message: `the call did not end in time: ${words(signal.reason)}` } };

@@ -21,7 +21,8 @@ import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewher
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
-import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
+import type { BrowserSendLimits } from "./browser-sends.js";
+import { type Agentless, heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneMessageRefusal, paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -44,6 +45,7 @@ import { sendCommand } from "./runner/commands.js";
 import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
+import type { FiringStart } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { WEB_TOOLS } from "./web-search.js";
@@ -630,9 +632,7 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
-  /** The run's model, pinned at start: resolved exactly as the old per-run process resolved it from the revision and agent
-   *  (app.ts's runModels / wireModels over revision.body.model on its harness). The runner reads launch.model alone, so one
-   *  resolution happens, here. Required. */
+  /** Resolve the run's model from the agent and revision at start. The runner reads the pinned model from the launch record. */
   modelOf(entry: AgentEntry, revision: Revision): Promise<{ provider: string; modelId: string } | undefined>;
   /** The server's learning switch (learning.ts LearningMode): a run learns only when it is not "off" and its revision says
    *  so. Absent, no run learns. */
@@ -669,14 +669,18 @@ export interface StartOptions {
    *  models may spend there (run-limits.ts modelKeyUsdOf), so the start's check reads that budget beside the cap. */
   readonly ownModelKey?: boolean;
   /** The firing the run starts, in the run's own write (store.runs.create `firing`): a launch hook's host's start. */
-  readonly firing?: { triggerId: string; key: string };
+  readonly firing?: FiringStart;
   /** The fetch group the start's AgentRun-Fetch-Group header named (fetch-group.ts), written with the run
    *  (store.runs.create `fetchGroup`): its web_fetch reads are counted under it with other runs' when it is in no workspace. */
   readonly fetchGroup?: string;
+  /** The operator's limits on the run's browser sends, as the start's AgentRun-Browser-Sends header named them
+   *  (browser-sends.ts), kept with its launch (RunLaunch.browserSends). */
+  readonly browserSends?: BrowserSendLimits;
   /** The run is a computer held with no agent (run-launch.ts hold.agent false): set only by POST /v2/computers/held's own
    *  create (computers-held.ts, in-process.ts AGENTLESS), never from a create body. It holds its computer (hold: true),
-   *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT). */
-  readonly agentless?: true;
+   *  which holds no run's folder, its agent refused every start and message (computer-held.ts NO_AGENT), and its lifetime
+   *  cap where it has one (Agentless.cap, kept as its launch's hold.cap). */
+  readonly agentless?: Agentless;
 }
 
 /** A no-op redactor, when the server gives none: no secret is cut (the switch wires the real shown for a learning run). */
@@ -841,7 +845,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, fetchGroup, browserSends }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -874,7 +878,8 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     const joined = await liveOfCli(store, livePane, asked);
     if (joined) return joined;
   }
-  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
+  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1039,7 +1044,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "agentless"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap in this server share one agent id: each prepares its launch, and in Mode 2
   // places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's transaction
@@ -1065,7 +1070,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The agent id each reference's first starts in progress share, and a failed first start's kept (startInline). */
 const tentativeAgents = new Map<string, { readonly id: string; starts: number }>();
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, agentless }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "agentless">, newAgentId: string): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless">, newAgentId: string): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -1087,7 +1092,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
       };
   // A store revision is the revision the run path reads as a pi Revision (its body is the revision body), as pinnedOf hands
   // one across.
-  const { launch } = await prepareLaunch(deps, entry, body, { revision: (storedRevision ?? revision) as unknown as Revision, ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(agentless ? { agentless } : {}) });
+  const { launch: prepared } = await prepareLaunch(deps, entry, body, { revision: (storedRevision ?? revision) as unknown as Revision, ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(agentless ? { agentless } : {}) });
+  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
   // A pane mounts its agent's one workspace, held by one live pane at a time (Runs.create `pane`, PaneLive): an inline
   // agent's start takes no such hold, so two of its panes would share one checkout. A pane starts on a saved agent.
   if (launch.pane) throw invalid([{ field: "pane", reason: "not_an_option", message: "a pane starts on a saved agent (POST /agents/{agent_id}/runs): an inline agent's run is no pane." }]);
@@ -1289,7 +1295,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(model ? { model } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).
-    ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
+    ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
     ...(pane ? { pane } : {}),
   };

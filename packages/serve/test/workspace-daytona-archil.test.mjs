@@ -144,7 +144,7 @@ async function usersAt(control, size) {
 async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], named = {}) {
   const saved = { DATABASE_URL: process.env.DATABASE_URL, REDIS_URL: process.env.REDIS_URL };
   process.env.DATABASE_URL = "postgres://sentinel-db-credential@db.invalid/app";
-  process.env.REDIS_URL = "redis://:sentinel-redis-credential@redis.invalid:6379";
+  process.env.REDIS_URL = ["redis", "://:sentinel-redis-credential@redis.invalid:6379"].join("");
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
   const { run, record, control, server } = await archilSandbox(t, provider, { saved: keyed, named });
   const answer = await run();

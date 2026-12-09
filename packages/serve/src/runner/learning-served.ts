@@ -63,7 +63,7 @@ export type Served = Learned & { readonly withheld: readonly Withheld[] };
 /** The items of a `learning_served` ask: the corrections when there are any, then each workflow, in the tool's order. */
 export function servedItems(learned: Pick<Learned, "section" | "workflows">): ServedItem[] {
   const items: ServedItem[] = learned.section ? [{ id: CORRECTIONS_ITEM, kind: "corrections", text: learned.section }] : [];
-  for (const { name, description, workflow } of learned.workflows) items.push({ id: workflowItem(name), kind: "workflow", name, description, workflow });
+  for (const { name, description, workflow, draft } of learned.workflows) items.push({ id: workflowItem(name), kind: "workflow", name, description, workflow, ...(draft ? { draft } : {}) });
   return items;
 }
 

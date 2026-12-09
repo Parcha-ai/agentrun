@@ -147,11 +147,9 @@ counterexample, never deleted.
   [changes/README.md](changes/README.md)); the release folds fragments into the changelogs. Never
   edit an `Unreleased` section of a `CHANGELOG.md`.
 - Before a pull request goes to the maintainer, its author runs the ship-pr skill
-  (`.agents/skills/ship-pr/SKILL.md`): one gate for every package, from a fresh base to CI and
-  review threads.
-- The ship skill (`.agents/skills/ship/SKILL.md`) orchestrates that gate, native stacks and
-  explicitly authorized delegated maintainer approval. Stack workers prepare only; the
-  coordinator owns approval and queue submission.
+  (`.agents/skills/ship-pr/SKILL.md`): one gate for every package. Locally, run the affected tests and
+  the proofs CI does not run; CI and the merge queue run the rest. Stack workers prepare only; the
+  coordinator owns authorized maintainer approval and queue submission.
 - This repository is public. Everything pushed is published: code, tests, fixtures, `changes/`
   fragments, commit messages, branch names, issues, pull request titles and bodies, and review replies.
   Keep out of all of them: machine paths, internal hostnames and credentials; anything from a hosted

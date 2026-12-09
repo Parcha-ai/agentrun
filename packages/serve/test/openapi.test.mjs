@@ -306,10 +306,11 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "createRun") {
       // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
       // what its key holds, a header parameter after the contract's own, fetchgroup/1: the run's fetch group, after it, and
+      // browsersends/1: the operator's browser send limits and words, after it, and
       // pane/2 (EXPERIMENTAL): a pane start that finds the agent's live pane answers it, 200 with the Run (Run.existing), a
       // response the contract does not have.
-      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Fetch-Group", "description", "parameters", "responses"]);
-      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1"]);
+      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note", "AgentRun-Fetch-Group", "description", "parameters", "responses"]);
+      assert.deepEqual([changes.description, changes.parameters, changes.responses, changes["AgentRun-Fetch-Group"], changes["AgentRun-Browser-Sends"], changes["AgentRun-Browser-Sends-Note"]], ["runorigin/1", "replayonly/1", "pane/2", "fetchgroup/1", "browsersends/1", "browsersends/1"]);
       assert.equal(original.responses["200"], undefined, "the contract has no 200 here");
       const { "200": existing, ...vendoredAnswers } = op.responses;
       assert.deepEqual(vendoredAnswers, original.responses, "every answer the contract has is as vendored");
@@ -318,7 +319,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(!(doc.components.schemas.Run.required ?? []).includes("existing"), "absent on every other answer");
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"]]);
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"], ["AgentRun-Browser-Sends", "header", "browsersends/1"], ["AgentRun-Browser-Sends-Note", "header", "browsersends/1"]]);
       const { description: _a, parameters: _p, responses: _r, ...same } = rest;
       const { description: _b, parameters: _q, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description, its added header and its added 200");
@@ -610,10 +611,11 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
 });
 
-test("the decision providers' widening is its own addition, decisions/4 (parallel, then its route, then its models), and info lists it", async (t) => {
+test("the decision providers' widening is its own addition, decisions/5 (parallel, then its route, then its models, then closed), and info lists it", async (t) => {
   const { doc } = await served(t);
   const decisions = doc.components.schemas.Capabilities.properties.workflows.properties.decisions;
-  assert.equal(decisions["x-agentrun-serve"], "decisions/4", "a client that validates against decisions/3 refuses models, so the widening is a new mark");
+  assert.equal(decisions["x-agentrun-serve"], "decisions/5", "a client that validates against decisions/4 refuses closed, so the widening is a new mark");
+  assert.equal(decisions.properties.providers.items.properties.closed.type, "boolean");
   const models = decisions.properties.providers.items.properties.models;
   assert.deepEqual([models.type, models.items], ["array", { type: "string" }]);
   assert.deepEqual(decisions.properties.providers.items.required, ["id", "available"], "models is optional: absent where none is listed");
@@ -636,7 +638,7 @@ test("a timeline row's usage says where it shows here: a browser call's row carr
 });
 
 /** The closed list of a run's learning reasons, as the console's read shape names them. */
-const REASONS = ["seed_failed", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"];
+const REASONS = ["seed_failed", "learning_bound", "no_budget", "unknown_cost", "cancelled", "crashed", "reflect_failed", "empty", "checker", "use", "reset", "purged_since_seed"];
 
 test("learning is this server's own addition, learning/1: the definition's switch, the server's in capabilities, a run's learning whole on its read and short in lists, its timeline row, the usage meter and the stats block, each enum whole, and the answers meet the document", { timeout: 120_000 }, async (t) => {
   const { api, baseUrl, data } = await serve(t);
@@ -870,7 +872,7 @@ test("a run billed in credits is in the document as credits/1, for a host that b
   const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
   for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
   assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
-  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
+  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
   for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
 });
 
@@ -993,7 +995,7 @@ test("every operation says who it is for, from one table that names no other; on
   const ids = ops.map(({ op }) => op.operationId);
   assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
   assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
-  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), [], "no operation of this server is an operator's");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["quoteFalJob"], "the operator's alone: a fal job's price");
   for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);

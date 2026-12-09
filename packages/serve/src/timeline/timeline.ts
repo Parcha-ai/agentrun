@@ -1,5 +1,5 @@
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
-import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
+import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
@@ -225,6 +225,13 @@ export const CAP_WRAPUP_UNPRICED = "Near this run's spend cap; the model was tol
  *  run's view (`stopped_for`, `budget_refused_calls`): no row, no request, no cost. A call refused twice (a replay) is
  *  one call. */
 export const CAP_REFUSED = "agentrun.cap_refused";
+/** A paid call of the agent's own that the run's cap had no room for, on a run its host never raises (`raises` "never",
+ *  paid-calls.ts paidStep): answered to the agent in words, and the run went on without it. On the run's root: the call
+ *  (`call`), who charges for it (`provider`), and what its allowance lacked (`allowance`: "none" when the run has no
+ *  allowance for it, "short" when its allowance had too little left, null when no allowance was in it, only the run's
+ *  budget). Data only, for the run's view (`paid_calls_refused`): no row, no request, no cost, and no wind-down for the
+ *  cap (`stopped_for` and `budget_refused_calls` never count it). A call refused twice (a replay) is one call. */
+export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
 /** The run's model was told once, on its first request after its claim gave it a computer in place of an earlier
  *  claim's, that the old one is gone with what was on it (`words`, what it was told after the label, as the wrap-up's).
  *  A row of its own, the server's, as the wrap-up's; no request, no cost. */
@@ -713,7 +720,7 @@ const blocksOf = (message: Obj | undefined): Obj[] => {
 const textOf = (message: Obj | undefined, type = "text", field = "text") =>
   blocksOf(message).filter((block) => block.type === type).map((block) => str(block[field]) ?? "").join("\n").trim();
 /** Every string a row shows goes through here: a URL keeps its origin, path and query keys, then the text is cut. */
-const clean = (text: string, max: number) => cut(scrubUrls(text), max);
+const clean = (text: string, max: number) => scrubbedCut(text, max);
 /** A call's arguments as `tool_input` carries them, at most `budget` characters a row, taken in order: each property
  *  name as `redact` makes it, as only this field shows them, each string as `read` makes it of the head it is given,
  *  each number, boolean or null as its text (a number `held` names as "[redacted]"), and each array or object its two
@@ -1020,12 +1027,13 @@ function createProjector(options: TimelineOptions) {
     const worded = shown.text === view.text ? outcome : outcomeOf(tool.name, { ...view, text: shown.text });
     // A call refused before it ran is named refused already (refusedLabel), and a computer step's label says it could not
     // (saysFailure, asked of an error alone, with the text its label read): its row says why, never that it failed.
-    const failedSummary = refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
+    // Made only for a call that failed: a successful one's output (megabytes, a page or a file) is never read for it.
+    const failedSummary = () => refused(view) || (view.isError && saysFailure(tool.name, { text: shown.text, details: view.details, isError: true })) ? `${named}: ${failure(shown.text)}` : `${named} failed: ${failure(shown.text)}`;
     // One the run's end closed has no outcome: interrupted, as a call cut off reads (interrupt), with no status.
     const unended = endedWithRun(view);
     return make("tool_result", conv, rowId, {
-      summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
-      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? cut(scrubUrls(shown.text), caps.preview) : null,
+      summary: unended ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
+      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
       tool_result_size_bytes: utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(options.calls ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
@@ -1089,6 +1097,8 @@ function createProjector(options: TimelineOptions) {
 
     // The wrap-up's refusal of a call, kept for the run's view: its result row is the call's own.
     if (entry.kind === CAP_REFUSED) return out;
+    // A paid call the run went on without, kept for the run's view: its result row is the call's own.
+    if (entry.kind === PAID_CALL_REFUSED) return out;
     if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD) {
       // What the run's model was told near its cap, or after its computer was replaced: the server's row (`origin:
       // "server"`, in the words of its other rows), no request, no cost, and no message any turn took (its id ends in
@@ -1107,7 +1117,9 @@ function createProjector(options: TimelineOptions) {
       // A request the run's cap refused, never sent: no request. Its text is the error as written (a host reads its code
       // from it), its summary the cap's own words, after the code ("Not sent: ...").
       const why = redactedWhy(str(message.errorMessage) ?? "spend_cap_reached: Not sent: the run's spend cap refused the request.");
-      const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "");
+      // A run its computer's start stopped (paid-calls.ts stopRun) is refused in that end's words, whose code leads them
+      // (computer_unavailable: ...): the row says the words, its text keeps the code.
+      const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "").replace(/^computer_unavailable: /, "");
       add(make("error", conv, base, { summary: firstLine(words.startsWith("Not sent:") ? words : `Not sent: ${words}`), text: why }));
     } else if (metered === "charge") {
       // A paid tool's charge: counted in the cost, and shown on a line of its own, or a browser's on its call's row.

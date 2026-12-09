@@ -5,21 +5,26 @@
 //    server matches arguments by equality), one endpoint a call, kept PRICE_TTL_MS.
 //  - The units are read from the job's input (unitsBefore). Nothing is guessed: an input that leaves out the size or
 //    length its model would default is unpriceable, and a length is read only from the field that sets it on the
-//    endpoints known to take one (NAMED_LENGTH). A job billed by its media's length reads that media first, at the length
-//    it plays; media on another host is copied to fal's storage and the call leaves naming the copy (McpQuote.args), so
-//    fal processes the bytes priced. A talking head reads its voice alone (TALKING_HEADS).
+//    endpoints known to take one (NAMED_LENGTH), or, on an endpoint billed per second that no rule here names, from the
+//    one field fal's OpenAPI for it leaves to set it (fal-length-rule.ts; a rule here always wins). A job billed by its
+//    media's length reads that media first, at the length it plays; media on another host is copied to fal's storage
+//    and the call leaves naming the copy (McpQuote.args), so fal processes the bytes priced. A talking head reads its
+//    voice alone (TALKING_HEADS).
 //  - fal's reply states no cost, so the charge is this estimate (chargeOfJob).
 //  - A job submit_job or submit_jobs leaves running (accepted, not finished) is no charge yet: its step stays open
 //    (McpQuote.openOf) until a later wait_for_jobs or get_submission answer says how it ended (falEnded), and is
 //    settled by that entry; one never seen to end is booked at its hold when the claim lets the run go.
 // fal can bill what get_pricing does not expose (a minimum, a discount, a rate that depends on a setting such as
 // resolution): a booked figure is fal's list price for the job, not its invoice.
+// The same pricer (pricedJob) prices a direct job on a server's own fal key (fal-gateway.ts) and a job a backend asks the
+// price of at a fal price it read (falQuote, POST /v2/fal/quote): one copy of the rules.
 // fal's hosted server also keeps one submission_key journal per fal account, which refuses a key it has seen with another
 // request: a server at fal's own host scopes each key to the run before it leaves (falKeys).
 import { createHash } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
+import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules } from "./fal-length-rule.js";
 import { voiceSeconds } from "./media-duration.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
@@ -91,21 +96,29 @@ function countOf(input: Record<string, unknown>, unit: string): { n: number; fro
 }
 
 /** The endpoints whose input sets the length of the output fal bills, and the one field that does, from fal's OpenAPI
- *  (read 2026-11-23): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
- *  Stable Audio's `seconds_total`, and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
- *  these are read: on another endpoint a length its input names may be a field fal ignores, or none it has, while fal
- *  bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. A listed endpoint
- *  whose input names no length is not priced at the model's default either. */
-const NAMED_LENGTH: ReadonlyMap<string, "duration" | "seconds_total" | "music_length_ms"> = new Map([
-  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
-  ["fal-ai/stable-audio-25/text-to-audio", "seconds_total"],
+ *  (read 2026-11-23; Kling v3's text- and image-to-video 2026-12-08): Kling's and Hailuo's `duration` ("5", "10"), Veo's ("4s", "6s", "8s"), ACE-Step's (seconds),
+ *  and ElevenLabs Music's `music_length_ms` or its composition plan's sections (planSeconds). Only
+ *  these are read by hand: on another endpoint a length its input names may be a field fal ignores, or none it has, while
+ *  fal bills its media or an output no input sets, so a job could name 0.001 s and be billed for minutes. Another
+ *  endpoint billed per second is read only where fal's OpenAPI for it leaves one reading of its length
+ *  (fal-length-rule.ts, derivesLength). A listed endpoint whose input names no length is not priced at the model's
+ *  default either. */
+// Stable Audio 2.5 is not here: fal bills it per audio (its pricing API's unit, read 2026-12-07), so it is counted
+// like any other audio model and a per-second price for it is refused, never held at seconds_total.
+const NAMED_LENGTH: ReadonlyMap<string, "duration" | "music_length_ms"> = new Map([
+  ...["fal-ai/kling-video/v2.5-turbo/pro/text-to-video", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video", "fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video", "fal-ai/minimax/hailuo-02/standard/text-to-video", "fal-ai/veo3/fast", "fal-ai/veo3.1", "fal-ai/veo3.1/fast", "fal-ai/veo3.1/image-to-video", "fal-ai/ace-step"].map((endpoint) => [endpoint, "duration"] as const),
   ["fal-ai/elevenlabs/music", "music_length_ms"],
 ]);
 
-/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number, seconds_total,
+/** The endpoints whose input may also split the video into shots (`multi_prompt`, each shot with its own duration), from
+ *  fal's OpenAPI for each (read 2026-12-08): Kling v3's text- and image-to-video. It does not say whether such a video is
+ *  billed at `duration` or at its shots' sum, so a job with shots is priced from neither. */
+const MULTI_SHOT: ReadonlySet<string> = new Set(["fal-ai/kling-video/v3/pro/image-to-video", "fal-ai/kling-video/v3/pro/text-to-video", "fal-ai/kling-video/v3/standard/image-to-video", "fal-ai/kling-video/v3/standard/text-to-video"]);
+
+/** The length in seconds `input` names in `field` (NAMED_LENGTH): `duration` as "5", "5s" or a number,
  *  or music_length_ms; a music job with a composition plan is read by planSeconds. "bad" when it names one that is not
  *  above 0; `why`, in words, when what it names can't be the length fal bills. */
-function namedSeconds(input: Record<string, unknown>, field: "duration" | "seconds_total" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
+function namedSeconds(input: Record<string, unknown>, field: "duration" | "music_length_ms"): { seconds: number; from: string } | "bad" | { why: string } | undefined {
   if (field === "music_length_ms" && input.composition_plan !== undefined && input.composition_plan !== null) return planSeconds(input);
   const given = input[field];
   if (given === undefined) return undefined;
@@ -275,6 +288,64 @@ const NANO_BANANA_2: Tiers = {
 const KLING_PRO = kling(0.14, { off: 0.112, on: 0.168, voice: 0.196 }, 0.14);
 const KLING_STANDARD = kling(0.14, { off: 0.084, on: 0.126, voice: 0.154 }, 0.14);
 const FABRIC = byOne("seconds", "resolution", 0.08, new Map([["480p", 0.08], ["720p", 0.15]]));
+/** The unit fal's get_pricing states a token-billed model in: "units" at $1 each, a dollar of the token usage fal bills
+ *  the job, known only after it runs (TOKEN_BILLED). */
+const TOKEN_UNIT = "units";
+/** A model fal bills by its token usage (TOKEN_BILLED): `rates`, fal's USD per token for input (text and images), for
+ *  output text and thinking, and for output images; `imageTokens`, the output tokens of one image at each resolution;
+ *  `thinkingTokens`, the thinking held for one image at each thinking level (null: its default); `inputTokens`, the
+ *  input held for one image beyond its prompt, whose own tokens are held at one per 2 characters. */
+type TokenBilled = {
+  rates: { input: number; output: number; image: number };
+  imageTokens: Readonly<Record<string, number>>;
+  thinkingTokens: Readonly<Record<string, number>>;
+  defaults: { resolution: string; thinking: string };
+  inputTokens: number;
+};
+const perMillion = (usd: number): number => usd / 1e6;
+/** Nano Banana 3 (google/nano-banana-3), fal's model page read 2026-12-09: "Billing is based on token usage at $1 per
+ *  unit": input text and image tokens $1.764 per million, output text and thinking $8.823, output images $35.294 (each
+ *  Google's rate × 1.1765). An image's output tokens are Google's (its Gemini API pricing page, read 2026-12-09): 1,120
+ *  at 1K, 1,680 at 2K, 3,780 at 4K, 11,340 at 8K. Thinking is not stated per image anywhere, so it is held at a cap per
+ *  level: 2,000 tokens at minimal, 8,000 at medium (the default), 24,000 at high. The input beyond the prompt (its
+ *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold and its charge: fal states no
+ *  usage per request, so a job is never booked below its quote. */
+const NANO_BANANA_3: TokenBilled = {
+  rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
+  imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780, "8K": 11340 },
+  thinkingTokens: { minimal: 2000, medium: 8000, high: 24000 },
+  defaults: { resolution: "1K", thinking: "medium" },
+  inputTokens: 4000,
+};
+/** The models fal bills by token usage, each with how one image of it is quoted (tokenQuote). Only the model itself:
+ *  its edit, layer, segment and upsample endpoints bill input images and cutouts that no input counts, and stay refused
+ *  as its family's (TIERED_FAMILIES). */
+const TOKEN_BILLED: ReadonlyMap<string, TokenBilled> = new Map([["google/nano-banana-3", NANO_BANANA_3]]);
+
+/** The USD one image of a token-billed job is held and booked at (`table`): its resolution's output tokens, its thinking
+ *  level's cap and its input, each at fal's rate; or why it can't be quoted. A web or image search is billed per search,
+ *  and the searches a job makes can't be counted before it runs; limit_generations false lets its prompt ask for more
+ *  images than num_images, each one billed. */
+function tokenQuote(table: TokenBilled, input: Record<string, unknown>): { usd: number; words: string } | { why: string } {
+  for (const search of ["enable_web_search", "enable_image_search"]) {
+    if (input[search] !== undefined && input[search] !== false) return { why: `its ${search} ${JSON.stringify(input[search])} bills each search it makes, and how many it makes can't be known before it runs: it is priced only with ${search} false or left out` };
+  }
+  if (input.limit_generations !== undefined && input.limit_generations !== true) return { why: `its limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
+  const resolution = settingOf(input, "resolution", Object.keys(table.imageTokens), table.defaults.resolution);
+  if ("why" in resolution) return resolution;
+  const level = input.thinking_level === null ? undefined : input.thinking_level;
+  const thinking = settingOf({ thinking_level: level }, "thinking_level", Object.keys(table.thinkingTokens), table.defaults.thinking);
+  if ("why" in thinking) return thinking;
+  const said = [input.prompt, input.system_prompt].filter((text): text is string => typeof text === "string");
+  const characters = said.reduce((sum, text) => sum + text.length, 0);
+  const inputTokens = table.inputTokens + Math.ceil(characters / 2);
+  const imageTokens = table.imageTokens[resolution.value as string]!;
+  const thinkingTokens = table.thinkingTokens[thinking.value as string]!;
+  // Rounded up to the micro-dollar, so the quote is never a hair under the tokens it holds.
+  const usd = Math.ceil(Math.round((imageTokens * table.rates.image + thinkingTokens * table.rates.output + inputTokens * table.rates.input) * 1e9) / 1e3) / 1e6;
+  return { usd, words: `$${usd} an image: ${imageTokens} image tokens for ${resolution.words}, up to ${thinkingTokens} thinking tokens for ${thinking.words}, and up to ${inputTokens} input tokens` };
+}
+
 const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
   ...["", "/edit", "/remix", "/reframe", "/replace-background", "/generate-transparent"].map((variant) => [`fal-ai/ideogram/v3${variant}`, IDEOGRAM_V3] as const),
   ...["", "/edit", "/remix"].map((variant) => [`fal-ai/ideogram/character${variant}`, byOne("images", "rendering_speed", 0.05, new Map([["TURBO", 0.1], ["BALANCED", 0.15], ["QUALITY", 0.2]]), "BALANCED")] as const),
@@ -306,7 +377,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  is decided here, so each of its endpoints is refused under a cap. Ideogram v4.5 and v4.6 (billed by quality, and
  *  v4.6 by size) and Nano Banana 2.1 (by resolution), with their edits, likewise: get_pricing states them in "units"
  *  (13:20:43Z), and as families they stay refused whatever unit it states, never held at one flat rate. */
-const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0"];
+const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
  *  4k text-to-video ($0.42 with audio on or off), turbo pro ($0.14) and turbo standard ($0.112), motion-control pro
  *  ($0.168) and standard ($0.126); Ideogram v3 layerize-text ($0.09 an image, the rate get_pricing states too, read
@@ -323,9 +394,79 @@ const ONE_RATE: ReadonlySet<string> = new Set([
   "fal-ai/sync-lipsync/v2/pro",
 ]);
 /** What is decided here, for the test that pins it against fal's catalog: the families billed by their settings, the
- *  endpoints priced by their settings (RATE_TIERS), and those with one rate (ONE_RATE). */
-export function decidedRates(): { families: string[]; tiered: string[]; oneRate: string[] } {
-  return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE] };
+ *  endpoints priced by their settings (RATE_TIERS), those with one rate (ONE_RATE), and those quoted by their token
+ *  usage (TOKEN_BILLED). */
+export function decidedRates(): { families: string[]; tiered: string[]; oneRate: string[]; tokenBilled: string[] } {
+  return { families: [...TIERED_FAMILIES], tiered: [...RATE_TIERS.keys()], oneRate: [...ONE_RATE], tokenBilled: [...TOKEN_BILLED.keys()] };
+}
+
+/** Whether a job of `endpoint` has its rate decided here, as rateOf reads it: false for an endpoint in a family fal bills
+ *  by its settings (TIERED_FAMILIES) that is neither priced by its settings here (RATE_TIERS) nor of one rate (ONE_RATE),
+ *  whose every job is refused as unpriceable. A decided rate can still leave one job unpriceable: an input that leaves
+ *  out the size or length its model would default (unitsBefore). */
+export function falRateDecided(endpoint: string): boolean {
+  if (RATE_TIERS.has(endpoint) || ONE_RATE.has(endpoint) || TOKEN_BILLED.has(endpoint)) return true;
+  return !TIERED_FAMILIES.some((id) => endpoint === id || endpoint.startsWith(`${id}/`));
+}
+
+/** How a job of `endpoint` can be priced before it runs, as unitsBefore counts it, without fal's pricing: `{ length }`,
+ *  where serve names what sets the length fal bills it by (NAMED_LENGTH's field, BY_INPUT_MEDIA's media, a talking head's
+ *  voice, compose's timeline); `count`, for any other whose rate is decided, priced only where fal bills it per image,
+ *  megapixel, audio or 1000 characters and its input states how many (billed by a length, per video or another unit,
+ *  its every job is refused, but one billed per second whose length fal's OpenAPI gives a rule for, read when a job is
+ *  priced: derivesLength); undefined where its rate is not decided (falRateDecided). */
+export function falPricedBy(endpoint: string): { length: string } | "count" | undefined {
+  if (!falRateDecided(endpoint)) return undefined;
+  if (TALKING_HEADS.has(endpoint)) return { length: "the voice at its audio_url" };
+  if (BY_INPUT_MEDIA.has(endpoint)) return { length: "its input media" };
+  if (endpoint === COMPOSE) return { length: "its timeline" };
+  const field = NAMED_LENGTH.get(endpoint);
+  return field ? { length: field } : "count";
+}
+
+/** Whether a job of `endpoint`, billed in `unit`, has its length read by a rule derived from fal's OpenAPI
+ *  (fal-length-rule.ts): billed per second, and named by no rule here that sets its length (NAMED_LENGTH, BY_INPUT_MEDIA,
+ *  TALKING_HEADS, compose), which always win, nor priced by its settings here (RATE_TIERS): a derived length goes only
+ *  with get_pricing's one rate. */
+export function derivesLength(endpoint: string, unit: string): boolean {
+  return unit === "seconds" && !NAMED_LENGTH.has(endpoint) && !BY_INPUT_MEDIA.has(endpoint) && !TALKING_HEADS.has(endpoint) && endpoint !== COMPOSE && !RATE_TIERS.has(endpoint);
+}
+
+/** One endpoint this file names, as the weekly check (scripts/fal-freshness.mjs) holds it against fal's catalog and its
+ *  pricing API: `units`, the get_pricing units it is priced in here (undefined where it is named only to take one rate,
+ *  ONE_RATE), `base`, the rate its tiers were decided against (RATE_TIERS), `named`, the tables that name it, and
+ *  `tokenRates`, a token-billed model's rates in USD per million tokens (TOKEN_BILLED), which fal states on its model page. */
+export type FalTableEntry = { endpoint: string; units?: readonly string[]; base?: number; named: readonly string[]; tokenRates?: { input: number; output: number; image: number } };
+/** Every endpoint this file names, with the units it prices each in; `families`, those billed by their settings
+ *  (TIERED_FAMILIES); `countedBefore`, the units any other endpoint is priced in from its input alone (unitsBefore).
+ *  Read only: nothing here moves a price or a unit. */
+export function falTable(): { endpoints: FalTableEntry[]; families: string[]; countedBefore: string[] } {
+  const entries = new Map<string, { units?: string[]; base?: number; named: string[]; tokenRates?: FalTableEntry["tokenRates"] }>();
+  const add = (endpoint: string, table: string, units?: readonly string[], base?: number) => {
+    const entry = entries.get(endpoint) ?? { named: [] };
+    if (units) entry.units = entry.units ? entry.units.filter((unit) => units.includes(unit)) : [...units];
+    if (base !== undefined) entry.base = base;
+    entry.named.push(table);
+    entries.set(endpoint, entry);
+  };
+  const length = ["seconds", "minutes"];
+  for (const endpoint of NAMED_LENGTH.keys()) add(endpoint, "NAMED_LENGTH", length);
+  for (const endpoint of BY_INPUT_MEDIA) add(endpoint, "BY_INPUT_MEDIA", length);
+  for (const endpoint of TALKING_HEADS) add(endpoint, "TALKING_HEADS", length);
+  for (const endpoint of BILLING_STEP.keys()) add(endpoint, "BILLING_STEP", length);
+  add(COMPOSE, "COMPOSE", length);
+  for (const [endpoint, tiers] of RATE_TIERS) add(endpoint, "RATE_TIERS", [tiers.unit], tiers.base);
+  for (const endpoint of ONE_RATE) add(endpoint, "ONE_RATE");
+  for (const [endpoint, table] of TOKEN_BILLED) {
+    add(endpoint, "TOKEN_BILLED", [TOKEN_UNIT], 1);
+    const million = (rate: number) => Math.round(rate * 1e9) / 1e3;
+    entries.get(endpoint)!.tokenRates = { input: million(table.rates.input), output: million(table.rates.output), image: million(table.rates.image) };
+  }
+  return {
+    endpoints: [...entries].map(([endpoint, entry]) => ({ endpoint, ...entry })),
+    families: [...TIERED_FAMILIES],
+    countedBefore: ["images", "megapixels", "audios", "1000 characters"],
+  };
 }
 
 /** The rate a job of `endpoint` is billed at, against get_pricing's (in `unit`): `ratio`, its tier's rate over the rate
@@ -333,6 +474,9 @@ export function decidedRates(): { families: string[]; tiered: string[]; oneRate:
  *  get_pricing's own rate); or `unknown`, why it can't be known (get_pricing stating it in another unit than its tiers' among them). 1 and nothing for an endpoint with one rate; unknown for
  *  an endpoint in a family fal bills by its settings whose rate is not decided here (TIERED_FAMILIES). */
 export function rateOf(endpoint: string, unit: string, input: unknown): { ratio: number; perUnitUsd: number; words: string[] } | { unknown: string } {
+  if (TOKEN_BILLED.has(endpoint)) {
+    return unit === TOKEN_UNIT ? { ratio: 1, perUnitUsd: 0, words: [] } : { unknown: `get_pricing states ${endpoint} per ${oneOf(unit)}, and it is quoted here by its token usage, in ${TOKEN_UNIT}` };
+  }
   const tiers = RATE_TIERS.get(endpoint);
   if (!tiers) {
     const family = TIERED_FAMILIES.find((id) => endpoint === id || endpoint.startsWith(`${id}/`));
@@ -422,11 +566,21 @@ function composeSeconds(input: Record<string, unknown>): number | undefined {
 }
 const COMPOSE = "fal-ai/ffmpeg-api/compose";
 
-/** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. */
-export function unitsBefore(endpoint: string, unit: string, input: unknown): Units {
+/** The units fal bills a job of `endpoint` by, in `unit` (get_pricing's), read from its `input`. `derived`: the length
+ *  rule fal's OpenAPI gives an endpoint whose length no rule here reads (derivesLength), or why it gives none; none read,
+ *  such an endpoint's length is not read. */
+export function unitsBefore(endpoint: string, unit: string, input: unknown, derived?: FalDerived): Units {
   const bills = `fal bills ${endpoint} per ${oneOf(unit)}`;
   if (AFTER_ONLY.has(unit)) return { unknown: `${bills}, which can't be known before the job runs` };
   if (!isObject(input)) return { unknown: `${bills}, and this job has no input to count them from` };
+  const tokens = TOKEN_BILLED.get(endpoint);
+  if (tokens && unit === TOKEN_UNIT) {
+    const count = countOf(input, "images");
+    if (!count) return { unknown: `${bills}, and this job's input does not say how many images as a whole number above 0` };
+    const quote = tokenQuote(tokens, input);
+    if ("why" in quote) return { unknown: `fal bills ${endpoint} by its token usage, and this job ${quote.why}` };
+    return { units: micro(quote.usd * count.n), from: `${plural(count.n, "image")} at ${quote.words}` };
+  }
   // limit_generations holds a job to num_images, and is true by default in each fal OpenAPI read with it (Nano Banana
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
   // lets its prompt ask for more, and fal bills each image made, so no count can be read. Only true or none is priced.
@@ -465,7 +619,15 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown): Uni
       return media.length ? { media } : { unknown: `${bills} of the media it is given, and this job's input has no audio_url or video_url` };
     }
     const field = NAMED_LENGTH.get(endpoint);
+    if (!field && derived && "rule" in derived) {
+      const named = derivedSeconds(input, derived.rule);
+      return "why" in named ? { unknown: `${bills}, and this job's input ${named.why}` } : { units: named.seconds / per, from: named.from };
+    }
+    if (!field && derived && "why" in derived) return { unknown: `${bills}, and no rule here names the input that sets the length fal bills; none is derived, as fal's OpenAPI for it ${derived.why}, so a length it names is not read` };
     if (!field) return { unknown: `${bills}, and no input of this endpoint is known to set the length fal bills, so a length it names is not read` };
+    if (MULTI_SHOT.has(endpoint) && Array.isArray(input.multi_prompt) && input.multi_prompt.length > 0) {
+      return { unknown: `${bills}, and this job's multi_prompt splits it into ${input.multi_prompt.length} shots, each with its own duration: fal's OpenAPI does not say whether such a video is billed at its duration or at its shots' sum, so it is priced only as one shot (multi_prompt left out)` };
+    }
     const named = namedSeconds(input, field);
     if (named === "bad") return { unknown: `${bills}, and the length this job's input names is not a number above 0` };
     if (named && "why" in named) return { unknown: `${bills}, and this job's input ${named.why}` };
@@ -702,6 +864,131 @@ export const falResults: McpResults = {
   },
 };
 
+/** How long the voice at `url` (on fal's own media) plays, read through `media` under VOICE_READ; else the URL, unread. */
+async function playedOnFal(media: MediaReader | undefined, url: string, signal: AbortSignal): Promise<number | { unread: string }> {
+  try {
+    return (media && voiceSeconds(await media(url, signal, VOICE_READ))) || { unread: url };
+  } catch {
+    return { unread: url };
+  }
+}
+
+/** The copies a meter made on fal's storage, by the sha256 of their bytes (falMeter). */
+type Copies = Map<string, Promise<{ url: string } | { why: string }>>;
+
+/** The longest the media at `urls` play (voiceSeconds), each read once through `media`: a file on fal's own media with
+ *  FAL_MEDIA_READ, one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal),
+ *  unless `copied` holds the same bytes copied before. Every length is read before anything is uploaded. Else the URL
+ *  whose length could not be read, or the one whose copy failed. */
+async function played(urls: readonly string[], { media, upload, copied, ask }: { media: MediaReader | undefined; upload: MediaUploader | undefined; copied: Copies; ask: Parameters<McpMeter["quote"]>[2] }, signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> {
+  const files = await Promise.all([...new Set(urls)].map(async (url) => {
+    const onFal = onFalMedia(url) !== undefined;
+    try {
+      const bytes = media ? await media(url, signal, onFal ? FAL_MEDIA_READ : COPIED_MEDIA_READ) : undefined;
+      const seconds = bytes && voiceSeconds(bytes);
+      return bytes && seconds ? { url, onFal, bytes, seconds } : { unread: url };
+    } catch {
+      return { unread: url };
+    }
+  }));
+  const unread = files.find((file): file is { unread: string } => "unread" in file);
+  if (unread) return unread;
+  const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
+  const copies = new Map<string, string>();
+  for (const file of read.filter((one) => !one.onFal)) {
+    const sum = createHash("sha256").update(file.bytes).digest("hex");
+    let copying = copied.get(sum);
+    if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask, upload, signal)));
+    const copy = await copying;
+    if ("why" in copy) {
+      if (copied.get(sum) === copying) copied.delete(sum);
+      return { uncopied: file.url, why: copy.why };
+    }
+    copies.set(file.url, copy.url);
+  }
+  return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
+}
+
+/** How a job's media is read for its price: `played`, the longest its input media play (a copy of each on another host
+ *  made on fal's storage), `playedOnFal`, how long a talking head's voice plays; `lengthRule`, the length rule fal's
+ *  OpenAPI gives an endpoint billed per second that no rule here names (derivesLength); `onlyFalMedia`, every such file
+ *  must be on fal's own media, and nothing is copied. */
+type JobReads = {
+  played: (urls: readonly string[]) => ReturnType<typeof played>;
+  playedOnFal: (url: string) => ReturnType<typeof playedOnFal>;
+  lengthRule: (endpoint: string) => Promise<FalDerived>;
+  onlyFalMedia: boolean;
+};
+
+/** One job of `endpoint` priced at fal's unit price for it (`price`, read at `at`): the one pricer every route holds a fal
+ *  job by (falMeter for the MCP route and a server's own fal key, falQuote for a caller that read the price itself). Its
+ *  rate by its settings (rateOf), its units from its input (unitsBefore) and, where fal bills its media's length, from that
+ *  media as read through `reads`; else why it is unpriceable. */
+async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | Unpriced> {
+  // The rate its settings are billed at, before any media is read for a job that can't be priced.
+  const rate = rateOf(endpoint, price.unit, job.input);
+  if ("unknown" in rate) return { job, why: rate.unknown };
+  // An endpoint billed per second whose length no rule here reads has it read from fal's OpenAPI (derivesLength).
+  const derived = derivesLength(endpoint, price.unit) && isObject(job.input) ? await reads.lengthRule(endpoint) : undefined;
+  let units = unitsBefore(endpoint, price.unit, job.input, derived);
+  let copies: ReadonlyMap<string, string> | undefined;
+  if ("media" in units) {
+    const elsewhere = reads.onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
+    if (elsewhere !== undefined) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and ${elsewhere.slice(0, 200)} is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` };
+    // The length each file plays (voiceSeconds), never one its header states: whoever sends the job made the file, and a
+    // header can state less than fal processes. A file elsewhere is copied to fal's storage, its bytes as measured.
+    const read = await reads.played(units.media);
+    if ("unread" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and the length ${read.unread.slice(0, 200)} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` };
+    if ("uncopied" in read) return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of its input media, and ${read.uncopied.slice(0, 200)} is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` };
+    if (read.copies.size) copies = read.copies;
+    units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
+  }
+  if ("voice" in units) {
+    // The length the voice plays (voiceSeconds), never one its header states: whoever sends the job made the file.
+    const seconds = await reads.playedOnFal(units.voice);
+    if (typeof seconds !== "number") return { job, why: `fal bills ${endpoint} per ${oneOf(price.unit)} of the voice at its audio_url, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
+    units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: "its voice at audio_url, read before the call" };
+  }
+  if ("unknown" in units) return { job, why: units.unknown };
+  const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(endpoint) : undefined;
+  if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
+  // The ratios were decided against get_pricing's rate as it stood (page.base). When fal states another, the scaled
+  // rate can fall under what its model page bills this tier, and the hold and the booking (the same unitPrice) with it:
+  // the job is held at the higher of the two.
+  const scaled = price.unitPrice * rate.ratio;
+  const base = RATE_TIERS.get(endpoint)?.base;
+  // The tier's rate on the model page: the ratio was decided as that rate over base (rateOf).
+  const page = base === undefined ? undefined : micro(base * rate.ratio);
+  const moved = base !== undefined && page !== undefined && price.unitPrice !== base && page > scaled;
+  const rated = (moved ? page : scaled) + rate.perUnitUsd;
+  const drift = moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [];
+  const words = [`fal's price for ${endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
+  return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
+}
+
+/** One fal job's price (falQuote): `usd` what it is held and charged at, `units` of fal's `unit` it is priced at, and
+ *  `words` how; or `unpriceable`, why it can't be worked out from its input, in words. */
+export type FalQuote = { usd: number; unit: string; units: number; words: string } | { unpriceable: string };
+
+/** One job of `endpoint` with `input`, priced at a fal unit price its caller read (`price`: fal's pricing API's unit and
+ *  unit price for it), by the pricer the MCP route and a server's own fal key hold a job by (pricedJob): the hold a
+ *  server on its own fal key would put on the same job at that price. Media its length is billed by is read through
+ *  `media`, on fal's own media alone (onlyFalMedia, as a server's own fal key reads it): nothing is copied, and a file
+ *  elsewhere leaves the job unpriceable. A price of $0 is no price, as a read of one is (falMeter). Holds no fal key. */
+export async function falQuote(endpoint: string, input: unknown, price: { unit: string; unitPrice: number }, { media, signal, now = Date.now, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; signal?: AbortSignal; now?: () => number; lengths?: FalLengthRules } = {}): Promise<FalQuote> {
+  if (price.unitPrice === 0) return { unpriceable: `fal's price for ${endpoint} is $0 per ${oneOf(price.unit)}, which is no price` };
+  const live = signal ?? new AbortController().signal;
+  const reads: JobReads = {
+    // Every file on fal's own media (onlyFalMedia), so none is copied and no fal call is made.
+    played: (urls) => played(urls, { media, upload: undefined, copied: new Map(), ask: async () => undefined }, live),
+    playedOnFal: (url) => playedOnFal(media, url, live),
+    lengthRule: (endpoint) => lengths.ruleFor(endpoint, live),
+    onlyFalMedia: true,
+  };
+  const quoted = await pricedJob({ endpoint, input }, endpoint, { ...price, at: now() }, reads);
+  return "why" in quoted ? { unpriceable: quoted.why } : { usd: quoted.holdUsd, unit: quoted.unit, units: quoted.units, words: quoted.words };
+}
+
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
  *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. A job fal bills by its input
  *  media's length is priced at the length each file plays (voiceSeconds: an MP3's frames or a PCM WAV's samples), never
@@ -712,8 +999,9 @@ export const falResults: McpResults = {
  *  for it: none, such a file is not copied); the call leaves naming fal's copy (McpQuote.args), so fal processes the
  *  bytes that were priced, never a second fetch from a host that can serve other bytes. A copy that fails leaves the job
  *  unpriceable. `onlyFalMedia`: such a job is priced only when every such file is on fal's own media, and nothing is
- *  copied (a server's own fal key, fal-gateway.ts). */
-export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
+ *  copied (a server's own fal key, fal-gateway.ts). `lengths`: the length rules read from fal's OpenAPI for an endpoint
+ *  billed per second that no rule here names (derivesLength); the ones every meter shares, by default. */
+export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, lengths = FAL_LENGTH_RULES }: { media?: MediaReader; upload?: MediaUploader; now?: () => number; onlyFalMedia?: boolean; lengths?: FalLengthRules } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
@@ -758,94 +1046,23 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false }
       if (reading.get(endpoint) === mine) reading.delete(endpoint);
     }
   };
-  /** How long the voice at `url` (on fal's own media) plays, read under VOICE_READ; else the URL, unread. */
-  const playedOnFal = async (url: string, signal: AbortSignal): Promise<number | { unread: string }> => {
-    try {
-      return (media && voiceSeconds(await media(url, signal, VOICE_READ))) || { unread: url };
-    } catch {
-      return { unread: url };
-    }
-  };
   /** Each copy this meter made or is making on fal's storage, by the sha256 of its bytes: the same bytes copied again,
    *  or at once by another call, name the same copy, so a retry of a job under its submission_key leaves as the same
    *  request and fal's journal dedupes it. A file on fal's storage never changes (onFalMedia), so the copy holds those
    *  bytes still. A copy that failed is dropped, so the next call of those bytes copies them again. The map lives as
    *  long as this meter, one claim's gateway: a resumed run's retry copies again, and fal answers it submission_conflict
    *  (no second job; the first is found by get_submission under the same key). */
-  const copied = new Map<string, Promise<{ url: string } | { why: string }>>();
-  /** The longest the media at `urls` play (voiceSeconds), each read once: a file on fal's own media with FAL_MEDIA_READ,
-   *  one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal), unless this
-   *  meter copied the same bytes before. Every length is read before anything is uploaded. Else the URL whose length
-   *  could not be read, or the one whose copy failed. */
-  const played = async (urls: readonly string[], ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> => {
-    const files = await Promise.all([...new Set(urls)].map(async (url) => {
-      const onFal = onFalMedia(url) !== undefined;
-      try {
-        const bytes = media ? await media(url, signal, onFal ? FAL_MEDIA_READ : COPIED_MEDIA_READ) : undefined;
-        const seconds = bytes && voiceSeconds(bytes);
-        return bytes && seconds ? { url, onFal, bytes, seconds } : { unread: url };
-      } catch {
-        return { unread: url };
-      }
-    }));
-    const unread = files.find((file): file is { unread: string } => "unread" in file);
-    if (unread) return unread;
-    const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
-    const copies = new Map<string, string>();
-    for (const file of read.filter((one) => !one.onFal)) {
-      const sum = createHash("sha256").update(file.bytes).digest("hex");
-      let copying = copied.get(sum);
-      if (!copying) copied.set(sum, (copying = copyToFal(file.bytes, ask, upload, signal)));
-      const copy = await copying;
-      if ("why" in copy) {
-        if (copied.get(sum) === copying) copied.delete(sum);
-        return { uncopied: file.url, why: copy.why };
-      }
-      copies.set(file.url, copy.url);
-    }
-    return { seconds: Math.max(...read.map((file) => file.seconds)), copies };
-  };
+  const copied: Copies = new Map();
   const quoteJob = async (job: FalJob, ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<Priced | Unpriced> => {
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
     const price = await unitPrice(job.endpoint, ask, signal);
     if ("why" in price) return { job, why: price.why };
-    // The rate its settings are billed at, before any media is read for a job that can't be priced.
-    const rate = rateOf(job.endpoint, price.unit, job.input);
-    if ("unknown" in rate) return { job, why: rate.unknown };
-    let units = unitsBefore(job.endpoint, price.unit, job.input);
-    let copies: ReadonlyMap<string, string> | undefined;
-    if ("media" in units) {
-      const elsewhere = onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
-      if (elsewhere !== undefined) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${elsewhere.slice(0, 200)} is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` };
-      // The length each file plays (voiceSeconds), never one its header states: whoever sends the job made the file, and a
-      // header can state less than fal processes. A file elsewhere is copied to fal's storage, its bytes as measured.
-      const read = await played(units.media, ask, signal);
-      if ("unread" in read) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length ${read.unread.slice(0, 200)} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` };
-      if ("uncopied" in read) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${read.uncopied.slice(0, 200)} is not on fal's own media and could not be copied there (${read.why}): fal would fetch it again from a host that can serve other bytes than the ones measured` };
-      if (read.copies.size) copies = read.copies;
-      units = { units: read.seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
-    }
-    if ("voice" in units) {
-      // The length the voice plays (voiceSeconds), never one its header states: whoever sends the job made the file.
-      const seconds = await playedOnFal(units.voice, signal);
-      if (typeof seconds !== "number") return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of the voice at its audio_url, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
-      units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: "its voice at audio_url, read before the call" };
-    }
-    if ("unknown" in units) return { job, why: units.unknown };
-    const step = price.unit === "seconds" || price.unit === "minutes" ? BILLING_STEP.get(job.endpoint) : undefined;
-    if (step) units = { units: roundedUp(units.units, price.unit, step), from: `${units.from}, in whole ${step === 60 ? "minutes" : "seconds"}` };
-    // The ratios were decided against get_pricing's rate as it stood (page.base). When fal states another, the scaled
-    // rate can fall under what its model page bills this tier, and the hold and the booking (the same unitPrice) with it:
-    // the job is held at the higher of the two.
-    const scaled = price.unitPrice * rate.ratio;
-    const base = RATE_TIERS.get(job.endpoint)?.base;
-    // The tier's rate on the model page: the ratio was decided as that rate over base (rateOf).
-    const page = base === undefined ? undefined : micro(base * rate.ratio);
-    const moved = base !== undefined && page !== undefined && price.unitPrice !== base && page > scaled;
-    const rated = (moved ? page : scaled) + rate.perUnitUsd;
-    const drift = moved ? [`(get_pricing states $${price.unitPrice}, not the $${base} its rates were decided at: held at the model page's $${page} per ${oneOf(price.unit)})`] : [];
-    const words = [`fal's price for ${job.endpoint}: $${price.unitPrice} per ${oneOf(price.unit)}`, ...rate.words, ...drift, `× ${shown(units.units)} (${units.from})`].join(" ");
-    return { job, holdUsd: micro(rated * units.units), unitPrice: rated, units: units.units, unit: price.unit, at: price.at, words, ...(step ? { step } : {}), ...(copies ? { copies } : {}) };
+    return pricedJob(job, job.endpoint, price, {
+      played: (urls) => played(urls, { media, upload, copied, ask }, signal),
+      playedOnFal: (url) => playedOnFal(media, url, signal),
+      lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
+      onlyFalMedia,
+    });
   };
   return {
     bills: falBills,

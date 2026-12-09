@@ -14,6 +14,7 @@ import type { LiveHandover } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
+import type { EmailMode, HostVerdict } from "../learning-judge.js";
 import type { SavedCalendar } from "../calendar/address.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
@@ -176,6 +177,13 @@ export interface Held {
   signInForgotten(resolution: string): Promise<unknown>;
   /** The server's email account, opened, for a run whose revision grants an email tool; else none. */
   emailAccount(): Promise<OpenedAccount | undefined>;
+  /** One email_send call of the claim's own run put to the server's email hook (learning-judge.ts emailSendOf), by the
+   *  runner, which names the run and its agent itself: its event id `<run id>:<call_id>`. The run's process holds no
+   *  secret to sign it with. Unjudged for a run whose revision grants no email_send. */
+  emailSend(send: HeldEmailSend): Promise<HostVerdict>;
+  /** Where the server sends its runs' mail (learning-judge.ts emailModeOf), by its row as the runner reads it: the run's
+   *  process reads no server row itself. */
+  emailMode(): Promise<EmailMode>;
   /** The server's calendar, opened, for a run whose revision grants calendar_events; else none. */
   calendar(): Promise<SavedCalendar | undefined>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */
@@ -201,10 +209,13 @@ export interface Held {
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
   /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
-   *  (liveForRun): the claim's own HMAC proof key, or the server's public key (SPKI PEM) where the runner has it, and
-   *  then no HMAC key. None on a runner on its server's machine. */
-  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKey: string })) | undefined>;
+   *  (liveForRun): the claim's own HMAC proof key, or the server's public keys (each SPKI PEM) where the runner has
+   *  them, and then no HMAC key. None on a runner on its server's machine. */
+  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKeys: readonly string[] })) | undefined>;
 }
+
+/** One email_send call as a run's process hands it to its runner: the call's id, and what the model asked to send. */
+export type HeldEmailSend = { readonly call_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the
  *  channel (so answered later). */

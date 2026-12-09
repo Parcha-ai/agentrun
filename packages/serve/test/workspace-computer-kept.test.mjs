@@ -17,10 +17,10 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey, serverIdOf } from "../dist/workspace/index.js";
-import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
+import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
 import { computerLapsedWords, endKept, KEEP_MS, KEPT_DELETE_MS, keptKeyOf, readKept, sweepKept, writeKept } from "../dist/workspace/computer-kept.js";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
@@ -837,10 +837,14 @@ test("a kept desktop whose run ended while parked (a stop, a cancel) is ended at
 test("a kept desktop the run's end already let go (run-end-computers.ts) has its row removed by the janitor's next pass, with nothing failed", async () => {
   const one = await server();
   await (await one.claim(3)).park();
+  const identity = await one.store.settings.get(SERVER_ID_KEY);
+  assert.ok(identity);
   one.account.computers.delete("c1");
   one.store.runs.set("run-1", "stopped");
   assert.deepEqual(await one.janitor(), { ended: ["c1"], failed: [] });
-  assert.deepEqual([...one.store.settings.rows.keys()], [SERVER_ID_KEY], "no row left but the server's id");
+  assert.equal(one.store.settings.rows.has(keptKeyOf("run-1")), false);
+  assert.deepEqual([...one.store.settings.rows.keys()], [SERVER_ID_KEY]);
+  assert.deepEqual(await one.store.settings.get(SERVER_ID_KEY), identity);
 });
 
 test("the keep's end and a resume never both have it: a row the resume took is not ended, and one ended is not attached", async () => {

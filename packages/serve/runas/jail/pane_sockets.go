@@ -151,12 +151,12 @@ func ioctlValue(fd int, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 }
 
 // startPaneChild starts `jail pane-child` running `program` with `env` and the descriptor table `files` (childFiles).
-// With `held`, it takes the listener for its filter's sockets from it, and serves that listener for the life of the
-// jail: if the listener doesn't come, the child is killed and nothing runs, and `died` closes if the listener fails
-// while the pane runs (the pane must end then: reapPane). Without, the child's filter allows TCP sockets (the port rule
-// alone), and `died` never closes. The child dies with this thread (SIGKILL).
-func startPaneChild(jail string, program, env []string, files []uintptr, held bool, stderr io.Writer) (child int, died <-chan struct{}, err error) {
-	if !held {
+// Held (netHeld, netOnly), it takes the listener for its filter's sockets from it, and serves that listener for the life of the jail: if the listener doesn't come, the child is killed
+// and nothing runs, and `died` closes if the listener fails while the pane runs (the pane must end then: reapPane). By
+// the port rule (netPortRule), the child's filter allows TCP sockets, and `died` never closes. The child dies with this
+// thread (SIGKILL).
+func startPaneChild(jail string, program, env []string, files []uintptr, net paneNet, listening []int, stderr io.Writer) (child int, died <-chan struct{}, err error) {
+	if net == netPortRule {
 		child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--port-rule", "--"}, program...), &syscall.ProcAttr{
 			Env:   env,
 			Files: files,
@@ -174,7 +174,14 @@ func startPaneChild(jail string, program, env []string, files []uintptr, held bo
 	defer syscall.Close(pair[0])
 	handover := len(files)
 	files = append(append([]uintptr{}, files...), uintptr(pair[1]))
-	child, err = syscall.ForkExec(jail, append([]string{jail, "pane-child", "--sockets", strconv.Itoa(handover), "--"}, program...), &syscall.ProcAttr{
+	mode := []string{"--sockets", strconv.Itoa(handover)}
+	if net.networkOnly() {
+		mode[0] = "--network-only"
+	}
+	if net == netListening {
+		mode = append(mode, "--listening")
+	}
+	child, err = syscall.ForkExec(jail, append(append(append([]string{jail, "pane-child"}, mode...), "--"), program...), &syscall.ProcAttr{
 		Env:   env,
 		Files: files,
 		Sys:   &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
@@ -189,7 +196,7 @@ func startPaneChild(jail string, program, env []string, files []uintptr, held bo
 		return -1, nil, fmt.Errorf("the pane's sockets: %w", err)
 	}
 	ended := make(chan struct{})
-	go servePaneSockets(listener, stderr, ended)
+	go servePaneSockets(listener, listening, stderr, ended)
 	return child, ended, nil
 }
 
@@ -236,7 +243,7 @@ func sendListener(handover, listener int) error {
 // listener fails, it closes it, so every socket() the filter hands over from then on is ENOSYS (the kernel's answer
 // for a filter with no listener), and closes `died`. Each pane has its own jail and its own listener: a pane's sockets
 // wait on its own calls alone.
-func servePaneSockets(listener int, stderr io.Writer, died chan<- struct{}) {
+func servePaneSockets(listener int, listening []int, stderr io.Writer, died chan<- struct{}) {
 	for {
 		var n seccompNotif
 		if err := ioctlPtr(listener, seccompIoctlNotifRecv, unsafe.Pointer(&n)); err != nil {
@@ -247,6 +254,10 @@ func servePaneSockets(listener int, stderr io.Writer, died chan<- struct{}) {
 			say(stderr, "pane: the sockets' listener failed (%v): the pane ends", err)
 			close(died)
 			return
+		}
+		if n.data.arch == native.audit && uint32(n.data.nr) == native.nums["bind"] {
+			answerBind(listener, n, &listening, stderr)
+			continue
 		}
 		answerSocket(listener, n, stderr)
 	}
@@ -346,18 +357,30 @@ func errnoOf(err error) syscall.Errno {
 	return syscall.EPERM
 }
 
-// childHandover parses pane-child's `--sockets FD --` prefix, the descriptor it hands its listener over on, or its
-// `--port-rule --` prefix (no listener: -1).
-func childHandover(args []string) (int, []string, bool) {
+// childHandover parses pane-child's `--sockets FD --` prefix (held: the descriptor it hands its listener over on), its
+// `--network-only FD --` (the same, for a network-only pane, whose Landlock handles no file), that with `--listening`
+// before the `--` (a network-only pane whose bind() the jail answers with its listeners, pane_listen.go), or its
+// `--port-rule --` (no listener: -1).
+func childHandover(args []string) (int, paneNet, []string, bool) {
 	if len(args) >= 2 && args[0] == "--port-rule" && args[1] == "--" {
-		return -1, args[2:], true
+		return -1, netPortRule, args[2:], true
 	}
-	if len(args) < 3 || args[0] != "--sockets" || args[2] != "--" {
-		return -1, nil, false
+	if len(args) < 3 || (args[0] != "--sockets" && args[0] != "--network-only") {
+		return -1, 0, nil, false
 	}
 	fd, err := strconv.Atoi(args[1])
 	if err != nil || fd < 3 {
-		return -1, nil, false
+		return -1, 0, nil, false
 	}
-	return fd, args[3:], true
+	net, rest := netHeld, args[2:]
+	if args[0] == "--network-only" {
+		net = netOnly
+		if rest[0] == "--listening" {
+			net, rest = netListening, rest[1:]
+		}
+	}
+	if len(rest) == 0 || rest[0] != "--" {
+		return -1, 0, nil, false
+	}
+	return fd, net, rest[1:], true
 }

@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -917,11 +917,19 @@ const partsOf = (answer: unknown): unknown[] => {
 /** A turn's answer the run's cap cut (ProviderPolicy.capCutAnswer), ended clean in `words` of the cut: on the streamed
  *  path each whole event is read, and the one whose candidate stopped at MAX_TOKENS is written ended; every other byte
  *  goes as it came. */
-const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown> }): Response => {
+const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => string) => (response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown>; cutSaid?: (said: CapCutSaid) => void }): Response => {
   if (!response.ok || !response.body) return response;
   /** Every part the answer streamed, read event by event: what agy keeps of it. */
   const streamed: unknown[] = [];
-  const say = (outputTokens: number | undefined) => words(cutAsked(cut, streamed, request.body), outputTokens);
+  const say = (outputTokens: number | undefined) => {
+    const asked = cutAsked(cut, streamed, request.body);
+    try {
+      request.cutSaid?.({ ...(outputTokens === undefined ? {} : { outputTokens }), capUsd: asked.capUsd, raiseToUsd: asked.raiseToUsd });
+    } catch {
+      /* only the log line: the answer ends in its words */
+    }
+    return words(asked, outputTokens);
+  };
   const headers = response.headers;
   if (!request.path.endsWith(":streamGenerateContent")) {
     const body = response.text().then((text) => {

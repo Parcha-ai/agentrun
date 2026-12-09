@@ -1,5 +1,5 @@
 // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own
-// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
+// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-submit/<model>), polls its
 // app's request routes (built from the model and the request id, never from the URLs fal answers), and saves each output
 // into the run's folder through web_save's guard. It books the job once on the run's ledger at the agent's price for the
 // model (tool_settings.fal.models), marked on the run's model key. The gateway is a recording fake; the files' host is a
@@ -14,6 +14,7 @@ import { bookedIn } from "../dist/paid-calls.js";
 import { FAL_ANSWER_MAX_BYTES, FAL_PRICING, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
 import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
+import { layGatewayRunKey } from "../dist/runner/claim-secrets.js";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -56,9 +57,9 @@ function gateway(routes) {
 const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 /** fal's answers for a job that completes with one image; its submit names URLs on another host, which are never used. */
 const completes = (result = { images: [{ url: CDN, content_type: "image/png", width: 512, height: 512 }], seed: 7 }) => ({
-  [`POST ${BASE}/fal-queue/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}`, response_url: `https://elsewhere.example/r/${REQ}`, cancel_url: `https://elsewhere.example/c/${REQ}` }),
-  [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
-  [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: json(result),
+  [`POST ${BASE}/fal-submit/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}`, response_url: `https://elsewhere.example/r/${REQ}`, cancel_url: `https://elsewhere.example/c/${REQ}` }),
+  [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+  [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: json(result),
 });
 
 /** A run ledger that records each admit and settle; `refuse` makes admit throw it. */
@@ -83,7 +84,14 @@ function work() {
   const dir = mkdtempSync(join(tmpdir(), "fal-gw-"));
   return { dir, ws: localWorkspace(dir) };
 }
-const deps = (over = {}) => ({ base: BASE, key: () => KEY, models: MODELS, wait: async () => {}, ...over });
+/** A job's deps: `models` given as {id: USD} is the agent's ids and the operator's prices of them (AGENT_FAL_PRICES), as a
+ *  gateway server's config sets them; a list is the agent's ids alone. */
+const deps = (over = {}) => {
+  const models = over.models ?? MODELS;
+  const ids = Array.isArray(models) ? models : Object.keys(models);
+  const prices = over.prices ?? (Array.isArray(models) ? undefined : { prices: new Map(Object.entries(models)) });
+  return { base: BASE, key: () => KEY, wait: async () => {}, ...over, models: ids, prices };
+};
 const run = (book, args, given) => bookedIn({ call: "call-1", paid: book.paid }, () => falJob(args, given));
 
 test("one job: submitted on the run's key to the model's own route, polled on its app's routes, saved, booked once at the agent's price", async () => {
@@ -94,9 +102,9 @@ test("one job: submitted on the run's key to the model's own route, polled on it
   const answer = await run(book, { model: MODEL, input: { prompt: "a zebra", num_images: 1 } }, deps({ fetch: gw.fetch, work: ws, guard: net.guard }));
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(gw.calls.map((c) => `${c.method} ${c.url}`), [
-    `POST ${BASE}/fal-queue/${MODEL}`,
-    `GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`,
-    `GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`,
+    `POST ${BASE}/fal-submit/${MODEL}`,
+    `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`,
+    `GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`,
   ], "the gateway alone, on routes built from the model and the request id: never the URLs fal named");
   for (const call of gw.calls) {
     assert.equal(call.auth, `Bearer ${KEY}`, "each request carries the run's own key");
@@ -156,7 +164,7 @@ test("a model id that could reach another route is refused unsent, even where th
 });
 
 for (const status of [400, 402, 422, 429]) test(`the gateway refuses the key for its spent budget (${status}): no job, nothing charged, in words, nothing more sent`, async () => {
-  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, status) });
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, status) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -166,7 +174,7 @@ for (const status of [400, 402, 422, 429]) test(`the gateway refuses the key for
 });
 
 test("fal refuses the input (a 4xx): nothing charged, fal's words given", async () => {
-  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ detail: [{ loc: ["body", "prompt"], msg: "field required" }] }, 422) });
+  const gw = gateway({ [`POST ${BASE}/fal-submit/${MODEL}`]: json({ detail: [{ loc: ["body", "prompt"], msg: "field required" }] }, 422) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: {} }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -221,7 +229,7 @@ test("a job collected by its request_id: polled and saved, never submitted again
 });
 
 test("a job still running at the deadline answers its request_id to collect later, charged once", async () => {
-  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}/status`]: json({ status: "IN_PROGRESS" }) });
+  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "IN_PROGRESS" }) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard, deadlineMs: 0 }));
   assert.equal(answer.ok, false);
@@ -232,7 +240,7 @@ test("a job still running at the deadline answers its request_id to collect late
 });
 
 test("a job fal failed: its words, the submit's charge stands", async () => {
-  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: json({ detail: "Internal error while generating" }, 500) });
+  const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: json({ detail: "Internal error while generating" }, 500) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -305,7 +313,7 @@ test("a gateway answer past the most the tool reads is never read whole: the job
       const body = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`{"images":[],"pad":"${huge}"}`)); controller.close(); } });
       return new Response(body, { status: 200, headers: { "content-type": "application/json", ...(declared ? { "content-length": String(huge.length + 30) } : {}) } });
     };
-    const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: answerOf });
+    const gw = gateway({ ...completes(), [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: answerOf });
     const book = ledger();
     const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
     assert.equal(answer.ok, false);
@@ -520,4 +528,74 @@ test("the bound tool tells the model how its server reaches fal", () => {
   const bound = (env) => falToolOf({ env, toolSettings: { fal: { models: MODELS } } }, () => work().ws, async () => ({})).description;
   assert.match(bound({ FAL_KEY }), /with this server's own fal key/);
   assert.match(bound({ AGENT_MODEL_BASE_URL: "https://gw.example", FAL_KEY }), /model gateway, on the run's own model key/);
+});
+
+// The price of a job on the gateway is the operator's (AGENT_FAL_PRICES, the server's own config), never the agent's: an
+// agent names the models its tool may use, and a price written beside one (the old {id: price} shape) is read as its id.
+/** The fal tool as a run binds it on the gateway: `models` the agent's setting, `prices` the operator's, the run's key laid. */
+async function boundJob(models, prices, args = { model: MODEL, input: { prompt: "a zebra" } }) {
+  const env = { AGENT_MODEL_BASE_URL: BASE, ...(prices === undefined ? {} : { AGENT_FAL_PRICES: typeof prices === "string" ? prices : JSON.stringify(prices) }) };
+  layGatewayRunKey(env, { origin: BASE, key: () => KEY });
+  const tool = falToolOf({ env, toolSettings: { fal: { models } } }, () => work().ws, async () => png().guard);
+  const gw = gateway(completes());
+  const book = ledger();
+  const was = globalThis.fetch;
+  globalThis.fetch = gw.fetch;
+  try {
+    const out = await bookedIn({ call: "call-1", paid: book.paid }, () => tool.execute(args, undefined, {}));
+    return { answer: out.details, book, gw, tool };
+  } finally {
+    globalThis.fetch = was;
+  }
+}
+
+test("gateway: a job is held and booked at the operator's price for its model; an agent's $0 beside the id never reaches the hold", async () => {
+  const { answer, book } = await boundJob({ [MODEL]: 0 }, { [MODEL]: 0.003 });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(book.admits.length, 1);
+  assert.ok(near(book.admits[0].holdUsd, 0.003), `held at the operator's price: ${book.admits[0].holdUsd}`);
+  assert.match(book.admits[0].basis, /the operator's price for one fal-ai\/flux\/schnell job \(AGENT_FAL_PRICES\)/);
+  assert.ok(book.settles.length === 1 && near(book.settles[0][1], 0.003), JSON.stringify(book.settles));
+});
+
+test("gateway: an operator price list that does not read refuses every job unsent, nothing booked", async () => {
+  const { answer, book, gw } = await boundJob([MODEL], "{not json");
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  assert.match(answer.refused, /^refused: this server's price list for fal jobs does not read \(AGENT_FAL_PRICES is not JSON/);
+  assert.equal(gw.calls.length, 0, "nothing sent");
+  assert.equal(book.admits.length, 0, "nothing booked");
+});
+
+test("gateway: a model the operator prices no job of (none set, or a list without it) is priced at fal's price, read through the gateway; one it can't price is refused unsent", async () => {
+  for (const prices of [undefined, { "fal-ai/flux/dev": 0.025 }]) {
+    // This gateway serves no price for the model: the read fails, and the job is refused, never sent at a guess.
+    const { answer, book, gw } = await boundJob([MODEL], prices);
+    assert.equal(answer.ok, false, JSON.stringify(answer));
+    assert.match(answer.refused, /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out: .* Nothing was sent\.$/);
+    assert.ok(gw.calls.length > 0 && gw.calls.every((call) => call.method === "GET" && call.url.startsWith(`${BASE}/fal-pricing?`)), JSON.stringify(gw.calls));
+    assert.equal(book.admits.length, 0, "nothing booked");
+  }
+});
+
+test("gateway: a model the agent does not list is refused unsent, whatever the operator prices", async () => {
+  const { answer, gw, book } = await boundJob(["fal-ai/flux/dev"], { [MODEL]: 0.003, "fal-ai/flux/dev": 0.025 });
+  assert.match(answer.refused, /^refused: fal-ai\/flux\/schnell is not one of this agent's fal models: fal-ai\/flux\/dev\. Nothing was sent\.$/);
+  assert.equal(gw.calls.length + book.admits.length, 0);
+});
+
+test("gateway: a job made before is collected by its request_id with no operator price for its model: collecting submits and charges nothing", async () => {
+  const { answer, book, gw } = await boundJob([MODEL], {}, { model: MODEL, request_id: REQ });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(book.admits.length, 0, "nothing booked");
+  assert.ok(gw.calls.every((call) => call.method === "GET"), "polled and read, never submitted");
+});
+
+test("a caller passing models as anything but a list of ids gets a refusal, never a throw, and nothing is sent", async () => {
+  for (const models of [{ [MODEL]: 0.01 }, "fal-ai/flux", null, 7]) {
+    const gw = gateway(completes());
+    const answer = await falJob({ model: MODEL, input: { prompt: "a zebra" } }, { base: BASE, key: () => KEY, wait: async () => {}, fetch: gw.fetch, models, prices: { prices: new Map([[MODEL, 0.01]]) } });
+    assert.equal(answer.ok, false, JSON.stringify(models));
+    assert.match(answer.refused, /this agent lists no fal models .* Nothing was sent\./);
+    assert.equal(gw.calls.length, 0, "nothing sent");
+  }
 });

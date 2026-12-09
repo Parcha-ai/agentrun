@@ -2,7 +2,8 @@
 // small model of a form (a heading, a text field, a select, an Add button, a link far down the page) and a cross-origin
 // frame whose tree cannot be read. It knows the driver's in-page functions by what they contain: the settle probe, the
 // visible-text walk, the hit-test, a field's kind and value, the select. A click lands on the element under the pointer;
-// keys and inserted text go to the focused field. Every command is in `calls`.
+// keys and inserted text go to the focused field. The page scrolls (`state.scroll`), and its tab has a history
+// (`state.history`) that a goto adds to. Every command is in `calls`.
 import { createHash } from "node:crypto";
 import http from "node:http";
 
@@ -47,7 +48,12 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
   const calls = [];
   // `tabs` are more tabs ({ targetId, url, openerId }), listed after the page; `pageOpen` false lists the page as closed.
   // Every session is answered from the one model, whichever tab it is attached to.
-  const state = { url, title, doc: 1, n: 0, nodes: form(), added: [], focused: null, selectAll: false, scrolled: new Set(), tabs: [], pageOpen: true };
+  const state = { url, title, doc: 1, n: 0, nodes: form(), added: [], focused: null, selectAll: false, scrolled: new Set(), tabs: [], pageOpen: true,
+    // `grows`: how much taller the page gets once it is scrolled; `panel`: the words of an inner panel, null for the page.
+    scroll: { top: 0, height: 3000, view: 800, grows: 0, panel: null },
+    // `commits` false: a move through the history is answered, and its navigation never commits; "index": the history
+    // alone names the earlier entry.
+    history: { at: 0, entries: [{ id: 1, url }], commits: true } };
   const sockets = new Set();
 
   const axTree = () => {
@@ -65,6 +71,7 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
   const visible = () => ["plan a trip", "fill in the form.", ...state.added.map((t) => t.toLowerCase())].join(" ");
   const at = (x, y) => Object.entries(state.nodes).find(([, n]) => n.box.x === x && n.box.y - (n.scrolledBy ?? 0) === y);
   const navigate = (to) => { state.url = to; state.title = "Next"; state.doc += 1; state.nodes = {}; state.added = []; };
+  const opened = (to) => { const h = state.history; h.entries = [...h.entries.slice(0, h.at + 1), { id: h.entries.length + 1, url: to }]; h.at = h.entries.length - 1; };
   const type = (text) => {
     const node = state.nodes[state.focused];
     if (!node) return;
@@ -78,6 +85,7 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
     calls.push({ method, params });
     const reply = (result = {}) => socket.write(encode(JSON.stringify({ id, ...(sessionId ? { sessionId } : {}), result })));
     const error = (message) => socket.write(encode(JSON.stringify({ id, ...(sessionId ? { sessionId } : {}), error: { code: -32000, message } })));
+    const event = (name, about) => socket.write(encode(JSON.stringify({ method: name, params: about, sessionId })));
     const fn = params.functionDeclaration ?? "";
     const target = Number(String(params.objectId ?? "").replace("obj-", ""));
     const node = state.nodes[target];
@@ -87,7 +95,16 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
       case "Target.getTargetInfo": return reply({ targetInfo: { targetId: params.targetId, type: "page", url: state.tabs.find((t) => t.targetId === params.targetId)?.url ?? state.url } });
       case "Page.getFrameTree": return reply({ frameTree: { frame: { id: "MAIN", url: state.url }, childFrames: [{ frame: { id: "XFRAME", url: "https://ads.other.test/frame" } }] } });
       case "Accessibility.getFullAXTree": return params.frameId ? error("Frame with the given frameId is not found.") : reply({ nodes: axTree() });
-      case "Page.navigate": navigate(params.url); return reply({ frameId: "MAIN", loaderId: `L${state.doc}` });
+      case "Page.getNavigationHistory": return reply({ currentIndex: state.history.at, entries: state.history.entries });
+      case "Page.navigateToHistoryEntry": {
+        // Answered first, committed a moment later, as Chrome may.
+        reply();
+        const to = state.history.entries.findIndex((entry) => entry.id === params.entryId);
+        if (state.history.commits === "index") state.history.at = to;
+        else if (state.history.commits) setTimeout(() => { state.history.at = to; navigate(state.history.entries[to].url); event("Page.frameNavigated", { frame: { id: "MAIN", url: state.url } }); }, 50);
+        return undefined;
+      }
+      case "Page.navigate": navigate(params.url); opened(params.url); return reply({ frameId: "MAIN", loaderId: `L${state.doc}` });
       case "Page.captureScreenshot": return reply({ data: Buffer.from("fake-png").toString("base64") });
       case "DOM.resolveNode": return state.nodes[params.backendNodeId] ? reply({ object: { objectId: `obj-${params.backendNodeId}` } }) : error("No node with given id found");
       case "DOM.scrollIntoViewIfNeeded": {
@@ -126,10 +143,24 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
           return reply({ result: { value: true } });
         }
         if (expression.includes('document.readyState !== "loading"')) return reply({ result: { value: true } });
+        if (expression.includes("document.readyState")) return reply({ result: { value: "complete" } });
+        if (expression.includes("elementFromPoint")) return reply({ result: state.scroll ? { type: "object", objectId: "scroller" } : { type: "object", subtype: "null", value: null } });
         if (expression.includes("outerHTML")) return reply({ result: { value: { url: state.url, title: state.title, text: visible(), html: "<html></html>" } } });
         return reply({ result: { value: null } });
       }
       case "Runtime.callFunctionOn": {
+        if (fn.includes("querySelectorAll('*')")) return reply({ result: { type: "object", objectId: "scroller" } });
+        if (params.objectId === "scroller") {
+          const s = state.scroll;
+          const place = () => ({ top: s.top, height: s.height, view: s.view });
+          if (!fn.includes("scrollTo(")) return reply({ result: { value: place() } });
+          const from = place();
+          const most = s.height - s.view;
+          s.top = Math.min(most, Math.max(0, { down: s.top + 720, up: s.top - 720, top: 0, bottom: most }[params.arguments[0].value]));
+          const at = place();
+          s.height += s.grows;
+          return reply({ result: { value: { from, at, panel: s.panel } } });
+        }
         if (!node) return error("Could not find object with given id");
         if (fn.includes("elementFromPoint")) return reply({ result: { value: { x: node.box.x, y: node.box.y - (node.scrolledBy ?? 0), covered: false } } });
         if (fn.includes("return {tag:e.tagName")) return reply({ result: { value: { tag: node.tag, type: node.tag === "INPUT" ? "text" : "" } } });

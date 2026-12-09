@@ -246,7 +246,7 @@ function usageOf(value: unknown): ModelUsage {
  *  - content (a call's arguments and result, the model's text, the input, the system prompt) is kept only by a tracing
  *    that captures it, each piece a string held to HELD_MAX, redacted and cut by the trace (opened with `redact`);
  *  `end`: the claim's end, for a process that is gone without ending its trace (after its own end, nothing is left). */
-export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed: string): Promise<void> } {
+export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed?: string): Promise<void> } {
   let trace: RunTrace | undefined;
   const ofRun = agent ? { agent: tracedAgent(agent, redact) } : {};
   const requests = new Map<number, (usage: ModelUsage, ended?: Ended, answered?: string) => void>();

@@ -48,7 +48,7 @@ if (process.env.AGENTRUN_SECRETS_FD !== undefined) {
   }
   secrets = bytes.toString("hex");
 }
-log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, secrets }));
+log("up " + JSON.stringify({ pid: process.pid, ppid: process.ppid, args, v8: process.execArgv, secrets, peers: process.env.AGENTRUN_HOST_PEERS ?? null }));
 process.stdout.write(role + " says on stdout\n");
 process.stderr.write(role + " says on stderr\n");
 let server;
@@ -69,8 +69,11 @@ const exit = process.env["STUB_" + upper + "_EXIT"];
 if (exit !== undefined) setTimeout(() => { log("exits " + exit); server?.close(); clearInterval(keep); process.exit(Number(exit)); }, 300);
 `;
 
-/** The script beside the stand-in, in a scratch directory, and its log. */
-async function scratch(t) {
+// The stand-in for the runner's bundle, dist/runner-bundle/bin.js: the runner, which logs its arguments behind "(bin.js)".
+const BIN_STUB = STUB.replace("const args = process.argv.slice(2);", 'const args = ["runner", "(bin.js)", ...process.argv.slice(2)];');
+
+/** The script beside the stand-in, in a scratch directory, and its log. With `bundle`, a stand-in runner bundle too. */
+async function scratch(t, { bundle = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "image-two-processes-"));
   const scripts = [];
   // A test that fails mid-way leaves no script behind: a second SIGTERM ends its processes at once (stop() in start.sh).
@@ -88,6 +91,10 @@ async function scratch(t) {
   await writeFile(join(dir, "docker", "start.sh"), await readFile(START));
   await writeFile(join(dir, "docker", "secrets-hand.mjs"), await readFile(new URL("../docker/secrets-hand.mjs", import.meta.url)));
   await writeFile(join(dir, "dist", "cli.js"), STUB);
+  if (bundle) {
+    await mkdir(join(dir, "dist", "runner-bundle"));
+    await writeFile(join(dir, "dist", "runner-bundle", "bin.js"), BIN_STUB);
+  }
   await writeFile(join(dir, "package.json"), '{ "type": "module" }\n');
   return { script: join(dir, "docker", "start.sh"), log: join(dir, "stub.log"), scripts };
 }
@@ -149,10 +156,11 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
   // NUL-separated pairs, as the launcher writes them, with a space, a newline and a non-ASCII byte in a value.
   // The server's own three among them, which the runner is not handed; the seal key, the store's URL and a provider's key
   // it is (and a name that only starts like the token's).
-  const secrets = Buffer.from("AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_TOKENS=id:tok-abcdef1234567890abcdef1234567890\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_API_KEY=api-1234\0AGENTRUN_TOKEN_X=kept\0", "utf8");
-  const runnerSecrets = Buffer.from("AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_STORE_URL=postgres://u:p@h/db\0AGENTRUN_TOKEN_X=kept\0", "utf8");
+  const secrets = Buffer.from(["AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_TOKENS=id:tok-abcdef1234567890abcdef1234567890\0AGENTRUN_STORE_URL=postgres:", "//u:p@h/db\0AGENTRUN_API_KEY=api-1234\0AGENTRUN_TOKEN_X=kept\0"].join(""), "utf8");
+  const runnerSecrets = Buffer.from(["AGENTRUN_SEAL_KEY=c2VhbA==\0OPENAI_API_KEY=a b\ncé\0AGENTRUN_STORE_URL=postgres:", "//u:p@h/db\0AGENTRUN_TOKEN_X=kept\0"].join(""), "utf8");
   const options = ["--data", "/data", "--harness-module", "/walk/one harness.mjs", "--listen", "0.0.0.0", "--port", String(port), "--drain-timeout", "6s", "--max-runs", "3", "--faux=/walk/faux.mjs", "--faux-browser", "/walk/browser.mjs", "--harness-module=/walk/two.mjs"];
-  const run = start(at, ["server-and-runner", ...options], { secrets, env: { STUB_RUNNER_DRAIN_MS: "700" } });
+  // AGENTRUN_HOST_PEERS from the caller: never handed on as it was.
+  const run = start(at, ["server-and-runner", ...options], { secrets, env: { STUB_RUNNER_DRAIN_MS: "700", AGENTRUN_HOST_PEERS: "2 3" } });
   const server = await until("the server starts", () => up(at.log, "server"));
   const runner = await until("the runner starts", () => up(at.log, "runner"));
   assert.deepEqual(server.args, [...options, "--no-runner"], "the server takes the options and --no-runner");
@@ -161,10 +169,18 @@ test("server-and-runner starts the server with --no-runner, then a runner on its
     ["runner", "--data", "/data", "--drain-timeout", "6s", "--loops", "3", "--faux", "/walk/faux.mjs", "--faux-browser", "/walk/browser.mjs", "--harness-module", "/walk/one harness.mjs", "--harness-module", "/walk/two.mjs"],
     "the runner takes the server's data, drain, run limit, faux, fake browser and each harness module, in order",
   );
+  assert.deepEqual(runner.v8, ["--max-semi-space-size=4"], "the runner's node caps its young generation, on its command line");
+  assert.deepEqual(server.v8, [], "the server's node keeps V8's own");
   assert.equal(server.secrets, secrets.toString("hex"), "the server got the launcher's secrets, byte for byte");
   assert.equal(runner.secrets, runnerSecrets.toString("hex"), "the runner got the same bytes less the server's own three, over a pipe of its own");
   assert.notEqual(server.pid, runner.pid);
   assert.ok(alive(server.pid) && alive(runner.pid), "both run");
+  // The runner is told the server's pid and the subshell's that started it (runner/host-peers.ts); each started in a
+  // subshell of the script's own, the server's a branch beside the runner's.
+  assert.equal(runner.peers, `${server.ppid} ${server.pid}`, "the runner is named the server and its subshell");
+  assert.equal(server.peers, null, "the server is named nothing, and the caller's variable reaches neither");
+  const parentOf = (pid) => Number(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[1]);
+  assert.deepEqual([parentOf(server.ppid), parentOf(runner.ppid)], [run.child.pid, run.child.pid], "both subshells are the script's");
   await until("both outputs reach the script's", () => ["server", "runner"].every((role) => run.seen.out.includes(`${role} says on stdout`) && run.seen.err.includes(`${role} says on stderr`)));
   run.child.kill("SIGTERM");
   const { code } = await run.exited;
@@ -225,14 +241,40 @@ test("any other command is that one process, run as given, the launcher's pipe h
   const secrets = Buffer.from("AGENTRUN_SEAL_KEY=k\0", "utf8");
   for (const args of [["runner", "--data", "/data", "--name", "runner-1"], ["--data", "/data", "--port", "7340"], ["server-and-runner", "--data", "/data", "--port", "7340", "--no-runner"]]) {
     await rm(at.log, { force: true });
-    const run = start(at, args, { secrets, env: { STUB_RUNNER_EXIT: "0", STUB_SERVER_EXIT: "0", STUB_HEALTH: "never" } });
+    const run = start(at, args, { secrets, env: { STUB_RUNNER_EXIT: "0", STUB_SERVER_EXIT: "0", STUB_HEALTH: "never", AGENTRUN_HOST_PEERS: "2 3" } });
     const { code } = await run.exited;
     assert.equal(code, 0, run.seen.err);
     const ups = lines(at.log).filter((line) => line.event === "up");
     assert.equal(ups.length, 1, `one process for ${args.join(" ")}`);
     assert.equal(ups[0].detail.pid, run.child.pid, "the script's own process, by exec");
     assert.deepEqual(ups[0].detail.args, args[0] === "server-and-runner" ? args.slice(1) : args);
+    assert.deepEqual(ups[0].detail.v8, args[0] === "runner" ? ["--max-semi-space-size=4"] : [], "a runner alone caps its young generation too");
     assert.equal(ups[0].detail.secrets, secrets.toString("hex"));
+    assert.equal(ups[0].detail.peers, null, "one process alone is named no peers, and the caller's variable doesn't reach it");
+  }
+});
+
+test("with the runner's bundle in the package, a runner starts from its bin.js with the runner's arguments, beside the server or alone, and AGENTRUN_RUNNER_BUNDLE=0 starts `runner` from cli.js", async (t) => {
+  const at = await scratch(t, { bundle: true });
+  const port = await freePort();
+  const secrets = Buffer.from("AGENTRUN_TOKEN=tok-1234567890abcdef1234567890abcdef\0AGENTRUN_SEAL_KEY=c2VhbA==\0", "utf8");
+  const beside = start(at, ["server-and-runner", "--data", "/data", "--port", String(port), "--max-runs", "2"], { secrets });
+  const runner = await until("the runner starts", () => up(at.log, "runner"));
+  assert.deepEqual(runner.args, ["runner", "(bin.js)", "--data", "/data", "--loops", "2"], "beside the server, the bundle's bin.js with the runner's arguments");
+  assert.deepEqual(runner.v8, ["--max-semi-space-size=4"], "the bundle's runner caps its young generation too");
+  assert.equal(runner.secrets, Buffer.from("AGENTRUN_SEAL_KEY=c2VhbA==\0", "utf8").toString("hex"), "the same secrets less the server's own, over a pipe of its own");
+  beside.child.kill("SIGTERM");
+  assert.equal((await beside.exited).code, 0, beside.seen.err);
+  for (const [env, args] of [[{}, ["runner", "(bin.js)", "--data", "/data", "--name", "runner-1"]], [{ AGENTRUN_RUNNER_BUNDLE: "0" }, ["runner", "--data", "/data", "--name", "runner-1"]]]) {
+    await rm(at.log, { force: true });
+    const alone = start(at, ["runner", "--data", "/data", "--name", "runner-1"], { secrets, env: { STUB_RUNNER_EXIT: "0", ...env } });
+    assert.equal((await alone.exited).code, 0, alone.seen.err);
+    const ups = lines(at.log).filter((line) => line.event === "up");
+    assert.equal(ups.length, 1);
+    assert.equal(ups[0].detail.pid, alone.child.pid, "the script's own process, by exec");
+    assert.deepEqual(ups[0].detail.args, args, JSON.stringify(env));
+    assert.deepEqual(ups[0].detail.v8, ["--max-semi-space-size=4"], `a runner alone caps its young generation, from either entry: ${JSON.stringify(env)}`);
+    assert.equal(ups[0].detail.secrets, secrets.toString("hex"), "the launcher's pipe handed straight on");
   }
 });
 

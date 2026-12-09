@@ -25,13 +25,13 @@ after(() => clearInterval(keepAlive));
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
-const FAST = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
+const FAST = { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 };
 const TIMEOUT = { code: "timeout", message: "Groundbox's create did not answer within 120 s" };
 const BAD_GATEWAY = { code: "vendor", vendor: "groundbox", message: "POST /sandboxes answered 502 internal: upstream error" };
 
 /** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok).
  *  `tripwires`: network none's tripwire of each computer made, in turn (CreatedComputer.tripwire; none past the list). */
-function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false, slowRelease = 0, tripwires = [] } = {}) {
+function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false, slowRelease = 0, tripwires = [], slowCreates = [], releaseFails = 0 } = {}) {
   const computer = fakeComputer(root);
   const record = { requests: [], connects: 0, released: [], cutAt: [] };
   let made = 0;
@@ -48,6 +48,8 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
     },
     async create(_spec, context) {
       record.requests.push(context.requestId);
+      const slowMs = slowCreates.shift();
+      if (slowMs) await new Promise((resolve) => setTimeout(resolve, slowMs));
       if (holdSecond && record.requests.length === 2) {
         await new Promise((resolve) => context.signal.addEventListener("abort", resolve, { once: true }));
         record.cutAt.push(context.requestId);
@@ -72,6 +74,10 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
     async release(ref, how) {
       record.released.push([ref.id, how]);
       if (slowRelease > 0) await new Promise((resolve) => setTimeout(resolve, slowRelease));
+      if (releaseFails > 0) {
+        releaseFails -= 1;
+        return { ok: false, error: { code: "vendor", vendor: "daytona", message: "DELETE /api/sandbox/s1 answered 409: Sandbox state change in progress" } };
+      }
       return releaseOk ? { ok: true, value: undefined } : { ok: false, error: { code: "timeout", message: "the delete did not answer" } };
     },
   };
@@ -79,7 +85,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
 }
 
 /** A Docker sandbox claimed on `script`'s provider, made as the run's first tool call of it makes it. */
-async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {} } = {}) {
+async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, keys = {}, serverId, startNow } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-launch-retry-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -87,6 +93,7 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const { provider, record } = scripted(root, script);
   const sealed = new Map();
   const store = {
+    ...(serverId ? { settings: { putIfAbsent: async () => ({ v: 1, id: serverId }) } } : {}),
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed.keys()].map((name) => ({ name })) },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
@@ -97,14 +104,14 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   const answer = await computerForClaim(
     { runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: id } },
     store,
-    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry },
+    { mode, kinds: KINDS, sealKey, providers: { [id]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {}, log: (line) => void lines.push(line), launchRetry: retry, ...(startNow ? { startNow } : {}) },
   );
   const made = answer.computer?.lazy ? bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()) : Promise.resolve();
   return { answer, made, record, lines };
 }
 
-test("the default: two tries more, 3 s then 10 s, none begun past 150 s, the whole launch held to 240 s", () => {
-  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], withinMs: 150_000, totalMs: 240_000 });
+test("the default: two tries more, 3 s then 10 s, the whole launch held to 240 s, none begun with less than 30 s of it left", () => {
+  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], leastMs: 30_000, totalMs: 240_000 });
   assert.equal(retryRequestId({ runId: "run-1", epoch: 3 }, 1), "run-1#3#retry-1");
 });
 
@@ -139,6 +146,32 @@ test("a create that timed out and then answered a 502 is tried again, each try a
   await answer.release();
   assert.deepEqual(record.released, [["c1", "delete"]], "one computer made, released once");
 });
+
+const HERE = "0123456789ab";
+const THERE = "fedcba987654";
+const shared = (id, epoch, server) => ({
+  ref: { id, name: id },
+  labels: { "agentrun.run": "run-1", "agentrun.epoch": String(epoch), ...(server ? { "agentrun.run.server": server } : {}) },
+});
+
+test("server-scoped failed create cleanup leaves the other server's computer", async () => {
+  const listed = [shared("local", 3, HERE), shared("foreign", 3, THERE), shared("legacy", 3)];
+  const { answer, made, record } = await claim({ creates: [TIMEOUT], listed }, { serverId: HERE });
+  await made;
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  assert.deepEqual(record.released, [["local", "delete"], ["legacy", "delete"]]);
+  await answer.release();
+});
+
+for (const startNow of [true, false]) {
+  test(`server-scoped ${startNow ? "eager" : "lazy"} claim cleanup leaves the other server's lower epoch`, async () => {
+    const listed = [shared("local", 2, HERE), shared("foreign", 2, THERE), shared("legacy", 2)];
+    const { answer, made, record } = await claim({ listed }, { serverId: HERE, startNow });
+    await made;
+    assert.deepEqual(record.released, [["local", "delete"], ["legacy", "delete"]]);
+    await answer.release();
+  });
+}
 
 test("a computer that did not connect for a timeout is deleted, then a new one is made in its place", async () => {
   const { answer, made, record } = await claim({ connects: [{ code: "timeout", message: "the daemon in c1 did not answer hello within 30 s" }] });
@@ -188,14 +221,14 @@ test("a refused key, quota or 4xx is never tried again", async () => {
 
 test("past its tries, the run fails in the words it failed in before, the provider's on the log", async () => {
   const { made, record, lines } = await claim({ creates: [TIMEOUT, TIMEOUT, TIMEOUT] });
-  await assert.rejects(made, (error) => error.message === "Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.");
+  await assert.rejects(made, (error) => error.message === "computer_unavailable: Docker could not start a sandbox computer: Docker couldn't be reached. Try again, or pick another place in Settings.");
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1", "run-1#3#retry-2"]);
   assert.equal(lines.filter((line) => line.includes("computer start, try")).length, 2, "a line for each try tried again");
   assert.deepEqual(lines.filter((line) => line.startsWith("run run-1 claim: ")), ["run run-1 claim: down: Groundbox's create did not answer within 120 s"], "the last try's failure on the one line the start says it on");
 });
 
-test("no try begins past the bound on their time", async () => {
-  const { made, record } = await claim({ creates: [TIMEOUT, TIMEOUT] }, { retry: { pausesMs: [1, 1], withinMs: 1, totalMs: 60_000 } });
+test("no try begins with less of the launch's budget left than leastMs", async () => {
+  const { made, record } = await claim({ creates: [TIMEOUT, TIMEOUT] }, { retry: { pausesMs: [1, 1], leastMs: 60_000, totalMs: 60_000 } });
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.requests, ["run-1#3"]);
 });
@@ -209,10 +242,22 @@ test("a computer a failed create left under the claim's labels is deleted before
   await answer.release();
 });
 
-test("a failed create whose leftover computer can't be deleted is not tried again", async () => {
-  const { made, record } = await claim({ creates: [BAD_GATEWAY], releaseOk: false, listed: [{ ref: { id: "late", name: "late" }, labels: {}, state: "running" }] });
+test("a failed create whose leftover computer can't be deleted is not tried again: its delete is tried while the budget has room, then the start fails", async () => {
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], releaseOk: false, listed: [{ ref: { id: "late", name: "late" }, labels: {}, state: "running" }] }, { retry: { pausesMs: [1, 1], leastMs: 100, totalMs: 400, clearPauseMs: 40 } });
   await assert.rejects(made, /couldn't be reached/);
-  assert.deepEqual(record.requests, ["run-1#3"]);
+  assert.deepEqual(record.requests, ["run-1#3"], "never a second computer while the first may be up");
+  assert.ok(record.released.length >= 3, `the delete tried again while there was room: ${record.released.length}`);
+  assert.ok(record.released.length <= 9, `and stopped once there was none: ${record.released.length}`);
+});
+
+// Prod, 12-08: the sandbox a timed-out Daytona create left answered its delete 409 "Sandbox state change in progress",
+// so the start failed with no second try. A delete Daytona refuses for now is tried again while a new try could begin.
+test("a leftover whose delete is refused for a while (409, a state change in progress) is deleted on a later try, then the start is tried again", async () => {
+  const { answer, made, record } = await claim({ creates: [TIMEOUT], releaseFails: 2, listed: [{ ref: { id: "late", name: "late" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3" }, state: "starting" }] }, { retry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000, clearPauseMs: 1 } });
+  await made;
+  assert.deepEqual(record.released.slice(0, 3), [["late", "delete"], ["late", "delete"], ["late", "delete"]], "deleted again until it answered ok");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  await answer.release();
 });
 
 test("a failed create is not tried again when the listing does not answer: a computer it could not list may be up", async () => {
@@ -232,17 +277,44 @@ test("a retry's log line cuts the provider's saved keys from the provider's word
 });
 
 test("a later try's create is cut where the launch's budget ends, and the run fails as not reached", async () => {
-  const { made, record, cuts } = await claim({ creates: [TIMEOUT], holdSecond: true }, { retry: { pausesMs: [1], withinMs: 60_000, totalMs: 200 } });
+  const { made, record, cuts } = await claim({ creates: [TIMEOUT], holdSecond: true }, { retry: { pausesMs: [1], leastMs: 1, totalMs: 200 } });
   await assert.rejects(made, (error) => /couldn't be reached/.test(error.message));
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
   assert.equal(record.cutAt.length, 1, "the second create was cut by its signal");
   void cuts;
 });
 
-test("no try begins past the bound when the cleanup before it took the time left", async () => {
+test("no try begins when the cleanup before it left less of the budget than leastMs", async () => {
   const leftover = [{ ref: { id: "late", name: "late" }, labels: {}, state: "running" }];
-  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: leftover, slowRelease: 300 }, { retry: { pausesMs: [1, 1], withinMs: 200, totalMs: 60_000 } });
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: leftover, slowRelease: 300 }, { retry: { pausesMs: [1, 1], leastMs: 59_800, totalMs: 60_000 } });
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.released, [["late", "delete"]], "the leftover still deleted");
   assert.deepEqual(record.requests, ["run-1#3"], "no create after the bound");
+});
+
+// Prod, 12-08: a Daytona sandbox read "starting" to the adapter's 120 s bound, and the create (its delete's wait on top)
+// answered timeout 182 s into a 240 s launch. A fixed "no try past 150 s" left that run with no second try, though the
+// next sandbox started in seconds. Here at 1/600 of the time: a first try that answers past 150/240 of the budget.
+test("a first try that hung past most of the budget still gets one more while the budget has room, and the run starts on it", async () => {
+  const { answer, made, record } = await claim({ creates: [TIMEOUT], slowCreates: [304] }, { retry: { pausesMs: [1, 1], leastMs: 50, totalMs: 400 } });
+  await made;
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"], "one more try, under a new request");
+  await answer.release();
+});
+
+test("a second hung try is not followed by a third once less than leastMs of the budget is left", async () => {
+  const { made, record } = await claim({ creates: [TIMEOUT, TIMEOUT], slowCreates: [150, 150] }, { retry: { pausesMs: [1, 1], leastMs: 150, totalMs: 400 } });
+  await assert.rejects(made, /couldn't be reached/);
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"], "no third try with under leastMs left");
+});
+
+test("a leftover's delete that answers past the budget is not waited on: the start fails inside its budget, and never makes a second computer", async () => {
+  const leftover = [{ ref: { id: "late", name: "late" }, labels: {}, state: "starting" }];
+  const began = Date.now();
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: leftover, slowRelease: 5_000 }, { retry: { pausesMs: [1, 1], leastMs: 100, totalMs: 400, clearPauseMs: 20 } });
+  await assert.rejects(made, /couldn't be reached/);
+  const took = Date.now() - began;
+  assert.ok(took < 1_500, `the start ended inside its budget, not after the 5 s delete: ${took} ms`);
+  assert.deepEqual(record.requests, ["run-1#3"], "no create while the leftover may be up");
+  assert.deepEqual(record.released, [["late", "delete"]], "the delete was asked once, and left to finish");
 });

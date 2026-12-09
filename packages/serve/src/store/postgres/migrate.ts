@@ -175,7 +175,7 @@ async function createSchema(client: pg.ClientBase, schema: string): Promise<void
 /** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). A
  *  schema at a version this build does not know is refused (SchemaVersionUnknown), and so is an applied file whose text
  *  changed since. Answers the version it leaves. */
-export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn()): Promise<number> {
+export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void): Promise<number> {
   schemaName(schema);
   const known = migrations.at(-1)!.version;
   await client.query("BEGIN");
@@ -202,7 +202,19 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
         throw new Error(`${placeOf(schema)} applied ${file(row.version, row.name, row.sha256)} where this build has ${file(mine.version, mine.name, mine.sha256)}: an applied migration is never edited, renumbered or renamed, a change is a new file`);
       }
     }
-    for (const migration of migrations.slice(top ?? 0)) {
+    const pending = migrations.slice(top ?? 0);
+    if (warn && top !== null && pending.length > 0) {
+      const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
+      if (breaking.length > 0) {
+        const files = breaking.map(({ version, name }) => `${String(version).padStart(4, "0")}_${name}.sql`).join(", ");
+        try {
+          warn(`${placeOf(schema)} is at migration ${top} and is applying runner-breaking migrations ${files}: a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.`);
+        } catch {
+          // The notice is advisory.
+        }
+      }
+    }
+    for (const migration of pending) {
       if (migration.check !== undefined) {
         const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
         if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${String(migration.version).padStart(4, "0")}_${migration.name}.sql, so nothing was applied: ${refusals.join("; ")}`);
@@ -216,4 +228,53 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
     await client.query("ROLLBACK").catch(() => undefined);
     throw error;
   }
+}
+
+/** The constraints a migration adds NOT VALID for the server to validate once its transaction has committed
+ *  (validateChecks), each by its table and name. Only these: a constraint any other migration, or a person, leaves NOT
+ *  VALID on purpose is never validated or warned on. */
+export const VALIDATED_AT_OPEN: readonly { readonly table: string; readonly name: string }[] = [
+  // 0041_run_attempts_died.sql
+  { table: "run_attempts", name: "run_attempts_died_check" },
+  // 0042_run_attempts_fault.sql
+  { table: "run_attempts", name: "run_attempts_fault_check" },
+];
+
+/** SQLSTATE of a lock not granted within lock_timeout, and of a statement its role may not run (VALIDATE CONSTRAINT
+ *  needs the table's owner). */
+const LOCK_NOT_AVAILABLE = "55P03";
+const INSUFFICIENT_PRIVILEGE = "42501";
+
+/** Validates each constraint of `checks` (VALIDATED_AT_OPEN) still NOT VALID in `schema`, each in its own statement, on
+ *  `client`: the server's own migrating connection, after migrate's transaction committed (store.ts openPostgresStore),
+ *  never a runner's. VALIDATE CONSTRAINT reads the table's rows under SHARE UPDATE EXCLUSIVE, which no
+ *  claim, release or other row write waits on, where inside migrate's transaction the ALTER that added it would still hold
+ *  ACCESS EXCLUSIVE over the scan. A constraint NOT VALID still binds every write, so one left so is no fault of the open:
+ *  its lock not granted within lock_timeout (55P03), its role not the table's owner (42501), or any other refusal, is one
+ *  warning naming it, and the open goes on; the next open tries again. Answers those warnings' words. */
+export async function validateChecks(client: pg.ClientBase, schema: string, checks: readonly { readonly table: string; readonly name: string }[] = VALIDATED_AT_OPEN): Promise<string[]> {
+  schemaName(schema);
+  if (checks.length === 0) return [];
+  const named = new Set(checks.map(({ table, name }) => `${table}.${name}`));
+  const pending = ((await client.query(
+    "SELECT t.relname AS table, c.conname AS name FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace WHERE n.nspname = $1 AND NOT c.convalidated AND c.conname = ANY($2::text[]) ORDER BY t.relname, c.conname",
+    [schema, checks.map(({ name }) => name)],
+  )).rows as { table: string; name: string }[]).filter(({ table, name }) => named.has(`${table}.${name}`));
+  const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+  const left: string[] = [];
+  for (const { table, name } of pending) {
+    const statement = `ALTER TABLE ${schema}.${quoted(table)} VALIDATE CONSTRAINT ${quoted(name)}`;
+    try {
+      await client.query(statement);
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      const why = code === LOCK_NOT_AVAILABLE
+        ? `its lock was not granted within lock_timeout (${(error as Error).message})`
+        : code === INSUFFICIENT_PRIVILEGE
+        ? `the server's role does not own ${table}, and only its owner may validate it (${(error as Error).message}); the owner can run: ${statement}`
+        : (error as Error).message;
+      left.push(`${placeOf(schema)}: ${table}.${name} stays NOT VALID until the server's next open (it binds every write still): ${why}`);
+    }
+  }
+  return left;
 }

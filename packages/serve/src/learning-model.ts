@@ -20,6 +20,54 @@ export type LearningModel = {
   reason: string | null;
 };
 
+/** Whose model key a kind of agent's learning spends: `run`, each run's own `model_key` (the server holds no key for its
+ *  model's gateway); `server`, the server's own credential for its route (or a run's own key, where that run brings one). */
+export type LearningKey = "run" | "server";
+
+/** One kind of agent's learning here: whether this server serves that kind's runs and learning (`served`), whether its
+ *  model is ready as an agent of that kind reads it, and on whose key (null while not ready). */
+export type LearningKind = Omit<LearningModel, "location"> & { served: boolean; model_key: LearningKey | null };
+
+/** capabilities.learning_model: the server-wide answer, with each kind's beside it. `managed`, an agent this server runs,
+ *  whose compile turn, check and audit run in its runs' claims; `connected`, an SDK agent or a connected CLI, whose
+ *  background compile is tied to no run and goes through the server's own route. */
+export type ServerLearningModel = LearningModel & { kinds: { managed: LearningKind; connected: LearningKind } };
+
+/** A managed agent that names nothing but itself: the server's default harness and model. */
+const MANAGED = { kind: "agentic", body: {} };
+
+/** `provider/model` as a ModelKeyTarget's model: the provider is what comes before the first slash (learningModelOf
+ *  joins them so). */
+function targetModel(model: string): { provider: string; modelId: string } {
+  const at = model.indexOf("/");
+  return at < 0 ? { provider: model, modelId: "" } : { provider: model.slice(0, at), modelId: model.slice(at + 1) };
+}
+
+function kindOf({ location: _location, ...answer }: LearningModel, env: NodeJS.ProcessEnv): LearningKind {
+  // Ready on a model whose gateway the server holds no key for: only a managed agent is, on its runs' keys (learningModelOf).
+  const onRuns = answer.ready && answer.model !== null && serverKeyMissing(env, { kind: "agentic", model: targetModel(answer.model) });
+  return { served: true, ...answer, model_key: !answer.ready ? null : onRuns ? "run" : "server" };
+}
+
+/** The server-wide learning answer for `env`, on a server that serves both kinds: connected learning's at the top (an
+ *  omitted revision's, as before), each kind's beside it. servedLearningModel narrows it to a server that serves less. */
+export async function serverLearningModelOf(env: NodeJS.ProcessEnv): Promise<ServerLearningModel> {
+  const connected = await learningModelOf(env);
+  const managed = await learningModelOf(env, MANAGED);
+  return { ...connected, kinds: { managed: kindOf(managed, env), connected: kindOf(connected, env) } };
+}
+
+/** `model` on a server that serves connected learning (`connectedServed`) or not: an API-only server serves none of its
+ *  routes (api-only.ts). Where it does, unchanged. Where it does not, the top-level answer is managed agents', the only
+ *  ones that learn there, and connected's says it is not served. */
+export function servedLearningModel(model: ServerLearningModel, connectedServed: boolean): ServerLearningModel {
+  if (connectedServed) return model;
+  const { served: _served, model_key: _key, ...managed } = model.kinds.managed;
+  const connected = model.kinds.connected;
+  const reason = `This server serves the run API only: no SDK agent's run or connected CLI's learning starts here${connected.needs === "key" ? ". Their background learning, tied to no run, would need a server-owned model gateway key" : ""}.`;
+  return { location: "server", ...managed, kinds: { managed: model.kinds.managed, connected: { ...connected, served: false, reason } } };
+}
+
 /** An omitted revision describes the default SDK compile route for a server with no agents yet. Native bindings keep
  *  their original sign-in. For managed harnesses the existing model selection checks their own wire/login; SDKs need
  *  the separate server compile route, even when the original application's harness already has its own credential.
@@ -54,7 +102,7 @@ export async function learningModelOf(env: NodeJS.ProcessEnv, revision?: { kind:
     // turn in the run's claim, its check's replays and its audit's shadow on a sealed copy of that key (every run of it
     // brings one: a start without one is refused). Only an SDK agent's compile, tied to no run, needs the server's key.
     if (!env[FAUX_ENV] && revision && !body.sdk && serverKeyMissing(env, { kind: "agentic", model: choice.model }))
-      return { location: "server", ready: true, model, needs: null, reason: "Compiles, checks and audits on each run's own model key (`model_key`): this server holds no gateway key of its own. A run's check and audit runs start at its end, within what its cap leaves, and the run lists them in `learning_work` until they end." };
+      return { location: "server", ready: true, model, needs: null, reason: "Compiles, checks and audits on each run's own model key (`model_key`): this server holds no gateway key of its own. A run's check and audit runs start at its end, whatever its job left of its cap (learning has its own safety bound past the cap, and what it spends past the cap is not billed to the run's owner), and the run lists them in `learning_work` until they end." };
     if (!env[FAUX_ENV] && (!revision || body.sdk) && noServerKeyFor(env, "Background learning") !== undefined)
       return notReady(model, "key", "Add a server-owned model gateway key in Settings → API Keys. A connected agent's background learning is tied to no run, so it cannot use a run's own key.");
     // Managed agents compile inside their own harness session, with that harness's model and authentication.

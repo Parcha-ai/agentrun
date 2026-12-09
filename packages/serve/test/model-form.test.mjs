@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve, withEnv } from "./support.mjs";
-import { likelyModel, modelFormWhy } from "../dist/model-form.js";
+import { FEATURED, likelyModel, modelFormWhy } from "../dist/model-form.js";
 
 const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY"];
 const withKey = (t, env) => {
@@ -52,7 +52,10 @@ test("capabilities serve each harness's pickable models in the form it takes", a
   const { api } = await withKey(t, { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, OPENAI_API_KEY: `not-a-secret-${"openai"}` });
   const harnesses = (await api("GET", "/capabilities")).body.harnesses;
   const pi = harnesses.find((h) => h.id === "pi");
-  assert.deepEqual(pi.models, ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-haiku-5-5", "anthropic/claude-fable-5-2", "openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "particle/particle-1"]);
+  // Each vendor's featured models, in their order, then the catalog's other current ones (model-picker-catalog.test.mjs).
+  const featured = FEATURED.flatMap(({ vendor, ids }) => ids.map((id) => `${vendor}/${id}`));
+  assert.deepEqual(pi.models.slice(0, 9), featured.slice(0, 9), "Anthropic's, then OpenAI's featured first");
+  assert.deepEqual(pi.models.filter((model) => featured.includes(model)), featured);
   for (const h of harnesses) assert.ok(Array.isArray(h.models), h.id);
   for (const h of harnesses.filter((h) => !h.available)) assert.deepEqual(h.models, [], h.id);
 });

@@ -1,4 +1,4 @@
-import { when } from "./format";
+import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
@@ -31,8 +31,6 @@ export type RunView = {
   messageMode: MessageMode | null;
 };
 
-const FINAL = new Set<RunStatus>(["completed", "failed", "cancelled"]);
-
 /** The mode `POST /v2/runs/{id}/messages` takes for a run, by the contract's table: `steer` while queued or working with a
  *  live turn, `answer` when it waits on a question, `follow_up` after a stop, while parked (working, idle) or once
  *  completed; none once failed or cancelled. A mode the server turned off is not offered; a workflow run only steers,
@@ -64,7 +62,7 @@ export const needsReview = (status: RunStatus, review?: unknown) => status === "
  *  An agentic run working with no live turn (working, idle) reads Between turns, never Working: nothing runs until its
  *  next turn. */
 export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null): RunView {
-  const final = FINAL.has(status);
+  const final = isTerminalStatus(status);
   const agentic = kind === "agentic";
   const escalated = isEscalated(status, error);
   const reviewing = needsReview(status, review);
@@ -81,12 +79,12 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
   const tone: Tone =
     escalated || reviewing ? "warning"
     : status === "completed" ? "success" : status === "failed" ? "error" : status === "cancelled" ? "muted"
-    : status === "input_required" || status === "paused" ? "warning" : "active";
+    : isPersonWaitStatus(status) ? "warning" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);
   return {
     label,
     tone,
-    live: status === "queued" || status === "working",
+    live: isQueuedOrWorking(status),
     needsYou: status === "input_required",
     final,
     canStop: agentic && status === "working" && state === "working",
@@ -94,28 +92,4 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     canMessage: messageMode !== null,
     messageMode,
   };
-}
-
-/** Why a queued run has not started, from its read's `queued_for` (sent by a backend that holds a start, never by
- *  serve): the badge's label and the Report tab's words, or null for a run nothing holds. */
-export function heldStart(run: Pick<Run, "status" | "queued_for">): { label: string; title: string; note: string } | null {
-  const held = run.status === "queued" ? run.queued_for : null;
-  if (!held) return null;
-  return {
-    label: "Usage limit",
-    title: "Waiting for the usage limit",
-    note: `The usage limit holds its start until ${when(held.retry_at)}, then it starts on its own. Nothing is charged while it waits.`,
-  };
-}
-
-/** How long past its `retry_at` a held run is read again: the backend tries the start then, and a start it holds again
- *  reads a later `retry_at`, with the run's status and state unchanged, so no timeline page moves it. */
-export const HELD_REREAD_SLACK_MS = 15_000;
-
-/** In how many milliseconds to read a held queued run again (its `queued_for.retry_at` plus the slack, at once when that
- *  has passed), or null for a run nothing holds. A read that finds it held still, at the same time, waits the slack
- *  again. */
-export function heldRereadIn(run: Pick<Run, "status" | "queued_for"> | null, now: number): number | null {
-  const retryAt = run?.status === "queued" ? Date.parse(run.queued_for?.retry_at ?? "") : NaN;
-  return Number.isNaN(retryAt) ? null : Math.max(retryAt - now, 0) + HELD_REREAD_SLACK_MS;
 }

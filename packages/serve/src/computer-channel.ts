@@ -60,6 +60,12 @@ export const PROTOCOL_METHODS: readonly string[] = [
   "screen.watch", "tar.pull.begin", "tar.pull.end", "tar.pull.read", "tar.push.begin", "tar.push.end", "tar.push.write", "ui.act", "ui.observe",
 ];
 
+/** The channel's one call that is no protocol method: a port of the run's computer opened through its provider's tunnel
+ *  (ClaimComputer.port), params `{ port }`, answered `{ url, auth }`. The runner runs it on the provider, never on the
+ *  computer (runner/computer-channel.ts); only POST /computers/held/{id}/ports sends it (computer-ports.ts), and the
+ *  call route refuses it as no protocol method. */
+export const PORT_OPEN = "port.open";
+
 /** A call's answer, the computer's own: the method's result, or its error as the protocol gives it. */
 export type ComputerAnswer = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly data?: unknown } };
 

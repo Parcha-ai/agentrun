@@ -9,6 +9,7 @@ import { attachableImages, notAttached, unattachable } from "../dist/attach-imag
 import { redactedAnswer } from "../dist/key-refusal.js";
 import { sessionProvider } from "../dist/port-models.js";
 import { cutAnswer } from "../dist/tools.js";
+import { stranger } from "./fixtures/stranger.mjs";
 
 // A real 640x400 PNG and a real 640x313 JPEG headless Chrome captured of a page, each's base64 past the 8,192 characters
 // the run's cut reads as one piece.
@@ -58,7 +59,9 @@ test("attachableImages puts a text saying why in place of each image that cannot
 
 test("through the session's provider, the request a model is sent holds the good image's data URL and the bad one's note, never a data URL of non-base64", { timeout: 30_000 }, async (t) => {
   const bodies = [];
+  const strays = [];
   const server = createServer((req, res) => {
+    if (stranger(req, res, { own: (path, method) => method === "POST" && path === "/v1/responses", strays })) return;
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
@@ -69,6 +72,10 @@ test("through the session's provider, the request a model is sent holds the good
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.address().port}`;
+  const probe = await fetch(url, { signal: t.signal });
+  await probe.text();
+  assert.equal(probe.status, 404);
+  assert.ok(strays.some(({ method, path }) => method === "GET" && path === "/"));
   const models = createModels();
   models.setProvider(sessionProvider("openai-responses", { url, key: "session-key" }, "gpt-test", { provider: "session", keyName: "AGENTRUN_SESSION_KEY", reasoning: false }));
   const model = models.getModel("session", "gpt-test");

@@ -29,7 +29,7 @@ import type { BeforeCreate } from "@parcha/pi-browser/durable";
 import { BROWSER_CHARGED, browserChargeRef, SPEND_CAP_REACHED, UNHELD_BROWSER_TAG, unheldBrowserTag } from "./cap.js";
 import { BROWSERS_UNHELD } from "./timeline/index.js";
 import type { ClaimBrowser, UnheldOptions, UnheldSession, UnheldSessions } from "./workspace/resolve-computer.js";
-import { type PaidBooking, paidStep, unbookedRefusal } from "./paid-calls.js";
+import { type PaidBooking, type PaidCallRefused, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { logLine } from "./print.js";
 import { isSeal } from "./runner/loop.js";
 import { forModel } from "./result.js";
@@ -131,7 +131,7 @@ export function unheldWords(swept: UnheldSessions): string {
 /** One run's browser bookings, for its one provider at `price` with pi-browser's idle window `idleS`. `release` lets go of
  *  a conversation's session (pi-browser's release, "close"). `log` takes the line that says a charge went uncounted
  *  (default: the server's stderr). */
-export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void>; raises?: "never" } = {}) {
+export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void>; raises?: "never"; refused?: (refusal: PaidCallRefused) => Promise<void> } = {}) {
   /** The runner's one ledger (the kernel cap's paidCalls); with none, every call and person's time is refused. Its holds
    *  are hold-only steps (`hold`:
    *  money reserved, never spent, given back when let go or when a claim is lost): each browser call's, held at the hold
@@ -465,7 +465,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
           // One refused for room pauses the run (ledger.pause, the run's own: a native tool task runs in no host tool
           // call's ledger), in the cap's words and figures, as an ask's person time does: its next request is refused
           // and the run parks for a raise. On a run no raise will come to (`raises`), it answers the agent instead and pauses
-          // nothing (paid-calls.ts Ledger.raises).
+          // nothing (paid-calls.ts Ledger.raises), and the run keeps it for its view (ledger.refused, Ledger.refused).
           // paidStep returns once the call's hold is given back on the ledger (its settle): the reserves of the sessions
           // the call opened are asked then, and the call returns once they are held, so nothing the run does next is judged
           // while the session is held nowhere.
@@ -476,7 +476,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
               // Its hold is given back next, and its sessions' reserves asked after it: personTime waits for them.
               entry.returning = true;
             }
-          }, () => 0, ledger.pause, ledger.raises).finally(async () => {
+          }, () => 0, ledger.pause, ledger.raises, ledger.refused).finally(async () => {
             landed();
             await Promise.all(entry.reserves);
           });

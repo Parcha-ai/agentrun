@@ -7,11 +7,12 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal } from "./cap.js";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
+import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
@@ -50,6 +51,31 @@ export function windDownOf(entries: readonly { readonly kind?: string; readonly 
     if (underCap(data.capUsd)) woundDown = true;
   }
   return { refusedCalls: calls.size, woundDown };
+}
+
+/** One provider's paid calls the run went on without (PAID_CALL_REFUSED), as the run's view serves them. */
+export type PaidCallsRefused = { readonly provider: string; readonly allowance: "none" | "short" | null; readonly calls: number };
+
+/** The paid calls of the agent's own its cap had no room for, on a run no raise will come to, which the run went on
+ *  without (PAID_CALL_REFUSED root entries): grouped by who charges for them and what their allowance lacked, in the
+ *  order each group was first refused, each call once (a replay is the same call, counted where it was first refused).
+ *  `skip`: entries not the job's (its end-of-run turn's), left out. The view's `paid_calls_refused`; never a wind-down
+ *  for the cap (windDownOf). */
+export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], skip?: (id: number) => boolean): PaidCallsRefused[] {
+  const seen = new Set<string>();
+  const groups = new Map<string, { provider: string; allowance: "none" | "short" | null; calls: number }>();
+  for (const entry of entries) {
+    if (entry.kind !== PAID_CALL_REFUSED || skip?.(Number(entry.id))) continue;
+    const data = (entry.data ?? {}) as { call?: unknown; provider?: unknown; allowance?: unknown };
+    if (typeof data.call !== "string" || typeof data.provider !== "string" || seen.has(data.call)) continue;
+    seen.add(data.call);
+    const allowance = data.allowance === "none" || data.allowance === "short" ? data.allowance : null;
+    const key = `${data.provider}\0${allowance}`;
+    const group = groups.get(key) ?? { provider: data.provider, allowance, calls: 0 };
+    group.calls += 1;
+    groups.set(key, group);
+  }
+  return [...groups.values()];
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -163,7 +189,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
 // the status and the pending card a person or a model sees stay byte-identical. The functions move here unchanged: the
 // extraction is what the existing status, stop-position and view tests already pin. ---
 
-export type Status = "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
+export type Status = RunStatus;
 export type State = "working" | "waiting" | "idle";
 
 /** A tool call that waited for a person's approval, as the run's store has it (tool-gate.ts): `resolved` once the run's
@@ -598,9 +624,6 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   return { status: "working", state: "idle" };
 }
 
-/** A run has reached a last state. */
-const TERMINAL = new Set<Status>(["completed", "failed", "cancelled"]);
-
 /** How a tool call's approval was answered, as the run view folds the journal and the command rows: a person's allow or
  *  deny, a withdrawal when the run was stopped, or a cancel with the run. */
 export type ApprovalDecision = "allow" | "deny" | "withdrawn" | "canceled";
@@ -624,7 +647,7 @@ export interface RunMoment {
   /** The run has reached a last state (statusOf: completed, failed or cancelled). */
   readonly terminal: boolean;
   /** Which last state, for the refusal's words (completed, failed or cancelled). */
-  readonly terminalKind?: "completed" | "failed" | "cancelled";
+  readonly terminalKind?: TerminalStatus;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -683,7 +706,7 @@ function cardDigestOf(one: Approval): string {
 /** A run's live moment, using the same status as its view and whether a runner holds its claim now. */
 export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMoment {
   const { status, state } = statusOf(run, facts);
-  const terminal = TERMINAL.has(status);
+  const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
   const pausedWords = pausedAt(run) ?? run.pausedWords;
   const answered = run.meta.approvals;
@@ -699,7 +722,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,
-    ...(terminal ? { terminalKind: status as "completed" | "failed" | "cancelled" } : {}),
+    ...(terminal ? { terminalKind: status } : {}),
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,

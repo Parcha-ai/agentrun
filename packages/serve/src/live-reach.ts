@@ -8,12 +8,18 @@
 // viewer. The proof is not the viewer's: the hello's token still decides who watches. The hop is plain HTTP, for a
 // private network (the server and its runners' own); TLS on it is a later step.
 //
-// The proof comes in two kinds. The signed one (LIVE_SIGNATURE_HEADER) is an Ed25519 signature by the server's own key
-// (AGENTRUN_RELAY_SIGNING_KEY), which a runner checks with the public key alone (AGENTRUN_RELAY_PUBLIC_KEY): a runner
-// can make no proof another runner takes. The older one (LIVE_PROOF_HEADER) is an HMAC under the viewer's run's key
-// (reachForRun, liveForRun), derived from a key derived from the seal key the server and its runners share. A runner
-// with the public key takes the signed proof alone; one without it keeps the HMAC. A server with the signing key sends
-// both, so old and new runners take its requests side by side while a deploy rolls out.
+// The proof comes in two kinds. The signed one (LIVE_SIGNATURE_HEADER) is a signature by the server's own key
+// (AGENTRUN_RELAY_SIGNING_KEY, Ed25519 or ML-DSA-65), which a runner checks with public keys alone
+// (AGENTRUN_RELAY_PUBLIC_KEY): a runner can make no proof another runner takes. A runner holds one public key or several
+// (MAX_RELAY_PUBLIC_KEYS at most, each Ed25519 or ML-DSA-65, their SPKI PEMs one after another) and takes a proof that
+// verifies under any of them, which is what lets the server's key change with no request refused: runners first hold
+// the old and the new public keys, then the server signs with the new key, then runners hold the new key alone. The
+// signature's length says its key's type (64 bytes Ed25519, 3309 ML-DSA-65), and a proof is checked under the keys of
+// that type alone. An ML-DSA-65 proof's header is about 6.6 KB, within the 16 KB of headers Node takes by default. The
+// other proof (LIVE_PROOF_HEADER) is an HMAC under the viewer's run's key (reachForRun, liveForRun), derived from a key
+// derived from the seal key the server and its runners share. A runner with a public key takes the signed proof alone;
+// one without it keeps the HMAC. A server with the signing key sends both, so old and new runners take its requests
+// side by side while a deploy rolls out.
 //
 // Runners that are replicas of one deployment (Kubernetes pods, a platform's instances) have no host name of their own
 // the server resolves, and their addresses change at each start. For them both settings take an IPv4 block in CIDR form:
@@ -27,12 +33,15 @@ import { networkInterfaces } from "node:os";
 
 /** The header the proxy's HMAC proof travels in. */
 export const LIVE_PROOF_HEADER = "x-agentrun-live";
-/** The header the proxy's Ed25519 proof travels in: `<ms>.<signature, lower-case hex>`. */
+/** The header the proxy's signed proof travels in: `<ms>.<signature, lower-case hex>`. */
 export const LIVE_SIGNATURE_HEADER = "x-agentrun-live-sig";
-/** The server's Ed25519 private key (PKCS#8 PEM) that signs its proofs: a secret, the server's alone. */
+/** The server's Ed25519 or ML-DSA-65 private key (PKCS#8 PEM) that signs its proofs: a secret, the server's alone. */
 export const RELAY_SIGNING_KEY_ENV = "AGENTRUN_RELAY_SIGNING_KEY";
-/** The server's Ed25519 public key (SPKI PEM) a runner checks the signed proofs with: no secret. */
+/** The server's public keys (SPKI PEM, one or more, one after another) a runner checks the signed proofs with: no
+ *  secret. */
 export const RELAY_PUBLIC_KEY_ENV = "AGENTRUN_RELAY_PUBLIC_KEY";
+/** The most public keys AGENTRUN_RELAY_PUBLIC_KEY holds: a change of the server's key needs two. */
+export const MAX_RELAY_PUBLIC_KEYS = 4;
 /** How far a proof's time may be from the endpoint's clock. */
 export const LIVE_PROOF_MS = 60_000;
 /** A host a row may name: a DNS name or an IPv4 address, nothing with a port, a path or a scheme. */
@@ -55,14 +64,29 @@ const SIGNED_LABEL = "agentrun proof v1";
 const signedBytes = (signed: Signed, at: number): Buffer => Buffer.from(JSON.stringify([SIGNED_LABEL, ...signed, at]));
 const signedProof = (signing: KeyObject, signed: Signed, at: number): string => `${at}.${sign(null, signedBytes(signed, at), signing).toString("hex")}`;
 
-/** A relay key the server or a runner cannot take: not a key, not Ed25519, or (as a runner's public key) a private one.
- *  Its words name the variable and never the key. */
+/** The key types a relay key may have (Node's asymmetricKeyType), each with its name in words and its signature's length
+ *  in bytes: no two share a length, so a signature's length says which keys may have made it. */
+const RELAY_KEY_TYPES = { "ed25519": { words: "Ed25519", signatureBytes: 64 }, "ml-dsa-65": { words: "ML-DSA-65", signatureBytes: 3309 } } as const;
+type RelayKeyType = keyof typeof RELAY_KEY_TYPES;
+const isRelayKeyType = (type: string | undefined): type is RelayKeyType => type !== undefined && Object.hasOwn(RELAY_KEY_TYPES, type);
+/** The key type whose signatures are `bytes` long, if any. */
+const typeOfSignature = (bytes: number): RelayKeyType | undefined => (Object.keys(RELAY_KEY_TYPES) as RelayKeyType[]).find((type) => RELAY_KEY_TYPES[type].signatureBytes === bytes);
+/** A signed proof as sent: its time, then a signature of a supported length (128 hex digits Ed25519, 6618 ML-DSA-65). */
+const SIGNED_FORM = /^(\d{1,16})\.([0-9a-f]{128}|[0-9a-f]{6618})$/;
+/** An HMAC proof as sent: its time, then the SHA-256 MAC. */
+const HMAC_FORM = /^(\d{1,16})\.([0-9a-f]{64})$/;
+
+/** A relay key's type in words (`Ed25519`, `ML-DSA-65`), for a check's row: never the key. */
+export const relayKeyWords = (key: KeyObject): string => (isRelayKeyType(key.asymmetricKeyType) ? RELAY_KEY_TYPES[key.asymmetricKeyType].words : key.asymmetricKeyType ?? key.type);
+
+/** A relay key the server or a runner cannot take: not a key, neither Ed25519 nor ML-DSA-65, (as a runner's public keys)
+ *  a private one, one held twice, text beside them or too many. Its words name the variable and never the key. */
 export class RelayKeyRefused extends Error {
   override readonly name = "RelayKeyRefused";
 }
 
-const notEd25519 = (name: string, key: KeyObject): RelayKeyRefused | undefined =>
-  key.asymmetricKeyType === "ed25519" ? undefined : new RelayKeyRefused(`${name} is not an Ed25519 key (${key.asymmetricKeyType ?? key.type}): make one with \`openssl genpkey -algorithm ed25519\``);
+const unsupported = (where: string, key: KeyObject): RelayKeyRefused | undefined =>
+  isRelayKeyType(key.asymmetricKeyType) ? undefined : new RelayKeyRefused(`${where} is not an Ed25519 or ML-DSA-65 key (${key.asymmetricKeyType ?? key.type}): make one with \`openssl genpkey -algorithm ed25519\` or \`openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only\``);
 
 /** The server's signing key, from AGENTRUN_RELAY_SIGNING_KEY; undefined unset (it then sends the HMAC proof alone). */
 function signingKeyOf(pem: string | undefined): KeyObject | undefined {
@@ -73,43 +97,77 @@ function signingKeyOf(pem: string | undefined): KeyObject | undefined {
   } catch {
     throw new RelayKeyRefused(`${RELAY_SIGNING_KEY_ENV} is not a private key in PEM (PKCS#8): the server signs its runners' proofs with it`);
   }
-  const refused = notEd25519(RELAY_SIGNING_KEY_ENV, key);
+  const refused = unsupported(RELAY_SIGNING_KEY_ENV, key);
   if (refused) throw refused;
   return key;
 }
 
-/** A runner's public key, from AGENTRUN_RELAY_PUBLIC_KEY; undefined unset. A private key is refused, not reduced to its
- *  public half: a runner holds no signing material. */
-function publicKeyOf(pem: string | undefined): KeyObject | undefined {
-  if (!pem?.trim()) return undefined;
-  let isPrivate = true;
+/** One PEM block, whatever its label: the label is group 1. */
+const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]{1,64})-----[\s\S]*?-----END \1-----/g;
+
+const parsesAsPrivate = (pem: string): boolean => {
   try {
     createPrivateKey(pem);
+    return true;
   } catch {
-    isPrivate = false;
+    return false;
   }
-  if (isPrivate) throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} is a private key: a runner holds the server's public key alone (SPKI PEM, \`openssl pkey -pubout\`), and the private one stays on the server`);
-  let key: KeyObject;
+};
+
+/** An SPKI PEM block's public key, or undefined where it is none. */
+const spkiOf = (block: { readonly pem: string; readonly label: string }): KeyObject | undefined => {
+  if (block.label !== "PUBLIC KEY") return undefined;
   try {
-    key = createPublicKey(pem);
+    return createPublicKey(block.pem);
   } catch {
-    throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} is not a public key in PEM (SPKI): the runner checks the server's proofs with it`);
+    return undefined;
   }
-  const refused = notEd25519(RELAY_PUBLIC_KEY_ENV, key);
-  if (refused) throw refused;
-  return key;
+};
+
+/** A runner's public keys, from AGENTRUN_RELAY_PUBLIC_KEY (SPKI PEMs, one after another, whitespace between them);
+ *  undefined unset. A private key among them is refused, not reduced to its public half: a runner holds no signing
+ *  material. So are text outside the PEM blocks, a block that is no public key, a key neither Ed25519 nor ML-DSA-65, a
+ *  key held twice, and more than MAX_RELAY_PUBLIC_KEYS keys. */
+function publicKeysOf(value: string | undefined): readonly KeyObject[] | undefined {
+  if (!value?.trim()) return undefined;
+  const blocks = [...value.matchAll(PEM_BLOCK)].map((match) => ({ pem: match[0], label: match[1]! }));
+  if (blocks.some((block) => block.label.includes("PRIVATE KEY")) || parsesAsPrivate(value)) {
+    throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} is a private key: a runner holds the server's public keys alone (SPKI PEM, \`openssl pkey -pubout\`), and the private one stays on the server`);
+  }
+  if (blocks.length === 0) throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} is not a public key in PEM (SPKI): the runner checks the server's proofs with it`);
+  if (value.replace(PEM_BLOCK, "").trim() !== "") {
+    throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} holds text outside its PEM blocks: give the server's public keys alone (SPKI PEM), one after another`);
+  }
+  if (blocks.length > MAX_RELAY_PUBLIC_KEYS) {
+    throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} holds ${blocks.length} public keys, more than the ${MAX_RELAY_PUBLIC_KEYS} it takes: a change of the server's key needs two, the old and the new`);
+  }
+  const keys: KeyObject[] = [];
+  const seen = new Map<string, number>();
+  for (const [i, block] of blocks.entries()) {
+    const where = blocks.length === 1 ? RELAY_PUBLIC_KEY_ENV : `${RELAY_PUBLIC_KEY_ENV}'s key ${i + 1} of ${blocks.length}`;
+    const key = spkiOf(block);
+    if (!key) throw new RelayKeyRefused(`${where} is not a public key in PEM (SPKI): the runner checks the server's proofs with it`);
+    const refused = unsupported(where, key);
+    if (refused) throw refused;
+    const der = key.export({ type: "spki", format: "der" }).toString("base64");
+    const before = seen.get(der);
+    if (before !== undefined) throw new RelayKeyRefused(`${RELAY_PUBLIC_KEY_ENV} holds the same public key twice (keys ${before + 1} and ${i + 1} of ${blocks.length}): give each key once`);
+    seen.set(der, i);
+    keys.push(key);
+  }
+  return keys;
 }
 
-/** How a runner checks the server's proofs: by the HMAC under a key derived from the seal key (a runner without the
- *  public key), or by the server's Ed25519 public key, under which it takes no HMAC proof. */
-export type ProofCheck = { readonly key: Buffer; readonly publicKey?: undefined } | { readonly publicKey: KeyObject; readonly key?: undefined };
+/** How a runner checks the server's proofs: by the HMAC under a key derived from the seal key (a runner without a public
+ *  key), or by the server's public keys (a proof is good under any of them), under which it takes no HMAC proof. */
+export type ProofCheck = { readonly key: Buffer; readonly publicKeys?: undefined } | { readonly publicKeys: readonly KeyObject[]; readonly key?: undefined };
 
 /** A runner's check of the server's proofs, from its environment (AGENTRUN_RELAY_PUBLIC_KEY) and the seal key: the
- *  public key where it is set, and the seal key is then not read; else the HMAC key derived from the seal key. A bad
- *  public key is refused (RelayKeyRefused), never passed over for the HMAC. */
+ *  public keys where they are set, and the seal key is then not read; else the HMAC key derived from the seal key. Bad
+ *  public keys are refused (RelayKeyRefused), never passed over for the HMAC. */
 export function relayCheckOf(env: { readonly AGENTRUN_RELAY_PUBLIC_KEY?: string | undefined }, sealKey: Buffer): ProofCheck {
-  const publicKey = publicKeyOf(env[RELAY_PUBLIC_KEY_ENV]);
-  return publicKey ? { publicKey } : { key: proofKey(sealKey) };
+  const publicKeys = publicKeysOf(env[RELAY_PUBLIC_KEY_ENV]);
+  return publicKeys ? { publicKeys } : { key: proofKey(sealKey) };
 }
 
 /** An IPv4 block, `a.b.c.d/n`: its network address as a 32-bit number and its prefix length. */
@@ -155,7 +213,7 @@ export type LiveReach = {
 
 /** The server's reach, from its environment (AGENTRUN_RUNNER_HOSTS: host names, IPv4 addresses and IPv4 blocks;
  *  AGENTRUN_RELAY_SIGNING_KEY, the key it signs its proofs with) and the seal key. A host entry that is none of them is
- *  left out; a signing key that is no Ed25519 private key is refused (RelayKeyRefused). */
+ *  left out; a signing key that is no Ed25519 or ML-DSA-65 private key is refused (RelayKeyRefused). */
 export function liveReachOf(env: { readonly AGENTRUN_RUNNER_HOSTS?: string | undefined; readonly AGENTRUN_RELAY_SIGNING_KEY?: string | undefined }, sealKey: Buffer): LiveReach {
   const entries = (env.AGENTRUN_RUNNER_HOSTS ?? "").split(",").map((host) => host.trim().toLowerCase());
   const hosts = new Set(entries.filter(isLiveHost));
@@ -252,20 +310,24 @@ export const liveRunKeyOf = (sealKey: Buffer, runId: string): Buffer => runKey(p
 export const reachForRun = (reach: LiveReach, runId: string): LiveReach => ({ hosts: reach.hosts, blocks: reach.blocks, key: runKey(reach.key, runId), ...(reach.signing ? { signing: reach.signing } : {}), run: runId, ...(reach.refused ? { refused: reach.refused } : {}) });
 
 /** A runner's live address for run `runId`'s viewers: its host and bind, under that run's key (the HMAC's), or the
- *  server's public key with that run's proofs alone. */
-export const liveForRun = (live: RunnerLive, runId: string): RunnerLive => ({ host: live.host, bind: live.bind, run: runId, ...(live.publicKey ? { publicKey: live.publicKey } : { key: runKey(live.key, runId) }) });
+ *  server's public keys with that run's proofs alone. */
+export const liveForRun = (live: RunnerLive, runId: string): RunnerLive => ({ host: live.host, bind: live.bind, run: runId, ...(live.publicKeys ? { publicKeys: live.publicKeys } : { key: runKey(live.key, runId) }) });
 
 /** The proof `check` takes from `req` for `signed` (and, for an HMAC, its `subject`), good and fresh (its time within
- *  `windowMs` of `now`): the MAC or signature as sent, the one spelling it has; else undefined. */
+ *  `windowMs` of `now`): the MAC or signature as sent, the one spelling it has; else undefined. A signature is checked
+ *  under the public keys of the type its length says alone, and is good under any one of them. */
 function provedBy(req: Pick<IncomingMessage, "headers">, check: ProofCheck, proof: { readonly subject: string; readonly signed: Signed }, now: number, windowMs: number): string | undefined {
-  const said = req.headers[check.publicKey ? LIVE_SIGNATURE_HEADER : LIVE_PROOF_HEADER];
-  const form = check.publicKey ? /^(\d{1,16})\.([0-9a-f]{128})$/ : /^(\d{1,16})\.([0-9a-f]{64})$/;
-  const match = typeof said === "string" ? form.exec(said) : null;
+  const said = req.headers[check.publicKeys ? LIVE_SIGNATURE_HEADER : LIVE_PROOF_HEADER];
+  const match = typeof said === "string" ? (check.publicKeys ? SIGNED_FORM : HMAC_FORM).exec(said) : null;
   if (!match) return undefined;
   const at = Number(match[1]);
   if (!Number.isSafeInteger(at) || Math.abs(now - at) > windowMs) return undefined;
   const got = Buffer.from(match[2]!, "hex");
-  if (check.publicKey) return verify(null, signedBytes(proof.signed, at), check.publicKey, got) ? match[2] : undefined;
+  if (check.publicKeys) {
+    const type = typeOfSignature(got.length);
+    const bytes = signedBytes(proof.signed, at);
+    return check.publicKeys.some((key) => key.asymmetricKeyType === type && verify(null, bytes, key, got)) ? match[2] : undefined;
+  }
   const want = Buffer.from(mac(check.key, proof.subject, at), "hex");
   return got.length === want.length && timingSafeEqual(got, want) ? match[2] : undefined;
 }

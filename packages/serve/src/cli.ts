@@ -25,12 +25,15 @@ import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
+import { EMAIL_HOOK_SECRET_ENV, EMAIL_HOOK_URL_ENV, emailHookFrom } from "./email-hook.js";
+import { type EnvWebhook, shownUrl, WEBHOOK_SECRET_ENV, WEBHOOK_URL_ENV, webhookFromEnv } from "./webhooks.js";
 import { surviveClosedPipes } from "./closed-pipes.js";
 import { installEnvProxy } from "./env-proxy.js";
 import { startTelemetry, type UsageEventName } from "./telemetry.js";
 // The rest of the server (server.js, the runner, the harness adapters) loads after the port is bound (listen-first.ts):
 // on a slow disk that load is most of a start. Nothing above loads more than a few files.
 import { DEFAULT_HOST, DEFAULT_PORT, listenFirst, urlOf } from "./listen-first.js";
+import { RUNNER_USAGE_LINES } from "./runner/usage.js";
 
 // A stdout or stderr its reader closed loses the lines written after, never the process (closed-pipes.ts): for every
 // command, the server and the runner alike.
@@ -39,7 +42,7 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-parallel MODULE] [--faux-openrouter MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve secrets connect 1password [--data DIR]   (the service account token on stdin)
        agentrun-serve secrets disconnect 1password [--data DIR]
@@ -53,10 +56,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
        agentrun-serve learning connect|status|disconnect|retry --project PATH --runtime codex|claude-code [--url URL] [--data DIR] [--no-sync]
-       agentrun-serve runner --data DIR [--loops N] [--drain-timeout D] [--name NAME]
-       agentrun-serve runner --check --data DIR [--name NAME]
-       agentrun-serve runner --check --env [--data DIR]
-       agentrun-serve runner --check --heartbeat --data DIR [--name NAME]
+${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
@@ -77,6 +77,15 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
   --faux-jev MODULE with --faux only: the fetch Jev sends through, from MODULE's default export (a fake TypeSafe API),
                     for a workflow's judge, pick, sift, route and ask nodes and a saved TypeSafe key's check, so none
                     reaches the network. The nodes still need TYPESAFE_API_KEY set; it goes to the fake alone
+  --faux-parallel MODULE
+                    with --faux only: the fetch Parallel's decisions and web tools send through, from MODULE's default
+                    export (a fake Parallel API), so none reaches Parallel. Its key (PARALLEL_API_KEY) goes to the fake alone
+  --faux-openrouter MODULE
+                    with --faux only: the fetch OpenRouter's decision models send through, from MODULE's default export,
+                    so none reaches OpenRouter, its catalog read and an apply's price check included. MODULE is a file
+                    path; for the packaged fake, a file holding
+                    export { default } from "@parcha/agentrun-decisions/testing/faux-system-one";
+                    Its key (OPENROUTER_API_KEY) goes to the fake alone
   --faux-github     with --faux only: a fake GitHub App, connected at the start and answered in this process, so
                     GitHub triggers run with nothing sent to GitHub; its webhook secret is in DIR/faux-github.json.
                     On a scratch data directory: refused where another GitHub App is connected
@@ -157,6 +166,14 @@ templates and files (README, API only).
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
+
+AGENTRUN_EMAIL_HOOK_URL with AGENTRUN_EMAIL_HOOK_SECRET (a whsec_ secret): each email_send call of a run is POSTed to
+that URL, signed as Standard Webhooks, and the host sends it from its own sender to the recipients it allows; a send it
+refuses or can't take ends the run failed. The tools that read a mailbox are not offered. Set both, or neither.
+
+AGENTRUN_WEBHOOK_URL with AGENTRUN_WEBHOOK_SECRET (a whsec_ secret you make): the outbound webhook is that URL, each
+message signed with that secret, in place of the one /v2/settings/webhook sets; its PUT, rotation and removal are
+refused, so neither the token nor the console changes it. Set both, or neither.
 
 The page is for one person, who signs in with a password (AGENTRUN_ACCOUNTS=0 turns this off; the token works for
 scripts and the CLI either way). With no AGENTRUN_PUBLIC_URL, listening on loopback, the first visit to the page sets the
@@ -590,6 +607,8 @@ if (process.argv[2] === "eval-template") {
         faux: { type: "string" },
         "faux-browser": { type: "string" },
         "faux-jev": { type: "string" },
+        "faux-parallel": { type: "string" },
+        "faux-openrouter": { type: "string" },
         "faux-github": { type: "boolean", default: false },
         "allow-host": { type: "string", multiple: true, default: [] },
         "max-runs": { type: "string" },
@@ -636,9 +655,11 @@ if (process.argv[2] === "eval-template") {
     console.error(`--faux-browser goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
-  if (values["faux-jev"] && !values.faux) {
-    console.error(`--faux-jev goes with --faux\n\n${USAGE}`);
-    process.exit(2);
+  for (const flag of ["faux-jev", "faux-parallel", "faux-openrouter"] as const) {
+    if (values[flag] && !values.faux) {
+      console.error(`--${flag} goes with --faux\n\n${USAGE}`);
+      process.exit(2);
+    }
   }
   if (values["faux-github"] && !values.faux) {
     console.error(`--faux-github goes with --faux\n\n${USAGE}`);
@@ -708,6 +729,23 @@ if (process.argv[2] === "eval-template") {
     console.error(`agentrun-serve: ${(error as Error).message}`);
     process.exit(2);
   }
+  // The email hook, read as the launch hook is: half set or malformed stops here, in words that never hold the secret.
+  let emailHook: LaunchHook | undefined;
+  try {
+    emailHook = emailHookFrom({ url: process.env[EMAIL_HOOK_URL_ENV], secret: secret(EMAIL_HOOK_SECRET_ENV) });
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
+  // The outbound webhook the operator sets here, as the launch hook is: half set or malformed stops here, in words that
+  // never hold the secret.
+  let envWebhook: EnvWebhook | undefined;
+  try {
+    envWebhook = webhookFromEnv({ url: process.env[WEBHOOK_URL_ENV], secret: secret(WEBHOOK_SECRET_ENV) });
+  } catch (error) {
+    console.error(`agentrun-serve: ${(error as Error).message}`);
+    process.exit(2);
+  }
   // Which recipe each --harness-recipe NAME resolved to, said before the start: one AgentRun ships (resolveRecipe), and a
   // name a file here also holds refuses the start, saying both.
   if (harnessRecipesOf(values["harness-recipe"], process.env).length) {
@@ -769,7 +807,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),
@@ -780,7 +818,7 @@ if (process.argv[2] === "eval-template") {
       ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
-      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
+      ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(emailHook ? { emailHook } : {}), ...(envWebhook ? { envWebhook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),
       ...(apiOnlyMcpOrigins.length ? { apiOnlyMcpOrigins } : {}), ...(workspaceMcpPublicHttps ? { workspaceMcpPublicHttps } : {}),
       // The proxies whose X-Forwarded-For the sign-in limit reads (comma-separated); none unless set.
       ...(trustedProxies.length ? { trustedProxies } : {}),
@@ -841,6 +879,8 @@ if (process.argv[2] === "eval-template") {
   const source = given ? "env" : givenList ? "list" : serve.tokenMade ? "made" : "file";
   for (const line of banner({ url: serve.url, baseUrl: serve.baseUrl, data, token: serve.token, source, tokenIds: serve.tokenIds, accounts, ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(serve.launchCode ? { launchCode: serve.launchCode } : {}), ...(shareHost ? {} : { boxes: serve.boxesLine }), ...(values.listen ? { listen: values.listen } : {}), ...(publicUrl ? { publicUrl } : {}) })) console.log(line);
   if (launchHook) console.log(`Launch hook (${LAUNCH_HOOK_URL_ENV}): trigger firings go to ${hookOrigin(launchHook)}, whose host starts their runs; this server starts none for them.`);
+  if (emailHook) console.log(`Email hook (${EMAIL_HOOK_URL_ENV}): each email_send goes to ${hookOrigin(emailHook)}, whose host sends it; this server reads no mailbox.`);
+  if (envWebhook) console.log(`Webhook (${WEBHOOK_URL_ENV}): messages go to ${shownUrl(envWebhook.url)}, signed with ${WEBHOOK_SECRET_ENV}; /v2/settings/webhook reads it and changes nothing.`);
   // Open setup (no public address, a loopback listener): the link that sets the password. Any other start printed the
   // setup link with its code as the code was made (owner.ts).
   if (serve.setupUrl && serve.setupOpen) console.log(`Set your password: ${serve.setupUrl} (the first visit sets it)`);
