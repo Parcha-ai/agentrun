@@ -8,7 +8,8 @@
 // exec of Archil's on the disk that mounts the mirror's folder alone (and its spill folder beside it,
 // archil.ts spillFolderOf), held for the exec, so two panes' fetches take turns. The App's token for that one
 // repository, contents read alone, goes in on stdin as an Authorization header in the environment of the git calls
-// that reach GitHub (pr-checkout.ts GIT_CALLS), and is revoked once the fetch is done. Nothing of it runs in a pane's
+// that reach GitHub (pr-checkout.ts GIT_CALLS), marked secret so it never lands on the disk (workspace.ts
+// ExecOptions.secretStdin), and is revoked once the fetch is done. Nothing of it runs in a pane's
 // computer. Fails closed: with no App, or a token GitHub does not give, nothing runs; a fetch that fails or is cut
 // updates no ref, and its half-written pack is removed at the next run.
 //
@@ -90,7 +91,7 @@ export async function keepRepoMirror(options: Omit<AgentRepoOptions, "repo"> & {
   const timeoutMs = options.timeoutMs ?? CHECKOUT_MS;
   let result: Awaited<ReturnType<Workspace["exec"]>>;
   try {
-    result = await workspace.exec(["sh", "-c", MIRROR_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await workspace.exec(["sh", "-c", MIRROR_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
     return { ok: false, why: `the mirror's fetch could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}` };

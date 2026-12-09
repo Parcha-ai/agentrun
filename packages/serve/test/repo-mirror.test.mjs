@@ -36,7 +36,7 @@ async function setup(t, dir) {
   await mkdir(folder, { recursive: true });
   const execs = [];
   const local = localWorkspace(folder);
-  const workspace = { exec: (argv, options) => (execs.push(argv), local.exec(argv, options)) };
+  const workspace = { exec: (argv, options) => (execs.push({ argv, options }), local.exec(argv, options)) };
   return {
     server, pull, token, mints, revoked, held, folder, workspace, execs,
     secrets: [token, authorization, authorization.slice("Basic ".length)],
@@ -80,6 +80,7 @@ test("the mirror is made, then fetched: branches and tags alone, HEAD on the def
   assert.deepEqual(s.mints, [{ target: { repo: "acme/private" }, permissions: { contents: "read" } }]);
   assert.deepEqual(s.revoked, [s.token]);
   assert.ok(s.held.includes(s.token), "held by the redactor before it was used");
+  assert.equal(s.execs[0].options.secretStdin, true, "its stdin marked secret: an Archil exec carries it in its line, never staged on the disk");
   const left = await everyFile(s.folder);
   for (const secret of s.secrets) assert.ok(!left.includes(secret), "no file of the mirror holds the token");
 
