@@ -423,3 +423,34 @@ test("a fork's cursor from before reads looked past its parent is read again fro
   // A cursor that looked up the chain goes on from where it ended.
   assert.notEqual((await READERS.codex.read({ file }, next.cursor)).resumed, false);
 });
+
+test("sibling forks under a chain of ancestors read each ancestor's rollout once between them, the root's too", async (t) => {
+  const home = await tempHome(t);
+  const root = await writeJsonl(rollout(home, PARENT), parentLines());
+  // Six ancestors over each sibling: the root, then five subagents each spawned by the one before, none holding the
+  // root's history.
+  const chain = [1, 2, 3, 4, 5].map((k) => `019b76da-a800-7000-8000-${String(100 + k).padStart(12, "0")}`);
+  for (const [k, id] of chain.entries()) {
+    const above = k ? chain[k - 1] : PARENT;
+    await writeJsonl(rollout(home, id), [meta(id, 10 + k, { forked_from_id: above, ...spawned(above) }), ...turn(7, MID_OWN, MID_OWN, 11 + k)]);
+  }
+  const siblings = [CHILD, CHILD.replace(/c$/, "e")];
+  const files = [];
+  for (const id of siblings) files.push(await writeJsonl(rollout(home, id), [meta(id, 20, { forked_from_id: chain.at(-1), ...spawned(chain.at(-1)) }), ...replayed(), ...ownTurn()]));
+  const fsp = createRequire(import.meta.url)("node:fs/promises");
+  const open = fsp.open;
+  let reads = 0;
+  const mocked = t.mock.method(fsp, "open", function (path, ...args) {
+    if (path === root && /\busagesOf\b/.test(new Error().stack ?? "")) reads += 1;
+    return open.call(this, path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const lookups = new Map();
+    for (const file of files) assert.equal((await READERS.codex.read({ file }, undefined, { lookups })).sessions[0].requests.length, 1, "the copy is the root's");
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(reads, 1, "the second sibling finds the root's usages kept");
+});

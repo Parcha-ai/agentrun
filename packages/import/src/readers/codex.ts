@@ -391,8 +391,8 @@ async function firstRecord(file: string, maxLine = Number.POSITIVE_INFINITY): Pr
   }
 }
 
-/** The parent's usages, each with its time, as its rollout holds them: the last few read kept, as a parent's forks are
- *  read one after another. */
+/** An ancestor's usages, each with its time, as its rollout holds them: as many kept as a fork has ancestors, as forks
+ *  under one chain are read one after another, each going up the whole of it. */
 const parentUsages = new Map<string, { mark: string; uses: string[]; ats: (number | undefined)[] }>();
 async function usagesOf(file: string, maxLine?: number): Promise<{ uses: string[]; ats: (number | undefined)[] }> {
   const stats = await stat(file);
@@ -409,7 +409,7 @@ async function usagesOf(file: string, maxLine?: number): Promise<{ uses: string[
   }
   parentUsages.delete(file);
   parentUsages.set(file, out);
-  if (parentUsages.size > 4) parentUsages.delete(parentUsages.keys().next().value!);
+  if (parentUsages.size > ANCESTORS) parentUsages.delete(parentUsages.keys().next().value!);
   return out;
 }
 
