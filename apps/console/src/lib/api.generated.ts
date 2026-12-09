@@ -7309,6 +7309,24 @@ export interface operations {
       image?: string;
     };
   };
+  quoteFalJob: {
+    body: {
+      endpoint: string;
+      input: Record<string, unknown>;
+      price: {
+        unit: string;
+        unit_price: number;
+      };
+    };
+    answer: {
+      usd: number;
+      unit: string;
+      units: number;
+      words: string;
+    } | {
+      unpriceable: string;
+    };
+  };
   raiseRunCap: {
     body: {
       ceiling_usd?: number;
