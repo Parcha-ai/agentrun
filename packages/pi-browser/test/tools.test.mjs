@@ -1402,7 +1402,7 @@ test("screenshot: a clip is captured alone, and the media block records it; the 
   const dense = await session(t, [["screenshot", { type: "png", clip: { x: 0, y: 0, width: 600, height: 500 } }]], { backend: new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 4 }) });
   assert.deepEqual([dense.seen[0].details.media.width, dense.seen[0].details.media.height, dense.seen[0].details.media.mime], [2000, 1667, "image/png"], "the clip, scaled to the 2,000 px edge");
   assert.deepEqual(dense.seen[0].details.media.clip, { x: 0, y: 0, width: 600, height: 500 });
-  assert.match(dense.texts[0], /this is the clip at 2000x1667, scaled down$/);
+  assert.match(dense.texts[0], /this is the clip at 2000x1667, scaled down$/m, "the adjusted line names the clip; a save line may follow it");
 });
 
 test("screenshot: an element by snapshot ID or CSS selector is captured as its own box, and the media block names it", async (t) => {
