@@ -601,7 +601,7 @@ test("a fixed price monid has raised past the agent's pin is refused unsent, in 
   const ledger = await toolLedger(5);
   const from = calls.length;
   const answer = await bookedIn({ call: "p1", paid: ledger }, () => tool.call({ body: { name: "Ada" } }, { callId: "p1", signal: new AbortController().signal, attempt: 0 }));
-  assert.deepEqual([answer.isError, JSON.parse(answer.text)], [true, { error: `${LOOKUP} was not sent: monid now prices it at $1 a call, above the $0.50 it was pinned at when the agent was saved. Saving the agent again pins the new price.` }]);
+  assert.deepEqual([answer.isError, JSON.parse(answer.text)], [true, { error: `${LOOKUP} was not sent: monid now prices it at $1 a call, above the $0.50 it was pinned at when the agent was saved. A call is never sent above its pin.` }]);
   assert.deepEqual(sent(from), [], "only its price was read");
   assert.deepEqual([ledger.spentUsd(), ledger.heldUsd()], [0, 0]);
   assert.deepEqual(paidBookings(await ledger.records()).map((row) => [row.kind, row.heldUsd ?? row.usd]), [["agentrun.tool_started", 0.5], ["agentrun.tool_cost", 0]], "held at its pin, settled at nothing");

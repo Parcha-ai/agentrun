@@ -3415,8 +3415,9 @@ included) at its pinned price, and its approval card shows that hold; its charge
 go, its price is read again from monid (an inspect, which monid does not charge), and it is sent with monid's price now
 as `maxCost`, so monid refuses it unrun if it estimates it higher, and it is never booked past its hold: one monid
 prices lower now is sent at the lower price, and one monid prices above its pin is refused unsent and uncharged,
-"<name> was not sent: monid now prices it at $X a call, above the $Y it was pinned at when the agent was saved. Saving
-the agent again pins the new price." One monid has moved to usage pricing since the save, and a per-unit matrix or
+"<name> was not sent: monid now prices it at $X a call, above the $Y it was pinned at when the agent was saved. A
+call is never sent above its pin." An edit carries a grant's pin, so it does not take the new price. One monid has
+moved to usage pricing since the save, and a per-unit matrix or
 tiered price an older save pinned as a fixed price, gives its mark back unsent and goes as an endpoint pinned as priced
 by usage does, below: held at monid's estimate for its input, never at the stale pin. A call of an endpoint pinned as priced by usage is held at monid's estimate for the call's own input
 instead. Its approval card reads "Priced by usage: monid estimates the cost when the call runs, and can charge more."

@@ -15,8 +15,9 @@
 // that estimate as maxCost. monid refuses a call unrun when it estimates it above its maxCost. A call is refused unsent
 // when its hold does not fit the cap, and settled at what monid says it charged. maxCost checks only monid's estimate:
 // a charge above the hold (a call priced by usage that used more, or one monid re-priced between the read and the run)
-// is booked as charged and logged; the run's cap is the one rule for it, as for any paid call's (adapter-loop.ts paidUnder): the run goes on while its charges stay within the cap, and stops at once
-// in the cap's words when they pass it. With no run's ledger to book it on, it is never sent. Its key is the claim's
+// is booked as charged and logged; the run's cap is the one rule for it, as for any paid call's (adapter-loop.ts
+// paidUnder): the run goes on while its charges stay within the cap, and stops at once in the cap's words when they
+// pass it. With no run's ledger to book it on, it is never sent. Its key is the claim's
 // (claim-secrets.ts: a claim that grants a monid endpoint, and no other, reads MONID_API_KEY), read at the call and sent
 // to monid alone: never in the tool's input, its answer, or the run's computer. A run in a process of its own is never
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
@@ -212,8 +213,8 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   };
   /** A call of the endpoint `at` (`name`) pinned at the fixed price `pin` with `input`, once its hold (the pin) is
    *  kept: its price read again, then sent with monid's price now as maxCost, so monid refuses it unrun when it
-   *  estimates it higher. Not sent when its price can't be read, when monid now prices it above its pin (until a save
-   *  pins the new price), or when monid now prices it by usage (REPRICED: its hold is given back, and the call goes as
+   *  estimates it higher. Not sent when its price can't be read, when monid now prices it above its pin (the price a
+   *  person approving the call was shown), or when monid now prices it by usage (REPRICED: its hold is given back, and the call goes as
    *  one priced by usage does). `going` runs right before it is sent: a call refused before then never spends it. */
   const fixedSend = async (name: string, at: Endpoint, input: Json, pin: number, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<MonidAnswer> => {
     const now = await priceNow(name, at, signal);
@@ -312,7 +313,7 @@ const repriced = (answer: MonidAnswer): boolean => (answer as { [REPRICED]?: tru
 const micro = (usd: number) => Math.round(usd * 1e6);
 /** Why a call of `name` is not sent: monid now prices it at `now`, above the `pinned` price its agent was saved with. */
 const abovePinWords = (name: string, now: number, pinned: number) =>
-  `${name} was not sent: monid now prices it at ${money(now)} a call, above the ${money(pinned)} it was pinned at when the agent was saved. Saving the agent again pins the new price.`;
+  `${name} was not sent: monid now prices it at ${money(now)} a call, above the ${money(pinned)} it was pinned at when the agent was saved. A call is never sent above its pin.`;
 
 /** The claim's MCP with the run's monid endpoints beside it: the one catalog seam the loop reads (AdapterRunSpec.mcp).
  *  Its credentials' hooks are MCP's alone, and so is the closure of a pinned tool's arguments (argumentsOf: the gate's

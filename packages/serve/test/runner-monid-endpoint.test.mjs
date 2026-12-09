@@ -167,7 +167,7 @@ test("an endpoint monid now prices above its pinned price is refused unsent once
   const answer = await bookedIn({ call: "c1", paid }, () => match.call(ARGS, { callId: "c1", signal: new AbortController().signal, attempt: 0 }));
   assert.deepEqual([sent(), sent.all().map((call) => call.path)], [[], ["/v1/inspect"]], "its price read, the call never sent");
   assert.equal(answer.isError, true, answer.text);
-  assert.equal(JSON.parse(answer.text).error, `${MATCH} was not sent: monid now prices it at $0.026 a call, above the $0.003 it was pinned at when the agent was saved. Saving the agent again pins the new price.`);
+  assert.equal(JSON.parse(answer.text).error, `${MATCH} was not sent: monid now prices it at $0.026 a call, above the $0.003 it was pinned at when the agent was saved. A call is never sent above its pin.`);
   assert.deepEqual([paid.spentUsd(), paid.heldUsd()], [0, 0]);
 });
 
