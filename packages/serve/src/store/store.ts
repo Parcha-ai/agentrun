@@ -429,6 +429,12 @@ export interface RunPatch {
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
    *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
   readonly census?: { readonly json: string; readonly sealed: Uint8Array };
+  /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
+   *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
+   *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
+   *  repair began finds it at its next start (runner/end-repair.ts). `runner`, whose repair it is; `cost` and `metrics`,
+   *  what is unknown. Ignored on a patch that does not end the run. */
+  readonly endRepair?: { readonly runner: string; readonly cost: boolean; readonly metrics: boolean; readonly forMs: number };
 }
 
 /** The row runs.update answers. When the patch wrote `signInHanded` (the runner's bind at its claim), `save` rides with it:
@@ -1455,6 +1461,12 @@ export interface Runs {
    *  stored figure is never overwritten, a run reopened or ended again since keeps what its end wrote, and a second heal
    *  writes nothing. True when it was written. */
   healCost(runId: string, at: { readonly epoch: number; readonly endedAt: number }, cost: { readonly costUsd: number; readonly costUpperBound: boolean }): Promise<boolean>;
+  /** Writes what ended run `runId`'s end of claim `epoch` wrote unknown for want of an answer (runner/end-repair.ts):
+   *  `cost`, by the end's own rule (metrics.ts endCostOf), only while its stored cost is still unknown (null, no bound);
+   *  `metrics` (not null), only while its stored metrics are still null. One transaction, with the run's ledger row and
+   *  spend rows written again (recordLedger), as an end writes them. Which part it wrote; undefined when the run is not
+   *  ended at `epoch` (reopened, claimed again, purged), and nothing is written. */
+  repairEnd(runId: string, epoch: number, patch: { readonly cost?: { readonly costUsd: number; readonly costUpperBound: boolean }; readonly metrics?: unknown }): Promise<{ readonly cost: boolean; readonly metrics: boolean } | undefined>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says

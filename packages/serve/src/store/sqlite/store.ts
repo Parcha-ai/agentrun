@@ -2144,6 +2144,29 @@ class SqliteStore implements Store {
           return true;
         });
       },
+      // A repair of what an end wrote unknown for want of an answer (runner/end-repair.ts): each part one conditional
+      // UPDATE, the cost only over a null with no bound beside it (COST_UNKNOWN), the metrics only over a null, both only at
+      // the end of `epoch` (a reopen leaves the run not final, a later claim moves the epoch), so it never overwrites what an
+      // end wrote, whatever its caller read. Its ledger row is recorded again with them, once, in the same transaction:
+      // one row a run (recordLedger replaces it whole), so a repaired run is never counted twice.
+      repairEnd: async (runId, epoch, { cost, metrics }) => {
+        if (cost && (!Number.isFinite(cost.costUsd) || cost.costUsd < 0)) throw new TypeError(`a repaired cost is a figure of $0 or more (got ${cost.costUsd})`);
+        return db.transaction(async (tx) => {
+          const ended = await tx.get<{ id: string }>(`SELECT id FROM runs WHERE id = ? AND epoch = ? AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch);
+          if (!ended) return undefined;
+          const wroteCost = cost
+            ? (await tx.get<{ id: string }>(`UPDATE runs SET cost_usd = ?, cost_upper_bound = ? WHERE id = ? AND ${COST_UNKNOWN} AND epoch = ? RETURNING id`, cost.costUsd, cost.costUpperBound ? 1 : 0, runId, epoch)) !== undefined
+            : false;
+          const wroteMetrics = metrics !== undefined && metrics !== null
+            ? (await tx.get<{ id: string }>(`UPDATE runs SET metrics = ? WHERE id = ? AND metrics IS NULL AND epoch = ? AND state IN (${FINAL_SQL}) RETURNING id`, JSON.stringify(metrics), runId, epoch)) !== undefined
+            : false;
+          if (wroteCost || wroteMetrics) {
+            const row = await tx.get<RunRecord>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ?`, runId);
+            if (row) await recordLedger(tx, runOf(row), now());
+          }
+          return { cost: wroteCost, metrics: wroteMetrics };
+        });
+      },
       // The runs healCost may write that the heal's rule (store-view.ts bookedCostOf, healOf) does not refuse by its
       // columns alone, so the start sweep never reads one that cannot heal again at each start: left out are a person's
       // stop of an agentic run (it reads running, stoppedByPerson), an agentic run whose launch names a native connection
