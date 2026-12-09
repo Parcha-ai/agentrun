@@ -31,6 +31,7 @@ import {
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
+import { retireDeliveriesTo } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
 const madeOf = (body: unknown): string | undefined => {
@@ -2249,6 +2250,7 @@ class SqliteStore implements Store {
           // fires again; the event it was given, its payload and attributes, gone), a firing's wait behind it (the
           // trigger's room is read again, as for a run that ended), the run a machine's token was minted for.
           await tx.run("UPDATE triggers SET last_run_id = NULL WHERE last_run_id = ?", runId);
+          await retireDeliveriesTo(tx, runId);
           await tx.run("UPDATE trigger_firings SET run_id = NULL, payload = NULL, attrs = NULL WHERE run_id = ?", runId);
           await tx.run("UPDATE trigger_firings SET waits_on = NULL WHERE waits_on = ?", runId);
           await tx.run("UPDATE minted_tokens SET run = NULL WHERE run = ?", runId);
@@ -2283,6 +2285,7 @@ class SqliteStore implements Store {
           await dropLedger(tx, runId);
           // Its computers' usage, which a purge keeps (figures, no words).
           await tx.run("DELETE FROM computer_intervals WHERE run_id = ?", runId);
+          await retireDeliveriesTo(tx, runId);
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },

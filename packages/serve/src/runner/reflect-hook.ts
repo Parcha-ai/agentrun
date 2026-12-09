@@ -20,6 +20,7 @@ import { type CompileAsk, type CompiledRecord, COMPILE_TIMEOUT_MS, compileTurn, 
 import type { CompileSkip, LearnedFile, LearningCompile } from "../learning.js";
 import { type CorrectionApplies, correctionsCapOf, said, STOPPED } from "../learning-words.js";
 import type { AlsoRow, EndOfRunKept, EndOfRunTurn } from "./loop-contract.js";
+import { END_SIBLINGS_MS } from "./loop.js";
 
 /** A turn the run's cap rule refused while it learned (the cap's refusal words, cap.ts CAP_REFUSAL_PREFIX): its admissions
  *  then read learning's ceiling (learning-work.ts learningCeilingOf), never the run's cap, so this is learning's runaway
@@ -52,7 +53,10 @@ export interface ReflectDeps {
    *  as the job's). Never its cap: the cap bounds the agent's work, not its learning, so a run that spent its whole cap
    *  is asked its compile turn all the same, its requests held only by learning's runaway bound (learning-work.ts
    *  learningCeilingOf, read where they are admitted). */
-  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; costUsd: number | null }>;
+  readonly facts: (runId: string) => Promise<{ learns: boolean; cancelled?: boolean; costUsd: number | null; open?: number }>;
+  /** The most the step waits, once its compile turn closed, for the run's requests still out (facts' `open`: admitted,
+   *  not booked yet) before it reads what the turn cost. Default END_SIBLINGS_MS, the end's own wait for them. */
+  readonly settleMs?: number;
   /** What the run's owner said of it: a grade's words, and each message they sent after its first, in order. */
   readonly feedback: (runId: string) => Promise<readonly string[]>;
   /** Why the owner's words would be refused as a line of corrections.md (learn/commit.ts correctionRefused: the line
@@ -133,15 +137,28 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // every end once a compile turn was asked; 0 for an end that asked none. The step's only model turn is its compile
     // turn, so this is the compile's spend: it joins the revision it drafts, or the bill's unattributed when it kept no
     // draft (learn/ledger.ts record and summarize), never the run's own.
+    // A request of the run still out (its answer in, its booking not written yet) reads the run's spend unknown only for
+    // now: `settle` waits for it, bounded (settleMs), so the turn's last booking is counted. One still out past the bound
+    // keeps the spend `look_back_pending`, and the run's ledger takes it from the run's cost at its end once that is known
+    // (learn/ledger.ts lookBackSettledOf), never $0 or a guess. An unknown with nothing out is the booking's own: kept so.
     let asked = begun;
-    const spent = async () => {
+    const spent = async (settle: boolean) => {
       if (!asked) return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: 0 };
-      const total = (await deps.facts(input.runId)).costUsd;
-      return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: total === null || job === null ? null : Math.max(0, Math.round((total - job) * 1e9) / 1e9) };
+      let read = await deps.facts(input.runId);
+      for (let waited = 0, pause = 50, bound = deps.settleMs ?? END_SIBLINGS_MS; settle && read.costUsd === null && job !== null && (read.open ?? 0) > 0 && waited < bound && !input.signal.aborted; pause = Math.min(pause * 2, 1_000)) {
+        const ms = Math.min(pause, bound - waited);
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        waited += ms;
+        read = await deps.facts(input.runId);
+      }
+      const total = read.costUsd;
+      const pending = total === null && job !== null && (read.open ?? 0) > 0;
+      return { answered_at: answeredAt, job_cost_usd: job, look_back_usd: total === null || job === null ? null : Math.max(0, Math.round((total - job) * 1e9) / 1e9), ...(pending ? { look_back_pending: true } : {}) };
     };
     // An end that asks nothing more: its drop alone, or, when an earlier claim asked the compile turn (stopped during it),
     // with that ask's figures and what the turn spent since, so the run's cost stays the job's own and the rest learning's.
-    const unasked = async (row: AlsoRow) => (begun ? { also: [keptRow({ ...(row.row as { proposal: object }).proposal, ...(await spent()) })] } : { also: [row] });
+    // A cut step waits on nothing (its end books what is still out at once, and keeps the step to its own bound).
+    const unasked = async (row: AlsoRow) => (begun ? { also: [keptRow({ ...(row.row as { proposal: object }).proposal, ...(await spent(false)) })] } : { also: [row] });
     // A person's stop, before or during the step, or a fault: nothing kept.
     if (input.cut === "stopped" || facts.cancelled) return unasked(dropped("cancelled", said.stopped(STOPPED.cancelled)));
     if (input.cut === "stopped-looking") return unasked(dropped("cancelled", said.stopped(STOPPED.cancelledLooking)));
@@ -154,7 +171,7 @@ export function createReflectHook(deps: ReflectDeps): EndOfRunTurn {
     // What became of the compile (learning.ts LearningCompile): kept on the row the step closes with, once its end could
     // ask one (`compileFacts`).
     let outcome: LearningCompile | undefined;
-    const close = async (row: AlsoRow) => ({ also: [cutRow(row.table === "learning_proposals" ? keptRow({ ...(row.row.proposal as object), ...(await spent()), ...(outcome ? { compile: outcome } : {}) }) : row, refuse)] });
+    const close = async (row: AlsoRow) => ({ also: [cutRow(row.table === "learning_proposals" ? keptRow({ ...(row.row.proposal as object), ...(await spent(true)), ...(outcome ? { compile: outcome } : {}) }) : row, refuse)] });
     // An error the compile's row keeps is said in the log too, cut as the row is.
     const errored = (reason: string) => {
       outcome = { outcome: "errored", reason };

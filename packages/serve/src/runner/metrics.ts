@@ -292,6 +292,13 @@ export function runCostOf(entries: readonly EntryLike[], { unbooked = false }: {
   return { usd, known, bounded: usd === null ? 0 : Math.max(0, round(usd - known)), unpriced: cost.unpriced, atMost: cost.atMost ?? 0, requests: parts.reduce((sum, part) => sum + part.requests, 0) };
 }
 
+/** How many of the run's requests (`entries`, every conversation of its journal) are still out: admitted, with no booking
+ *  yet. While one is, the run's cost reads unknown (bookedSpend) only for now: its booking may still land. */
+export function openRequestsOf(entries: readonly EntryLike[]): number {
+  const booked = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn).map(turnOf));
+  return new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request && !booked.has(turnOf(e))).map(turnOf)).size;
+}
+
 /** A run's cost as its end stores it (the run row's cost_usd and cost_upper_bound): its figure, and whether that is the most
  *  it can have cost (a request cut at its hold counted in it). An unknown cost is never a bound. */
 export type EndCost = { readonly costUsd: number | null; readonly costUpperBound: boolean };

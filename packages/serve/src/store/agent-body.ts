@@ -13,8 +13,9 @@ import { nativeBindingOf } from "../native/binding.js";
 import { isNativeRuntime, type NativeRuntime } from "../native/runtimes.js";
 import { type LearningSetting, learningSettingIssue, learningSettingOf } from "../learning-setting.js";
 import { needsIssues } from "../computer-needs.js";
-import { type CallerImage, imageSpecIssues, isImageSpec, keptImageSpec } from "@parcha/agentrun-computer";
+import { type CallerImage, checkVolumes, imageSpecIssues, isImageSpec, keptImageSpec, WORK } from "@parcha/agentrun-computer";
 import { agentRepoIssue } from "../run-repo.js";
+import { MAX_ASKED_NAME } from "../volume-owner.js";
 
 /** A revision's body the store refuses: its content is not one the store keeps. The server maps it to an input refusal. */
 export class AgentBodyInvalid extends Error {
@@ -59,7 +60,7 @@ export type RevisionPlace = { mode: string; box?: string };
  *  sandbox's GPUs, a type its provider names and how many; `place` is its v2 view. `image`: one the provider offers for
  *  the kind, absent for its default. A desktop's or a phone's surface and exec: how the agent drives it, and whether it
  *  may run programs on it, and whether each run records a video of its screen. */
-export type RevisionComputer = { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[] };
+export type RevisionComputer = { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[]; volumes?: Record<string, string> };
 /** A revision's tool settings as its body keeps them: a map of a tool's key to its settings ({provider?, permission?,
  *  pin?}), checked and made canonical by the caller (agents-store.ts, through tool-plane's settingsIssues +
  *  canonicalToolSettings, the one copy). The store body holds it as it is given; this validator never reimplements it. */
@@ -100,7 +101,7 @@ function placeOf(place: unknown): RevisionPlace {
 const GPU_TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** The keys a body's computer keeps. */
-const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "cpus", "memory_mb", "persistent", "surface", "exec", "record", "needs"]);
+const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "cpus", "memory_mb", "persistent", "surface", "exec", "record", "needs", "volumes"]);
 
 /** A computer as a body keeps it: `{kind, provider?, image?, gpu?, persistent?, surface?, exec?, record?, needs?}`,
  *  nothing else: kind and provider ids, image a name with no spaces around it or a spec to build (image-spec.ts), gpu
@@ -124,8 +125,11 @@ function computerOf(computer: unknown): RevisionComputer {
   const needs = (computer as { needs?: unknown }).needs;
   const needsIssue = needs === undefined ? undefined : needsIssues(needs, "the computer's needs")[0];
   if (needsIssue) invalid(needsIssue.message);
+  const volumes = (computer as { volumes?: unknown }).volumes;
+  const volumesIssue = volumes === undefined ? undefined : checkVolumes(volumes, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME)[0];
+  if (volumesIssue) invalid(`the computer's volumes: ${volumesIssue.message}`);
   const kept = gpu as { type: string; count: number } | undefined;
-  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}) };
+  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}), ...(volumes !== undefined ? { volumes: { ...(volumes as Record<string, string>) } } : {}) };
 }
 
 /** The body of a new revision and the text of each skill it names (path to text), everything checked here, before any

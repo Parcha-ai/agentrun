@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
-import { defineProvider, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
+import { defineProvider, descriptorProblems, dialVolumes, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
 import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
@@ -26,6 +26,30 @@ const row = (provider, more = {}) => ({ provider, kind: "sandbox", measuredFrom:
 const everyone = (providers) => ({ providers, ready: () => undefined });
 const ids = (picks) => picks.map((pick) => pick.provider);
 const reasons = (skipped) => Object.fromEntries(skipped.map((skip) => [skip.provider, skip.reason]));
+
+test("volumes asked: only a configuration that declares volumes is picked, every other skipped saying so; of the shipped ones, Modal's sandboxes alone declare them (Daytona's mount lets no file be deleted)", () => {
+	const providers = [entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]), entry("plain", [SANDBOX])];
+	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone(providers), [], OPTIONS);
+	assert.deepEqual(ids(asked.picks), ["vols"]);
+	assert.deepEqual(reasons(asked.skipped), { plain: "PLAIN's sandbox mounts no named volumes: it declares none" });
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone(providers), [], OPTIONS).picks), ["plain", "vols"]);
+	const shipped = PROVIDERS.filter((one) => one.capabilities.some((configuration) => configuration.volumes !== undefined)).map((one) => one.id);
+	assert.deepEqual(shipped.sort(), ["modal"]);
+});
+
+test("volumes a server refuses (its machines dial it: dialVolumes) are skipped in its words; dialVolumes words name the connect setting and exec; a descriptor never says refused itself", () => {
+	const modal = PROVIDERS.find((one) => one.id === "modal");
+	const dialed = { ...modal, ...dialVolumes(modal) };
+	const words = dialed.capabilities.find((one) => one.volumes !== undefined)?.volumes?.refused;
+	assert.match(words ?? "", /^Modal's machines here dial this server.*set modalConnect to exec/);
+	// As a server has it: the entry's configurations refused after its descriptor was made (entryHere).
+	const plain = entry("vols", [{ ...SANDBOX, volumes: { via: "vols" } }]);
+	const here = { ...plain, capabilities: plain.capabilities.map((one) => ({ ...one, volumes: { ...one.volumes, refused: words } })) };
+	const asked = routeComputer({ kind: "sandbox", volumes: true, prefer: "fast" }, everyone([here]), [], OPTIONS);
+	assert.deepEqual([ids(asked.picks), reasons(asked.skipped)], [[], { vols: words }]);
+	assert.deepEqual(ids(routeComputer({ kind: "sandbox", prefer: "fast" }, everyone([here]), [], OPTIONS).picks), ["vols"], "a start with no volumes still goes there");
+	assert.match(descriptorProblems({ ...modal, capabilities: dialed.capabilities }).join("; "), /volumes.refused is a server's/);
+});
 
 test("a provider that serves no such kind is skipped with why; its unserved words where it has them", () => {
 	const providers = [entry("box", [SANDBOX]), entry("screen", [DESKTOP]), entry("nodesk", [SANDBOX], { unserved: { desktop: "its window manager can't start" } })];

@@ -20,7 +20,13 @@
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
 //    (this process and its parents aside, and the processes its launcher started beside it, named by that launcher and
-//    pinned: trustHostPeers). A pin of another session that hides its files counts: it could be the caller.
+//    pinned: trustHostPeers). A pin of another session that hides its files counts: it could be the caller. When
+//    another process of the user hides its files too, the check can't say which of them holds the socket: that verdict
+//    (unreadable-unknown-pid) is unattributed, logged and never refused (peerOutcome). Where every program the user runs
+//    is unreadable (an image whose binaries are exec-only), no holder is ever read, and any second session, or a pin's
+//    own child still running, would otherwise refuse the session's own requests. Such a process is not dumpable, so no
+//    other process of the user can read the key in its environment, which is what the check is for. Where programs are
+//    readable, the check reads the holders and refuses on what it reads.
 //  - No holder at all is a refusal.
 //
 // A socket of another user is admitted on its key alone: its holders can't be read from here (the open files of another
@@ -583,7 +589,8 @@ export type PeerStep =
   /** A process that holds the client's socket is not a pin of the session (another process, a pin's child, a pid taken
    *  again by a later process). */
   | "pid-chain"
-  /** No holder can be read, and a process of the user that is no pin and not the host hides its files. */
+  /** No holder can be read, and a process of the user that is no pin and not the host hides its files: unattributed,
+   *  admitted and logged (peerOutcome). */
   | "unreadable-unknown-pid"
   /** No process holds the client's socket, or none that could be the session's. */
   | "no-holder";
@@ -811,7 +818,7 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
 export const PEER_CHECK_ENV = "AGENTRUN_MODEL_PROXY_PEER_CHECK";
 
 /** What the check does with a connection it would refuse: `enforce` refuses it; `log` admits it and logs `would_refuse`;
- *  `off` checks nothing. */
+ *  `off` checks nothing. One it can't attribute is admitted under either (peerOutcome). */
 export type PeerMode = "enforce" | "log" | "off";
 
 /** The mode `env` asks for: `log` or `off` when PEER_CHECK_ENV says exactly that, `enforce` otherwise (unset, `enforce`,
@@ -819,4 +826,18 @@ export type PeerMode = "enforce" | "log" | "off";
 export function peerModeOf(env: Readonly<Record<string, string | undefined>>): PeerMode {
   const asked = env[PEER_CHECK_ENV];
   return asked === "log" || asked === "off" ? asked : "enforce";
+}
+
+/** What the proxy does with a connection, by its verdict: `admitted`, with no line; `unattributed`, admitted under either
+ *  mode with one line: no holder of the socket could be read, and a process of the user that is no pin and not the host
+ *  hides its files as well, so the check can't say which of them sent the key (unreadable-unknown-pid); `refused` under
+ *  `enforce`, `would_refuse` under `log`, one line: every other verdict, each one that read the socket's holders or found
+ *  none (pid-chain, no-holder, wrong-user, inode-not-found). */
+export type PeerOutcome = "admitted" | "unattributed" | "refused" | "would_refuse";
+
+/** The outcome of `verdict` under `mode` (PeerOutcome). */
+export function peerOutcome(verdict: Pick<PeerVerdict, "ok" | "step">, mode: PeerMode): PeerOutcome {
+  if (verdict.ok) return "admitted";
+  if (verdict.step === "unreadable-unknown-pid") return "unattributed";
+  return mode === "enforce" ? "refused" : "would_refuse";
 }

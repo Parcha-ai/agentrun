@@ -66,8 +66,9 @@ export const MODAL = defineProvider({
 	// xfwm4, started through computerd over the socket the sandbox dialed, at the adapter's default size of 2 CPUs and
 	// 4 GiB (modal.ts). The desktop's configuration selects dial itself, whatever modalConnect says: a provider on connect
 	// exec refuses kind desktop when it is made. A GPU computer's isolation is its gpu's (gVisor).
+	// A sandbox mounts the account's named Volumes (modal.ts create), with GPUs too, made where missing and kept after it.
 	capabilities: [
-		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU },
+		{ ...SANDBOX, isolation: "vm", gpu: MODAL_GPU, volumes: { via: "Modal Volumes (v2 for one made here)" } },
 		{ ...LINUX_DESKTOP, isolation: "vm", options: { kind: "desktop", connect: "dial" } },
 	],
 	// No default image: every computer starts from the box image its prepareImage() answers, unless its caller names one

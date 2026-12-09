@@ -66,6 +66,8 @@ export type RunEnd = {
   readonly costAtMostUsd: number | null;
   readonly metrics: unknown;
   readonly rounds: readonly { readonly round: number; readonly proposal: unknown }[];
+  /** The run row's epoch as it ended: which end its cost is (a round's pending compile spend settles only at its own). */
+  readonly epoch?: number;
   readonly auditOf?: string | null;
   readonly learns?: boolean;
   readonly replay?: LaunchReplay;
@@ -97,11 +99,12 @@ const learnsOfLaunch = (body: unknown): boolean => objectOf(body).learning !== u
 /** The RunEnd of ended run `run`, its kept `rounds` and its stored launch body (`body`, undefined with none): what every
  *  reader of an end records, one rule (store/sqlite/run-patch.ts recordLedger, which writes the ledger; store-reads/
  *  learning.ts runEndOf, which reads a run at another figure or with no row yet). */
-export const runEndOfLaunch = (run: Pick<RunEnd, "id" | "agentId" | "startedAt" | "costUsd" | "costAtMostUsd" | "metrics">, rounds: RunEnd["rounds"], body: unknown): RunEnd => {
+export const runEndOfLaunch = (run: Pick<RunEnd, "id" | "agentId" | "startedAt" | "costUsd" | "costAtMostUsd" | "metrics" | "epoch">, rounds: RunEnd["rounds"], body: unknown): RunEnd => {
   const auditOf = auditOfLaunch(run.id, body);
   const replay = replayOfLaunch(body);
   return {
     id: run.id, agentId: run.agentId, startedAt: run.startedAt, costUsd: run.costUsd, costAtMostUsd: run.costAtMostUsd, metrics: run.metrics, rounds,
+    ...(run.epoch !== undefined ? { epoch: Number(run.epoch) } : {}),
     learns: learnsOfLaunch(body), ...(auditOf === undefined ? {} : { auditOf }), ...(replay ? { replay } : {}),
   };
 };
@@ -153,6 +156,24 @@ export function settledOf(answered: Answered, rowUsd: number | null): Answered {
   return { ...answered, job_cost_usd: Math.max(0, Math.round((rowUsd - answered.look_back_usd) * 1e9) / 1e9) };
 }
 
+/** A round's compile spend its end-of-run step left pending (`look_back_pending`: a request of the run still out past the
+ *  step's wait, runner/reflect-hook.ts) once the run's cost at that round's end (`rowUsd`) is known: that cost less the
+ *  job's, as the step reads it, the round kept with it settled and the mark gone. Undefined when there is nothing to settle
+ *  or no known figure yet (a cost unknown or only a bound stays unknown, never $0). Only the round its row's cost ends
+ *  (the run's newest), and only at the end that kept it (`epoch`, the ended row's, as its end's commit stamped it on the
+ *  round: `look_back_epoch`): a later end that kept no round of its own (a follow-up whose step kept nothing) is another
+ *  cost, whose follow-up spend is never the round's compile. */
+export function lookBackSettledOf(proposal: unknown, rowUsd: number | null, epoch: number | undefined): Record<string, unknown> | undefined {
+  const kept = objectOf(proposal);
+  const job = kept.job_cost_usd;
+  if (kept.look_back_pending !== true || kept.look_back_usd !== null || typeof job !== "number" || rowUsd === null) return undefined;
+  if (epoch === undefined || kept.look_back_epoch === undefined || Number(kept.look_back_epoch) !== epoch) return undefined;
+  const settled: Record<string, unknown> = { ...kept, look_back_usd: Math.max(0, Math.round((rowUsd - job) * 1e9) / 1e9) };
+  delete settled.look_back_pending;
+  delete settled.look_back_epoch;
+  return settled;
+}
+
 /** What a run's rounds kept as it answered, as its cost reads it: over every round (roundsLooked) for one a follow-up
  *  opened again, else its one round's, its job settled (settledOf); undefined for one that never answered. */
 export function lookedOf(proposals: readonly unknown[], rowUsd: number | null): Answered | undefined {
@@ -184,12 +205,18 @@ function compilesIn(rounds: readonly { readonly round: number; readonly proposal
  *  too); its row's cost for a run that did not look back. Its compile turns are spend rows of the revision each drafted.
  *  A replay run's cost is its revision's check (one on a run's own model key, `replay.paid_by`, that run's), and an
  *  audit's shadow run's the run it audits: a spend row each, beside its own ledger row. `settled`: the job its first
- *  answer kept unknown reads the run's cost now (settledOf, roundsLooked), the late settle its writer says once. */
-export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settled?: true } {
+ *  answer kept unknown reads the run's cost now (settledOf, roundsLooked), the late settle its writer says once.
+ *  `lookBack`: the newest round's compile spend its step left pending, settled now by the row's cost (lookBackSettledOf),
+ *  as its writer keeps the round from now on, so a later end of the run never reads it again. */
+export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settled?: true; lookBack?: { readonly round: number; readonly proposal: Record<string, unknown> } } {
   const metrics = objectOf(end.metrics);
   const cost: CostState = typeof end.costAtMostUsd === "number" ? "at_most" : end.costUsd === null ? "unknown" : "known";
   const rowUsd = cost === "known" ? end.costUsd : null;
-  const rounds = [...end.rounds].sort((a, b) => a.round - b.round);
+  const sorted = [...end.rounds].sort((a, b) => a.round - b.round);
+  const newest = sorted.at(-1);
+  const settledBack = newest && lookBackSettledOf(newest.proposal, rowUsd, end.epoch);
+  const lookBack = newest && settledBack ? { round: newest.round, proposal: settledBack } : undefined;
+  const rounds = lookBack ? [...sorted.slice(0, -1), lookBack] : sorted;
   const looked = lookedOf(rounds.map((one) => one.proposal), rowUsd);
   const firstAnswer = rounds.map((one) => answeredOf(one.proposal)).find((one) => one !== undefined);
   const asAnswered = looked ? looked.job_cost_usd : rowUsd;
@@ -219,7 +246,7 @@ export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settle
   const spend: SpendRow[] = compilesIn(rounds).map((one) => ({ ...base, round: one.round, kind: "compile", ofRun: null, workflow: one.workflow, digest: one.digest, usd: one.usd }));
   if (path === "replay") spend.push({ ...base, round: 0, kind: "check", ofRun: textOrNull(objectOf(metrics.replay).paid_by) ?? launched?.paidBy ?? null, workflow, digest, usd: rowUsd });
   if (audited) spend.push({ ...base, round: 0, kind: "audit", ofRun: textOrNull(audit.of) ?? end.auditOf ?? null, workflow, digest, usd: rowUsd });
-  return firstAnswer?.job_cost_usd === null && row.jobUsd !== null ? { row, spend, settled: true } : { row, spend };
+  return { row, spend, ...(firstAnswer?.job_cost_usd === null && row.jobUsd !== null ? { settled: true as const } : {}), ...(lookBack ? { lookBack } : {}) };
 }
 
 /** An audit's shadow run of a run, as the reader finds it: `open` while it is queued or running (its cost not known yet),

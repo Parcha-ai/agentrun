@@ -110,9 +110,10 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent } = {}) {
   const root = scratch();
-  const store = memoryStore();
+  // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent).
+  const store = { ...memoryStore(), ...(agent ? { agents: { revision: async () => undefined, workspace: async (id) => (id === agent.id ? agent.workspace : undefined) } } : {}) };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
@@ -123,7 +124,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
     if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -212,6 +213,31 @@ test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (t
   assert.equal(record.created[0].image, "agentrun/computer:prepared");
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted");
   await answer.release();
+});
+
+test("a sandbox's named volumes reach its provider as their owner's: two workspaces' agents and the server's own naming \"shared-cache\" mount three volumes, each its owner's alone, no workspace's name in any; an agent gone mounts none", async () => {
+  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const setting = { kind: "sandbox", provider: "modal", volumes: { "/data": "shared-cache" } };
+  const mounted = async (agent) => {
+    const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, ...(agent ? { agent } : {}) });
+    const answer = await run();
+    await answer.release();
+    return record.created[0].volumes["/data"];
+  };
+  const a = await mounted({ id: "agent-a", workspace: "tenant-a" });
+  const b = await mounted({ id: "agent-b", workspace: "tenant-b" });
+  const own = await mounted({ id: "agent-own", workspace: null });
+  const held = await mounted(undefined);
+  for (const name of [a, b, own]) {
+    assert.match(name, /^ar-[0-9a-f]{12}-shared-cache$/, "the owner's tag before the name, a name a provider takes");
+    assert.doesNotMatch(name, /tenant/, "never the workspace's own name");
+  }
+  assert.equal(new Set([a, b, own]).size, 3, "one volume each: no owner's name reaches another's volume");
+  assert.equal(held, own, "a computer of no agent's (one POST /computers/held started) is the server's own, as an agent in no workspace");
+  assert.equal(await mounted({ id: "agent-a", workspace: "tenant-a" }), a, "the same owner and name, the same volume every time");
+  const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, agent: { id: "agent-gone", workspace: undefined } });
+  await assert.rejects(run(), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /agent-gone is gone, so whose they are can't be told/), true));
+  assert.equal(record.created.length, 0, "nothing made");
 });
 
 test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage() answers (the box template), each with the run's folder mounted", async () => {
