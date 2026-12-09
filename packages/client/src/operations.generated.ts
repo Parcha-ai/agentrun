@@ -1568,6 +1568,7 @@ export type Capabilities = {
     meta?: boolean;
     sandbox_only?: boolean;
     runner_only?: boolean;
+    by_default?: boolean;
     available: boolean;
     reason?: string;
     missing?: Array<string>;

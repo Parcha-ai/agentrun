@@ -1496,6 +1496,10 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
+An agent's computer is not the only way it gets a browser: every agentic run on the runner gets the `browser` tool by
+default, beside its computer, where the server holds a browser key, unless the agent sets `browser` to deny ([the
+browser is on by default](#tools)). An agent whose computer is a browser drives that one.
+
 A desktop's and a phone's tools are one set over the computer's groups. With the `ui` group, `computer_observe` returns
 the app window's elements as compact lines (`@e12 button "Save"`), and `computer_act` runs steps on them by ref (press,
 set, click, type, key, scroll, drag, nav), each step saying its route and whether a readback verified it, and the answer
@@ -2727,6 +2731,20 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
+
+**The browser is on by default.** Every agentic run gets `browser` whether its definition names it or not, existing
+agents included, at their next run: nothing is written into a saved definition. `GET /capabilities` marks it
+`by_default: true`. The run's start decides it once and keeps it in the run's launch: the run gets the browser where an
+agent that named it would run it here (the server holds a browser key, the agent's place takes it, its harness binds it),
+and starts without it otherwise, its record saying why (`GET /runs/{run_id}/browser` answers `off` with that `reason`),
+never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
+browses spends nothing on it. To turn it off for an agent, set its permission to deny
+(`"tool_settings": {"browser": {"permission": "deny"}}` in its definition); for every agent, deny it in the server's
+tool settings (`PUT /settings/tools` with `{"browser": {"permission": "deny"}}`). An agent that names `browser` keeps the
+explicit grant: a save warns where the server has no browser key, and a run is refused (`409`) until it does. A
+workflow's model nodes never get it, and an agent whose computer is a browser drives that browser instead. A sandbox
+place does not take the browser yet (`browser` is runner-only), so an agent in a box runs without it and its record says
+so.
 
 A call tool that fails on its own (an unreadable PDF, a model's refusal) fails its call node; inside a `map` with
 `onItemFailure: "collect"` it fails that item, and the other items go on. A cancel or the node's deadline still

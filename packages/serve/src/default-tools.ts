@@ -1,0 +1,78 @@
+// The tools an agentic run gets by default, beside the ones its definition names: each tool the catalog marks `byDefault`
+// (tools.ts: the browser), decided once, at the run's start (runs-over-store.ts startRun), and kept in its launch. Every
+// reader after that (the plane resolved at the start, the claim's run spec on pi and on each CLI harness, the gate, the
+// plane browser's keys, the run-end sweep and GET /runs/{id}/browser) takes the run's tools from runTools, never from
+// the definition alone, so they cannot drift. Nothing is written back into a stored definition: an existing agent gets the
+// default on its next run, and one that names the tool keeps the explicit grant's checks (a warning at its save, a 409 at
+// a run where it cannot run).
+import { DEFAULT_HARNESS } from "./harness.js";
+import { onAdapter } from "./harness-table.js";
+import { permissionOf } from "./tool-gate.js";
+import { adapterBinds } from "./tool-list.js";
+import { isUnavailable, type Pickable, PICKABLE, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { placeRefusal, TOOLS } from "./tools.js";
+
+/** The tools an agentic run gets by default, in the catalog's order (ToolEntry.byDefault). */
+export const BY_DEFAULT: readonly string[] = Object.freeze(Object.keys(TOOLS).filter((name) => TOOLS[name]!.byDefault));
+
+/** A tool a run would have had by default and was not given, with why in words: the run's record says it (its launch,
+ *  GET /runs/{id}/browser for the browser). */
+export type LeftOut = { readonly tool: string; readonly why: string };
+
+/** What a run's start decided of the default tools: those it gets, and those it was not given, with why. */
+export type DefaultTools = { readonly granted: readonly string[]; readonly leftOut: readonly LeftOut[] };
+
+/** The revision as the decision reads it: its kind and the fields of its body that say whether it has a tool. */
+export type DefaultOf = { readonly kind: string; readonly body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly computer?: unknown; readonly harness?: string; readonly model?: string; readonly approvals?: string } };
+
+/** Why a run of `revision` in `place` does not get `tool` by default, or undefined when it does. The same checks an
+ *  explicit grant is held to (runnable.ts blockersOf), in the same order: the place (placeRefusal, the one place rule),
+ *  the harness, then the plane on this server's keys and tool `settings` (`env` with the keys the run carries). */
+function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, capped: boolean): string | undefined {
+  const placed = placeRefusal(tool, place);
+  if (placed) return placed;
+  const harness = revision.body.harness ?? DEFAULT_HARNESS;
+  if (onAdapter(env, harness) && !adapterBinds(tool)) return `${tool} runs on pi here; on ${harness} it is not bound yet`;
+  if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
+  const { body } = revision;
+  const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
+  return isUnavailable(resolved) ? whyUnavailable(resolved) : undefined;
+}
+
+/**
+ * The default tools of a run of `revision` started in `place` on this server: `env` (with the keys the run carries) and
+ * its tool `settings`. Only an agentic revision gets any: a workflow's model nodes never do (the browser is no node's
+ * tool, `nodes: false`). A tool is not a default of a revision that names it (its explicit grant stands), that denies it
+ * (its tool settings, or the server's: the way to turn a default off), or whose computer is that tool (an agent whose
+ * computer is a browser drives it already). Any other is granted where an explicit grant would run here, and left out,
+ * with why, where it would not: never a 409 for a tool its agent did not ask for.
+ */
+export function defaultTools(env: NodeJS.ProcessEnv, revision: DefaultOf, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, { capped = false }: { capped?: boolean } = {}): DefaultTools {
+  if (revision.kind !== "agentic") return { granted: [], leftOut: [] };
+  const { body } = revision;
+  const named = body.tools ?? [];
+  const computerKind = (body.computer as { kind?: unknown } | undefined)?.kind;
+  const granted: string[] = [];
+  const leftOut: LeftOut[] = [];
+  for (const tool of BY_DEFAULT) {
+    if (named.includes(tool) || computerKind === tool) continue;
+    if (permissionOf(tool, settings, (body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
+    const why = leftOutWhy(env, revision, tool, place, settings, capped);
+    if (why === undefined) granted.push(tool);
+    else leftOut.push({ tool, why: `${tool} is on by default, and this run has none: ${why}` });
+  }
+  return { granted, leftOut };
+}
+
+/** The tools a run is granted: its definition's `tools`, then those its start gave it by default (`launch.defaultTools`),
+ *  each once. */
+export const runTools = (tools: readonly string[] | undefined, launch: { readonly defaultTools?: readonly string[] } | undefined): string[] =>
+  [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? [])])];
+
+/** `revision` as its run runs it: its body's `tools` the run's (runTools). The same revision where its start gave it no
+ *  default; applied twice, the same as once. */
+export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[] } | undefined): R {
+  if (!launch?.defaultTools?.length) return revision;
+  const body = (revision.body ?? {}) as { tools?: readonly string[] };
+  return { ...revision, body: { ...body, tools: runTools(body.tools, launch) } };
+}

@@ -367,6 +367,25 @@ describe("tools by default (tools on, Miguel's rule), and whether the agent reac
   });
 });
 
+describe("a runner-only tool by default (the browser: on by default wherever the server marks the place able to run it)", () => {
+  // The server's rule, read from capabilities' runner_only; never a name list of the console's own. It flips when a sandbox
+  // place takes the browser: the server stops marking it runner_only and a sandbox agent starts with it ticked.
+  const offers = toolOffers([
+    { name: "read", available: true, harnesses: ["pi", "codex"] },
+    { name: "browser", available: true, runner_only: true, harnesses: ["pi", "codex"] },
+    { name: "shot", available: true, runner_only: true, harnesses: ["pi"] },
+  ]);
+  it("ticks it for a new agent on the runner", () => {
+    expect(defaultTools("pi", offers, { mode: "runner" }, new Set())).toEqual(["read", "browser", "shot"]);
+    expect(defaultTools("pi", offers, undefined, new Set())).toEqual(["read", "browser", "shot"]);
+  });
+  it("leaves it unticked in a sandbox place, by the server's runner_only mark and not by its name", () => {
+    expect(defaultTools("pi", offers, { mode: "sandbox", box: "daytona" }, new Set())).toEqual(["read"]);
+    const unmarked = toolOffers([{ name: "read", available: true, harnesses: ["pi"] }, { name: "browser", available: true, harnesses: ["pi"] }]);
+    expect(defaultTools("pi", unmarked, { mode: "sandbox", box: "daytona" }, new Set())).toEqual(["read", "browser"]);
+  });
+});
+
 describe("toolOffers, a tool object that doesn't say whether it's available", () => {
   it("reads it as available: only an explicit false makes a tool unavailable", () => {
     // No `harnesses` served: no harness runs it here.

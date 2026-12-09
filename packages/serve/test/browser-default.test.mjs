@@ -1,0 +1,180 @@
+// The browser by default: an agentic run whose agent does not name `browser` gets it anyway (default-tools.ts), decided at
+// the run's start and kept in its launch, where an explicit grant would run here (its place takes it, the plane resolves a
+// vendor on this server's keys, its harness binds it) and its agent does not deny it. One it can't be given starts without
+// it, and its record says why (the launch's tools_left_out, GET /runs/{id}/browser's reason): never a 409 for a tool the
+// agent did not ask for. An agent that names it keeps the explicit grant's checks. A workflow's model nodes never get it.
+// Every reader of the run's tools takes the launch's (runTools): a pi run started through the API browses with it, and the
+// CLI spec Codex and Claude Agents run on lists the browser's tools for a run its start gave the browser by default. No network: the browser is the faux one.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { specFor, toolNames } from "./runner-spec-support.mjs";
+import { agent, answerFlow, follow, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
+
+const { BY_DEFAULT, defaultTools, runRevision, runTools } = await import("../dist/default-tools.js");
+const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
+const { runBrowserState } = await import("../dist/run-reads-over-store.js");
+const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+const { TOOLS } = await import("../dist/tools.js");
+const { blockersOf } = await import("../dist/runnable.js");
+
+const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
+/** Test keys, no real ones. */
+const BB = { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" };
+const KEYS = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "AGENTRUN_SEAL_KEY", "FAUX_BROWSER_LOG"];
+const RUNNER = { mode: "runner" };
+const SANDBOX = { mode: "sandbox", box: "docker" };
+/** An agent with a shell and a file reader that says nothing of the browser. */
+const PLAIN = { kind: "agentic", body: { instructions: "Answer.", tools: ["bash", "read"] } };
+const BROWSER_TOOLS = ["snapshot", "run", "screenshot", "browser_read", "browser_release", "browser_relaunch", "browser_request_handoff", "browser_downloads", "browser_upload"];
+const NO_KEY = /^browser is on by default, and this run has none: it needs .*BROWSERBASE_API_KEY.*KERNEL_API_KEY/;
+
+test("the browser is the one tool on by default, and capabilities' catalog says so", () => {
+  assert.deepEqual(BY_DEFAULT, ["browser"]);
+  assert.equal(TOOLS.browser.byDefault, true);
+  assert.equal(TOOLS.browser.nodes, false, "no workflow model node takes it");
+});
+
+test("an agent that names no browser gets it by default on the runner, on this server's keys", () => {
+  assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, {}), { granted: ["browser"], leftOut: [] });
+  // On every harness that binds it: pi, and the CLI harnesses, which take it as host tools.
+  for (const harness of ["pi", "codex", "claude-agent"]) assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, harness } }, RUNNER, {}).granted, ["browser"], harness);
+  // Kernel's key alone is a browser too.
+  assert.deepEqual(defaultTools({ KERNEL_API_KEY: "fake-test-key" }, PLAIN, RUNNER, {}).granted, ["browser"]);
+});
+
+test("denied, it is off: the agent's own setting or the server's, with nothing to say of it", () => {
+  const denied = { ...PLAIN, body: { ...PLAIN.body, toolSettings: { browser: { permission: "deny" } } } };
+  assert.deepEqual(defaultTools(BB, denied, RUNNER, {}), { granted: [], leftOut: [] });
+  assert.deepEqual(defaultTools(BB, PLAIN, RUNNER, { browser: { permission: "deny" } }), { granted: [], leftOut: [] }, "the server's deny");
+});
+
+test("with no browser key the run gets none, and why is kept in words", () => {
+  const { granted, leftOut } = defaultTools({}, PLAIN, RUNNER, {});
+  assert.deepEqual(granted, []);
+  assert.equal(leftOut.length, 1);
+  assert.equal(leftOut[0].tool, "browser");
+  assert.match(leftOut[0].why, NO_KEY);
+  // A vendor picked whose key is missing: that vendor's words, never the other vendor.
+  const picked = defaultTools(BB, PLAIN, RUNNER, { browser: { provider: "kernel" } });
+  assert.deepEqual(picked.granted, []);
+  assert.match(picked.leftOut[0].why, /kernel is picked, and it needs .*KERNEL_API_KEY/);
+});
+
+test("a workflow never gets it: its model nodes take no browser", () => {
+  assert.deepEqual(defaultTools(BB, { kind: "workflow", body: { workflow: answerFlow(), tools: [] } }, RUNNER, {}), { granted: [], leftOut: [] });
+});
+
+test("an agent that names it, or whose computer is a browser, has it already: no default, and the explicit grant's checks stand", async () => {
+  const named = { ...PLAIN, body: { ...PLAIN.body, tools: ["read", "browser"] } };
+  assert.deepEqual(defaultTools({}, named, RUNNER, {}), { granted: [], leftOut: [] }, "its own grant, not the default");
+  assert.deepEqual(defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, tools: ["read"], computer: { kind: "browser", provider: "browserbase" } } }, RUNNER, {}), { granted: [], leftOut: [] });
+  // Named, with no key: the save warns and a run is refused, as before (runnable.ts), never started without it.
+  const blockers = await blockersOf({}, { kind: "agentic", instructions: "Answer.", tools: ["read", "browser"], place: RUNNER }, {}, { offers: [{ id: "pi", available: true }] });
+  assert.ok(blockers.some((b) => b.field === "definition.tools[1]" && b.host === true && /The tool browser does not run here on pi: it needs/.test(b.message)), JSON.stringify(blockers));
+});
+
+test("a sandbox place does not take the browser today, by the same rule an explicit grant is refused by (tools.ts placeRefusal)", async () => {
+  // This flips when a sandbox place takes the browser (the runner-only rule lifted): placeRefusal is the one rule both
+  // read, so the default widens to sandbox agents with no change here. Then this test says granted: ["browser"].
+  const { granted, leftOut } = defaultTools(BB, PLAIN, SANDBOX, {});
+  assert.deepEqual(granted, []);
+  assert.deepEqual(leftOut.map((one) => one.tool), ["browser"]);
+  assert.match(leftOut[0].why, /^browser is on by default, and this run has none: browser does not run in a sandbox place yet/);
+  const blockers = await blockersOf(BB, { kind: "agentic", instructions: "Answer.", tools: ["browser"], place: SANDBOX }, {}, { offers: [{ id: "pi", available: true }] });
+  const refusal = blockers.find((b) => b.field === "definition.tools[0]");
+  assert.equal(refusal.message, `${leftOut[0].why.replace(/^browser is on by default, and this run has none: /, "")}. Give it to an agent whose place is the runner.`, "the same words as the explicit grant's refusal");
+});
+
+test("a run's tools are its definition's and its start's defaults, each once; its launch keeps both and reads them back", () => {
+  assert.deepEqual(runTools(["read"], { defaultTools: ["browser"] }), ["read", "browser"]);
+  assert.deepEqual(runTools(undefined, { defaultTools: ["browser"] }), ["browser"]);
+  assert.deepEqual(runTools(["read", "browser"], { defaultTools: ["browser"] }), ["read", "browser"]);
+  assert.deepEqual(runTools(["read"], undefined), ["read"]);
+  const row = { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"] } };
+  assert.equal(runRevision(row, {}), row, "no default: the same revision");
+  const once = runRevision(row, { defaultTools: ["browser"] });
+  assert.deepEqual(once.body.tools, ["read", "browser"]);
+  assert.deepEqual(runRevision(once, { defaultTools: ["browser"] }).body.tools, ["read", "browser"], "applied twice, the same");
+  assert.deepEqual(row.body.tools, ["read"], "the stored revision is not changed");
+  const launch = { input: {}, title: "t", place: RUNNER, defaultTools: ["browser"], toolsLeftOut: [{ tool: "web_search", why: "words" }] };
+  const read = readLaunchBody(JSON.parse(JSON.stringify(launchBody(launch))));
+  assert.deepEqual([read.defaultTools, read.toolsLeftOut], [["browser"], [{ tool: "web_search", why: "words" }]]);
+});
+
+// ---- the run's start, through the API -------------------------------------------------------------------------------
+
+test("through the API: an existing agent that names no browser gets it at its next run on a server with a browser key, and browses; one that denies it gets none", { timeout: 90_000 }, async (t) => {
+  const log = join(await scratch(t), "browser.jsonl");
+  await writeFile(log, "");
+  withEnv(t, { ...BB, AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), FAUX_BROWSER_LOG: log }, KEYS);
+  const { api, store } = await serve(t, { fauxBrowser: FAUX_BROWSER });
+  assert.equal((await api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "browser").by_default, true, "capabilities say it is on by default");
+  assert.equal((await api("POST", "/agents", agent("plain", { instructions: "Answer.", tools: ["read"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("off", { instructions: "Answer.", tools: ["read"], tool_settings: { browser: { permission: "deny" } } }))).status, 201);
+  const run = async (id) => {
+    const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Browse the example page." } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed", "failed"]);
+    const { body } = await store.runs.launch(started.body.run_id);
+    return { body, view: (await api("GET", `/runs/${started.body.run_id}`)).body };
+  };
+  const plain = await run("plain");
+  assert.deepEqual(plain.body.default_tools, ["browser"], "its launch keeps the default it got");
+  assert.equal(plain.body.plane.browser, "browserbase", "its plane resolved the browser on the server's keys");
+  assert.match(plain.view.result.final_answer, /The answer is forty-two\. This browser is browserbase's\./, "it browsed");
+  const ops = (await readFile(log, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).op);
+  assert.ok(ops.includes("create") && ops.includes("release"), JSON.stringify(ops));
+  // The agent's definition is as it was saved: nothing was written back.
+  assert.deepEqual((await api("GET", "/agents/plain")).body.definition.tools, ["read"]);
+  const off = await run("off");
+  assert.equal(off.body.default_tools, undefined, "denied: no default");
+  assert.equal(off.body.tools_left_out, undefined, "an opt-out is no drop");
+  assert.equal(off.body.plane?.browser, undefined);
+  assert.doesNotMatch(off.view.result?.final_answer ?? "", /This browser is/);
+});
+
+test("through the API: with no browser key the run starts all the same, without it, and its record says why", { timeout: 90_000 }, async (t) => {
+  withEnv(t, {}, KEYS);
+  const { api, store } = await serve(t, { fauxBrowser: FAUX_BROWSER });
+  assert.equal((await api("POST", "/agents", agent("plain", { instructions: "Answer.", tools: ["read"] }))).status, 201);
+  const started = await api("POST", "/agents/plain/runs", { input: { content: "Say hello." } });
+  assert.equal(started.status, 202, `no 409 for a tool the agent never asked for: ${JSON.stringify(started.body)}`);
+  await follow(api, started.body.run_id, ["completed"]);
+  const { body } = await store.runs.launch(started.body.run_id);
+  assert.equal(body.default_tools, undefined);
+  assert.equal(body.plane?.browser, undefined, "no browser in its plane");
+  assert.deepEqual(body.tools_left_out.map((one) => one.tool), ["browser"]);
+  assert.match(body.tools_left_out[0].why, NO_KEY);
+  const state = await runBrowserState(store, started.body.run_id, { env: process.env });
+  assert.deepEqual(state, { state: "off", reason: body.tools_left_out[0].why }, "the run's browser says why it has none");
+});
+
+// ---- the run spec on each harness -----------------------------------------------------------------------------------
+
+/** The run's one ledger, as the adapter loop hands it: a booking on it is what the browser is bound with (browserListed). */
+const LEDGER = { paid: { admit: async () => {}, settle: async () => {} } };
+const DEAD = "http://127.0.0.1:9";
+const linked = async (_server, _seal, dir) => linkHarnesses(dir);
+// pi carries the browser as its own native extension, installed when its session opens, so its spec lists no browser
+// tool before then: the run through the API above is pi's (the default harness), offered the browser and browsing with it.
+const HARNESSES = {
+  codex: { before: linked, build: cliRunSpecFromLaunch, body: { harness: "codex" }, launch: { harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } }, env: { AGENT_MODEL_BASE_URL: `${DEAD}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL_PRICE: "1,2,0.5" } },
+  "claude-agent": { before: linked, build: cliRunSpecFromLaunch, body: { harness: "claude-agent" }, launch: { harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-opus-5-5" } }, env: { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: DEAD } },
+};
+
+for (const [name, given] of Object.entries(HARNESSES)) {
+  test(`${name}: a run its start gave the browser by default lists the browser's tools; one whose start did not lists none`, { timeout: 120_000 }, async (t) => {
+    const spec = async (launch) => {
+      const { spec: built } = await specFor(t, { ...given, body: { ...given.body, tools: ["bash", "read"] }, launch: { ...given.launch, plane: { browser: "browserbase" }, ...launch }, keys: BB, ledger: LEDGER });
+      t.after(() => built.release?.());
+      return toolNames(built);
+    };
+    const on = await spec({ defaultTools: ["browser"] });
+    for (const tool of ["snapshot", "run", "screenshot", "browser_read"]) assert.ok(on.some((one) => one === tool || one.endsWith(`__${tool}`)), `${tool} is offered: ${JSON.stringify(on)}`);
+    const off = await spec({});
+    assert.ok(!off.some((one) => BROWSER_TOOLS.some((tool) => one === tool || one.endsWith(`__${tool}`))), `no browser tool without the default: ${JSON.stringify(off)}`);
+  });
+}

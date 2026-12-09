@@ -14,6 +14,7 @@ import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
+import type { LeftOut } from "./default-tools.js";
 import type { ToolQuota } from "./tool-quotas.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
@@ -64,6 +65,12 @@ export interface RunLaunch {
   readonly ceilingUsd?: number;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
+  /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
+   *  tools takes both (runTools). */
+  readonly defaultTools?: readonly string[];
+  /** The default tools its start could not give it, each with why in words (default-tools.ts): the run starts without
+   *  them, and its record says so. */
+  readonly toolsLeftOut?: readonly LeftOut[];
   /** Whether a person can answer a tool call's approval for this run. */
   readonly approvers?: boolean;
   /** The documents directory a workflow's reads are rooted at, when the server gives one. */
@@ -269,6 +276,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
+    ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
+    ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
@@ -357,6 +366,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
+    ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
+    ...(readLeftOut(stored.tools_left_out) ? { toolsLeftOut: readLeftOut(stored.tools_left_out)! } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
@@ -447,3 +458,10 @@ const SEED_FAILURES: readonly string[] = ["unreadable", "not_copied", "other_dis
 /** A learning start with no seed (no commit of main, runs-over-store.ts learningStartFor): the run learns nothing, is
  *  never asked what to keep, and so is never told it learns. Why is its `seedFailed`, when its start records one. */
 export const seedFailed = (start: NonNullable<RunLaunch["learning"]>): boolean => start.seed === null;
+
+/** A launch's stored `tools_left_out`: each entry a tool and why, both text; undefined for none, or one not in that shape. */
+function readLeftOut(stored: unknown): LeftOut[] | undefined {
+  if (!Array.isArray(stored) || stored.length === 0) return undefined;
+  const read = stored.filter((one): one is LeftOut => isObject(one) && typeof one.tool === "string" && typeof one.why === "string");
+  return read.length === stored.length ? read.map((one) => ({ tool: one.tool, why: one.why })) : undefined;
+}
