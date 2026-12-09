@@ -28,7 +28,9 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
+const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, startCodexStateSeed } = await import("../dist/adapters.js");
+const { heldFor } = await import("../dist/runner/run-child-host.js");
+const { setHeld } = await import("../dist/runner/held.js");
 const { settingFor: claudeLoginSetting } = await import("../dist/claude-login.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
@@ -152,8 +154,8 @@ const OWN_MACHINE = () => ({});
  *  working directory (the run's scratch). OpenCode on its stand-in: building its adapter starts nothing. `archil`: Mode 2
  *  over that disk fake, Archil's control plane the fake as a fetch function (`control`: no port, every request recorded). `env`: more of the
  *  runner's environment; `model`: the launch's model; `crashed`: a first claim died with its folder in place (deadClaim);
- *  `body`: more of the revision's body. */
-async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills } = {}) {
+ *  `body`: more of the revision's body. `ownProcess`: build through the runner-held seam, as a per-run process does. */
+async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills, ownProcess = false } = {}) {
   const control = archil ? archilControlFetch() : undefined;
   // A second net: in Mode 2, any fetch to a host other than this machine's loopback is refused and recorded (`outbound`).
   const outbound = [];
@@ -174,8 +176,11 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let built;
   let harnessRun;
+  let childHeld;
   t.after(async () => {
     await built?.release?.().catch(() => {});
+    await childHeld?.release().catch(() => {});
+    if (ownProcess) setHeld(undefined);
     await harnessRun?.close(ctx).catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
@@ -201,9 +206,30 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   let models = createModels();
   harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
-  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
+  const heldCalls = { codexStateSeed: 0 };
+  if (ownProcess) {
+    childHeld = heldFor(
+      { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, serverFacts: OWN_MACHINE, ...given },
+      { claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch, revision: { kind: "agentic", body: { instructions: "Answer.", harness, tools: ["read", "write", "bash"], ...body } }, claimed: {} },
+      heldRedactor((text) => text),
+      () => {},
+    );
+    const held = childHeld.held;
+    setHeld(new Proxy(held, {
+      get(target, name) {
+        if (name !== "codexStateSeed") return Reflect.get(target, name);
+        return async () => {
+          heldCalls.codexStateSeed += 1;
+          const seed = await target.codexStateSeed();
+          assert.ok(seed?.files?.length, "the runner hands its held Codex seed to the claim");
+          return seed;
+        };
+      },
+    }));
+  }
+  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: ownProcess ? undefined : SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
   built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
-  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store };
+  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store, heldCalls };
 }
 
 /** The shared computerForClaim(launch, store, deps), stood in for a runner place: no computer, and its release counted.
@@ -275,8 +301,9 @@ async function descendantPid(matches) {
 async function captureOpenCode(t, row, options = {}) {
   const gateway = await responsesGateway(t, "unused");
   const key = `not-a-secret-${row.replaceAll("/", "-")}`;
-  const trace = join(process.env.TMPDIR ?? tmpdir(), `opencode-start-${row.replaceAll("/", "-")}.jsonl`);
-  rmSync(trace, { force: true });
+  const traceDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "opencode-start-"));
+  t.after(() => rmSync(traceDir, { recursive: true, force: true }));
+  const trace = join(traceDir, "trace.jsonl");
   const made = await specOn(t, "opencode", {
     ...options,
     env: {
@@ -297,8 +324,9 @@ async function captureOpenCode(t, row, options = {}) {
 async function captureCodex(t, row, options = {}) {
   const gateway = await responsesGateway(t, "unused");
   const key = `not-a-secret-${row.replaceAll("/", "-")}`;
-  const trace = join(process.env.TMPDIR ?? tmpdir(), `codex-start-${row.replaceAll("/", "-")}.jsonl`);
-  rmSync(trace, { force: true });
+  const traceDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codex-start-"));
+  t.after(() => rmSync(traceDir, { recursive: true, force: true }));
+  const trace = join(traceDir, "trace.jsonl");
   const made = await specOn(t, "codex", {
     ...options,
     env: {
@@ -363,17 +391,25 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     await captureStart(t, made, {
       row: "claude-agent/login-clock-zone",
       pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),
-      secrets: [key, `${key}-refresh`], replacements: [[fake.url, "<provider>"]],
+      secrets: [key, `${key}-refresh`, `not-a-secret-${"gateway"}`], replacements: [[fake.url, "<provider>"]],
     });
   });
 
   await t.test("a Codex claim through the state-seed production path", async (t) => {
     const gateway = await responsesGateway(t, "unused", { hold: true });
     const key = `not-a-secret-${"codex-seed-matrix"}`;
+    let seeding;
     const made = await specOn(t, "codex", {
       env: { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: key, [CODEX_STANDIN_ENV]: undefined },
       prepare: (data) => linkHarnesses(data),
+      configure: async ({ dir }) => {
+        seeding = startCodexStateSeed(dir, {}, () => {}, { runsAs: "process" });
+        await seeding.ready();
+      },
+      ownProcess: true,
     });
+    t.after(() => seeding?.stop());
+    assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
     await captureStart(t, made, {
       row: "codex/state-seed-path",
       pidOf: () => descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => ""))),
