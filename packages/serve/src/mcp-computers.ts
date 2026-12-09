@@ -725,7 +725,7 @@ function routeTools(download: Download): Tool[] {
     {
       name: "computers_volume_delete", title: "Delete a named volume", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: "Deletes a named volume and every file in it on its provider (DELETE /v2/computers/volumes/{name}); it can't be undone. Refused (409 volume_in_use, details.ids) while a computer not ended mounts it: release that computer first.",
-      inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string", description: "The volume's name, as computers_volumes lists it." } } },
+      inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string", maxLength: MAX_ASKED_NAME, description: "The volume's name, as computers_volumes lists it." } } },
       run: async (args, context) => resultOf(await context.call({ method: "DELETE", path: `/computers/volumes/${id(text(args, "name"))}` })),
       late: () => "Its delete may have landed: read computers_volumes, which no longer lists it once it is deleted.",
     },
