@@ -100,20 +100,20 @@ test("race show names a label no run carries", { timeout: 120_000 }, async (t) =
   assert.match(out.err, /No lane carries the label race:never-raced/);
 });
 
-test("a lane's tools are a new agent's here: its harness's available tools, no call-only or host (meta) one, the browser only on the runner, bash on the runner only where its shell runs it", () => {
+test("a lane's tools are a new agent's here: its harness's available tools, no call-only or host (meta) one, the browser in the box and on the runner, bash on the runner only where its shell runs it", () => {
   const tools = [
     { name: "read", available: true, harnesses: ["pi", "codex"] },
     { name: "web_search", available: false, harnesses: ["pi"] },
     { name: "fetch_call", available: true, call_only: true, harnesses: ["pi"] },
     { name: "tools_search", available: true, meta: true, harnesses: ["pi"] },
     { name: "write", harnesses: ["pi"] },
-    { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
+    { name: "browser", available: true, harnesses: ["pi"] },
     { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
     { name: "bash_background", available: true, sandbox_only: true, harnesses: ["pi"] },
   ];
   const box = { tools, places: { default_place: { mode: "sandbox", box: "docker" } } };
   const runner = { tools, places: { default_place: { mode: "runner" } } };
-  assert.deepEqual(laneTools("pi", box, undefined), ["read", "write", "bash", "bash_background"]);
+  assert.deepEqual(laneTools("pi", box, undefined), ["read", "write", "browser", "bash", "bash_background"]);
   assert.deepEqual(laneTools("pi", runner, { kinds: [{ kind: "none" }] }), ["read", "write", "browser"]);
   assert.deepEqual(laneTools("pi", runner, { kinds: [{ kind: "none", shell: "local" }] }), ["read", "write", "browser", "bash"]);
   assert.deepEqual(laneTools("codex", box, undefined), ["read"]);

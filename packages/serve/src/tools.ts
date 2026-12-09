@@ -254,9 +254,6 @@ export type ToolEntry = {
   callOnly?: true;
   /** Only an agent whose place is a sandbox may name it: it runs in the box (runnable.ts). */
   sandboxOnly?: true;
-  /** No agent whose place is a sandbox may name it: it writes the run's work/ from this machine by paths a box's command
-   *  could turn through a link (runnable.ts). */
-  runnerOnly?: true;
   /** On the runner, before the intent of a call its setting allows: why this call asks a person anyway, in words (shown
    *  on its approval), or nothing. No setting lifts it; where no one can approve, the call is refused in those words. */
   asks?(args: Record<string, unknown>, ctx: AskContext): Promise<string | undefined>;
@@ -537,8 +534,11 @@ const browserTool: ToolEntry = {
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
   workspaceOrComputer: true,
-  // It saves files into work/ from this server (its downloads, its evidence), outside any box.
-  runnerOnly: true,
+  // It runs on the runner in every place, a sandbox's included: its vendor's keys stay on the runner (run-secrets.ts
+  // SERVER_ONLY), and every file it writes or reads in the run's work/ (its evidence, a screenshot's save_as, its
+  // downloads, an upload's pick) goes through the run's filed Workspace (evidenceIn, uploadsFrom, downloadsInto, below),
+  // never by a path of this machine: in Mode 1 the run's folder walked from its held handle with no link followed
+  // (workspace/local.ts), which a Docker box binds and so may fill with links; in Mode 2 the computer's own file calls.
   bind: async (host) => {
     const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { browserServerOf, claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
@@ -1117,7 +1117,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

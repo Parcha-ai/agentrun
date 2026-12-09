@@ -1075,12 +1075,11 @@ test("pickComputer takes the first entry this server meets: shell where it has o
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell", "none"], tools: ["read", "web_fetch", "bash"] }, docker).note, null, "bash runs in it");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell"] }, docker).note, null, "no tools named: it gets the shell's own");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell"], tools: ["web_search", "web_fetch"] }, exec).note, null, "Archil's exec starts nothing until a command asks");
-  // A runner-only tool (browser) cannot run in a box: where the shell is a sandbox, the list falls to its next entry, in words.
+  // The browser runs beside a box (on the runner, its files through the run's Workspace): a package with it and bash takes
+  // the sandbox, as one with bash alone does, and on Archil's exec too.
   const browsing = pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, docker);
-  assert.equal(browsing.entry, "none");
-  assert.deepEqual(browsing.computer, { kind: "none" });
-  assert.match(browsing.note, /The docker sandbox runs browser nowhere, so the agent was made with the template's next choice, no computer/);
-  assert.match(pickComputer({ name: "surfer", computer: ["shell"], tools: ["browser"] }, docker).refused, /needs a shell, and the docker sandbox runs browser nowhere/);
+  assert.deepEqual([browsing.entry, browsing.computer, browsing.dropped, browsing.note], ["shell", { kind: "sandbox", provider: "docker" }, [], null]);
+  assert.equal(pickComputer({ name: "surfer", computer: ["shell"], tools: ["browser"] }, docker).entry, "shell", "the browser alone in a box: taken, its note that no tool runs in it");
   assert.equal(pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, exec).entry, "shell", "Archil's exec is no sandbox: the browser runs on the runner beside it");
   // compiled writes the pick: its computer, the tools less those dropped, and no bash policy without bash.
   const reader = readPackage(join(REVIEW));

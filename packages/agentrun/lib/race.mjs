@@ -23,9 +23,8 @@ const MIN_LANES = 2;
 const MAX_LANES = 4;
 /** Every lane's instructions, as the console's: the task itself is the run's input, the same on every lane. */
 const LANE_INSTRUCTIONS = "Do the task you are given.";
-/** The tools a run on the runner never names (the browser runs only there) and those it names only where its run
- *  shell runs them: the console's (agentForm.ts RUNNER_ONLY, SANDBOX_ONLY; place.ts RUNNER_SHELL). */
-const RUNNER_ONLY = new Set(["browser"]);
+/** The box-only tools a run on the runner names only where its run shell runs them: the console's (agentForm.ts
+ *  SANDBOX_ONLY; place.ts RUNNER_SHELL). */
 const RUNNER_SHELL = new Set(["bash"]);
 /** A label's words: what a run label's value takes, and a race's page names. */
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -60,7 +59,7 @@ export function laneOf(text) {
 /** A new agent's tools on this server for `harness`, as the console's race form gives a lane (lib/race.ts laneKit): every
  *  tool its harness runs here that is available (agentForm.ts toolOffers: unless it says it is not), never a workflow's
  *  call-only one, nor a host tool over the run's own (`meta`: tools_search, tools_call, codemode; no grant). Where the server's default place is a
- *  box, a runner-only tool is left out; on the runner, a box-only tool is kept only where the runner's own shell runs it
+ *  box, every one of them (the browser runs beside the box); on the runner, a box-only tool is kept only where the runner's own shell runs it
  *  (GET /computers, the computer none's `shell`: "local"). */
 export function laneTools(harness, capabilities, computers) {
   const offers = Array.isArray(capabilities?.tools) ? capabilities.tools : [];
@@ -69,7 +68,7 @@ export function laneTools(harness, capabilities, computers) {
   const shell = none?.shell === "local" ? RUNNER_SHELL : new Set();
   return offers
     .filter((t) => t && typeof t.name === "string" && t.available !== false && !t.call_only && t.meta !== true && Array.isArray(t.harnesses) && t.harnesses.includes(harness))
-    .filter((t) => (sandbox ? !RUNNER_ONLY.has(t.name) && !t.runner_only : !t.sandbox_only || shell.has(t.name)))
+    .filter((t) => sandbox || !t.sandbox_only || shell.has(t.name))
     .map((t) => t.name);
 }
 

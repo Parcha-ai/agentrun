@@ -138,17 +138,17 @@ export function capOf(text: string | undefined): { ok: true; value: number | und
 
 /** One tool the server offers (`GET /v2/capabilities` `tools`): whether it can run here, what it lacks, what it does
  *  (`summary`), and, when the server says, which harnesses run it. */
-export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; /** Only an agent whose place is the runner (on the server) names it (capabilities' `runner_only`: the browser). */ runner_only?: true; nodes?: boolean };
+export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; nodes?: boolean };
 
 export function toolOffers(raw: unknown): ToolOffer[] {
   return (Array.isArray(raw) ? raw : []).flatMap((t): ToolOffer[] => {
     if (!t || typeof t !== "object" || typeof (t as { name?: unknown }).name !== "string") return [];
     // A host tool over the run's own tools (capabilities' `meta`: tools_search, tools_call, codemode) is no grant: Settings → Tools sets it.
     if ((t as { meta?: unknown }).meta === true) return [];
-    const { name, available, summary, blurb, missing, reason, harnesses, call_only, sandbox_only, runner_only, nodes } = t as { name: string; available?: boolean; summary?: unknown; blurb?: unknown; missing?: string[]; reason?: unknown; harnesses?: string[]; call_only?: unknown; sandbox_only?: unknown; runner_only?: unknown; nodes?: unknown };
+    const { name, available, summary, blurb, missing, reason, harnesses, call_only, sandbox_only, nodes } = t as { name: string; available?: boolean; summary?: unknown; blurb?: unknown; missing?: string[]; reason?: unknown; harnesses?: string[]; call_only?: unknown; sandbox_only?: unknown; nodes?: unknown };
     return [{
       name, available: available !== false, ...(typeof summary === "string" && summary ? { summary } : {}), ...(typeof blurb === "string" && blurb.trim() ? { blurb: blurb.trim() } : {}), ...(missing?.length ? { missing } : {}), ...(typeof reason === "string" && reason ? { reason } : {}), harnesses: Array.isArray(harnesses) ? harnesses : [],
-      ...(call_only === true ? { call_only: true as const } : {}), ...(sandbox_only === true ? { sandbox_only: true as const } : {}), ...(runner_only === true ? { runner_only: true as const } : {}), ...(typeof nodes === "boolean" ? { nodes } : {}),
+      ...(call_only === true ? { call_only: true as const } : {}), ...(sandbox_only === true ? { sandbox_only: true as const } : {}), ...(typeof nodes === "boolean" ? { nodes } : {}),
     }];
   });
 }
@@ -194,53 +194,47 @@ export function toolsOnSwitch(harness: string, tools: readonly string[], held: r
 /** Why `tool` cannot be ticked on an agent whose definition names `place`: a sandbox-only tool (bash) runs in a box, and
  *  the agent's place is the runner (unless it is one of `runnerShell`, those the agent's run shell runs there, as its
  *  computer is: computers.ts runnerShellOf), or it has none (null: the server has no default place, so a box is to be
- *  chosen); a runner-only one (the browser) runs on the server, and the agent's place is a box. Undefined when it can be
- *  ticked. */
+ *  chosen). Undefined when it can be ticked. */
 export const sandboxReason = (tool: ToolOffer, place: unknown, runnerShell: ReadonlySet<string>): string | undefined => {
   const where = place as { mode?: unknown; box?: unknown } | null | undefined;
   if (tool.sandbox_only && where === null) return "Sandbox-only: it runs in a box, and this agent has no place yet: choose a box under Where it runs";
   if (tool.sandbox_only && where?.mode !== "sandbox" && !runnerShell.has(tool.name)) return "Sandbox-only: it runs in a box, and this agent's place is the runner";
-  if (tool.runner_only && where?.mode === "sandbox") return `Server-only: it runs on the server, and this agent's place is ${typeof where.box === "string" && where.box ? `the ${where.box} box` : "a box"}`;
   return undefined;
 };
 
-/** The tools the server refuses in a sandbox place (serve's runnable.ts, `runnerOnly`; capabilities' `runner_only`, which
- *  a tool card reads): the browser, which files the run's work/ from the server by path. The place helpers below take
- *  tool names alone, so they keep the server's rule here. */
-const RUNNER_ONLY: ReadonlySet<string> = new Set(["browser"]);
 /** The tools that run only in a box (serve's tools.ts, `sandboxOnly`; capabilities' `sandbox_only`): bash and the
  *  background tools. A revision with no place gets the box only when it names one. */
 const SANDBOX_ONLY: ReadonlySet<string> = new Set(["bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]);
 
 /** Where a revision that names no place runs, as the server resolves it at each run: this mirrors the server's
- *  defaultPlaceOf (packages/serve/src/place.ts), which the server does not report per revision. The runner for a workflow,
- *  for one whose tools need no shell, and for one that names a tool that runs only there (the browser); else this
+ *  defaultPlaceOf (packages/serve/src/place.ts), which the server does not report per revision. The runner for a workflow
+ *  and for one whose tools need no shell; else this
  *  server's default_place, null where it has none (the server refuses such a revision's save and its run: it names a box
  *  or the runner). The editor's picker and its tool checks both read it, so they agree with the server and with each
  *  other. */
 export const defaultPlaceOf = (workflow: boolean, tools: readonly string[], places: Places | null | undefined): Place | null =>
-  workflow || tools.some((tool) => RUNNER_ONLY.has(tool)) || !tools.some((tool) => SANDBOX_ONLY.has(tool)) || !places ? { mode: "runner" } : places.defaultPlace;
+  workflow || !tools.some((tool) => SANDBOX_ONLY.has(tool)) || !places ? { mode: "runner" } : places.defaultPlace;
 
 /** Where an agent's current revision runs: its own place, else where the server resolves one that names none
  *  (defaultPlaceOf), with `byDefault` saying so; a null place where the server has no default for it (none to run in).
- *  Undefined for a revision that names no place while the server's places are not read yet (and it names a shell tool and
- *  no runner-only one), whose place is not known. The agent page's fact and the Learning tab's host-bash line both read
+ *  Undefined for a revision that names no place while the server's places are not read yet (and it names a shell tool),
+ *  whose place is not known. The agent page's fact and the Learning tab's host-bash line both read
  *  it. */
 export function runsWhere(agent: Pick<Agent, "kind" | "definition">, places: Places | null | undefined): { place: Place | null; byDefault: boolean } | undefined {
   const own = placeOf(agent.definition.place);
   if (own) return { place: own, byDefault: false };
   const workflow = agent.kind === "workflow";
   const tools = agent.definition.tools ?? [];
-  if (!workflow && !tools.some((tool) => RUNNER_ONLY.has(tool)) && tools.some((tool) => SANDBOX_ONLY.has(tool)) && !places) return undefined;
+  if (!workflow && tools.some((tool) => SANDBOX_ONLY.has(tool)) && !places) return undefined;
   return { place: defaultPlaceOf(workflow, tools, places), byDefault: true };
 }
 
 /** A new agent's tools: on by default, every tool its harness runs here that the server can run now. In a sandbox `place`
- *  (the server's default for a new agent, where it has a box) a sandbox-only one (bash) too, and never a runner-only one
- *  (browser); on the runner, a sandbox-only one only where the agent's run shell runs it there (`runnerShell`:
+ *  (the server's default for a new agent, where it has a box) a sandbox-only one (bash) too, the browser beside it; on the
+ *  runner, a sandbox-only one only where the agent's run shell runs it there (`runnerShell`:
  *  computers.ts runnerShellOf, bash on Archil's exec in Mode 2), since in Mode 1 the runner has no shell. */
 export const defaultTools = (harness: string, offers: ToolOffer[], place: Place | undefined, runnerShell: ReadonlySet<string>) =>
-  toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" ? !RUNNER_ONLY.has(t.name) : !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
+  toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" || !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
 
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities
  *  mark no tool as one, so they are named here. */
