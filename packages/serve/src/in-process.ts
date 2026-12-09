@@ -93,6 +93,9 @@ export function inProcess(route: Route, caller: IncomingMessage, requestId: stri
       if (!res.writableEnded && !res.destroyed) throw new Error(`${call.method} ${target} gave no answer`);
       await res.settled;
     } catch (error) {
+      // Closed, as a socket's response is once its request fails: what waits on its close (a read's place in flight,
+      // load-shed.ts) is let go.
+      res.destroy();
       // The same answer the HTTP route gives (answerOf): a store busy or past a write's deadline is home_busy, never 500.
       const known = answerOf(error);
       if (logged(error)) {

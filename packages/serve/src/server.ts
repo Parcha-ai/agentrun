@@ -94,7 +94,7 @@ import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startServerGauge } from "./server-gauge.js";
-import { LoadShed, type ShedLane, type ShedSettings, shedSettingsOf } from "./load-shed.js";
+import { LoadShed, type ShedLane, type ShedSettings, shedSettingsOf, WAITING_READS } from "./load-shed.js";
 import { startHeapWatch } from "./heap-watch.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
@@ -6338,7 +6338,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
    *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
   function shedRead(shed: LoadShed, req: IncomingMessage, res: ServerResponse, operation: string, url: URL): void {
-    const waits = String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0;
+    // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
+    // or a stream is read at once, so it is counted as any read.
+    const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
     const verdict = shed.admit(shedLaneOf(req, operation, url), !waits);
     if ("release" in verdict) return void res.once("close", verdict.release);
     const seconds = verdict.retryAfterMs / 1000;

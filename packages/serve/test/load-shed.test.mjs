@@ -180,6 +180,32 @@ test("a read past its person's bound is 503 unavailable with Retry-After, nothin
   assert.equal((await client(server.baseUrl, server.token)("GET", "/health")).status, 200);
 });
 
+test("only the timeline's stream or long poll goes uncounted: another read that names a wait or a stream is counted as any read", { timeout: 60_000 }, async (t) => {
+  const { server, as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 });
+  const alice = as("user:alice");
+  const first = alice("GET", "/runs/run-held");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  // If a list or a run read naming wait_ms or an event stream were let past the bound, these would be answered.
+  assert.equal((await answer(await alice("GET", "/runs?wait_ms=1"))).body?.error?.details?.reason, "caller_busy", "a list naming wait_ms");
+  const streamed = await fetch(`${server.baseUrl}/runs/run-other`, { headers: { authorization: `Bearer ${server.token}`, "agentrun-caller": "user:alice", accept: "text/event-stream" } });
+  assert.equal((await answer(streamed)).body?.error?.details?.reason, "caller_busy", "a run read asking for a stream");
+  assert.equal((await alice("GET", "/runs/run-other/timeline?wait_ms=1")).status, 404, "the timeline's long poll is not counted");
+  release();
+  assert.equal((await first).status, 404);
+});
+
+test("a read an MCP tool makes in process gives its place back when it is refused, so refusals never use up its caller's reads", { timeout: 60_000 }, async (t) => {
+  const { server, as } = await heldServer(t, { ...DEFAULT_SHED, hostReads: 1 });
+  const rpc = (id) => fetch(`${server.baseUrl}/mcp`, { method: "POST", headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "runs_get", arguments: { run_id: "run-missing" } } }) });
+  for (let id = 1; id <= 3; id++) {
+    const res = await rpc(id);
+    const text = await res.text();
+    assert.equal(res.status, 200, text);
+    assert.doesNotMatch(text, /as many reads under way/, `call ${id} is the run's refusal, not the bound's`);
+  }
+  assert.equal((await as(undefined)("GET", "/runs")).status, 200, "the host's place is free");
+});
+
 test("while the loop is behind, reads are 503 before they start; the health checks, a write and the host's light list of working runs are served", { timeout: 60_000 }, async (t) => {
   const { as, hold, calm } = await heldServer(t, undefined);
   const host = as(undefined);

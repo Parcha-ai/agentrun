@@ -153,6 +153,8 @@ async function load(base, token) {
   const open = new Set();
   const from = performance.now() + 100;
   const until = from + SECONDS * 1_000;
+  // The sweep runs beside the requests, from the window's start.
+  if (args.sweep) open.add(sweep(base, token, from, until, seen));
   await Promise.all(requests.map(async (request, at) => {
     for (let due = from + (request.every * at) / requests.length; due < until; due += request.every) {
       await sleep(Math.max(0, due - performance.now()));
@@ -165,7 +167,6 @@ async function load(base, token) {
       open.add(sent);
     }
   }));
-  if (args.sweep) open.add(sweep(base, token, from, until, seen));
   // The window ends here for the server's figures; the answers still due are waited for after it.
   await sleep(Math.max(0, until - performance.now()));
   return { seen, rest: () => Promise.all(open) };

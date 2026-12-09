@@ -16,8 +16,9 @@
 //     and a server token's list of working runs in the light view (`view=light`, a host's sweep of the runs under way),
 //     SWEEP_READS, which no other caller's reads count against and which the loop's lag and READS never refuse: it reads
 //     rows alone, and refusing it would send the host to read each run on its own.
-// A read is in flight from its start until its answer is over. An event stream and a long poll (`wait_ms`) wait most of that
-// time, so they are not counted: the loop's lag still refuses them before they start.
+// A read is in flight from its start until its answer is over (its response closes; a read called in process, an MCP
+// tool's, closes its response whether it answered or threw). The timeline's event stream and long poll (`wait_ms`) wait
+// most of that time, so they are not counted (WAITING_READS): the loop's lag still refuses them before they start.
 //
 // AGENTRUN_SHED=0 turns it off. Each bound is a variable: a number of 1 or more, else its default.
 import { performance } from "node:perf_hooks";
@@ -47,6 +48,9 @@ export interface ShedSettings {
  *  capabilities checks, the document, the owner's session, a computer's daemon, the sign-in callbacks, and an SDK or CLI
  *  learning run's own read under its own credential. The served document marks every other read's 503 (openapi.ts). */
 export const NEVER_SHED: ReadonlySet<string> = new Set(["getLive", "getHealth", "getCapabilities", "getOpenapi", "getAuthSession", "getComputerDaemon", "mcpOAuthCallback", "mcpOAuthClient", "gitHubCallback", "gitHubInstalled", "getSdkRun", "getCliLearningRun"]);
+
+/** The reads that may wait for what they read (an event stream, a long poll's `wait_ms`): not counted in flight then. */
+export const WAITING_READS: ReadonlySet<string> = new Set(["getTimeline"]);
 
 export const DEFAULT_SHED: ShedSettings = { lagMs: 500, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 };
 
