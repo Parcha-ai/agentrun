@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # Guided agent creation
@@ -24,7 +24,7 @@ Use `AskUserQuestion` throughout the guided flow whenever that tool is available
 Read the conversation and supplied brief first. Reuse every answer already given. Skip a question whose answer is explicit; a complete brief can go directly to preparation. Ask about the result the person wants, not implementation jargon. Ask additional focused questions when their answers change the agent's output, access, schedule or authority. Do not turn this into a fixed questionnaire.
 
 1. **Agent use case.** Read the selected server's capabilities and available templates; read offer status only when hosted claims are supported. If the person has not chosen a direction, ask what they want an agent to accomplish: generative AI, GTM, coding, research, or personal automation. Offer the most relevant choices for their brief plus a custom answer. A supplied use case is already an answer. Partner offers can support an example; they do not determine its goal or unlock credits.
-2. **Suggested or custom agent.** Offer two relevant, currently supported examples and “Describe my own agent,” with one sentence about each result. A custom goal has the same eligibility rules as a suggestion. Preserve the chosen template identity when using one.
+2. **Suggested or custom agent.** If the intended result is still open, offer two relevant, currently supported examples and “Describe my own agent,” with one sentence about each result. A custom goal has the same eligibility rules as a suggestion. Preserve the chosen template identity when using one.
 3. **Useful specifics.** Ask focused follow-ups about the input, desired result, audience and limits that are still missing. For example: “A daily digest, a weekly report, or on demand?”; “Summarize findings, suggest changes, or make approved changes?”; “Which repository, document, or topic should it use?” Accept free text. Stop after sufficient detail; do not ask about choices already provided.
 4. **Access and boundaries.** Explain the relevant connection or tool access. Use the platform's connection flow; never ask for API keys or passwords in chat. Keep read-only versus action-taking scope explicit. A plan does not grant tool access, authorize a paid run, or replace endpoint consent.
 
