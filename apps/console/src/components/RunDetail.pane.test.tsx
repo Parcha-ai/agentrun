@@ -101,30 +101,32 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
   });
 });
 
-// The Files tab of a pane run reads the workspace's disk once it opens, for the agent's folder there; never on another tab.
+// The Files tab of a pane run reads where its files are once, when it first opens: never on another tab, and not again when
+// the person comes back to it.
 describe("a pane run's Files tab", () => {
-  it("reads the workspace disk when it opens and names the agent's folder; another tab reads nothing", async () => {
+  it("reads the pane's folder once, when Files first opens, keeping it across a switch away and back; another tab reads nothing", async () => {
     const { act } = await import("react");
     const { createRoot } = await import("react-dom/client");
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const run = pane("agy", "idle");
     let reads = 0;
-    const readWorkspaceDisk = async () => (reads++, { on: true, workspace_disk: { disk_id: "dsk-0000000000000001", pending: false, folders: ["wt/", "repos/", "desk/", "agents/"], desk: "desk/AGENTS.md", agents: [{ agent_id: "other", folder: "agents/other-1/", instructions: "agents/other-1/AGENTS.md" }, { agent_id: run.agent_id, folder: "agents/pane-agent-2/", instructions: "agents/pane-agent-2/AGENTS.md" }] } });
-    const props = (tab: "timeline" | "files") => ({ run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab, readWorkspaceDisk });
-    for (const tab of ["timeline", "files"] as const) {
-      const host = document.body.appendChild(document.createElement("div"));
-      const root = createRoot(host);
-      await act(async () => root.render(createElement(RunDetail, props(tab) as never)));
-      await act(async () => { await Promise.resolve(); });
-      const shown = host.textContent!.replace(/\s+/g, " ");
-      if (tab === "timeline") expect(reads).toBe(0);
-      else {
-        expect(reads).toBe(1);
-        expect(shown).toContain("It works in pane-agent's folder");
-        expect(shown).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
-      }
-      act(() => root.unmount());
-      host.remove();
-    }
+    const readPaneFolder = async () => (reads++, "agents/pane-agent-2/workspace");
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {}, tab: "timeline", readPaneFolder } as never)));
+    const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await settle();
+    expect(reads).toBe(0);
+    const tabNamed = (name: string) => [...host.querySelectorAll("button, [role=tab]")].find((b) => b.textContent!.trim().toLowerCase().startsWith(name))!;
+    const open = async (name: string) => { await act(async () => (tabNamed(name) as HTMLElement).click()); await settle(); };
+    await open("files");
+    expect(reads).toBe(1);
+    expect(host.textContent!.replace(/\s+/g, " ")).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
+    await open("timeline");
+    await open("files");
+    expect(reads).toBe(1);
+    expect(host.textContent!.replace(/\s+/g, " ")).toContain("agentrun fs ls --under agents/pane-agent-2/workspace");
+    act(() => root.unmount());
+    host.remove();
   });
 });

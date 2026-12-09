@@ -5,7 +5,7 @@ import { bytes, markdown, openLinkedFile, when } from "@/lib/format";
 import { problemOf } from "@/lib/client";
 import { ClientError } from "@/lib/clientError";
 import { cn } from "@/lib/utils";
-import type { RunFile } from "@/lib/v2";
+import type { RunFile, WorkspaceDisk, WorkspaceDiskFiles } from "@/lib/v2";
 import { hiddenFile, isMedia, viewKind } from "@/lib/viewing";
 
 type View = "rendered" | "raw";
@@ -33,6 +33,17 @@ export const listedFiles = (files: RunFile[], showHidden: boolean): RunFile[] =>
 /** Where a pane run's files are (RunDetail): its CLI's name, its agent's, and the agent's folder on the workspace disk when
  *  there is one (GET /v2/workspace/disk: the agent's `folder` + `workspace`). */
 export type PaneFiles = { name: string; agent: string; folder?: string };
+
+/** The folder a pane run's files are in, to name on its empty Files tab: its agent's folder on the workspace disk
+ *  (GET /v2/workspace/disk: the agent's `folder` + `workspace`), and only while that folder holds files. A run does not say
+ *  which disk its pane wrote to, so a pane that ran before the workspace had its disk wrote to its agent's own disk, and
+ *  the workspace disk's folder holds none of it: no folder is named then. Null with no disk, no folder or no files. */
+export async function paneFolderOf(v2: { workspaceDisk: () => Promise<WorkspaceDisk>; workspaceDiskFiles: (under: string) => Promise<WorkspaceDiskFiles> }, agentId: string): Promise<string | null> {
+  const at = (await v2.workspaceDisk()).workspace_disk?.agents.find((a) => a.agent_id === agentId)?.folder;
+  if (!at) return null;
+  const folder = `${at.replace(/\/+$/, "")}/workspace`;
+  return (await v2.workspaceDiskFiles(folder)).files.length > 0 ? folder : null;
+}
 
 /** A pane run's empty Files tab: a pane works in its agent's folder, shared by every session of the agent and kept after the
  *  run, never in a folder of the run's own, so its files are there and the run lists none. With the folder known, the

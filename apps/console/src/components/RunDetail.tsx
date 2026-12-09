@@ -32,7 +32,7 @@ import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/viewing";
-import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow, WorkspaceDisk } from "@/lib/v2";
+import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
   /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live. */
@@ -84,8 +84,9 @@ export type RunDetailProps = {
   onHandBack?: (outcome?: HandBackOutcome) => Promise<ComputerHoldAnswer>;
   /** Reads the computer kinds and providers (GET /v2/computers): whether the run's provider is metered. */
   readComputers?: () => Promise<Computers>;
-  /** Reads the workspace's disk (GET /v2/workspace/disk): where a pane run's files are, its agent's folder there. */
-  readWorkspaceDisk?: () => Promise<WorkspaceDisk>;
+  /** Where a pane run's files are (RunFiles paneFolderOf): its agent's folder on the workspace disk while it holds files,
+   *  else null. */
+  readPaneFolder?: () => Promise<string | null>;
   /** Grades the ended run's answer (PUT /v2/runs/{id}/grade) and reads the run again: the Grade control, on a run that
    *  learns. */
   onGrade?: (body: GradeBody) => Promise<GradeAnswer>;
@@ -162,7 +163,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readWorkspaceDisk, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -251,17 +252,18 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     readComputers().then((c) => { if (alive) setMetered(!!providerOf(c.kinds, machine.kind, machine.provider)?.metered); }).catch(() => {});
     return () => { alive = false; };
   }, [machine?.kind, machine?.provider]); // eslint-disable-line react-hooks/exhaustive-deps
-  // A pane run lists no files of its own (it works in its agent's folder): where they are, read once its Files tab opens.
+  // A pane run lists no files of its own (it works in its agent's folder): where they are, read once, when its Files tab
+  // first opens.
   const [paneFolder, setPaneFolder] = useState<string | undefined>(undefined);
+  // Its answer lands though the tab closed meanwhile (a read is never made twice); only an unmounted page drops it.
+  const paneFolderRead = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
-    if (!pane || tab !== "files" || files.length > 0 || !readWorkspaceDisk) return;
-    let alive = true;
-    readWorkspaceDisk().then((d) => {
-      const folder = d.workspace_disk?.agents.find((a) => a.agent_id === run.agent_id)?.folder;
-      if (alive && folder) setPaneFolder(`${folder.replace(/\/+$/, "")}/workspace`);
-    }).catch(() => {});
-    return () => { alive = false; };
-  }, [pane, tab, files.length, run.agent_id]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolderRead.current) return;
+    paneFolderRead.current = true;
+    readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }).catch(() => {});
+  }, [pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
   const askShown = useRef<string | null>(null);

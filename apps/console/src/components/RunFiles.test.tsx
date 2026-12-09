@@ -2,7 +2,7 @@ import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ArtifactViewer, listedFiles, RunFiles } from "./RunFiles";
+import { ArtifactViewer, listedFiles, paneFolderOf, RunFiles } from "./RunFiles";
 import type { RunFile } from "@/lib/v2";
 
 // The file viewer closes as the console's other overlays do: its X, a click on the dimmed backdrop around it, or Escape
@@ -254,5 +254,26 @@ describe("a pane run's empty Files tab", () => {
     const listed = text({ name: "agy", agent: "pit-agy", folder: "agents/x/workspace" }, [file]);
     expect(listed).toContain("notes/a.md");
     expect(listed).not.toContain("It works in");
+  });
+});
+
+// The folder a pane run's files are in: its agent's on the workspace disk, named only while it holds files (a pane that ran
+// before the workspace had its disk wrote to its agent's own disk, and the workspace disk's folder holds none of it).
+describe("paneFolderOf", () => {
+  const disk = (agents: { agent_id: string; folder: string }[] | null) => async () => ({ on: true, workspace_disk: agents && { disk_id: "dsk-0000000000000001", pending: false, folders: [], desk: "desk/AGENTS.md", agents: agents.map((a) => ({ ...a, instructions: `${a.folder}AGENTS.md` })) } }) as never;
+  const listing = (seen: string[], n: number) => async (under: string) => (seen.push(under), { files: Array.from({ length: n }, (_, i) => ({ path: `${under}/f${i}`, size_bytes: 1, modified_at: "2026-12-09T00:00:00Z" })), complete: true, truncated: false }) as never;
+
+  it("is the agent's folder + workspace while that folder holds files, listed under it", async () => {
+    const seen: string[] = [];
+    expect(await paneFolderOf({ workspaceDisk: disk([{ agent_id: "a", folder: "agents/a-1/" }, { agent_id: "b", folder: "agents/b-2/" }]), workspaceDiskFiles: listing(seen, 2) }, "b")).toBe("agents/b-2/workspace");
+    expect(seen).toEqual(["agents/b-2/workspace"]);
+  });
+
+  it("is null when the folder holds no files, the agent has no folder there, or the workspace has no disk", async () => {
+    const seen: string[] = [];
+    expect(await paneFolderOf({ workspaceDisk: disk([{ agent_id: "b", folder: "agents/b-2/" }]), workspaceDiskFiles: listing(seen, 0) }, "b")).toBeNull();
+    expect(await paneFolderOf({ workspaceDisk: disk([{ agent_id: "a", folder: "agents/a-1/" }]), workspaceDiskFiles: listing(seen, 1) }, "b")).toBeNull();
+    expect(await paneFolderOf({ workspaceDisk: disk(null), workspaceDiskFiles: listing(seen, 1) }, "b")).toBeNull();
+    expect(seen).toEqual(["agents/b-2/workspace"]);
   });
 });
