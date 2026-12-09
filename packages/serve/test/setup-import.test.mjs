@@ -20,7 +20,7 @@ import { StoreBusy, StoreConstraint } from "../dist/store/index.js";
 import { launchBody } from "../dist/run-launch.js";
 import { at as minute, claudeSession, claudeSubagent, codexSession, piSession } from "./fixtures/import-sessions.mjs";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
-import { call, client, cookieOf, FAUX, LAUNCH_HOOK_URL, relaySigningCanary, scratch, serve, startServe, withEnv } from "./support.mjs";
+import { call, client, cookieOf, FAUX, LAUNCH_HOOK_URL, relaySigningCanary, scratch, serve, startServe, WEBHOOK_URL, withEnv } from "./support.mjs";
 
 // The import finds each source's folders where the environment puts them: none of this machine's, for a server started
 // with this process's environment, so its scratch home is all it reads.
@@ -519,7 +519,7 @@ test("under its launcher, setup's import cuts each of the server's own secrets o
   // key's): with every name set, several times the page a pipe holds unread. The launch hook's secret is a whsec_ one, as
   // the server takes it, with the hook's URL beside it (a secret alone is refused at start). The relay signing key's is an Ed25519 PEM led by its random part, the only key the server signs with.
   const names = /^SECRETS='([A-Z0-9_ ]+)'$/m.exec(readFileSync(LAUNCHER, "utf8"))[1].split(" ").filter((name) => name && name !== "AGENTRUN_STORE_URL");
-  const keys = Object.fromEntries(names.map((name) => [name, name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_TOKENS" ? `import:not-a-secret-${randomBytes(48).toString("hex")}` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? `whsec_${randomBytes(48).toString("base64")}` : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`not-a-secret-${randomBytes(48).toString("hex")}`) : `not-a-secret-${randomBytes(48).toString("hex")}`]));
+  const keys = Object.fromEntries(names.map((name) => [name, name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_TOKENS" ? `import:not-a-secret-${randomBytes(48).toString("hex")}` : name === "AGENTRUN_LAUNCH_HOOK_SECRET" || name === "AGENTRUN_WEBHOOK_SECRET" ? `whsec_${randomBytes(48).toString("base64")}` : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`not-a-secret-${randomBytes(48).toString("hex")}`) : `not-a-secret-${randomBytes(48).toString("hex")}`]));
   const KEY = Object.values(keys).join(" ");
   const root = await scratch(t);
   const home = join(root, "home");
@@ -531,7 +531,7 @@ test("under its launcher, setup's import cuts each of the server's own secrets o
   const [data, config, temp] = [join(root, "agents"), join(root, "config"), join(root, "tmp")];
   mkdirSync(temp, { recursive: true });
   const { AGENTRUN_PUBLIC_URL: _, RENDER_EXTERNAL_URL: __, AGENTRUN_TOKEN: ___, ...inherited } = process.env;
-  const child = spawn(LAUNCHER, ["--data", data, "--port", "0"], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...inherited, HOME: home, TMPDIR: temp, XDG_CONFIG_HOME: config, ...LAUNCH_HOOK_URL, ...keys } });
+  const child = spawn(LAUNCHER, ["--data", data, "--port", "0"], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...inherited, HOME: home, TMPDIR: temp, XDG_CONFIG_HOME: config, ...LAUNCH_HOOK_URL, ...WEBHOOK_URL, ...keys } });
   // Its group is signalled only while it is alive: once it has exited, the group's number may be another's.
   let alive = true;
   const exited = new Promise((resolve) => child.once("exit", () => resolve((alive = false))));

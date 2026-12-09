@@ -8,11 +8,12 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { SEAL_KEY_ENV } from "../dist/tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../dist/trigger-launch-hook.js";
+import { WEBHOOK_SECRET_ENV } from "../dist/webhooks.js";
 import { RELAY_SIGNING_KEY_ENV } from "../dist/live-reach.js";
 import { COMPOSIO_KEY_ENV } from "../dist/composio-made.js";
 import { SECOND_LOGS_ENDPOINT } from "../dist/otel/logs-on.js";
 
-const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
+const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
 
 // In the child: runEnv given the environment its process started with (read from its stdin), and what it made, said as
 // JSON.

@@ -754,6 +754,7 @@ export interface components {
       events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
+      env?: boolean;
     };
     workspaces?: {
       header: "AgentRun-Workspace";
@@ -5076,7 +5077,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -7967,7 +7968,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8272,7 +8273,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8282,7 +8283,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;
@@ -8293,7 +8294,7 @@ export interface operations {
       configured: true;
       url: string;
       secret: components["SecretMeta"];
-      signing: "sealed" | "unreadable";
+      signing: "sealed" | "unreadable" | "env";
       disabled: {
         at: string;
         reason: string;

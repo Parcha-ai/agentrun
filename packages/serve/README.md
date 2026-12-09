@@ -4088,6 +4088,25 @@ lists the last 50 attempts (`webhook_id`, type, status code, latency, error, whe
 410 turned off sends nothing, a test or a redelivery included (`409 webhook_off`), until a `PUT` sets it again.
 `DELETE /v2/settings/webhook` removes the webhook and drops its pending messages.
 
+#### The webhook set where the server starts
+
+An operator can give the server its webhook where it starts, as the [launch hook](#launch-hook) is given:
+`AGENTRUN_WEBHOOK_URL`, the receiver's https address (plain http only to this machine), and `AGENTRUN_WEBHOOK_SECRET`, a
+Standard Webhooks secret you make (`whsec_` and 32 random bytes in base64) and give the receiver too. Set both, or
+neither: one without the other, a URL that is not https, holds a user or password or is over 2048 characters, or a
+secret that is not a `whsec_` secret of 24 bytes or more stops the start, in words that never hold the secret. The
+secret is the server's alone, handed over by the launcher as every secret is, never to a runner or a run, and cut from
+whatever a run writes.
+
+That URL and secret are then the webhook: every message above goes to it, signed with that secret. `GET
+/v2/settings/webhook` answers `signing: "env"` and the secret's metadata with `source: "env"`, never the secret, and
+`GET /v2/capabilities` answers `features.webhooks.env: true`. A `PUT`, a rotation and a `DELETE` are `409
+key_set_by_server`, to the API token and the owner's session alike, with `details.fields` naming the two variables: the
+webhook is changed where the server starts. The test send, the deliveries and a redelivery work as above. A webhook a
+`PUT` saved before is kept in the store, unread, and is the webhook again once the server starts without the
+variables. A `410 Gone` turns the environment's webhook off until the server starts again. The receiver's address is
+still checked at each try (`AGENTRUN_WEBHOOK_PRIVATE_TARGETS`, above).
+
 ### Post to Slack
 
 Slack shows a message, not the webhook's signed JSON, so the server can post to a Slack channel itself. In Slack, add an
