@@ -53,7 +53,9 @@ export default async function reply(context, faux) {
   return faux.message(JSON.stringify({ answer: 42 }));
 }
 `);
-  const logs = [], s = await serve(t, { faux: model, ...(auditAsks ? { accounts: true, openSetup: true } : {}), childRuns: { log: line => logs.push(line) } });
+  // Room for the two held replays and the third run at once (and one more), whatever AGENTRUN_MAX_RUNS says: on fewer
+  // places a held replay could take the third run's and wait on it.
+  const logs = [], s = await serve(t, { faux: model, maxRuns: 4, ...(auditAsks ? { accounts: true, openSetup: true } : {}), childRuns: { log: line => logs.push(line) } });
   let mcp;
   if (auditAsks) {
     mcp = await startFakeMcp(); t.after(() => mcp.close());
