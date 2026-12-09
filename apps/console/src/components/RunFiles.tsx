@@ -1,6 +1,8 @@
 import { Copy, Download, FileText, Folder, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { ArtifactFrame, type FrameReads, PdfView } from "@/components/ArtifactView";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { embedKind } from "@/lib/artifact";
 import { bytes, markdown, openLinkedFile, when } from "@/lib/format";
 import { problemOf } from "@/lib/client";
 import { ClientError } from "@/lib/clientError";
@@ -115,7 +117,13 @@ export function unshownFile(error: unknown): string {
   return `This file could not be read: ${problemOf(error)}`;
 }
 
-export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen, src }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string }) {
+/** No files: one array, so a page's frame reads the same list from one render to the next. */
+const NO_FILES: RunFile[] = [];
+
+export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, onOpen, src, reads }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string;
+  /** What a page's frame reads of the run's files (its stylesheets, scripts and images): with it, an HTML file opens
+   *  Rendered, run in its sandboxed frame (ArtifactFrame); without, as its text. */
+  reads?: FrameReads }) {
   const [copied, setCopied] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   // A native modal dialog: focus moves in and stays in, the page behind is inert, Escape closes it, and focus goes back
@@ -136,9 +144,13 @@ export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen
   const kind = viewKind(file);
   const media = isMedia(kind) && src !== undefined ? kind : undefined;
   const textual = kind === "markdown" || kind === "text";
-  const [view, setView] = useState<View>(kind === "markdown" ? "rendered" : "raw");
+  // A page renders in its frame (with what it reads of the run's files), a PDF in the browser's viewer from its route.
+  const page = embedKind(file.path) === "html" && reads !== undefined;
+  const pdf = embedKind(file.path) === "pdf" && src !== undefined;
+  const renders = kind === "markdown" || page;
+  const [view, setView] = useState<View>(renders ? "rendered" : "raw");
   // A link can move this viewer to another file: that file starts as its own kind does, not as the last one was left.
-  useEffect(() => setView(kind === "markdown" ? "rendered" : "raw"), [file.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setView(renders ? "rendered" : "raw"), [file.path]); // eslint-disable-line react-hooks/exhaustive-deps
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const download = () => {
     if (text === null) return;
@@ -168,9 +180,11 @@ export function ArtifactViewer({ file, text, notice, onClose, files = [], onOpen
           {media === "image" ? <img src={src} alt={file.path} className="mx-auto max-h-full max-w-full object-contain" />
             : media === "video" ? <video src={src} controls playsInline preload="metadata" aria-label={file.path} className="mx-auto max-h-full max-w-full" />
             : media === "audio" ? <audio src={src} controls preload="metadata" aria-label={file.path} className="mx-auto w-full max-w-xl" />
+            : pdf ? <PdfView src={src!} title={file.path} />
             : notice !== undefined ? <p className="font-mono text-body text-muted-foreground">{notice}</p>
             : text === null ? <p className="font-mono text-body text-muted-foreground">Loading the file...</p>
             : !textual ? <p className="font-mono text-body text-muted-foreground">This file type is not shown here. Download it to open it.</p>
+            : view === "rendered" && page ? <ArtifactFrame html={text} path={file.path} title={file.path} reads={reads!} className="h-full" />
             : view === "rendered" ? <article className="report mx-auto max-w-3xl" onClick={open}
                 dangerouslySetInnerHTML={{ __html: markdown(text, onOpen && { paths: files.map((f) => f.path), from: file.path.split("/").slice(0, -1).join("/") }) }} />
             : <pre className="whitespace-pre-wrap break-words font-mono text-small leading-[1.8]">{text}</pre>}

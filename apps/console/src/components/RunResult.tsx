@@ -1,4 +1,6 @@
+import { useMemo } from "react";
 import { AnswerFields, AnswerValue } from "@/components/AnswerFields";
+import { MainArtifactView } from "@/components/ArtifactView";
 import { Banner } from "@/components/ui/banner";
 import { answerRecord } from "@/lib/answerJson";
 import { markdown, openLinkedFile } from "@/lib/format";
@@ -12,12 +14,30 @@ import type { Run, RunFile, TimelineRow } from "@/lib/v2";
  *  in, or is, a JSON object reads that object as fields, AnswerFields). A workflow run: its typed output as JSON (with its
  *  written reports as Markdown). Nothing is invented when there is no answer. A link in it that names one of the run's
  *  `files` opens that file (`onOpen`, the Files tab's viewer); no other relative link leaves the page. A completed run
- *  whose answer the model's output limit cut (result.cut) says so in a line under it. */
-export function RunResult({ run, rows, files = [], onOpen, schema, shared = false }: { run: Run; rows: TimelineRow[]; files?: RunFile[]; onOpen?: (file: RunFile) => void; schema?: unknown;
+ *  whose answer the model's output limit cut (result.cut) says so in a line under it. Its main artifact, when that is one
+ *  of its files (result.artifact, serve's artifact/1), comes first: played, framed or offered by its kind (ArtifactView),
+ *  with the report under it; a file the report embeds (`![title](path)`) draws inline from `fileUrl`. */
+/** No files: one array, so what is read of them stays the same from one render to the next. */
+const NO_FILES: RunFile[] = [];
+
+export function RunResult(props: RunResultProps) {
+  const { run, files = NO_FILES, onOpen, readFile, fileUrl } = props;
+  const reads = useMemo(() => ({ files, readFile, fileUrl }), [files, readFile, fileUrl]);
+  const report = <RunReport {...props} />;
+  if (run.status !== "completed" || !run.result?.artifact) return report;
+  return <div className="min-w-0 space-y-8"><MainArtifactView artifact={run.result.artifact} reads={reads} onOpen={onOpen} />{report}</div>;
+}
+
+type RunResultProps = { run: Run; rows: TimelineRow[]; files?: RunFile[]; onOpen?: (file: RunFile) => void; schema?: unknown;
+  /** The run's cut read of a file (a page's text, for its frame) and a file's route (a medium's, an embed's). */
+  readFile?: (file: RunFile) => Promise<string>; fileUrl?: (path: string) => string | undefined;
   /** A share's run (share/ShareView): its bundle carries no image, so its Markdown draws none (LinkedFiles `images`). */
-  shared?: boolean }) {
+  shared?: boolean };
+
+/** The run's report: its answer as RunResult says, without its main artifact. */
+function RunReport({ run, rows, files = [], onOpen, schema, shared = false, fileUrl }: RunResultProps) {
   const answer = run.result?.final_answer ?? rows.findLast((r) => r.kind === "final_answer")?.text ?? null;
-  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}) } : undefined;
+  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}) } : undefined;
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const output = run.result?.output;
   // The answer as the model wrote it, cut at its output limit: said under it, never written into it.

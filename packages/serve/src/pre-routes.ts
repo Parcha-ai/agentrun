@@ -19,7 +19,7 @@ export const PRE_ROUTES: readonly { name: PreRouteName; paths: readonly string[]
   { name: "mcp", paths: ["/v2/mcp"] },
   { name: "llms", paths: ["/llms.txt"] },
   { name: "skill", paths: ["/skills/agentrun-serve/SKILL.md", "/skills/agentrun-create/{...path}"] },
-  { name: "page", paths: ["/", "/assets/{...path}", ...CONSOLE_MOVED, "/share/{...path}"] },
+  { name: "page", paths: ["/", "/assets/{...path}", "/artifact-frame.html", ...CONSOLE_MOVED, "/share/{...path}"] },
   { name: "observations", paths: ["/api/v2/control", "/api/v2/control/{...path}"] },
   { name: "fileContent", paths: ["/v2/files/{file_id}/content"] },
   { name: "live", paths: ["/v2/runs/{run_id}/computer/live/{...path}", "/v2/runs/{run_id}/browser/live/{...path}"] },
