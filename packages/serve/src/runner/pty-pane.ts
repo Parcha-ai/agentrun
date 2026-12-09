@@ -154,6 +154,55 @@ export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail
   return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
 }
 
+/** The most of the jail's own lines, and of their bytes, that jailHead takes from the head of a terminal's output. */
+export const JAIL_HEAD_LINES = 16;
+export const JAIL_HEAD_BYTES = 8192;
+
+/** A terminal's output, chunk by chunk, without the jail's own lines at its head: the jail says its gate (the runner's
+ *  kernel, its Landlock ABI, the CLI's loopback ports) on its stderr, which under a terminal is the screen, before it
+ *  starts the CLI. Those are the runner's, for its log (`said`), never the person's screen or the screen kept for the
+ *  next viewer. Only the head is read: once a byte is not one of the jail's lines (or JAIL_HEAD_LINES lines or
+ *  JAIL_HEAD_BYTES bytes are taken), every chunk passes as it is. A CLI that starts its own output with the jail's
+ *  prefix can put that much in the log, as the jail's, and no more. One per terminal. */
+export function jailHead(said: (line: string) => void): (chunk: string) => string {
+  const mark = "agentrun-jail: ";
+  let held = "";
+  let taken = 0;
+  let lines = 0;
+  let done = false;
+  const pass = () => {
+    done = true;
+    const out = held;
+    held = "";
+    return out;
+  };
+  return (chunk) => {
+    if (done) return chunk;
+    held += chunk;
+    for (;;) {
+      // Too short to tell yet: held until the next chunk says.
+      if (held.length < mark.length) return mark.startsWith(held) ? "" : pass();
+      if (!held.startsWith(mark)) return pass();
+      const end = held.indexOf("\n");
+      if (end < 0) return taken + held.length > JAIL_HEAD_BYTES ? pass() : "";
+      taken += end + 1;
+      if (taken > JAIL_HEAD_BYTES) return pass();
+      said(held.slice(0, end).replace(/\r$/, ""));
+      held = held.slice(end + 1);
+      if (++lines >= JAIL_HEAD_LINES) return pass();
+      if (!held) return "";
+    }
+  };
+}
+
+/** A terminal's mask: the jail's head taken first, then the pane's values cut from what is left. */
+function paneMask(head: ((chunk: string) => string) | undefined, values: ((chunk: string) => string) | undefined): (chunk: string) => string {
+  return (chunk) => {
+    const shown = head ? head(chunk) : chunk;
+    return values ? values(shown) : shown;
+  };
+}
+
 export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
   const { log, tag } = opts;
   const redact = opts.redact ?? ((text: string) => text);
@@ -221,17 +270,20 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
 
     const program = await opts.configure({ bridge, sandbox: { name: SANDBOX_MCP, url: files.url, token: files.token, tools: files.tools }, proxy: { url: proxy.url, key } });
     const reach = ptyReach(opts.jailed, isolation, { write: [opts.dir], connect: [portOf(proxy.url), portOf(bridge.url), portOf(files.url)] });
+    const jailed = inJail(isolation);
     const host = await startPtyHost({
       program: async (ask) => ptyProgramIn(await program(ask), isolation, jail, reach),
       // The process that calls the proxy: the CLI, which the jail starts as its child where it runs one.
-      spawned: (pid) => proxy.admitProcess(inJail(isolation) ? jailedProcessOf(pid) : pid),
+      spawned: (pid) => proxy.admitProcess(jailed ? jailedProcessOf(pid) : pid),
       ...(opts.live ? { bind: opts.live.bind } : {}),
       touch: clock.attach,
       ...(log ? { log: (line: string) => log(`${tag} ${redact(line)}`) } : {}),
       ...(opts.spawn ? { spawn: opts.spawn } : {}),
       // A value a command of the pane was given is cut from what its viewers are shown, and from the screen kept for
       // the next one, beside the bridge's own cut of what the CLI is sent.
-      ...(opts.secrets ? { mask: () => streamMask(() => opts.secrets!.shown()) } : {}),
+      // In a jail, the jail's own lines at the head of each terminal (its gate: the runner's kernel, the CLI's ports) go
+      // to the run's log, never the screen.
+      ...(opts.secrets || jailed ? { mask: () => paneMask(jailed ? jailHead((line) => say?.(redact(line).slice(0, 600))) : undefined, opts.secrets && streamMask(() => opts.secrets!.shown())) } : {}),
     });
     stops.push(() => host.stop());
 
