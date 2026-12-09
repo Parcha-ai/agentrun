@@ -35,7 +35,7 @@ test("runner harnesses: pi keeps its own record; each CLI's (claude-agent, codex
   assert.equal(resolveHarness("no-such-harness"), undefined);
   assert.equal(resolveHarness("__proto__"), undefined, "a name is looked up as data, never through the prototype");
   // The runner's static table: the built-ins whose runner adapter builds their run.
-  assert.deepEqual(Object.keys(RUNNER_HARNESSES).sort(), ["claude-agent", "codex", "opencode", "pi"]);
+  assert.deepEqual(Object.keys(RUNNER_HARNESSES), ["pi"], "the native CLI adapters are built only by their production table entries");
 });
 
 test("runner harnesses: the shared runner of a table-run entry refuses to build an adapter, in words", async () => {
