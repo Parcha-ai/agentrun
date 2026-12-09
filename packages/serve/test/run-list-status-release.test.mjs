@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { changeWorkflow } from "../dist/learning-routes.js";
+import { changeWorkflow, correctionsWrite } from "../dist/learning-routes.js";
 import { blobOid } from "../dist/learn/rows.js";
 import { openPostgresStore, openStore } from "../dist/store/index.js";
 import { LISTING_HELD } from "../dist/store/schema.js";
@@ -143,6 +143,10 @@ for (const [view, query] of Object.entries(listingViews)) {
     assert.equal((await changeWorkflow(store, learning, readme, { action: "approve", ifMatch: `"${blobOid(text)}"`, refuse: [] })).status, 200);
     await server.listingSettled();
     assert.equal(relists, 1, "the first external invalidation failed");
+    await server.listingSettled();
+    // A separate learning save can give the lister another observation before the list is read.
+    const corrections = (await learningAt(store, learning)).text("corrections.md") ?? "";
+    await correctionsWrite(store, learning, { text: "Keep the ticket title short.\n", ifMatch: `"${blobOid(corrections)}"`, refuse: [] });
     await server.listingSettled();
     const approved = await matchesFresh(learning, "completed", "review", "relist retry");
     assert.match(approved.learning.detail, /Learned the workflow/);
