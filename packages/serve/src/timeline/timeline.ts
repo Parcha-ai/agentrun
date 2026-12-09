@@ -225,6 +225,13 @@ export const CAP_WRAPUP_UNPRICED = "Near this run's spend cap; the model was tol
  *  run's view (`stopped_for`, `budget_refused_calls`): no row, no request, no cost. A call refused twice (a replay) is
  *  one call. */
 export const CAP_REFUSED = "agentrun.cap_refused";
+/** A paid call of the agent's own that the run's cap had no room for, on a run its host never raises (`raises` "never",
+ *  paid-calls.ts paidStep): answered to the agent in words, and the run went on without it. On the run's root: the call
+ *  (`call`), who charges for it (`provider`), and what its allowance lacked (`allowance`: "none" when the run has no
+ *  allowance for it, "short" when its allowance had too little left, null when no allowance was in it, only the run's
+ *  budget). Data only, for the run's view (`paid_calls_refused`): no row, no request, no cost, and no wind-down for the
+ *  cap (`stopped_for` and `budget_refused_calls` never count it). A call refused twice (a replay) is one call. */
+export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
 /** The run's model was told once, on its first request after its claim gave it a computer in place of an earlier
  *  claim's, that the old one is gone with what was on it (`words`, what it was told after the label, as the wrap-up's).
  *  A row of its own, the server's, as the wrap-up's; no request, no cost. */
@@ -1090,6 +1097,8 @@ function createProjector(options: TimelineOptions) {
 
     // The wrap-up's refusal of a call, kept for the run's view: its result row is the call's own.
     if (entry.kind === CAP_REFUSED) return out;
+    // A paid call the run went on without, kept for the run's view: its result row is the call's own.
+    if (entry.kind === PAID_CALL_REFUSED) return out;
     if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD) {
       // What the run's model was told near its cap, or after its computer was replaced: the server's row (`origin:
       // "server"`, in the words of its other rows), no request, no cost, and no message any turn took (its id ends in

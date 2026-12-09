@@ -22,7 +22,7 @@ import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
-import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionSpec } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
@@ -110,6 +110,10 @@ import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
+
+/** The process paths every native CLI session receives. Conformance uses this same assignment so its subject and a
+ *  claimed run differ only in the fixture that supplies the environment and adapter needs. */
+export const cliSessionIO = (io: SessionIO, dir: string, cwd: string): SessionIO => ({ ...io, dir, cwd });
 
 /** The shared claim-time computer types live on the base spec (adapter-run-spec.ts), re-exported for this module's API. */
 export type { ClaimComputer, ClaimDeps, ClaimLaunch, ComputerForClaim } from "./adapter-run-spec.js";
@@ -748,7 +752,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   ));
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
-  const loopComputer = loopComputerOf(computer.computer, computer.held);
+  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.port?.bind(computer));
   const heldComputer = heldSpecOf(launch, loopComputer);
 
   // The CLI works in the run's scratch folder on this machine (its working directory), its own files (home, state, the
@@ -898,7 +902,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const adapter: typeof built = {
     ...built,
     open: async (spec, io) => {
-      const session = await built.open(spec, { ...io, dir, cwd: scratch });
+      const session = await built.open(spec, cliSessionIO(io, dir, scratch));
       let tiers: TierProxies;
       try {
         tiers = await openTierProxies(tierRoutes, io.models, cut);
@@ -1238,10 +1242,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const all = (await journalEntries(deps.journal(claim), context)) as never;
       return endCostOf(runCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never) }));
     },
-    endPatch: async () => {
-      const entries = await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context);
+    endPatch: async (_end, after) => {
+      // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.
+      const journal = after ? (deps.store.readJournal(claim.runId) as unknown as ReturnType<typeof deps.journal>) : deps.journal(claim);
+      const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, context);
       // Its tokens and model requests from one read of its booking (cliRunMetrics).
-      const all = (await journalEntries(deps.journal(claim), context)) as never;
+      const all = (await journalEntries(journal, context)) as never;
       const booked = bookedSpend(all, "model");
       // Its tools from its record read as pi's entries (piShaped: the CLI's calls and results are its own kinds, which no
       // count reads as they are), an MCP tool called by a hashed wire name under its catalog name, as its timeline reads.

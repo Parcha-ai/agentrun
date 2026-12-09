@@ -15,7 +15,7 @@ import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -61,6 +61,7 @@ import {
   withAsks,
   withApprovalRows,
   windDownOf,
+  paidCallsRefusedOf,
 } from "./run-view.js";
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
@@ -102,6 +103,7 @@ import { readAudits } from "./learn/audit.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
 import { ByteLru } from "./byte-lru.js";
+import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -239,7 +241,8 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
  *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
  *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
  *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
- *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`; every other failure is run_failed. */
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`, or that its provider would not
+ *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
 const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
@@ -255,6 +258,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
+  // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
+  const startRefused = startRefusedEndMessage(summary);
+  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
@@ -326,6 +332,8 @@ interface StoreRun {
   readonly budget: Pending | undefined;
   /** How the run wound down for its cap (run-view.ts windDownOf): its `stopped_for` and `budget_refused_calls`. */
   readonly windDown: ReturnType<typeof windDownOf>;
+  /** The paid calls it went on without, on a run no raise will come to (run-view.ts paidCallsRefusedOf). */
+  readonly paidCallsRefused: ReturnType<typeof paidCallsRefusedOf>;
   /** Whether a workflow run stands paused in its process now (pausedOf): the source of the `paused` fact. */
   readonly paused: boolean;
   /** The browser hand-over the run's agent waits on (the newest ask still waiting), or undefined. Also the `browserAsk`
@@ -374,6 +382,9 @@ interface StoreRun {
    *  null with no bound and its booking gives a figure, written by the end's own rule (endCostOf: a bound when a cut
    *  request's hold is counted in it). */
   readonly heal?: { readonly epoch: number; readonly endedAt: number; readonly costUsd: number; readonly costUpperBound: boolean };
+  /** Its runner's repair of what its end wrote unknown for want of an answer (runner/end-repair.ts endRepairStateOf):
+   *  `pending` while it reads them again, `gave_up` once it stopped with one still unknown; undefined otherwise. */
+  readonly repair?: "pending" | "gave_up";
   /** The run looks back after its job's end (`row` and `runRow` read as that end): nothing of it is settled until the
    *  look-back's own end is in (poll_after_ms 1000, the timeline not final). */
   readonly lookingBack?: true;
@@ -440,11 +451,25 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.
-  if (run?.heal) await healStoredCost(store, runId, run.heal);
-  if (!run?.shownEnd || !holdsForOk(run.shownEnd as Learning) || !deps.statuses) return run && { ...run, learningEnd: run.shownEnd, since };
+  const healed = run?.heal ? await healStoredCost(store, runId, run.heal) : false;
+  // Its runner's repair of an end written with its cost or metrics unknown (runner/end-repair.ts), read outside the
+  // snapshot (a setting, not the run's moment), and only for an ended run whose stored cost or metrics is unknown.
+  const repair = run && (await repairOf(store, run.runRow, healed, deps.now ?? Date.now));
+  const repaired = run && repair ? { ...run, repair } : run;
+  if (!repaired?.shownEnd || !holdsForOk(repaired.shownEnd as Learning) || !deps.statuses) return repaired && { ...repaired, learningEnd: repaired.shownEnd, since };
   // What the learning end held for its owner's OK reads as it stands now at its agent's newest save (learning.ts
   // currentLearning); its record stays as the merge wrote it.
-  return { ...run, learningEnd: currentLearning(run.shownEnd, await deps.statuses(run.row.agent)), since };
+  return { ...repaired, learningEnd: currentLearning(repaired.shownEnd, await deps.statuses(repaired.row.agent)), since };
+}
+
+/** The state of run `runRow`'s end repair (runner/end-repair.ts endRepairStateOf), when it ended with its stored cost or
+ *  metrics unknown: `healed`, this read wrote its cost (healStoredCost). A mark that can't be read says nothing: the
+ *  stored cost still reads unknown, as on any null. */
+async function repairOf(store: Store, runRow: RunRow, healed: boolean, now: () => number): Promise<StoreRun["repair"]> {
+  if (!FINAL_STATES.includes(runRow.state) || runRow.endedAt === null) return undefined;
+  if (!(runRow.costUsd === null && runRow.costAtMostUsd === null) && runRow.metrics !== null) return undefined;
+  const mark = await store.settings.get(endRepairKey(runRow.id)).catch(() => undefined);
+  return endRepairStateOf(endRepairMarkOf(mark), runRow, now(), healed);
 }
 
 /** Heals run `runId`'s stored unknown cost to the figure its booking gives (Runs.healCost), at the end it was read at.
@@ -674,6 +699,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // learning's, never the job's.
   const reflectTurns = reflectRanges(records.submissions ?? [], records.entries);
   const windDown = windDownOf(records.entries, capUsd, (id) => inReflect(reflectTurns, id));
+  const paidCallsRefused = paidCallsRefusedOf(records.entries, (id) => inReflect(reflectTurns, id));
   const pause = activePauseOf(records.entries);
   // Whether a workflow run stands paused in its process now (its parked row with the pause's words, its newest pause not
   // resumed), the `paused` fact the status table reads for a paused workflow.
@@ -767,7 +793,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, values, live, updatedAtMs, lastProgressAt, budget, paused, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -844,7 +870,11 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   const tokens = tokensOfView(run);
   // The budgets the cap is split into, as given (run-limits.ts): none on a run started without them.
   const limits = run.view.meta.limits;
-  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}), ...(endCut ?? {}), ...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
+  // An end written with its cost or metrics unknown for want of an answer: whether its runner still reads them again
+  // (`pending`) or gave up (`gave_up`), so a reader of the stored figure (the list, usage, the learning bill, the money
+  // rule) knows a null there is not for good, or is.
+  const repair = run.repair ? { repair: run.repair } : undefined;
+  return { usd, basis: basisOfView(run, words), charge_state: null, cap_usd: cap ?? null, ...(limits ? { limits: limitsBody(limits) } : {}), ...(soFar ?? {}), ...(upper ?? {}), ...(unread ?? {}), ...(endCut ?? {}), ...(repair ?? {}), ...(plan ? { plan: { requests: plan.requests, tokens: plan.tokens, on } } : {}), ...(tokens ? { tokens } : {}) };
 }
 
 /** What run `runId`'s paid tool calls cost, the run read's `cost.tools_usd` (server.ts allInViewOf): the charges its
@@ -1164,6 +1194,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // refused (stoppedfor/1). A run paused at its cap (pending budget) or failed for it (spend_cap_reached) says so there.
     stopped_for: status === "completed" && run.windDown.woundDown ? "budget" : null,
     budget_refused_calls: run.windDown.refusedCalls,
+    // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
+    paid_calls_refused: run.paidCallsRefused,
     // The run an audit's shadow run audits (launch.audit, runner/audit.ts); null for any other run.
     audit_of: launch?.audit?.of ?? null,
     // The learning work the run started beside its turn (its compile turn, its check's replays, its audit's shadow), what
@@ -1264,7 +1296,11 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   const run = await storeRunOf(store, runId, { ...deps, factory: "kept" });
   if (!run) return undefined;
   const read = { withheld: false };
-  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, run, read));
+  // A listing is kept on the row and built again only when the row moves (list_mark): an end repair's state is a setting
+  // that moves no row (its pending, its giving up), so the list leaves it out, never showing one it no longer is. The
+  // repaired cost and path themselves move the row, and the list shows them.
+  const { repair: _repair, ...listed } = run;
+  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read));
   const status = String(summary.status);
   const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));

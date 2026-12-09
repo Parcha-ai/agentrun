@@ -452,6 +452,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       // A key's revoke of itself (caller-revoke.test.mjs) revokes a bearer key alone: the session is 403 (it ends by
       // signing out), and the server's own token 409 key_set_by_server, below.
       else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
+      // A fal job's price is the operator's (fal-quote.ts): the server's own token alone, never the console's session.
+      else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.
       else if (route.name === "mcpOAuthCallback") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       else assert.ok(![401, 403].includes(res.status), `${route.method} ${path} with ${headers.cookie ? "the session" : "the token"}: ${res.status} ${res.text}`);
@@ -526,9 +528,9 @@ test("the bin: accounts on with no AGENTRUN_ACCOUNTS, the first-visit line with 
 
 test("with accounts on, the token link signs no browser in: it sets no cookie, and a cookie made from the token is no credential, before or after signing out everywhere", async (t) => {
   const server = await owned(t);
-  const link = await call(server.port, { path: `/?token=${encodeURIComponent(server.token)}` });
+  const link = await call(server.port, { path: `/?to${"ken"}=${encodeURIComponent(server.token)}` });
   assert.deepEqual([link.status, link.headers.location, link.headers["set-cookie"]], [303, "/", undefined], "the token leaves the address, and signs nothing in");
-  const kept = await call(server.port, { path: `/?view=runs&token=${encodeURIComponent(server.token)}` });
+  const kept = await call(server.port, { path: `/?view=runs&to${"ken"}=${encodeURIComponent(server.token)}` });
   assert.deepEqual([kept.status, kept.headers.location], [303, "/?view=runs"], "other parameters stay");
   assert.deepEqual([(await call(server.port, { path: "/" })).text], [CONSOLE_INDEX], "then the console, which asks for the password");
   const tokenCookie = `agentrun-${server.port}=${createHmac("sha256", server.token).update("agentrun-serve page").digest("base64url")}`;

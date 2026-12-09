@@ -5,7 +5,7 @@
 import type { KindCapabilities } from "./kinds.js";
 import type { MountKind, Unmounted } from "./mount.js";
 import type { ComputerKind } from "./protocol.js";
-import type { Isolation, NetworkForm } from "./provider.js";
+import type { Isolation, NetworkForm, PortAuth } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
 import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
@@ -156,6 +156,13 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly prepareImage?: boolean;
 	/**
+	 * Its built providers open a port of a computer's programs through the vendor's own tunnel (ComputerProvider.port),
+	 * and this is how the vendor guards the URL (PortAuth's type): "provider_token". Settings and the router read it
+	 * without loading the provider; the shared adapter refuses a host whose port and this declaration disagree. Absent:
+	 * its computers open no port.
+	 */
+	readonly ports?: PortAuth["type"];
+	/**
 	 * The server's environment variable that, when its operator sets it, names the image every computer of this provider
 	 * starts from in place of defaultImage (Daytona's snapshot of box/Dockerfile, which an Archil mount needs). The
 	 * provider's own check() still judges the image. Absent: its images are its defaultImage alone.
@@ -247,6 +254,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	if (d.ports !== undefined && d.ports !== "provider_token") problems.push("ports is provider_token, how the vendor guards a port's URL, or absent for none");
 	problems.push(...providerSizesProblems(d.sizes));
 	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");
 	if (typeof d.load !== "function") problems.push("load is not a function that imports the provider module");
@@ -312,6 +320,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.images !== undefined && (typeof d.images?.names !== "string" || d.images.names.trim() === "" || typeof d.images.builds !== "boolean")) problems.push("images is { names, builds }: what an image's name is here, in words, and whether it builds a spec");
 	else if (d.images !== undefined && !(Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.kind === "linux"))) problems.push("images is a sandbox's: no configuration is of kind linux");
 	else if (d.images?.refused !== undefined) problems.push("images.refused is a server's (dialImages), never a descriptor's");
+	if (Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.volumes?.refused !== undefined)) problems.push("volumes.refused is a server's (dialVolumes), never a descriptor's");
 	if (d.hostEnv !== undefined && (!Array.isArray(d.hostEnv) || d.hostEnv.some((name) => typeof name !== "string" || name === ""))) problems.push("hostEnv is a list of environment variable names");
 	if (d.hostCommand !== undefined) {
 		const { command, from, builds } = (d.hostCommand ?? {}) as Partial<HostCommand>;
@@ -389,6 +398,28 @@ export function dialImages(descriptor: Pick<ProviderDescriptor, "label" | "image
 	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
 	const fix = setting === undefined ? "its machines on exec take them" : `set ${setting} to exec to start one`;
 	return { images: { ...descriptor.images, refused: `${descriptor.label}'s machines here dial this server, which starts them with the box image's agentrun-dial: a caller's own image, by name, by id or built from a spec, has none, so its machine would end instead of dialing. Start from ${descriptor.label}'s own image, or ${fix}` } };
+}
+
+/**
+ * Why a provider whose machines dial the server mounts no named volumes, in words naming the server setting that
+ * selects the connect, and exec: a volume mounts root's, and a machine that dials runs nothing as root before its
+ * daemon starts (no exec), so the mount is never made the computer user's to write.
+ */
+export function dialVolumesRefusal(descriptor: Pick<ProviderDescriptor, "label" | "settings">): string {
+	const setting = descriptor.settings?.find((one) => one.option === "connect")?.name;
+	const fix = setting === undefined ? "its machines on exec mount them" : `set ${setting} to exec to mount them`;
+	return `${descriptor.label}'s machines here dial this server, and a machine that dials runs nothing as root before its daemon starts: a named volume mounts root's and is never made the computer user's to write, so it takes no volumes. Start without volumes, or ${fix}`;
+}
+
+/**
+ * `descriptor`'s configurations on a server whose machines of it dial the server: each that declares named volumes
+ * with them refused (volumes.refused, dialVolumesRefusal's words), which the router skips a start that asks for volumes
+ * on. Nothing for a provider with none.
+ */
+export function dialVolumes(descriptor: Pick<ProviderDescriptor, "label" | "settings" | "capabilities">): { capabilities?: ProviderDescriptor["capabilities"] } {
+	if (!descriptor.capabilities.some((one) => one.volumes !== undefined)) return {};
+	const refused = dialVolumesRefusal(descriptor);
+	return { capabilities: descriptor.capabilities.map((one) => (one.volumes === undefined ? one : { ...one, volumes: { ...one.volumes, refused } })) };
 }
 
 /**

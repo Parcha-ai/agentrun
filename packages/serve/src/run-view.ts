@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal } from "./cap.js";
 import type { Turns } from "./turns.js";
@@ -51,6 +51,31 @@ export function windDownOf(entries: readonly { readonly kind?: string; readonly 
     if (underCap(data.capUsd)) woundDown = true;
   }
   return { refusedCalls: calls.size, woundDown };
+}
+
+/** One provider's paid calls the run went on without (PAID_CALL_REFUSED), as the run's view serves them. */
+export type PaidCallsRefused = { readonly provider: string; readonly allowance: "none" | "short" | null; readonly calls: number };
+
+/** The paid calls of the agent's own its cap had no room for, on a run no raise will come to, which the run went on
+ *  without (PAID_CALL_REFUSED root entries): grouped by who charges for them and what their allowance lacked, in the
+ *  order each group was first refused, each call once (a replay is the same call, counted where it was first refused).
+ *  `skip`: entries not the job's (its end-of-run turn's), left out. The view's `paid_calls_refused`; never a wind-down
+ *  for the cap (windDownOf). */
+export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], skip?: (id: number) => boolean): PaidCallsRefused[] {
+  const seen = new Set<string>();
+  const groups = new Map<string, { provider: string; allowance: "none" | "short" | null; calls: number }>();
+  for (const entry of entries) {
+    if (entry.kind !== PAID_CALL_REFUSED || skip?.(Number(entry.id))) continue;
+    const data = (entry.data ?? {}) as { call?: unknown; provider?: unknown; allowance?: unknown };
+    if (typeof data.call !== "string" || typeof data.provider !== "string" || seen.has(data.call)) continue;
+    seen.add(data.call);
+    const allowance = data.allowance === "none" || data.allowance === "short" ? data.allowance : null;
+    const key = `${data.provider}\0${allowance}`;
+    const group = groups.get(key) ?? { provider: data.provider, allowance, calls: 0 };
+    group.calls += 1;
+    groups.set(key, group);
+  }
+  return [...groups.values()];
 }
 
 /** The run's newest usage row, which carries its cost. */

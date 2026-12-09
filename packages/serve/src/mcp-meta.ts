@@ -39,6 +39,8 @@ export const MCP_META_TOOLS: readonly MetaTool[] = [
   // search_and_execute's execute, and Code Mode's JavaScript.
   { name: "portal_execute", source: "developers.cloudflare.com mcp-portals#optimize-context" },
   { name: "portal_codemode_execute", source: "developers.cloudflare.com mcp-portals code mode" },
+  // An AgentRun server's own endpoint (/v2/mcp, mcp-code.ts): a script over its computer tools, on any host that serves it.
+  { name: "computers_code", source: "agentrun serve mcp-code.ts" },
 ];
 
 /** A host name as compared here: lowercase, and with every final dot gone (`klavis.ai.` and `klavis.ai..` are held to

@@ -429,6 +429,12 @@ export interface RunPatch {
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
    *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
   readonly census?: { readonly json: string; readonly sealed: Uint8Array };
+  /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
+   *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
+   *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
+   *  repair began finds it at its next start (runner/end-repair.ts). `runner`, whose repair it is; `cost` and `metrics`,
+   *  what is unknown. Ignored on a patch that does not end the run. */
+  readonly endRepair?: { readonly runner: string; readonly cost: boolean; readonly metrics: boolean; readonly forMs: number };
 }
 
 /** The row runs.update answers. When the patch wrote `signInHanded` (the runner's bind at its claim), `save` rides with it:
@@ -815,6 +821,14 @@ export interface ChannelToldRow {
   readonly at: number;
 }
 
+/** Settlement has no lease to grant. Only a claim can enter sending. */
+export type ChannelOutcome = {
+  readonly state: Exclude<ChannelPostRow["state"], "sending">;
+  readonly attempts?: number;
+  readonly nextAt?: number;
+  readonly reason?: string | null;
+};
+
 /** A channel's outbox (channel_posts), the tries of its posts (channel_attempts) and what it told each run
  *  (channel_told), for a channel the server sends itself (the outbound webhook). */
 export interface Channels {
@@ -838,16 +852,16 @@ export interface Channels {
   release(channel: string): Promise<number>;
   /** A try's outcome: the post's new state (`to`, none for a try that leaves it as it is), with `attempt` added to its
    *  channel's tries in the same transaction, once by its tryId. Fenced by `claim`, the token of the claim that made the
-   *  try: the state is written only while the post still holds that claim (compare-and-set), so a write that comes late,
-   *  after a newer claim, a redelivery's landing or a drop, changes nothing; written again with the same fence (its
-   *  outcome unknown), it writes the same row. With no `claim`, the state is written whatever holds the post, and the
-   *  post's claim goes with it (a redelivery's landing: sent is final). Answers whether `to` was written; a try that
-   *  wrote nothing is logged with no retry_at. The channel keeps its newest `kept` tries (50 by default), and of its sent
-   *  or dropped posts only those a kept try names or `sending` lists (a try of it still in flight, which a redelivery may
-   *  send again). */
+   *  try: the state is written only while the post still holds that lease, so a write that comes late, after a newer
+   *  claim, a redelivery's landing or a drop, changes nothing. The same outcome under the same token
+   *  still answers true after an unknown commit. A conflicting replay changes neither the post nor the attempts log.
+   *  With no `claim`, the state is written whatever holds the post, and the post's claim goes with it (a redelivery's
+   *  landing: sent is final). Answers whether `to` was applied or replayed. A stale try is logged with no retry_at.
+   *  The channel keeps its newest `kept` tries (50 by default), and of its sent or dropped posts only those a kept try
+   *  names or `sending` lists (a try of it still in flight, which a redelivery may send again). */
   settle(
     id: string,
-    to: { state: ChannelPostRow["state"]; attempts?: number; nextAt?: number; reason?: string | null } | undefined,
+    to: ChannelOutcome | undefined,
     attempt?: ChannelAttemptRow,
     options?: { kept?: number; sending?: readonly string[]; claim?: string },
   ): Promise<boolean>;
@@ -1455,6 +1469,12 @@ export interface Runs {
    *  stored figure is never overwritten, a run reopened or ended again since keeps what its end wrote, and a second heal
    *  writes nothing. True when it was written. */
   healCost(runId: string, at: { readonly epoch: number; readonly endedAt: number }, cost: { readonly costUsd: number; readonly costUpperBound: boolean }): Promise<boolean>;
+  /** Writes what ended run `runId`'s end of claim `epoch` wrote unknown for want of an answer (runner/end-repair.ts):
+   *  `cost`, by the end's own rule (metrics.ts endCostOf), only while its stored cost is still unknown (null, no bound);
+   *  `metrics` (not null), only while its stored metrics are still null. One transaction, with the run's ledger row and
+   *  spend rows written again (recordLedger), as an end writes them. Which part it wrote; undefined when the run is not
+   *  ended at `epoch` (reopened, claimed again, purged), and nothing is written. */
+  repairEnd(runId: string, epoch: number, patch: { readonly cost?: { readonly costUsd: number; readonly costUpperBound: boolean }; readonly metrics?: unknown }): Promise<{ readonly cost: boolean; readonly metrics: boolean } | undefined>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -1753,14 +1773,21 @@ export interface SettingRow {
 export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
 export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
 
+export type AgentComputerRecordChange =
+  | { readonly kind: "publish"; readonly value: unknown }
+  | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
+  | { readonly kind: "remove"; readonly expected: string };
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
-  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
-   *  forget and reconcile. */
-  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
+  /** Exact stored JSON of an agent's computer record, for its compare-and-set. */
+  agentComputerRecordText(agentId: string): Promise<string | undefined>;
+  /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
+   *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key

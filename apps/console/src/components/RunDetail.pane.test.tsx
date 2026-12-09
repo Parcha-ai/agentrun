@@ -5,9 +5,17 @@ import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run, TimelineRow } from "@/lib/v2";
 
-const page = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") =>
-  renderToStaticMarkup(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, onMessage: () => {}, tab }))
-    .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+const markup = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") =>
+  renderToStaticMarkup(createElement(RunDetail, { run, agentName: "pane-agent", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, onMessage: () => {}, tab }));
+const page = (run: Run, rows: TimelineRow[], tab: "report" | "timeline") => markup(run, rows, tab).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+/** The markup of the timeline's foot titled `title` (Timeline's Working: its spinner, then its title's paragraph), from the
+ *  start of its block to the title. The badge above says the same words in a span of its own. */
+const foot = (html: string, title: string) => {
+  const at = html.lastIndexOf(`>${title}</p>`);
+  expect(at).toBeGreaterThan(-1);
+  return html.slice(html.lastIndexOf("flex flex-col items-center", at), at);
+};
 
 const f = runFixture("run.with-files");
 const pane = (cli: NonNullable<Run["pane"]>, state: Run["state"]): Run => ({ ...f.run, status: "working", state, pane: cli, result: null, ended_at: null }) as Run;
@@ -58,5 +66,37 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
 
   it("leaves a run that is no pane as it was", () => {
     expect(page({ ...f.run, status: "working", state: "working", result: null, ended_at: null } as Run, [], "timeline")).toContain("The run is starting");
+  });
+});
+
+// Once its CLI's conversation is on the timeline, the foot below the last step says the same: a pane between turns is not
+// working, so no "Working" spinner under its steps.
+describe("RunDetail, a pane run with steps on its timeline", () => {
+  it("reads Between turns below the steps while idle", () => {
+    const shown = page(pane("claude", "idle"), f.page.rows, "timeline");
+    expect(shown).toContain("Between turns");
+    expect(shown).toContain("The session waits for you in Claude Code.");
+    expect(shown).not.toContain("Steps appear as the agent takes them.");
+  });
+
+  it("draws no spinner in the foot while idle, and one mid-turn", () => {
+    expect(foot(markup(pane("claude", "idle"), f.page.rows, "timeline"), "Between turns")).not.toContain("animate-spin");
+    expect(foot(markup(pane("claude", "working"), f.page.rows, "timeline"), "Working in Claude Code")).toContain("animate-spin");
+  });
+
+  it("reads Working in its CLI below the steps mid-turn", () => {
+    const shown = page(pane("agy", "working"), f.page.rows, "timeline");
+    expect(shown).toContain("Working in agy");
+    expect(shown).toContain("Steps appear here a few seconds after agy takes them.");
+  });
+
+  it("says which CLI the run is a session in, with no a/an to get wrong", () => {
+    expect(page(pane("agy", "idle"), f.page.rows, "timeline")).toContain("This run is a session in agy. Send it messages there");
+  });
+
+  it("leaves a live run that is no pane as it was", () => {
+    const shown = page({ ...f.run, status: "working", state: "working", result: null, ended_at: null } as Run, f.page.rows, "timeline");
+    expect(shown).toContain("Steps appear as the agent takes them.");
+    expect(shown).not.toContain("Between turns");
   });
 });

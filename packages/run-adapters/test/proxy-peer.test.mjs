@@ -1,7 +1,8 @@
 // The model proxy's check of who sends the session's key (ModelProxyOptions.peers): only the exact processes the host
 // named (admitProcess, by pid and start time) may hold the client's socket. Their children, the host itself, any other
-// process of the same user (which can read the key in the harness's environment), a pin of another session, and a socket
-// with no holder are refused under `enforce`, and only logged under `log`. Each caller is a real process of this test's
+// process of the same user (which can read the key in the harness's environment), and a socket with no holder are refused
+// under `enforce`, and only logged under `log`. A connection the check can't attribute (no holder readable, and another
+// process of the user hides its files too) is admitted under either and logged `unattributed`. Each caller is a real process of this test's
 // user on Linux's /proc: a node script, or fixtures/peer-proc.py where a process has to do what node can't (hide its open
 // files, fork, hand its socket over SCM_RIGHTS, close with a reset). No network: the provider is a fake fetch.
 import assert from 'node:assert/strict';
@@ -13,7 +14,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as host from '@parcha/agentrun-kernel/host';
-import { addressBytes, midExec, peerModeOf, peerOf, pinOf, socketInodeNow, PEER_CHECK_ENV } from '../dist/host/peer.js';
+import { addressBytes, midExec, peerModeOf, peerOf, peerOutcome, pinOf, socketInodeNow, PEER_CHECK_ENV } from '../dist/host/peer.js';
 
 const { startModelProxy } = host;
 // Fake canaries, made here so no literal of them sits in the source: the session's key, another session's, the provider's.
@@ -568,6 +569,13 @@ test("a holder that runs another program than its pin is waited for only in the 
   assert.equal(midExec({ ...mid, cloexec: [true, false] }), false, 'one copy that survives is enough');
   assert.equal(midExec({ ...mid, cloexec: [] }), false, 'it holds no copy that could be read');
   assert.equal(midExec({ ...mid, userNs: false }), false, 'in a user namespace of its own, a process can empty its own words');
+  // The kernel clears the marks of the copies it closes before it closes them: one it has yet to close reads as not
+  // close-on-exec, and the pin's copy at the same number says what it was.
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [true] }), true, "the kernel cleared its mark on its way to closing it: the pin's copy is close-on-exec");
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [false] }), false, "neither its copy nor the pin's is close-on-exec: it survives the exec");
+  assert.equal(midExec({ ...mid, cloexec: [true, false], pinned: [true, false] }), false, 'one copy that survives is enough, whatever the others');
+  assert.equal(midExec({ ...mid, cloexec: [true], pinned: [false] }), true, 'its own mark is enough');
+  assert.equal(midExec({ ...mid, cloexec: [false], pinned: [true], cmdline: 24 }), false, "its words are laid out: the pin's mark no longer says what its copy is");
 });
 
 test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {
@@ -616,7 +624,9 @@ test("a socket no process holds (in flight on a unix socket) is refused: there m
   assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [false, 'no-holder', []]);
 });
 
-test("a process that hides its open files and calls with the session's key is refused while the session's pin hides its own, and the line names it", { skip: skipHidden }, async (t) => {
+test("enforced, a process that hides its open files and calls with the session's key while the session's pin hides its own is unattributed: admitted, and the line names it", { skip: skipPy }, async (t) => {
+  // Other processes of the user may hide their files on this host too: they leave it unattributed, and the line is read
+  // for the outsider's entry.
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
@@ -624,11 +634,14 @@ test("a process that hides its open files and calls with the session's key is re
   const outsider = proc(t);
   assert.equal(await outsider.run('nodump'), 'OK');
   await outsider.run(`connect ${port}`);
-  assert.equal(await status(outsider), '403');
-  assert.equal(sent.length, 0);
-  const [, detail] = peerLines()[0];
-  assert.equal(detail.reason, 'unreadable-unknown-pid');
-  assert.deepEqual(detail.unknown.map((u) => u.pid), [outsider.pid]);
+  assert.equal(await status(outsider), '200', 'the check cannot say which hidden process holds it');
+  assert.equal(sent.length, 1);
+  assert.equal(peerLines().length, 1);
+  const [message, detail] = peerLines()[0];
+  assert.deepEqual([detail.verdict, detail.reason], ['unattributed', 'unreadable-unknown-pid']);
+  assert.match(message, /admitted the session's key from a process the check can't name/);
+  assert.ok(detail.unknown.some((u) => u.pid === outsider.pid), 'the outsider is named');
+  assert.ok(!detail.unknown.some((u) => u.pid === harness.pid), 'the pin is never unknown');
   noKeyIn(logs);
 });
 
@@ -641,9 +654,9 @@ test("the line places each process that hides its files by its parent and its na
   const outsider = proc(t);
   assert.equal(await outsider.run('nodump'), 'OK');
   await outsider.run(`connect ${port}`);
-  assert.equal(await status(outsider), '403');
+  assert.equal(await status(outsider), '200');
   const [, detail] = peerLines()[0];
-  assert.equal(detail.reason, 'unreadable-unknown-pid');
+  assert.deepEqual([detail.verdict, detail.reason], ['unattributed', 'unreadable-unknown-pid']);
   const named = detail.unknown.find((u) => u.pid === outsider.pid);
   assert.deepEqual(Object.keys(named).sort(), ['comm', 'pid', 'ppid', 'start']);
   assert.deepEqual([named.ppid, named.comm], [process.pid, 'python3']);
@@ -658,7 +671,7 @@ test("the line places each process that hides its files by its parent and its na
   noKeyIn(logs);
 });
 
-test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is refused, and the line names it", { skip: skipHidden }, async (t) => {
+test("two sessions whose pins both hide their open files: one session's pin, with the other's key, is unattributed: admitted, and the line names it", { skip: skipPy }, async (t) => {
   const a = await proxyFor(t, { session: 'session-a' });
   const b = await proxyFor(t, { key: OTHER_KEY, session: 'session-b' });
   const harnessA = proc(t);
@@ -668,11 +681,12 @@ test("two sessions whose pins both hide their open files: one session's pin, wit
   assert.equal(await harnessA.run('nodump'), 'OK');
   assert.equal(await harnessB.run('nodump'), 'OK');
   await harnessB.run(`connect ${a.port}`);
-  assert.equal(await status(harnessB), '403', "session b's pin, with session a's key, at a's proxy");
-  assert.equal(a.sent.length, 0);
+  assert.equal(await status(harnessB), '200', "session b's pin, with session a's key, at a's proxy: the check can't name it");
+  assert.equal(a.sent.length, 1);
   const [, detail] = a.peerLines()[0];
-  assert.deepEqual([detail.session, detail.reason], ['session-a', 'unreadable-unknown-pid']);
-  assert.deepEqual(detail.unknown.map((u) => u.pid), [harnessB.pid]);
+  assert.deepEqual([detail.session, detail.verdict, detail.reason], ['session-a', 'unattributed', 'unreadable-unknown-pid']);
+  assert.ok(detail.unknown.some((u) => u.pid === harnessB.pid), "session b's pin is named");
+  assert.ok(!detail.unknown.some((u) => u.pid === harnessA.pid), "session a's own pin is never unknown");
   noKeyIn([...a.logs, ...b.logs]);
 });
 
@@ -796,6 +810,18 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
   assert.equal(seen.log.sent, 3);
   assert.deepEqual(seen.enforce.lines.map(([verdict]) => verdict), ['refused', 'refused']);
   assert.deepEqual(seen.log.lines, seen.enforce.lines.map(([, reason, n]) => ['would_refuse', reason, n]), 'it logs what enforce refused, and only that');
+});
+
+test("enforce refuses each verdict that read the socket's holders or found none, and admits an unattributed one; log refuses none", () => {
+  const read = ['pid-chain', 'no-holder', 'wrong-user', 'inode-not-found'];
+  for (const step of read) {
+    assert.equal(peerOutcome({ ok: false, step }, 'enforce'), 'refused', step);
+    assert.equal(peerOutcome({ ok: false, step }, 'log'), 'would_refuse', step);
+  }
+  for (const mode of ['enforce', 'log']) {
+    assert.equal(peerOutcome({ ok: false, step: 'unreadable-unknown-pid' }, mode), 'unattributed', mode);
+    for (const step of ['pinned', 'pinned-unreadable', 'other-user']) assert.equal(peerOutcome({ ok: true, step }, mode), 'admitted', `${mode} ${step}`);
+  }
 });
 
 test('without peers the key alone admits, as before', { skip }, async (t) => {

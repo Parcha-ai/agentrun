@@ -7,6 +7,7 @@
 // an operator's named images, a key that names another run, a release's reads) run over a fake of the routes the held
 // routes call (its Dispatch): GET /computers, POST /runs (honoring run_id and the key), GET /runs/{id}, cancel and release.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
@@ -14,8 +15,17 @@ import { scratch, startRun } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
+const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 const { imageKey, keepStartedImage, pinImage } = await import("../dist/image-builds.js");
+const { inWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
+
+/** An owner's tag as volume-owner.ts makes it, spelled out here: it is stable across servers, so a change to it fails here. */
+const tagOf = (owner) => createHash("sha256").update(owner === null ? "agentrun-volume:server" : `agentrun-volume:workspace:${owner}`).digest("hex").slice(0, 12);
+/** The registry row of `owner`'s volume `name` (computers-held.ts volumeKey), the server's own (null) by default. */
+const volumeRow = (name, owner = null) => `computers.volume.${tagOf(owner)}.${name}`;
+/** `owner`'s volume `name` at its provider (volume-owner.ts providerVolumeName), a short name's. */
+const atProvider = (name, owner = null) => `ar-${tagOf(owner)}-${name}`;
 
 const LABEL = "agentrun.mcp:computer";
 /** A fake routes world's runner facts: no ends its runner kept, no computer interval (as --faux's computers have none). */
@@ -49,13 +59,19 @@ test("GET /computers/providers ranks as computers_providers does: the same answe
   assert.equal(desktop.status, 200, JSON.stringify(desktop.body));
   assert.equal(desktop.headers.get("cache-control"), "no-store");
   assert.deepEqual(desktop.body.picks.map((one) => one.provider), ["faux-dial", "faux-desktop"]);
-  assert.deepEqual(desktop.body, await mcp({ kind: "desktop" }), "the tool's answer is the route's");
+  // The tool's answer is the route's, but for the providers with no keys here: one unconfigured list in place of their rows.
+  const asTool = (routed, unconfigured) => ({ ...routed, skipped: routed.skipped.filter((one) => !unconfigured.includes(one.provider)), unconfigured });
+  const tooled = await mcp({ kind: "desktop" });
+  assert.deepEqual(asTool(desktop.body, tooled.unconfigured), tooled, "the tool's answer is the route's");
   const cheap = await server.api("GET", "/computers/providers?kind=desktop&prefer=cheap");
   assert.deepEqual(cheap.body.picks.map((one) => one.provider), ["faux-desktop", "faux-dial"]);
-  assert.deepEqual(cheap.body, await mcp({ kind: "desktop", prefer: "cheap" }));
+  const cheapTool = await mcp({ kind: "desktop", prefer: "cheap" });
+  assert.deepEqual(asTool(cheap.body, cheapTool.unconfigured), cheapTool);
   const every = await server.api("GET", "/computers/providers");
   assert.deepEqual(every.body.kinds.map((one) => one.kind), ["sandbox", "desktop", "phone"]);
-  assert.deepEqual(every.body, await mcp({}));
+  const everyTool = await mcp({});
+  assert.deepEqual(everyTool.kinds[0].unconfigured, ["faux-sandbox"], "faux-sandbox has no key here");
+  assert.deepEqual({ kinds: every.body.kinds.map((one, i) => asTool(one, everyTool.kinds[i].unconfigured)) }, everyTool);
 
   for (const [query, field] of [["kind=browser", "kind"], ["prefer=slow", "prefer"], ["gpu_type=H100", "gpu_count"], ["gpu_type=H100&gpu_count=0", "gpu_count"], ["isolation=firecracker", "isolation"], ["image=", "image"]]) {
     const refused = await server.api("GET", `/computers/providers?${query}`);
@@ -280,7 +296,7 @@ const walkRows = (routes) => [...routes.walks.rows.keys()].filter((key) => key.s
  *  last repeated) over what its create set (labels, computer, minutes, cap); a release of a hold let go already is 404,
  *  of one not up yet 409 computer_not_live, and a cancel ends it. `fail(request, runs)`: an answer of its own for a call (a promise of one
  *  too), else none; one that throws is a server gone mid-step. */
-function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals } = {}) {
+function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "faux-dial"], providers = async () => fauxComputers().kinds.PROVIDERS, table = tableNow(), now = () => new Date(), fail, intervals, deleteVolume = async () => assert.fail("no volume is deleted") } = {}) {
   const calls = [];
   const bodies = [];
   const keys = [];
@@ -313,10 +329,13 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
       if (runs.has(body.run_id)) return answer(409, { error: { code: "run_exists", message: "a run has this id" } });
       bodies.push(body);
       // A run made with no agent only where the call says so (in-process.ts AGENTLESS), as POST /runs makes it.
-      runs.set(body.run_id, { body, created: Date.now(), reads: 0, cancelled: false, agentless: request.agentless });
+      // Its owner, as the store's runs.workspace reads it: the workspace of the request that made it, else none.
+      runs.set(body.run_id, { body, created: Date.now(), reads: 0, cancelled: false, agentless: request.agentless, owner: workspaceNow() ?? null });
       if (key !== undefined) byKey.set(key, { run_id: body.run_id, body });
       return answer(202, { run_id: body.run_id });
     }
+    // GET /runs?scope=active: every run made, by its status now (a read carries its computer).
+    if (method === "GET" && path === "/runs") return answer(200, { runs: [...runs].map(([runId, run]) => ({ run_id: runId, status: readOf(runId, run, false).status })), next_cursor: null });
     const [, runId, rest] = path.match(/^\/runs\/([^/]+)(.*)$/);
     const run = runs.get(runId);
     if (!run) return answer(404, { error: { code: "not_found", message: `no run ${runId}` } });
@@ -332,7 +351,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
@@ -1036,6 +1055,306 @@ test("GET /computers/providers on a server whose clock is past the shipped table
   const then = await sandbox(() => new Date("2026-12-06T00:00:00Z"));
   assert.deepEqual(then.picks.map((one) => [one.provider, one.age_days]), [["modal", 0], ["daytona", 0], ["e2b", null]]);
   assert.deepEqual(then.picks.map(({ age_days, ...rest }) => rest), later.picks.map(({ age_days, ...rest }) => rest));
+});
+
+// ---- Named volumes ----
+
+// The shipped providers, Modal's sandboxes alone keeping named volumes; VOLUMES_TWO gives Daytona's sandboxes some too,
+// for the tests that need a second provider that keeps them.
+const VOLUME_PROVIDERS = { kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] };
+const VOLUMES_TWO = {
+  ...VOLUME_PROVIDERS,
+  providers: async () => PROVIDERS.map((one) => (one.id === "daytona" ? { ...one, capabilities: one.capabilities.map((c) => (c.kind === "linux" ? { ...c, volumes: { via: "test volumes" } } : c)) } : one)),
+};
+
+test("needs.volumes: only providers that keep named volumes are picks, the first alone is tried (no fallback), the volumes go into the run's computer, and the name is kept as that provider's", async () => {
+  const shipped = (await fakeRoutes(VOLUME_PROVIDERS).route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.deepEqual(shipped.picks.map((one) => one.provider), ["modal"]);
+  assert.match(shipped.skipped.find((one) => one.provider === "daytona").reason, /mounts no named volumes/);
+  assert.match(shipped.picks[0].volumes, /Modal Volumes/);
+  const routes = fakeRoutes({ ...VOLUMES_TWO, script: { modal: [FAILED], daytona: [FAILED] } });
+  const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.deepEqual(listed.picks.map((one) => one.provider).sort(), ["daytona", "modal"]);
+  assert.match(listed.skipped.find((one) => one.provider === "e2b").reason, /mounts no named volumes/);
+
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "cache-1" } } } }), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 1, "no other provider is tried: a volume made on one is not on the next");
+  const [body] = routes.bodies;
+  assert.deepEqual(body.definition.computer.volumes, { "/data": "cache-1" });
+  assert.equal((await routes.walks.get(volumeRow("cache-1"))).provider, body.definition.computer.provider);
+});
+
+test("needs.volumes: a name kept before pins the start to its provider (why volumes); a provider named that is not its, two providers' volumes at once, a path not allowed or a desktop are 422 with no run made", async () => {
+  const routes = fakeRoutes({ ...VOLUMES_TWO, script: { modal: [UP], daytona: [UP] } });
+  await routes.walks.putIfAbsent(volumeRow("on-daytona"), { name: "on-daytona", provider: "daytona", created_at: "2026-12-01T00:00:00.000Z" });
+  await routes.walks.putIfAbsent(volumeRow("on-modal"), { name: "on-modal", provider: "modal", created_at: "2026-12-01T00:00:00.000Z" });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "on-daytona", "/cache": "fresh" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  assert.equal(got.body.provider, "daytona");
+  assert.equal(got.body.why, "volumes");
+  assert.equal((await routes.walks.get(volumeRow("fresh"))).provider, "daytona", "a new name with it is kept on the same provider");
+  assert.deepEqual(routes.bodies[0].definition.computer.volumes, { "/cache": "fresh", "/data": "on-daytona" });
+
+  const made = routes.bodies.length;
+  const refusal = async (body, field) => {
+    await assert.rejects(routes.route("startHeldComputer", { body }), (error) => (assert.equal(error.code, "input_invalid", error.message), assert.equal(error.extra?.fields?.[0]?.field ?? error.fields?.[0]?.field, field, JSON.stringify(error)), true));
+  };
+  await refusal({ kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "on-daytona" } } }, "provider");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/a": "on-daytona", "/b": "on-modal" } } }, "needs.volumes");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/proc/x": "v" } } }, "needs.volumes");
+  await refusal({ kind: "sandbox", needs: { volumes: { "/data": "../up" } } }, "needs.volumes");
+  await refusal({ kind: "desktop", needs: { volumes: { "/data": "v" } } }, "needs.volumes");
+  // A name of 48 characters or more: never named at the provider, where the owner's tag goes before it (volume-owner.ts).
+  await refusal({ kind: "sandbox", needs: { volumes: { "/data": "v".repeat(48) } } }, "needs.volumes");
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "v".repeat(63) } } } }), (error) => (assert.match(JSON.stringify(error.extra ?? error.fields ?? error.message), /47 at most/), true));
+  assert.equal(routes.bodies.length, made, "no run made for a refusal");
+});
+
+test("GET /computers/volumes lists each kept volume with the computers not ended that mount it; DELETE is 409 volume_in_use while one does, deletes it on its provider once let go, 404 for a name not kept", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP], daytona: [UP] }, deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }) });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  const list = (await routes.route("listComputerVolumes")).body.volumes;
+  assert.deepEqual(list.map(({ created_at, ...rest }) => rest), [{ name: "shared", provider: "modal", size_bytes: null, mounted_by: [got.body.id] }]);
+  assert.ok(!Number.isNaN(Date.parse(list[0].created_at)));
+
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use"), assert.deepEqual(error.extra.details.ids, [got.body.id]), true));
+  assert.deepEqual(deleted, [], "nothing deleted while mounted");
+  await routes.route("releaseHeldComputer", { id: got.body.id });
+  const gone = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.deepEqual(gone.body, { name: "shared", provider: "modal", deleted: true });
+  assert.deepEqual(deleted, [["modal", atProvider("shared")]]);
+  assert.deepEqual((await routes.route("listComputerVolumes")).body.volumes, []);
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), refusedWith("not_found"));
+});
+
+test("a volume's name is its owner's: a workspace and the server's own each start a computer on \"shared-cache\", and each lists, mounts and deletes its own alone; another owner's name is 404", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP] }, deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }) });
+  const start = { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared-cache" } } } };
+  const a = await inWorkspace("ws-a", () => routes.route("startHeldComputer", start));
+  const server = await routes.route("startHeldComputer", start);
+  assert.equal(a.status, 201, JSON.stringify(a.body));
+  assert.equal(server.status, 201, JSON.stringify(server.body));
+  assert.ok(await routes.walks.get(volumeRow("shared-cache", "ws-a")), "the workspace's row, under its tag");
+  assert.ok(await routes.walks.get(volumeRow("shared-cache")), "and the server's own, apart");
+  const listed = async (workspace) => (await inWorkspace(workspace, () => routes.route("listComputerVolumes"))).body.volumes.map(({ name, mounted_by }) => [name, mounted_by]);
+  assert.deepEqual(await listed("ws-a"), [["shared-cache", [a.body.id]]], "the workspace lists its own, mounted by its computer alone");
+  assert.deepEqual(await listed(undefined), [["shared-cache", [server.body.id]]], "the server's own lists its own");
+  assert.deepEqual(await listed("ws-b"), [], "a third owner has none");
+  await assert.rejects(inWorkspace("ws-b", () => routes.route("deleteComputerVolume", { id: "shared-cache" })), refusedWith("not_found"));
+  // The workspace's computer let go, its volume deletes, whatever the server's own computer mounts: another volume.
+  await inWorkspace("ws-a", () => routes.route("releaseHeldComputer", { id: a.body.id }));
+  const gone = await inWorkspace("ws-a", () => routes.route("deleteComputerVolume", { id: "shared-cache" }));
+  assert.deepEqual(gone.body, { name: "shared-cache", provider: "modal", deleted: true });
+  assert.deepEqual(deleted, [["modal", atProvider("shared-cache", "ws-a")]], "the workspace's own volume at the provider, never the server's");
+  assert.notEqual(atProvider("shared-cache", "ws-a"), atProvider("shared-cache"));
+  assert.deepEqual(await listed(undefined), [["shared-cache", [server.body.id]]], "the server's own stays");
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared-cache" }), (error) => (assert.equal(error.code, "volume_in_use"), assert.deepEqual(error.extra.details.ids, [server.body.id]), true));
+});
+
+test("a volume outlives the computer that mounted it: once that one ended, the volume stays listed with no mounter, the next start naming it mounts it on the same provider, and only then is the delete refused again", async () => {
+  const routes = fakeRoutes({ ...VOLUMES_TWO, script: { modal: [UP], daytona: [UP] } });
+  const first = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { volumes: { "/data": "kept" } } } });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  await routes.route("releaseHeldComputer", { id: first.body.id });
+  assert.equal(routes.runs.get(first.body.id).cancelled, true, "the first computer ended");
+  const volumes = (await routes.route("listComputerVolumes")).body.volumes;
+  assert.deepEqual(volumes.map(({ name, provider, mounted_by }) => [name, provider, mounted_by]), [["kept", "daytona", []]], "kept, mounted by none");
+
+  const next = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/mnt/again": "kept" } } } });
+  assert.equal(next.status, 201, JSON.stringify(next.body));
+  assert.deepEqual([next.body.provider, next.body.why], ["daytona", "volumes"], "on the provider that has it");
+  assert.deepEqual(routes.bodies.at(-1).definition.computer.volumes, { "/mnt/again": "kept" });
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "kept" }), (error) => (assert.deepEqual(error.extra.details.ids, [next.body.id]), true));
+});
+
+test("a provider whose machines dial this server mounts no named volumes: its pick says none, the router skips it in words naming its connect setting and exec, and a start naming it with volumes is 409 computer_unavailable before any run is made", async () => {
+  const dialed = async () => (await registryHere({ PROVIDERS }, async () => undefined, (id) => (id === "modal" ? { connect: "dial" } : {}))).PROVIDERS;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal", "daytona"], providers: dialed, table: [] });
+  const listed = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) })).body;
+  assert.equal(listed.picks.find((one) => one.provider === "modal")?.volumes, null, JSON.stringify(listed));
+  const words = /Modal's machines here dial this server.*modalConnect to exec/;
+  const asked = (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox", volumes: "true" }) })).body;
+  assert.match(asked.skipped.find((one) => one.provider === "modal")?.reason ?? "", words, JSON.stringify(asked));
+  for (const body of [{ kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "v1" } } }, { kind: "sandbox", needs: { volumes: { "/data": "v1" } } }]) {
+    await assert.rejects(routes.route("startHeldComputer", { body }), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message + JSON.stringify(error.extra ?? {}), words), true), JSON.stringify(body));
+  }
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.equal(await routes.walks.get(volumeRow("v1")), undefined, "no volume kept");
+});
+
+test("a volume being deleted is marked first: a start naming it meanwhile is 409 volume_busy (retryable) and makes no run; the delete then ends, the row gone; a provider delete that fails clears the mark", async () => {
+  let entered;
+  const inDelete = new Promise((resolve) => (entered = resolve));
+  let finish;
+  const held = new Promise((resolve) => (finish = resolve));
+  let failing = false;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP, UP] },
+    deleteVolume: async () => {
+      if (failing) throw new ApiError("upstream_failed", "modal did not delete volume shared: try later");
+      entered();
+      await held;
+      return { deleted: true };
+    },
+  });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  await routes.route("releaseHeldComputer", { id: got.body.id });
+
+  failing = true;
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), refusedWith("upstream_failed"));
+  const again = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(again.status, 201, `a failed delete left no mark: ${JSON.stringify(again.body)}`);
+  await routes.route("releaseHeldComputer", { id: again.body.id });
+
+  failing = false;
+  const deleting = routes.route("deleteComputerVolume", { id: "shared" });
+  await inDelete;
+  const made = routes.bodies.length;
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } }), (error) => {
+    assert.equal(error.code, "volume_busy", error.message);
+    assert.match(error.message, /shared is being deleted/);
+    assert.equal(error.body("r").error.retryable, true);
+    return true;
+  });
+  assert.equal(routes.bodies.length, made, "no run made for it");
+  finish();
+  assert.deepEqual((await deleting).body, { name: "shared", provider: "modal", deleted: true });
+  assert.equal(await routes.walks.get(volumeRow("shared")), undefined, "the row went with the volume");
+});
+
+test("a start whose volumes are reserved part way (one free, one being deleted) is volume_busy and releases what it took: the free one deletes at once", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP] }, deleteVolume: async (provider, name) => (deleted.push(name), { deleted: true }) });
+  const at = new Date().toISOString();
+  await routes.walks.putIfAbsent(volumeRow("free-a"), { name: "free-a", provider: "modal", created_at: at });
+  await routes.walks.putIfAbsent(volumeRow("gone-b"), { name: "gone-b", provider: "modal", created_at: at, deleting: Date.now() });
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/a": "free-a", "/b": "gone-b" } } } }), (error) => (assert.equal(error.code, "volume_busy"), assert.match(error.message, /gone-b is being deleted/), true));
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.deepEqual((await routes.route("deleteComputerVolume", { id: "free-a" })).body, { name: "free-a", provider: "modal", deleted: true }, "free-a holds no mark of that start");
+  assert.deepEqual(deleted, [atProvider("free-a")]);
+});
+
+test("each start's volume reservation is its own: one start failing clears its own mark alone, and a delete stays refused while another start holding the volume has no run yet", async () => {
+  let entered;
+  const inCreate = new Promise((resolve) => (entered = resolve));
+  let finish;
+  const held = new Promise((resolve) => (finish = resolve));
+  const deleted = [];
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push(name), { deleted: true }),
+    // Start A's create, held until the test lets it answer.
+    fail: async ({ method, path }) => {
+      if (method === "POST" && path === "/runs" && routes.bodies.length === 0) {
+        entered();
+        await held;
+      }
+      return undefined;
+    },
+  });
+  const at = new Date().toISOString();
+  await routes.walks.putIfAbsent(volumeRow("shared"), { name: "shared", provider: "modal", created_at: at });
+  await routes.walks.putIfAbsent(volumeRow("gone-b"), { name: "gone-b", provider: "modal", created_at: at, deleting: Date.now() });
+  const a = routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  await inCreate;
+  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/a": "shared", "/b": "gone-b" } } } }), (error) => error.code === "volume_busy" && /gone-b is being deleted/.test(error.message));
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_busy", error.message), assert.match(error.message, /a start naming volume shared is on its way/), true), "A's mark stands though B cleared its own");
+  assert.deepEqual(deleted, []);
+  finish();
+  const started = await a;
+  assert.equal(started.status, 201, JSON.stringify(started.body));
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => error.code === "volume_in_use", "its run made, it mounts it");
+  assert.deepEqual(Object.keys((await routes.walks.get(volumeRow("shared"))).naming ?? {}), [], "no mark left once both answered");
+});
+
+test("a delete while a start naming the volume is on its way (its run not made yet) is 409 volume_busy, nothing deleted", async () => {
+  const deleted = [];
+  let during;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP, UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    // The second start's create: a delete is tried before it lands.
+    fail: async ({ method, path }) => {
+      if (method === "POST" && path === "/runs" && during === undefined && routes.bodies.length === 1) during = await routes.route("deleteComputerVolume", { id: "shared" }).then(() => "deleted", (error) => error.code);
+      return undefined;
+    },
+  });
+  const first = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  await routes.route("releaseHeldComputer", { id: first.body.id });
+  const second = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  assert.equal(during, "volume_busy");
+  assert.deepEqual(deleted, []);
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => error.code === "volume_in_use", "once its run is made, it mounts it");
+});
+
+test("a start that reserves a volume, makes its run and clears its mark between a delete's read of the row and its deleting mark is seen: the row reads as it was, yet the delete is 409 volume_in_use, nothing deleted, the row kept", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP] }, deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }) });
+  const row = { name: "shared", provider: "modal", created_at: new Date().toISOString() };
+  await routes.walks.putIfAbsent(volumeRow("shared"), row);
+  // The delete's deleting mark, held until a whole start ran: that start puts its mark on the row and takes it off once
+  // its run is made, so the row reads again exactly as the delete first read it.
+  const replaceIf = routes.walks.replaceIf;
+  let raced;
+  routes.walks.replaceIf = async (key, was, value) => {
+    if (raced === undefined && key === volumeRow("shared") && value?.deleting !== undefined) {
+      raced = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+    }
+    return replaceIf(key, was, value);
+  };
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use", error.message), assert.deepEqual(error.extra.details.ids, [raced.body.id]), true));
+  assert.equal(raced.status, 201, JSON.stringify(raced.body));
+  assert.deepEqual(deleted, [], "the provider's delete is never called for a volume a computer mounts");
+  assert.deepEqual(await routes.walks.get(volumeRow("shared")), row, "the row is kept, no deleting mark left on it");
+});
+
+test("a start naming a volume while its delete reads which computers mount it is 409 volume_busy and makes no run: the mark is taken before that read, so the delete that follows deletes no volume a computer mounts", async () => {
+  const deleted = [];
+  let raced;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    // The delete's read of the runs not ended: a whole start runs inside it, and the list answers as it was read first.
+    fail: async ({ method, path }) => {
+      if (method !== "GET" || path !== "/runs" || raced !== undefined) return undefined;
+      raced = "racing";
+      raced = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } }).then((got) => got.status, (error) => error.code);
+      return answer(200, { runs: [], next_cursor: null });
+    },
+  });
+  await routes.walks.putIfAbsent(volumeRow("shared"), { name: "shared", provider: "modal", created_at: new Date().toISOString() });
+  const gone = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.equal(raced, "volume_busy", "the start met the deleting mark");
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.deepEqual(gone.body, { name: "shared", provider: "modal", deleted: true });
+  assert.deepEqual(deleted, [["modal", atProvider("shared")]]);
+});
+
+test("DELETE /computers/volumes/{name}: a computer not ended whose read fails (not a 404) stops the delete; nothing is deleted on a check that did not finish", async () => {
+  const deleted = [];
+  let failing;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    fail: ({ method, path }) => (method === "GET" && path === `/runs/${failing}` ? answer(503, { error: { code: "unavailable", message: "the store is not answering" } }) : undefined),
+  });
+  const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal", needs: { volumes: { "/data": "shared" } } } });
+  assert.equal(got.status, 201, JSON.stringify(got.body));
+  failing = got.body.id;
+  const stopped = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.equal(stopped.status, 503, "the failed read is passed on as it is");
+  assert.deepEqual(deleted, [], "a mounter that could not be read is no permission to delete");
+  failing = undefined;
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use"), true));
 });
 
 test("a provider whose machines dial this server takes no caller image, a name, an im- id or a spec: its pick lists no own_images, the router skips it saying why, and a start that names it is refused before any run is made, naming its connect setting and exec", async () => {

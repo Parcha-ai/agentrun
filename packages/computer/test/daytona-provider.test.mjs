@@ -365,6 +365,25 @@ test("create() of a GPU computer asks for the GPU snapshot and no resources, eph
 	}
 });
 
+test("a create Daytona answers 400 'Sandbox failed to start' made a sandbox, left in error (holding what it names) and read as gone: it is deleted by its name, and the create fails as vendor in Daytona's words", async () => {
+	// Daytona's words for one whose volume it could not mount (live 12-08).
+	const failed = "Sandbox failed to start: failed to mount S3 volume daytona-volume-v1 to /mnt/daytona-volume-v1: exit status 1";
+	const { rec, provider } = setup({
+		"GET /api/sandbox": { body: { items: [] } },
+		"POST /api/sandbox": { status: 400, body: { statusCode: 400, error: "Bad Request", message: failed } },
+	});
+	const made = await provider.create(SPEC, { requestId: "r-start" });
+	assert.equal(made.ok, false);
+	assert.equal(made.error.code, "vendor", made.error.message);
+	assert.match(made.error.message, /failed to mount S3 volume/);
+	const name = posted(rec).name;
+	assert.ok(rec.requests.some((r) => r.method === "DELETE" && r.path === `/api/sandbox/${name}`), `the sandbox it made is deleted by its name: ${JSON.stringify(rec.requests.map((r) => `${r.method} ${r.path}`))}`);
+	// Any other 400 made nothing: nothing deleted.
+	const other = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 400, body: { statusCode: 400, message: "snapshot not found" } } });
+	await other.provider.create(SPEC, { requestId: "r-400" });
+	assert.equal(other.rec.requests.filter((r) => r.method === "DELETE").length, 0);
+});
+
 test("a name Daytona already holds (409) is exists, and makes and deletes nothing", async () => {
 	const { rec, provider } = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 409, body: { statusCode: 409, message: "Sandbox with name computer-x already exists" } } });
 	const made = await provider.create(SPEC, { requestId: "r-409" });

@@ -451,7 +451,8 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const notMetered = at >= 0 ? (rows[at]!.usage?.not_metered ?? 0) : 0;
   const calls = toolCallWords(paid.requests, notMetered);
   const summary = nativeAggregate
-    ? usageWords(options, spent, `native model request count unavailable${calls}`, "; ")
+    // "… not priced," ends in the comma that reads before " over …"; before "; " it takes none.
+    ? usageWords(options, spent.replace(/,$/, ""), `native model request count unavailable${calls}`, "; ")
     : unbooked
     ? usageWords(options, "unknown", `its model's requests were not metered${calls}`, ", ")
     : usageWords(options, spent, `${model.requests} model request${model.requests === 1 ? "" : "s"}${calls}`);
