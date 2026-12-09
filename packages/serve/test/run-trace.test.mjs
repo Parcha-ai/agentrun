@@ -322,7 +322,8 @@ test("a learned workflow's model nodes are requests: each one its session's prox
   const entries = [
     { id: 1, conversationId: 1, kind: "agentrun.message", data: { role: "person", text: "Classify the merchant.", at: T0 } },
     { id: 2, conversationId: 1, kind: "agentrun.call.start", data: { callId: "workflow-first", tool: "learned_workflow", input: { name: "classify", input: {} }, replaySafe: false, at: T0 + 1000 } },
-    // The fast tier's node, then the agent's own model's node, then two nodes of two labels on one model.
+    // The fast tier's node, then the agent's own model's node, then two nodes of two labels on one model, then one node
+    // and a second request on its model (an `llm` call node's, or the node asking twice).
     booking(3, "runner.request", { turn: 1, model: "fast-model", at: at(1100), side: true, host: "learned_workflow" }),
     booking(4, "runner.turn", { turn: 1, usd: 0.0001, usage: { input: 400, output: 20, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0001, rule: "answered", at: at(1300) }),
     booking(5, "runner.request", { turn: 2, model: "agent-model", at: at(1400), side: true, host: "learned_workflow" }),
@@ -331,8 +332,13 @@ test("a learned workflow's model nodes are requests: each one its session's prox
     booking(8, "runner.turn", { turn: 3, usd: 0.0002, usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0002, rule: "answered", at: at(1760) }),
     booking(9, "runner.request", { turn: 4, model: "both-model", at: at(1770), side: true, host: "learned_workflow" }),
     booking(10, "runner.turn", { turn: 4, usd: 0.0002, usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0002, rule: "answered", at: at(1780) }),
+    booking(20, "runner.request", { turn: 5, model: "small-model", at: at(1781), side: true, host: "learned_workflow" }),
+    booking(21, "runner.turn", { turn: 5, usd: 0.0001, usage: { input: 30, output: 3, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0001, rule: "answered", at: at(1782) }),
+    booking(22, "runner.request", { turn: 6, model: "small-model", at: at(1783), side: true, host: "learned_workflow" }),
+    booking(23, "runner.turn", { turn: 6, usd: 0.0001, usage: { input: 30, output: 3, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.0001, rule: "answered", at: at(1784) }),
     { id: 11, conversationId: 1, kind: "agentrun.learned_nodes", data: { call: "workflow-first", workflow: "classify", digest: "d1", caller: "platform", ended: "complete", nodes: [
-      node("extract_fields", "extract", "fast-model", "fast"), node("pick_code", "agent", "agent-model"), node("one", "extract", "both-model", "fast"), node("two", "extract", "both-model", "fast"), node("lookup", "call"),
+      node("extract_fields", "extract", "fast-model", "fast"), node("pick_code", "agent", "agent-model"), node("one", "extract", "both-model", "fast"), node("two", "extract", "both-model", "fast"),
+      node("summarize", "extract", "small-model", "fast"), node("lookup", "call"),
     ] } },
     { id: 12, conversationId: 1, kind: "agentrun.call.end", data: { callId: "workflow-first", status: "done", output: "{\"code\":\"5734\"}", at: T0 + 1800 } },
     { id: 13, conversationId: 1, kind: "agentrun.message", data: { role: "model", text: "{\"code\":\"5734\"}", at: T0 + 1810 } },
@@ -345,10 +351,12 @@ test("a learned workflow's model nodes are requests: each one its session's prox
     ["fast-model", "extract_fields", "fast", call.id, "ok", at(1100), at(1300), { input: 400, cache_read: 0, cache_write: 0, output: 20 }, 0.0001],
     // A node on the run's own model names no tier.
     ["agent-model", "pick_code", undefined, call.id, "ok", at(1400), at(1700), { input: 900, cache_read: 100, cache_write: 0, output: 60 }, 0.003],
-    // Two nodes of two labels on one model: which request is whose the record does not say, so each is the workflow's,
-    // with the tier they share.
-    ["both-model", "learned_workflow", "fast", call.id, "ok", at(1750), at(1760), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
-    ["both-model", "learned_workflow", "fast", call.id, "ok", at(1770), at(1780), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
+    // Two nodes of two labels on one model, and more requests on a model than its nodes: which request is whose the
+    // record does not say, so each is the workflow's, with no node and no tier.
+    ["both-model", "learned_workflow", undefined, call.id, "ok", at(1750), at(1760), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
+    ["both-model", "learned_workflow", undefined, call.id, "ok", at(1770), at(1780), { input: 50, cache_read: 0, cache_write: 0, output: 5 }, 0.0002],
+    ["small-model", "learned_workflow", undefined, call.id, "ok", at(1781), at(1782), { input: 30, cache_read: 0, cache_write: 0, output: 3 }, 0.0001],
+    ["small-model", "learned_workflow", undefined, call.id, "ok", at(1783), at(1784), { input: 30, cache_read: 0, cache_write: 0, output: 3 }, 0.0001],
   ]);
 });
 
