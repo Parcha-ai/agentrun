@@ -99,5 +99,6 @@ test("the tool's description says to search before saying a model is not availab
   const words = falDescription(["fal-ai/flux/schnell"], "gateway");
   assert.match(words, /call \{ search: "<words>" \}/);
   assert.match(words, /Search before telling the user a model is not available/);
-  assert.match(words, /a model found makes a job only once this agent's fal models name it/);
+  assert.match(words, /any model a search finds makes a job, priced as the ones below are/);
+  assert.match(falDescription(["fal-ai/flux/schnell"], "direct"), /a model found makes a job only once this agent's fal models name it/);
 });
