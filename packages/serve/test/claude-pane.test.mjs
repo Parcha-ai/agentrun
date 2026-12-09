@@ -343,6 +343,12 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   } catch (error) {
     throw new Error(`${error.message}\nscreen: ${JSON.stringify(term.written.slice(-2000))}\nlog: ${lines.slice(-20).join("\n")}`);
   }
+  // In a jail (at a tier, or the network-only one), the jail's own lines (its gate: the runner's kernel, the CLI's ports)
+  // are the run's log, never the person's screen.
+  if (session.isolation.tier !== "none" || session.isolation.network?.held) {
+    assert.ok(!term.written.includes("agentrun-jail:"), `no jail line on the screen: ${JSON.stringify(term.written.slice(0, 600))}`);
+    assert.ok(lines.some((line) => line.startsWith("claude-attach: agentrun-jail: pane: ")), `the jail's gate in the log: ${lines.join("\n")}`);
+  }
   // The CLI's own environment (its process's, read as its parent may): the names its setup gives and the terminal's,
   // never one of the runner's. Where the jail holds, that process is the jail, which keeps the same names.
   const environ = readFileSync(`/proc/${screen().pid}/environ`, "utf8").split("\0").filter(Boolean);
