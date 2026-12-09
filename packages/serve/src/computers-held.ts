@@ -1606,9 +1606,11 @@ async function volumesAnswer(call: Dispatch, deps: ComputersDeps): Promise<HeldA
  * DELETE /computers/volumes/{name}: the volume deleted on its provider, its files with it, and dropped here. 404 for a
  * name no start here mounted; 409 volume_in_use while a computer not ended mounts it (details.ids); 409 volume_busy
  * while any start naming it is on its way (a mark of keepVolumes' that holds, whoever's) or another delete of it is.
- * Its row is marked `deleting` (compare-and-set, the start marks all lapsed) before the provider's delete, so a start
- * naming it meanwhile is refused, never recreating it after; a provider delete that fails clears the mark. {name,
- * provider, deleted}: false where the provider had none of it.
+ * Its row is marked `deleting` (compare-and-set, the start marks all lapsed) before the computers that mount it are
+ * read, so a start naming it from then on is refused (keepVolumes), never recreating it after. A start that came and
+ * went before the mark (the row read as it was) made a run, which that read finds. Once marked, only this delete
+ * writes the row: a refusal, a read that failed or a provider delete that failed clears the mark. {name, provider,
+ * deleted}: false where the provider had none of it.
  */
 async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: string): Promise<HeldAnswer> {
   const had = await deps.walks.get(volumeKey(name));
@@ -1618,14 +1620,15 @@ async function deleteVolumeAnswer(call: Dispatch, deps: ComputersDeps, name: str
   if (holds(row.deleting, now)) throw beingDeleted(name);
   const busy = (): ApiError => new ApiError("volume_busy", `a start naming volume ${name} is on its way: once its computer is up, let it go, then delete`, { details: { name } });
   if (Object.keys(liveNaming(row.naming, now)).length > 0) throw busy();
-  const ids = (await mountersOf(call)).get(name) ?? [];
-  if (ids.length > 0) throw new ApiError("volume_in_use", `volume ${name} is mounted by ${ids.join(", ")}: let ${ids.length === 1 ? "it" : "them"} go (DELETE /v2/computers/held/{id}) first`, { details: { ids } });
   const { naming: _, ...rest } = row;
   const marked = { ...rest, deleting: now };
-  // A start that named it since it was read changed the row: this delete is refused, that start's run mounts it.
+  // A start that named it since it was read, still on its way, changed the row: this delete is refused. One that came
+  // and went meanwhile left the row as read, and its run is among the mounters read next.
   if (!(await deps.walks.replaceIf(volumeKey(name), had, marked))) throw busy();
   let deleted: boolean;
   try {
+    const ids = (await mountersOf(call)).get(name) ?? [];
+    if (ids.length > 0) throw new ApiError("volume_in_use", `volume ${name} is mounted by ${ids.join(", ")}: let ${ids.length === 1 ? "it" : "them"} go (DELETE /v2/computers/held/{id}) first`, { details: { ids } });
     ({ deleted } = await deps.deleteVolume(row.provider, name));
   } catch (error) {
     await deps.walks.replaceIf(volumeKey(name), marked, rest).catch(() => false);

@@ -1256,6 +1256,50 @@ test("a delete while a start naming the volume is on its way (its run not made y
   await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => error.code === "volume_in_use", "once its run is made, it mounts it");
 });
 
+test("a start that reserves a volume, makes its run and clears its mark between a delete's read of the row and its deleting mark is seen: the row reads as it was, yet the delete is 409 volume_in_use, nothing deleted, the row kept", async () => {
+  const deleted = [];
+  const routes = fakeRoutes({ ...VOLUME_PROVIDERS, script: { modal: [UP] }, deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }) });
+  const row = { name: "shared", provider: "modal", created_at: new Date().toISOString() };
+  await routes.walks.putIfAbsent("computers.volume.shared", row);
+  // The delete's deleting mark, held until a whole start ran: that start puts its mark on the row and takes it off once
+  // its run is made, so the row reads again exactly as the delete first read it.
+  const replaceIf = routes.walks.replaceIf;
+  let raced;
+  routes.walks.replaceIf = async (key, was, value) => {
+    if (raced === undefined && key === "computers.volume.shared" && value?.deleting !== undefined) {
+      raced = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } });
+    }
+    return replaceIf(key, was, value);
+  };
+  await assert.rejects(routes.route("deleteComputerVolume", { id: "shared" }), (error) => (assert.equal(error.code, "volume_in_use", error.message), assert.deepEqual(error.extra.details.ids, [raced.body.id]), true));
+  assert.equal(raced.status, 201, JSON.stringify(raced.body));
+  assert.deepEqual(deleted, [], "the provider's delete is never called for a volume a computer mounts");
+  assert.deepEqual(await routes.walks.get("computers.volume.shared"), row, "the row is kept, no deleting mark left on it");
+});
+
+test("a start naming a volume while its delete reads which computers mount it is 409 volume_busy and makes no run: the mark is taken before that read, so the delete that follows deletes no volume a computer mounts", async () => {
+  const deleted = [];
+  let raced;
+  const routes = fakeRoutes({
+    ...VOLUME_PROVIDERS,
+    script: { modal: [UP] },
+    deleteVolume: async (provider, name) => (deleted.push([provider, name]), { deleted: true }),
+    // The delete's read of the runs not ended: a whole start runs inside it, and the list answers as it was read first.
+    fail: async ({ method, path }) => {
+      if (method !== "GET" || path !== "/runs" || raced !== undefined) return undefined;
+      raced = "racing";
+      raced = await routes.route("startHeldComputer", { body: { kind: "sandbox", needs: { volumes: { "/data": "shared" } } } }).then((got) => got.status, (error) => error.code);
+      return answer(200, { runs: [], next_cursor: null });
+    },
+  });
+  await routes.walks.putIfAbsent("computers.volume.shared", { name: "shared", provider: "modal", created_at: new Date().toISOString() });
+  const gone = await routes.route("deleteComputerVolume", { id: "shared" });
+  assert.equal(raced, "volume_busy", "the start met the deleting mark");
+  assert.deepEqual(routes.bodies, [], "no run made");
+  assert.deepEqual(gone.body, { name: "shared", provider: "modal", deleted: true });
+  assert.deepEqual(deleted, [["modal", "shared"]]);
+});
+
 test("DELETE /computers/volumes/{name}: a computer not ended whose read fails (not a 404) stops the delete; nothing is deleted on a check that did not finish", async () => {
   const deleted = [];
   let failing;
