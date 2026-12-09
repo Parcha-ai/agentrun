@@ -251,8 +251,8 @@ for (const detach of ["purge", "remove"]) test(`${detach} of a delivery recipien
   assert.deepEqual([retired.status, retired.runId, retired.startBy, retired.payload, retired.attrs, retired.reason],
     ["skipped", null, null, null, null, "its run was deleted"]);
   assert.deepEqual(await store.triggers.firing(trigger.id, "fir-start"), start.firing);
-  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-delivered"), { ...delivered.firing, runId: null });
-  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-started"), { ...started.firing, runId: null });
+  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-delivered"), { ...delivered.firing, runId: null, state: { kind: "delivered", runId: null } });
+  assert.deepEqual(await store.triggers.firing(trigger.id, "fir-started"), { ...started.firing, runId: null, state: { kind: "started", runId: null } });
 });
 
 test("the firing state keeps a host window separate from a due retry, including after expiry", async (t) => {
