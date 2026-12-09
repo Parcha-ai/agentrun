@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile, readlink } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { keyShaped } from "../dist/secret-name.js";
 
 const pair = (entry) => {
@@ -59,6 +60,19 @@ export function assertCliProcessStart(start, secrets = []) {
   ];
   for (const secret of secrets.filter((value) => typeof value === "string" && value.length > 0)) {
     for (const [field, value] of fields) assert.ok(!value.includes(secret), `fixture secret is absent from ${field}`);
+  }
+}
+
+/** Compare process-start rows without putting their argv, cwd or environment values in an assertion error. */
+export function assertCliProcessStartParity(expected, actual) {
+  if (expected.length !== actual.length) throw new Error("process-start matrix: row count differs");
+  for (let index = 0; index < expected.length; index += 1) {
+    const left = expected[index];
+    const right = actual[index];
+    if (left.row !== right.row) throw new Error(`process-start row ${index}: name differs`);
+    for (const field of ["argv", "cwd", "environment"]) {
+      if (!isDeepStrictEqual(left.start[field], right.start[field])) throw new Error(`${left.row}: ${field} differs`);
+    }
   }
 }
 
