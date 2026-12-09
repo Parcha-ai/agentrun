@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "1.2.4"
+  version: "1.2.5"
 ---
 
 # Guided agent creation
@@ -31,7 +31,9 @@ Use only live offer amounts, currency, partner identities and account status. Fo
 
 Promote only offers the catalog reports as currently available to this account within its limits and not already claimed. Disclose limited availability when reported. Do not advertise claimed, sold-out, coming-soon, unavailable or unknown-status offers as new free credits. An already-claimed offer can be identified as claimed without promising an unverified remaining balance. If amount, association or status is missing, omit that reward and explain the missing information only when useful; never invent an amount or turn failed discovery into an offer.
 
-Apply the same presentation to custom ideas once their actual proposed providers and tools are known. A generic “Describe my own agent” option can say that matching credits will be checked after configuration, without attaching speculative amounts or partner promises. Keep a known choice: if the person already selected their agent or supplied a brief, surface its verified relevant offers before the next unanswered question or plan review instead of restarting the menu. Local and self-hosted flows omit this offer presentation entirely.
+Always surface the live catalog's `provider: "cash"` offers separately as **general AgentRun credits**, including for custom agents and before their configuration is known. Cash does not need a model, computer or tool-provider match and must not be filtered out by category or template associations. Show each returned amount when known and its current account status; claimed, unavailable, over-cap or unknown means a status line, not a new-credit promise or claim action. If a successful catalog supplies no cash offer, say so plainly without inventing an amount. Failed discovery still establishes no offer. General credits and partner credits remain separate amounts.
+
+Apply the same presentation to custom ideas once their actual proposed providers and tools are known. Match partner offers using the API's actual configuration and resolved provider/offer associations, and recheck them when that configuration changes; a custom agent needs no marketplace template to qualify. A generic “Describe my own agent” option can say that matching partner credits will be checked after configuration, while already showing the live general-credit status. Keep a known choice: if the person already selected their agent or supplied a brief, surface its verified relevant offers before the next unanswered question or plan review instead of restarting the menu. Local and self-hosted flows omit this offer presentation entirely.
 
 ### Ask only for missing decisions
 
@@ -64,7 +66,7 @@ Wait while an answer is pending. Never confirm on the person's behalf or interpr
 
 Skip this section entirely for local and self-hosted servers. On a supported hosted server, the server derives qualifying partners from the actual configuration. A provider label or fallback model is not proof of eligibility, and one partner's credits do not pay another partner's charges.
 
-After the server reports the exact plan as confirmed, read current offer status and match the plan's returned offer IDs. For each eligible, unclaimed offer, show its provider, live USD amount and returned `claim_url` as a direct claim link. When the server supplies a confirmed plan's combined `claim_url`, it can open those relevant offers together. Use URLs exactly as returned: never construct a claim URL from an ID, substitute a generic `confirm_url`, or label a review page as a direct claim. Do not present claimed, unavailable, over-cap or unknown offers as new credits to claim. If an older server returns no direct claim URL, label its returned `confirm_url` clearly as **Review plan and available credits** and explain that the server has not supplied a direct claim link; do not promise that a claim is available.
+After the server reports the exact plan as confirmed, read current offer status and match the plan's returned offer IDs for partners, while retaining the general-credit status independently of provider matching. For each eligible, unclaimed offer with a returned `claim_url`, show its provider or general-credit label, live USD amount and that direct claim link. Cash claims also wait for this exact-plan confirmation. When the server supplies a confirmed plan's combined `claim_url`, it can open those relevant offers together. Use URLs exactly as returned: never construct a claim URL from an ID, substitute a generic `confirm_url`, or label a review page as a direct claim. Do not present claimed, unavailable, over-cap or unknown offers as new credits to claim. If an older server returns no direct claim URL, label its returned `confirm_url` clearly as **Review plan and available credits** and explain that the server has not supplied a direct claim link; do not promise that a claim is available.
 
 The person follows the link and completes the normal claim controls and any phone or card verification. Do not enter verification details, submit a claim, add funds or start paid work on their behalf. Reread offer status before saying credits were granted. Availability, lifetime limits and verification remain authoritative; plan confirmation unlocks eligible offers but does not guarantee a grant.
 
