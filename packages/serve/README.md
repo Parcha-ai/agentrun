@@ -947,8 +947,10 @@ health, liveness and capabilities checks, still answer while clients poll more t
 HEAD, after its credential is checked) is refused, with `503 unavailable`, `retryable: true`, `retry_after_ms`,
 `details.reason` and a `Retry-After` header; nothing of it was read. A read is refused when:
 
-- `loop_behind`: the 99th percentile of the event loop's lag over the last 5 s (the measure `GET /v2/live` reads) is
-  `AGENTRUN_SHED_LAG_MS` (default 500) or more. Reads are let in again once it falls below. A loop that falls behind
+- `loop_behind`: over the last 5 s, the 99th percentile of the event loop's lag (the measure `GET /v2/live` reads) is
+  `AGENTRUN_SHED_LAG_MS` (default 500) or more, and the loop was held for `AGENTRUN_SHED_HELD_PCT` (default 50) percent
+  of that time or more. One stall of a second is not a loop behind; holds one after another are. Reads are let in again
+  once either falls below. A loop that falls behind
   again within 10 s of that keeps reads refused for a cool-off past it, 5 s the first time, doubling up to 30 s. The wait
   named is the cool-off plus the 5 s window.
 - `server_busy`: `AGENTRUN_SHED_READS` (default 64) reads are in flight on the server. The wait named is 1 s.

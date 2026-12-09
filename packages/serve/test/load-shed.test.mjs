@@ -12,19 +12,24 @@ const { openStore } = await import("../dist/store/open.js");
 const { serverGaugeLine } = await import("../dist/server-gauge.js");
 
 const caller = (key) => ({ kind: "caller", key });
-const SETTINGS = { lagMs: 500, reads: 3, callerReads: 2, hostReads: 3, sweepReads: 1 };
+const SETTINGS = { lagMs: 500, heldPct: 50, reads: 3, callerReads: 2, hostReads: 3, sweepReads: 1 };
+/** The loop as shedding reads it: a lag of `lag` ms, the loop held for 4 s of the 5 s window when it lags at all. */
+const loopAt = (lag) => ({ lagMs: lag, busyMs: lag ? 4_000 : 0 });
 
 test("the settings: on by default with its bounds; AGENTRUN_SHED=0 is off; a bound that is not a number of 1 or more is its default", () => {
   assert.deepEqual(shedSettingsOf({}), DEFAULT_SHED);
-  assert.deepEqual(DEFAULT_SHED, { lagMs: 500, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 });
+  assert.deepEqual(DEFAULT_SHED, { lagMs: 500, heldPct: 50, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 });
   assert.equal(shedSettingsOf({ AGENTRUN_SHED: "0" }), undefined);
   assert.equal(shedSettingsOf({ AGENTRUN_SHED: " 0 " }), undefined);
   assert.deepEqual(shedSettingsOf({ AGENTRUN_SHED: "1" }), DEFAULT_SHED);
   assert.deepEqual(shedSettingsOf({ AGENTRUN_SHED_LAG_MS: "250", AGENTRUN_SHED_READS: "8.7", AGENTRUN_SHED_CALLER_READS: "0", AGENTRUN_SHED_HOST_READS: "lots", AGENTRUN_SHED_SWEEP_READS: "" }), { ...DEFAULT_SHED, lagMs: 250, reads: 8 });
+  assert.equal(shedSettingsOf({ AGENTRUN_SHED_HELD_PCT: "80" }).heldPct, 80);
+  assert.equal(shedSettingsOf({ AGENTRUN_SHED_HELD_PCT: "150" }).heldPct, 100, "a share is at most all of it");
+  assert.equal(shedSettingsOf({ AGENTRUN_SHED_HELD_PCT: "0" }).heldPct, 50);
 });
 
 test("a caller's reads past its lane's bound are refused, others' are not, and a read let in frees its place once over", () => {
-  const shed = new LoadShed(SETTINGS, () => 0);
+  const shed = new LoadShed(SETTINGS, () => loopAt(0));
   const a1 = shed.admit(caller("workspace a"));
   const a2 = shed.admit(caller("workspace a"));
   assert.ok("release" in a1 && "release" in a2);
@@ -38,7 +43,7 @@ test("a caller's reads past its lane's bound are refused, others' are not, and a
 });
 
 test("reads past the server's bound are refused whoever sends them; the host's sweep has its own lane, never counted against the server's", () => {
-  const shed = new LoadShed(SETTINGS, () => 0);
+  const shed = new LoadShed(SETTINGS, () => loopAt(0));
   for (const key of ["a", "b", "c"]) assert.ok("release" in shed.admit(caller(key)));
   assert.equal(shed.admit({ kind: "host", key: "default" }).refused, "server_busy");
   assert.equal(shed.admit(caller("d")).refused, "server_busy");
@@ -50,7 +55,7 @@ test("reads past the server's bound are refused whoever sends them; the host's s
 
 test("a stream or a long poll is never in flight: only the loop's lag refuses it", () => {
   let lag = 0;
-  const shed = new LoadShed(SETTINGS, () => lag);
+  const shed = new LoadShed(SETTINGS, () => loopAt(lag));
   for (let i = 0; i < 10; i++) assert.ok("release" in shed.admit(caller("a"), false));
   assert.equal(shed.inFlight(), 0);
   lag = 600;
@@ -61,7 +66,7 @@ test("while the loop is behind every read but the sweep's is refused; a lag that
   let now = 0;
   let lag = 0;
   // Bounds no read here reaches: only the lag refuses.
-  const shed = new LoadShed({ ...SETTINGS, reads: 100, callerReads: 100 }, () => lag, { now: () => now });
+  const shed = new LoadShed({ ...SETTINGS, reads: 100, callerReads: 100 }, () => loopAt(lag), { now: () => now });
   assert.ok("release" in shed.admit(caller("a")));
   lag = 3_000;
   assert.deepEqual(shed.admit(caller("b")), { refused: "loop_behind", retryAfterMs: 5_000 }, "the first lag: its window, no cool-off");
@@ -106,6 +111,34 @@ test("while the loop is behind every read but the sweep's is refused; a lag that
   lag = 0;
   assert.ok("release" in shed.admit(caller("f")));
   assert.equal(shed.refused().loop_behind > 0, true);
+});
+
+test("one stall, however long its lag, is not a loop behind: reads are refused only while the loop was held for HELD_PCT of the window", () => {
+  let loop = { lagMs: 900, busyMs: 900 };
+  const shed = new LoadShed(SETTINGS, () => loop);
+  assert.ok("release" in shed.admit(caller("a")), "one 900 ms stall in 5 s: 18% held");
+  loop = { lagMs: 900, busyMs: 2_400 };
+  assert.ok("release" in shed.admit(caller("b")), "48% held");
+  loop = { lagMs: 900, busyMs: 2_500 };
+  assert.equal(shed.admit(caller("c")).refused, "loop_behind", "half the window held");
+  loop = { lagMs: 400, busyMs: 5_000 };
+  const calm = new LoadShed(SETTINGS, () => loop);
+  assert.ok("release" in calm.admit(caller("d")), "held all along in short holds under the lag bound");
+});
+
+test("the loop watch's busy time is all its holds within its window, a hold still going among them", () => {
+  let now = 0;
+  const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const advance = (ms) => ((now += ms), watch.tick());
+  for (let i = 0; i < 4; i++) advance(250);
+  assert.equal(watch.busyMs(), 0);
+  advance(250 + 800);
+  advance(250 + 700);
+  assert.equal(watch.busyMs(), 1_500);
+  now += 250 + 600;
+  assert.equal(watch.busyMs(), 2_100, "a hold still going counts");
+  for (let i = 0; i < 25; i++) advance(250);
+  assert.equal(watch.busyMs(), 0, "out of the window");
 });
 
 test("the loop watch's lag is the 99th percentile of its ticks' lateness over its window, a hold still going among them", () => {

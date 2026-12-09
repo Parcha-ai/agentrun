@@ -108,6 +108,14 @@ export class LoopWatch {
     return late[Math.min(late.length - 1, Math.ceil(0.99 * late.length) - 1)]!;
   }
 
+  /** How long the loop was held within the window, all its holds together (a hold still going among them), in ms. A
+   *  loop held for most of the window is behind; one hold of a second in it is not. Load shedding reads it (load-shed.ts). */
+  busyMs(): number {
+    const at = this.#now();
+    this.#forget(at);
+    return this.#holds.reduce((sum, hold) => sum + hold.ms, Math.max(0, at - this.#last - this.#tickMs));
+  }
+
   answer(): Live {
     return this.heldMs() >= this.stallMs ? { status: "failing", checks: { event_loop: "stalled" } } : LIVE_OK;
   }

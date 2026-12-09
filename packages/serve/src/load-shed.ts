@@ -5,8 +5,9 @@
 // Only a read is refused: a GET or HEAD, once its credential was checked (server.ts routeOf). Every other method, and the
 // answers given before the credential check (GET /v2/live, /v2/health, /v2/capabilities), are never refused here. A read
 // is refused when
-//   - the event loop is behind: the 99th percentile of how late its watch's ticks came over the last 5 s (liveness.ts
-//     LoopWatch, the measure GET /v2/live answers from) is LAG_MS or more. A loop that falls behind again soon after reads
+//   - the event loop is behind: over the last 5 s, the 99th percentile of how late its watch's ticks came (liveness.ts
+//     LoopWatch, the measure GET /v2/live answers from) is LAG_MS or more, and the loop was held for HELD_PCT of that
+//     time or more, so one stall of a second is not a loop behind but holds one after another are. A loop that falls behind again soon after reads
 //     were let back in keeps them refused for longer each time (a cool-off from COOL_MS, doubling up to COOL_MAX_MS), so
 //     reads that hold the loop are not let in again every 5 s;
 //   - READS reads are in flight on the server; or
@@ -29,11 +30,14 @@ export const SHED_READS_ENV = "AGENTRUN_SHED_READS";
 export const SHED_CALLER_READS_ENV = "AGENTRUN_SHED_CALLER_READS";
 export const SHED_HOST_READS_ENV = "AGENTRUN_SHED_HOST_READS";
 export const SHED_SWEEP_READS_ENV = "AGENTRUN_SHED_SWEEP_READS";
+export const SHED_HELD_PCT_ENV = "AGENTRUN_SHED_HELD_PCT";
 
 /** The bounds, each a whole number of 1 or more. */
 export interface ShedSettings {
   /** The loop's lag (its 99th percentile over the watch's window, ms) at which reads are refused. */
   readonly lagMs: number;
+  /** The share of the watch's window (percent, 1 to 100) the loop must have been held for as well. */
+  readonly heldPct: number;
   /** Reads in flight on the server at which another is refused. */
   readonly reads: number;
   /** Reads in flight for one workspace, person or API key. */
@@ -52,7 +56,7 @@ export const NEVER_SHED: ReadonlySet<string> = new Set(["getLive", "getHealth", 
 /** The reads that may wait for what they read (an event stream, a long poll's `wait_ms`): not counted in flight then. */
 export const WAITING_READS: ReadonlySet<string> = new Set(["getTimeline"]);
 
-export const DEFAULT_SHED: ShedSettings = { lagMs: 500, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 };
+export const DEFAULT_SHED: ShedSettings = { lagMs: 500, heldPct: 50, reads: 64, callerReads: 4, hostReads: 32, sweepReads: 2 };
 
 /** The first cool-off after a lag that came back soon after the last (ms), and the longest. */
 export const COOL_MS = 5_000;
@@ -72,6 +76,7 @@ export function shedSettingsOf(env: NodeJS.ProcessEnv): ShedSettings | undefined
   };
   return {
     lagMs: bound(SHED_LAG_ENV, DEFAULT_SHED.lagMs),
+    heldPct: Math.min(100, bound(SHED_HELD_PCT_ENV, DEFAULT_SHED.heldPct)),
     reads: bound(SHED_READS_ENV, DEFAULT_SHED.reads),
     callerReads: bound(SHED_CALLER_READS_ENV, DEFAULT_SHED.callerReads),
     hostReads: bound(SHED_HOST_READS_ENV, DEFAULT_SHED.hostReads),
@@ -94,10 +99,16 @@ export interface ShedLane {
  *  long its caller should wait. */
 export type ShedVerdict = { readonly release: () => void } | { readonly refused: ShedReason; readonly retryAfterMs: number };
 
-/** The shedding of one server. `lagMs()`: the loop's lag now (LoopWatch.lagMs). `now` (ms, monotonic) is a test's to set. */
+/** The loop as shedding reads it: its lag (LoopWatch.lagMs) and how long it was held in the window (LoopWatch.busyMs). */
+export interface LoopNow {
+  readonly lagMs: number;
+  readonly busyMs: number;
+}
+
+/** The shedding of one server. `loop()`: the loop now. `now` (ms, monotonic) is a test's to set; `windowMs` is the watch's. */
 export class LoadShed {
   readonly settings: ShedSettings;
-  readonly #lag: () => number;
+  readonly #loop: () => LoopNow;
   readonly #now: () => number;
   readonly #windowMs: number;
   /** Reads in flight by lane key, and on the server (the sweep's are only in its lane). */
@@ -112,9 +123,9 @@ export class LoadShed {
   #letIn = Number.NEGATIVE_INFINITY;
   #coolMs = 0;
 
-  constructor(settings: ShedSettings, lagMs: () => number, { now = () => performance.now(), windowMs = 5_000 }: { now?: () => number; windowMs?: number } = {}) {
+  constructor(settings: ShedSettings, loop: () => LoopNow, { now = () => performance.now(), windowMs = 5_000 }: { now?: () => number; windowMs?: number } = {}) {
     this.settings = settings;
-    this.#lag = lagMs;
+    this.#loop = loop;
     this.#now = now;
     this.#windowMs = windowMs;
   }
@@ -160,12 +171,14 @@ export class LoadShed {
     return { refused: reason, retryAfterMs: Math.max(BUSY_RETRY_MS, Math.ceil(waitMs / 1000) * 1000) };
   }
 
-  /** Whether reads are refused for the loop's lag now. While the lag is LAG_MS or more they are; once it is under, only
+  /** Whether reads are refused for the loop's lag now. While the lag is LAG_MS or more and the loop was held for HELD_PCT
+   *  of the window they are; once it is under, only
    *  for this lag's cool-off from when a read first found it gone. A lag that comes back within RECUR_MS and the last cool-off of
    *  reads being let back in doubles the cool-off (COOL_MS at least, COOL_MAX_MS at most); one that comes later has none. */
   #loopBehind(): boolean {
     const now = this.#now();
-    if (this.#lag() >= this.settings.lagMs) {
+    const loop = this.#loop();
+    if (loop.lagMs >= this.settings.lagMs && loop.busyMs * 100 >= this.#windowMs * this.settings.heldPct) {
       if (!this.#behind) {
         this.#behind = true;
         this.#coolMs = now - this.#letIn <= RECUR_MS + this.#coolMs ? Math.min(COOL_MAX_MS, Math.max(COOL_MS, this.#coolMs * 2)) : 0;
