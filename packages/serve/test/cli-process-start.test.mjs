@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { assertCliProcessStart, canonicalCliProcessStart } from "./cli-process-start.mjs";
+import { assertCliProcessStart, canonicalCliProcessStart, cliArgumentsOf } from "./cli-process-start.mjs";
+
+test("a CLI process-start capture preserves an empty positional argument", () => {
+  assert.deepEqual(cliArgumentsOf("node\0script\0\0after\0"), ["node", "script", "", "after"]);
+});
 
 test("a CLI process-start capture has deterministic fixture names and no secret-shaped environment entry", () => {
   const start = canonicalCliProcessStart({
