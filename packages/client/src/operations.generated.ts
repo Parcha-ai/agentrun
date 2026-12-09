@@ -891,6 +891,11 @@ export type Run = {
   }>;
   cap_pricing?: "expected";
   raises?: "never";
+  paid_calls_refused?: Array<{
+    provider: string;
+    allowance: "none" | "short" | null;
+    calls: number;
+  }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
