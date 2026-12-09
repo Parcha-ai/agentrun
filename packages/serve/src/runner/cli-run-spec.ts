@@ -76,6 +76,7 @@ import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSp
 import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
+import { runRevision } from "../default-tools.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -559,7 +560,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
-  const body = (revisionRow.body ?? {}) as RevisionBody;
+  // Its tools are the run's: its definition's and those its start gave it by default (default-tools.ts runTools).
+  const body = runRevision({ body: (revisionRow.body ?? {}) as RevisionBody }, launch).body;
   // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
   // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
@@ -808,7 +810,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // store's), held by the runner's one redactor and this spec's log cut before anything can echo one. Its model's key goes
   // to the model choice and the adapter's provider (withModelKeys, never enumerable), so a key saved in
   // Settings → Model keys runs the next run with no restart, as one set where AgentRun starts does.
-  const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key): opened at every claim, held by the redactors, read by
   // its model route alone; the CLI's process and its tools never carry it, nor any other model key then.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -1096,7 +1098,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const liveAt = await claimLiveAt(deps, claim.runId);
       // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
   // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
-  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
   const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);

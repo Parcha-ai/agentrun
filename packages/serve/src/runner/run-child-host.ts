@@ -41,6 +41,7 @@ import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
+import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
@@ -2051,8 +2052,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         await storedHeld;
-        const revisionRow = await revisionRead;
-        if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
+        const stored = await revisionRead;
+        if (!stored) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
+        // Its tools are the run's (default-tools.ts runRevision): the claim read its process is handed, its keys and its
+        // plane browser all read them.
+        const revisionRow = runRevision(stored, launch);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
         // The gateway's read, begun with the others: its mark is its wait past them.

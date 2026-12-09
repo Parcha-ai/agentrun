@@ -262,6 +262,7 @@ export interface components {
       meta?: boolean;
       sandbox_only?: boolean;
       runner_only?: boolean;
+      by_default?: boolean;
       available: boolean;
       reason?: string;
       missing?: string[];

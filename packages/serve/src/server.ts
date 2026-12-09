@@ -154,6 +154,7 @@ import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
+import { runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -1134,10 +1135,11 @@ export const ROUTES: readonly Route[] = [
  *  screen: off says so, never that its agent has none; its browser, where it has the tool, is its view, and why that
  *  browser is unavailable is said as for any run.
  *  TODO: the agent's own `computer: {kind, provider?}` setting once definitions carry it (desktop, phone). */
-function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string): ComputerOf {
+function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string, leftOut?: string): ComputerOf {
   if (kept === ON_COMPUTER) return { kind: "browser" };
   const browser = kept === undefined ? undefined : recheckPlane({ browser: kept }, env).browser;
-  if (browser === undefined) return { off: family === "browser" ? "this run's agent has no browser tool" : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
+  // A run its start would have given the browser by default and did not (default-tools.ts) says why in its start's words.
+  if (browser === undefined) return { off: family === "browser" ? (leftOut ?? "this run's agent has no browser tool") : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
   return isUnavailable(browser) ? { off: whyUnavailable(browser) } : { kind: "browser" };
 }
 
@@ -1148,17 +1150,21 @@ const SANDBOX_NO_SCREEN = "A sandbox has no screen: what the agent runs in it is
  *  a vendor, not a stored no-key sentinel; with no browser in the plane, the default vendor when the run's revision grants
  *  the browser tool, else none. A revision that grants the tool to an agent whose computer is a browser is ON_COMPUTER:
  *  the tool's sessions are that computer's (tools.ts browserComputer), whatever the plane says. */
-async function keptBrowserOf(store: Store, runId: string): Promise<KeptBrowser> {
+async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptBrowser; leftOut?: string }> {
   const runRow = await store.runs.get(runId);
   const revision = runRow ? await store.agents.revision(runRow.revisionId) : undefined;
   const body = revision?.body as { tools?: readonly string[]; computer?: { kind?: string } } | undefined;
-  const granted = (body?.tools ?? []).includes("browser");
-  if (granted && body?.computer?.kind === "browser") return ON_COMPUTER;
   const row = await store.runs.launch(runId).catch(() => undefined);
-  const plane = row ? readLaunchBody(row.body)?.plane : undefined;
+  const launch = row ? readLaunchBody(row.body) : undefined;
+  // The run's tools are its definition's and its start's defaults (default-tools.ts runTools); one it was not given by
+  // default keeps why.
+  const granted = runTools(body?.tools, launch).includes("browser");
+  const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
+  if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
+  const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
-  if (kept !== undefined) return kept;
-  return granted ? DEFAULT_BROWSER_VENDOR : undefined;
+  if (kept !== undefined) return { kept, ...(leftOut ? { leftOut } : {}) };
+  return { kept: granted ? DEFAULT_BROWSER_VENDOR : undefined, ...(leftOut ? { leftOut } : {}) };
 }
 
 /** keptBrowserOf's answer for a run whose browser is its agent's browser computer. */
@@ -7223,7 +7229,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // and where a computer with no viewer is (sessionIn), both over one read of the run's journal.
         const entries = (await runEntries(store, run.id, ctx)) as unknown as readonly JournalEntry[];
         const hold = await computerHoldOf(store, run.id, { entries: async () => entries });
-        const kept = await keptBrowserOf(store, run.id);
+        const { kept, leftOut } = await keptBrowserOf(store, run.id);
         // A desktop or a phone (the run's revision's computer) whose screen is not open now is still the run's computer:
         // none with its kind, never off as if the agent had none (#2170).
         const own = family === "computer" ? await runComputerKind(store, run.id) : undefined;
@@ -7239,7 +7245,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             }
             return offeredViewer(await computerViewerLink(store, sealKey, run.id, answers(run.id)), parked);
           },
-          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
+          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own, leftOut)),
           session: (kind) => sessionIn(kind, entries, run.terminal || (parked && kind !== "browser")),
           // The keep's `until` is on the store's clock (computer-kept.ts Kept.until), so its lapse is judged on it; a
           // clock or a row that can't be read says nothing.

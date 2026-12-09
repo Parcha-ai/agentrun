@@ -90,6 +90,27 @@ test("a session is a computer labelled with the run's labels and custody's tag, 
   await provider.release(ref);
 });
 
+test("a plane session below stealth tells Browserbase not to solve CAPTCHAs: solveCaptchas false, sent explicitly, since Browserbase solves them when the field is left out; a Verified one asks for the solver", async (t) => {
+  // The real Browserbase provider over the computer package's fake vendor: what reaches POST /v1/sessions is pinned, not
+  // the spec handed to it. The plane always asks a viewport, so the session's browserSettings are always sent.
+  t.after(resetBrowserComputerHoldings);
+  const { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase } = await import("../../computer/test/fake-browser.mjs");
+  const { BrowserbaseProvider } = await import("@parcha/agentrun-computer/browserbase");
+  const fake = fakeBrowserbase();
+  const vendor = new BrowserbaseProvider({ apiKey: BROWSERBASE_KEY, apiUrl: BROWSERBASE_URL, fetch: fake.fetch, sleep: async () => {} });
+  const provider = claimBrowserProvider(planeBrowser(vendor, RUN));
+  const plain = await provider.create(SPEC, signal());
+  const [first] = fake.only("POST", "/v1/sessions").map((call) => call.body.browserSettings);
+  assert.equal(Object.hasOwn(first, "solveCaptchas"), true, "the field is sent, never left to Browserbase's default");
+  assert.equal(first.solveCaptchas, false);
+  assert.equal(first.verified, undefined, "no stealth below a Verified session");
+  await provider.release(plain);
+  const verified = await provider.create({ ...SPEC, tag: "ar-run-1-2", verified: true }, signal());
+  const [, second] = fake.only("POST", "/v1/sessions").map((call) => call.body.browserSettings);
+  assert.deepEqual([second.solveCaptchas, second.verified], [true, true], "a Verified session asks for stealth and the solver");
+  await provider.release(verified);
+});
+
 test("a session that is not Verified asks no stealth", async (t) => {
   t.after(resetBrowserComputerHoldings);
   const s = stand(ALL);
