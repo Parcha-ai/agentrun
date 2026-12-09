@@ -211,6 +211,18 @@ test("--task names the run's title in place of the TUI and its folder", { timeou
   assert.deepEqual(seen.creates, [{ input: { content: "Fix the login page" }, pane: "codex" }]);
 });
 
+test("--agent in a GitHub checkout: the run is still titled by the checkout's repo, not its folder", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-agent-title");
+  const { seen, base } = await standIn(t, { readyAfter: 0 });
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const cwd = checkout(dir, "git@github.com:acme/widget.git", env);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--base-url", base, "--codex", codex], { cwd });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.creates, [{ input: { content: "Codex · acme/widget" }, pane: "codex" }]);
+});
+
 test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT names another), at the effort of the person's own Codex config", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-own", 'model = "gpt-x"\nmodel_reasoning_effort = "xhigh"\nmodel_reasoning_summary = "detailed"\napi_key = "nope"\n\n[tui]\ntheme = "dark"\n\n[model_providers.x]\nbase_url = "http://nope"\n');
   const { seen, base } = await standIn(t, { readyAfter: 0, agent: "codex" });
