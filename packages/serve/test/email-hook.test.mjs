@@ -126,16 +126,47 @@ test("where the server sends its mail is read at each call, and a row that can't
   assert.equal(opened, 0, "no account was opened");
 });
 
-test("a relay that can't be asked is not delivered and stops the run, the platform's, never an ordinary error", async () => {
+/** email_send in host mode, bound for `host`, called inside a run's ledger whose pause is recorded: what the call
+ *  answered, and each pause it asked for (paid-calls.ts stopRun: a pause for good ends the run failed). */
+async function sentInLedger(host) {
   const { bindEmail } = await import("../dist/email/tools.js");
-  const hostMode = { get: async () => ({ v: 1, judged: false, relay: true, email: true }) };
-  const host = { where: { ref: { id: "run_1" }, root: "/nowhere", work: "/nowhere" }, env: {}, install: () => {}, sealKey: randomBytes(32), store: { settings: hostMode, sealedKeys: { get: async () => undefined }, runs: { get: async () => { throw new Error("the store is down: secret-ish detail"); } } }, redact: (text) => text };
+  const { withinCarried } = await import("../dist/paid-calls.js");
+  const pauses = [];
   const { tools: [send] } = await bindEmail("email_send", host);
-  const answered = await send.execute({ to: ["ana@example.com"], subject: "Hi", text: "Hello." }, { callId: "call_1" });
+  const answered = await withinCarried({ call: "call_1", pause: async (asked) => { pauses.push(asked); } }, () =>
+    send.execute({ to: ["ana@example.com"], subject: "Hi", text: "Hello." }, { callId: "call_1" }));
+  return { answered, pauses };
+}
+
+const NOT_ASKED = /not sent: this server's host could not deliver it \(the relay could not be asked\)/;
+
+function endsFailedThePlatforms({ answered, pauses }) {
   assert.equal(answered.isError, true);
   const said = JSON.stringify(answered.output);
-  assert.match(said, /not sent: this server's host could not deliver it \(the relay could not be asked\)/);
+  assert.match(said, NOT_ASKED);
   assert.doesNotMatch(said, /secret-ish detail/, "the error's own words are never given");
+  assert.equal(pauses.length, 1, "the run is stopped, never left to end completed");
+  assert.equal(pauses[0].forGood, true);
+  assert.equal(pauses[0].ends, "platform");
+  assert.match(pauses[0].refuse, NOT_ASKED);
+}
+
+test("a run whose row can't be read when it sends (the server's runner) ends failed, the platform's, nothing sent", async () => {
+  const hostMode = { get: async () => ({ v: 1, judged: false, relay: true, email: true }) };
+  const host = { where: { ref: { id: "run_1" }, root: "/nowhere", work: "/nowhere" }, env: {}, install: () => {}, sealKey: randomBytes(32), store: { settings: hostMode, sealedKeys: { get: async () => undefined }, runs: { get: async () => { throw new Error("the store is down: secret-ish detail"); } } }, redact: (text) => text };
+  endsFailedThePlatforms(await sentInLedger(host));
+});
+
+test("a run whose runner can't be asked to send (a run's own process) ends failed, the platform's, nothing sent", async (t) => {
+  const { setHeld } = await import("../dist/runner/held.js");
+  setHeld({
+    emailMode: async () => "host",
+    emailSend: async () => { throw new Error("the runner's channel broke: secret-ish detail"); },
+    emailAccount: async () => undefined,
+  });
+  t.after(() => setHeld(undefined));
+  const host = { where: { ref: { id: "run_1" }, root: "/nowhere", work: "/nowhere" }, env: {}, install: () => {}, store: { settings: { get: async () => undefined } }, redact: (text) => text };
+  endsFailedThePlatforms(await sentInLedger(host));
 });
 
 // Through the server ------------------------------------------------------------------------------------------------
