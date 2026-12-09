@@ -7,10 +7,16 @@ const pair = (entry) => {
   return at < 0 ? [entry, ""] : [entry.slice(0, at), entry.slice(at + 1)];
 };
 
+export function cliArgumentsOf(content) {
+  const entries = content.split("\0");
+  if (entries.at(-1) === "") entries.pop();
+  return entries;
+}
+
 /** The kernel-observed start of a CLI process. Secret-shaped environment entries are omitted by name before the
  *  capture leaves this helper; callers compare only ordinary names and values. */
 export async function cliProcessStart(pid) {
-  const argv = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0").filter(Boolean);
+  const argv = cliArgumentsOf(await readFile(`/proc/${pid}/cmdline`, "utf8"));
   const environment = (await readFile(`/proc/${pid}/environ`, "utf8"))
     .split("\0")
     .filter(Boolean)
