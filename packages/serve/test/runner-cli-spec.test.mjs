@@ -7,15 +7,18 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { readdir, readFile, readlink } from "node:fs/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { stranger } from "./fixtures/stranger.mjs";
+import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -25,7 +28,8 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
+const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
+const { settingFor: claudeLoginSetting } = await import("../dist/claude-login.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
@@ -33,6 +37,7 @@ const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
+const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } = await import("./cli-process-start.mjs");
 /** The server's Archil settings (archil-settings.ts): their presence is Mode 2. */
 const ARCHIL_SETTINGS = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing");
@@ -40,7 +45,9 @@ const { linkHarnesses } = await import("./support.mjs");
 const spec = await import("../dist/runner/cli-run-spec.js").catch(() => ({}));
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
+process.env.AGENTRUN_CODEX_STANDIN = "1";
 const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
+const CODEX_STAND_IN = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
 const RUN = "run-1";
 const until = async (done, what, ms = 30_000) => {
@@ -57,14 +64,18 @@ const until = async (done, what, ms = 30_000) => {
  *  (`seen`: every POST to /responses). Anything else that reaches its port is no model request: a host's loopback prober
  *  (a keyless `GET /`, as codex-run's and opencode-run's gateways pass over) is kept apart (`stray`), answered 404, and
  *  never counted as one (fixtures/stranger.mjs). */
-async function responsesGateway(t, text) {
+async function responsesGateway(t, text, { hold = false } = {}) {
   const seen = [];
   const stray = [];
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
     if (stranger(req, res, { own: (path, method) => method === "POST" && path.endsWith("/responses"), strays: stray })) return;
     seen.push({ path: req.url, at: Date.now(), body: JSON.parse(body || "{}") });
+    if (hold) await held;
     const events = [
       { type: "response.output_text.delta", item_id: "m_0", output_index: 0, content_index: 0, delta: text },
       { type: "response.completed", response: { id: "resp_0", object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } },
@@ -74,7 +85,7 @@ async function responsesGateway(t, text) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  return { seen, stray, origin: `http://127.0.0.1:${server.address().port}` };
+  return { seen, stray, origin: `http://127.0.0.1:${server.address().port}`, release };
 }
 
 /** A claim of the stored run taken by a runner that dies at once (`runner-dead`, a lease that runs out at once), its CLI's
@@ -142,7 +153,7 @@ const OWN_MACHINE = () => ({});
  *  over that disk fake, Archil's control plane the fake as a fetch function (`control`: no port, every request recorded). `env`: more of the
  *  runner's environment; `model`: the launch's model; `crashed`: a first claim died with its folder in place (deadClaim);
  *  `body`: more of the revision's body. */
-async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills } = {}) {
+async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills } = {}) {
   const control = archil ? archilControlFetch() : undefined;
   // A second net: in Mode 2, any fetch to a host other than this machine's loopback is refused and recorded (`outbound`).
   const outbound = [];
@@ -171,6 +182,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
     rmSync(dir, { recursive: true, force: true });
   });
   await prepare?.(dir);
+  await configure?.({ server, store, dir });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness, tools: ["read", "write", "bash"], ...body }, ...(skills ? { skills } : {}) });
   const launch = { input: { content: "Write a file." }, title: "t", place: { mode: "runner" }, harness, model, ...moreLaunch };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
@@ -208,6 +220,167 @@ function noComputer() {
     },
   };
 }
+
+/** Open one production claim spec just through its adapter, capture the child start, then close it without a turn. */
+async function captureStart(t, made, { row, pidOf, secrets = [], replacements = [] }) {
+  const sessions = memorySessionStore();
+  const stopped = new AbortController();
+  const opened = await made.spec.adapter.open(made.spec.session, {
+    store: sessions,
+    writer: await sessions.open(made.spec.session.key),
+    models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} },
+    signal: stopped.signal,
+    onEvent: () => {},
+  });
+  t.after(async () => {
+    stopped.abort();
+    await opened.close().catch(() => {});
+  });
+  const sent = opened.send("Capture this process start.");
+  t.after(() => sent.catch(() => {}));
+  const pid = await until(pidOf, `${row}'s CLI process`, 10_000);
+  const start = canonicalCliProcessStart(await cliProcessStart(pid), [
+    [realpathSync(made.dir), "<data>"],
+    [made.dir, "<data>"],
+    [process.env.TMPDIR ?? "", "<tmp>"],
+    ...replacements,
+  ]);
+  assertCliProcessStart(start, secrets);
+  await recordCliProcessStart(row, start);
+  return start;
+}
+
+const tracedPid = async (path) => {
+  const first = (await readFile(path, "utf8").catch(() => "")).split("\n").find(Boolean);
+  return first ? JSON.parse(first).pid : undefined;
+};
+
+async function descendantPid(matches) {
+  const queue = [process.pid];
+  while (queue.length) {
+    const parent = queue.shift();
+    for (const task of await readdir(`/proc/${parent}/task`).catch(() => [])) {
+      const children = (await readFile(`/proc/${parent}/task/${task}/children`, "utf8").catch(() => "")).split(" ").filter(Boolean);
+      for (const child of children) {
+        const pid = Number(child);
+        const argv = (await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).split("\0").filter(Boolean);
+        if (await matches(argv, pid)) return pid;
+        queue.push(pid);
+      }
+    }
+  }
+  return undefined;
+}
+
+async function captureOpenCode(t, row, options = {}) {
+  const gateway = await responsesGateway(t, "unused");
+  const key = `not-a-secret-${row.replaceAll("/", "-")}`;
+  const trace = join(process.env.TMPDIR ?? tmpdir(), `opencode-start-${row.replaceAll("/", "-")}.jsonl`);
+  rmSync(trace, { force: true });
+  const made = await specOn(t, "opencode", {
+    ...options,
+    env: {
+      AGENT_MODEL_BASE_URL: gateway.origin,
+      AGENT_MODEL_API_KEY: key,
+      [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN], env: { FAKE_OPENCODE_TRACE: trace } }),
+      ...options.env,
+    },
+  });
+  return captureStart(t, made, {
+    row,
+    pidOf: () => tracedPid(trace),
+    secrets: [key, ...(options.secrets ?? [])],
+    replacements: [[gateway.origin, "<provider>"], [STAND_IN, "<stand-in>"]],
+  });
+}
+
+async function captureCodex(t, row, options = {}) {
+  const gateway = await responsesGateway(t, "unused");
+  const key = `not-a-secret-${row.replaceAll("/", "-")}`;
+  const trace = join(process.env.TMPDIR ?? tmpdir(), `codex-start-${row.replaceAll("/", "-")}.jsonl`);
+  rmSync(trace, { force: true });
+  const made = await specOn(t, "codex", {
+    ...options,
+    env: {
+      AGENT_MODEL_BASE_URL: gateway.origin,
+      AGENT_MODEL_API_KEY: key,
+      [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN], env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_FRAMES: trace } }),
+      ...options.env,
+    },
+  });
+  return captureStart(t, made, {
+    row,
+    pidOf: () => tracedPid(trace),
+    secrets: [key, ...(options.secrets ?? [])],
+    replacements: [[gateway.origin, "<provider>"], [CODEX_STAND_IN, "<stand-in>"]],
+  });
+}
+
+test("the remaining production CLI process-start matrix is stable and secret-free", async (t) => {
+  await t.test("a resumed OpenCode claim", (t) => captureOpenCode(t, "opencode/resume", { crashed: true }));
+
+  await t.test("a gateway OpenCode claim with forwarded fetch", (t) => captureOpenCode(t, "opencode/gateway-forwarded-fetch", {
+    env: { AGENT_MODEL_HEADERS: JSON.stringify({ "x-fixture-route": "matrix" }) },
+  }));
+
+  await t.test("a local OpenCode claim with its route limits", async (t) => {
+    const ollama = await fakeOllama(t);
+    const before = process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
+    delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
+    t.after(() => before === undefined ? delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA : void (process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA = before));
+    await captureOpenCode(t, "opencode/local-route-limits", {
+      model: { provider: "ollama", modelId: "synth-tools:2b" },
+      env: { AGENT_MODEL_BASE_URL: undefined, AGENT_MODEL_API_KEY: undefined, OLLAMA_HOST: ollama.host },
+    });
+  });
+
+  const skills = { "matrix/SKILL.md": "---\nname: matrix\ndescription: Matrix fixture.\n---\nUse the matrix fixture.\n" };
+  await t.test("a confined OpenCode claim with a native skill", (t) => captureOpenCode(t, "opencode/confinement-skills", {
+    body: { skills: ["matrix"] }, skills,
+  }));
+
+  await t.test("a Codex claim with native search", (t) => captureCodex(t, "codex/native-search", {
+    body: { tools: ["read", "write", "bash", "web_search"] },
+    launch: { plane: { web_search: "native" } },
+  }));
+
+  await t.test("a Claude login claim with its eval clock and run zone", async (t) => {
+    const fake = await fakeAnthropic({ reply: () => ({ text: "unused" }) });
+    t.after(() => fake.close());
+    const key = `not-a-secret-${"claude-login-matrix"}`;
+    const made = await specOn(t, "claude-agent", {
+      model: { provider: "anthropic", modelId: "claude-haiku-5-5" },
+      env: { ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: fake.url },
+      deps: { evalFakes: () => ({ now: new Date("2026-12-01T12:34:56Z") }) },
+      prepare: (data) => linkHarnesses(data),
+      configure: async ({ server, dir }) => {
+        await server.settings.put("claude_login", claudeLoginSetting("agentrun", dir));
+        const login = join(dir, "claude-login");
+        mkdirSync(login, { recursive: true, mode: 0o700 });
+        writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: key, refreshToken: `${key}-refresh`, expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"], subscriptionType: null, rateLimitTier: null } }), { mode: 0o600 });
+      },
+    });
+    await captureStart(t, made, {
+      row: "claude-agent/login-clock-zone",
+      pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),
+      secrets: [key, `${key}-refresh`], replacements: [[fake.url, "<provider>"]],
+    });
+  });
+
+  await t.test("a Codex claim through the state-seed production path", async (t) => {
+    const gateway = await responsesGateway(t, "unused", { hold: true });
+    const key = `not-a-secret-${"codex-seed-matrix"}`;
+    const made = await specOn(t, "codex", {
+      env: { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: key, [CODEX_STANDIN_ENV]: undefined },
+      prepare: (data) => linkHarnesses(data),
+    });
+    await captureStart(t, made, {
+      row: "codex/state-seed-path",
+      pidOf: () => descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => ""))),
+      secrets: [key], replacements: [[gateway.origin, "<provider>"]],
+    });
+  });
+});
 
 // Ported from date-line.test.mjs: every harness's system prompt starts with one line saying today's date in UTC and where
 // the run works, the same line pi's spec puts first (runner-system-prompt.test.mjs), before the revision's instructions.
