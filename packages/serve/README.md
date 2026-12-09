@@ -1354,10 +1354,14 @@ of its own, so the jail holds Claude Code only where the host gives tier A. Unde
 `pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
 by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
 
-An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
-unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
-jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
-otherwise hold, and `network: open`: the network-only jail takes no listening socket either. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy's
+files are unconfined everywhere. It starts no terminal UI without its language server, which listens on two loopback
+ports, and the jail at a tier takes no listening socket, so the server's log says `pane_isolation: none` with that
+reason wherever the jail would otherwise hold. Its network is held by the network-only jail, as above, where the host
+gives it: the jail makes the language server's two listening sockets itself (`--listen 2`), on loopback, and each
+takes a connection from no peer (a TCP-MD5 key nobody holds), so nothing on the server can reach them. That also needs
+a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`); where it's missing, the log says `network: open` with the jail's words.
+agy runs as the server's user. Its environment is still only its setup's names, its home and settings
 are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
 picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless

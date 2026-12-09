@@ -97,9 +97,9 @@ export type PtyPaneJailed = {
   /** Its words when the jail can't hold it at any tier (agy's language server listens on loopback, and the jail takes no
    *  listening socket): it runs without the jail then, saying why, wherever the jail holds. */
   readonly unjailed?: string;
-  /** Its words when even the network-only jail can't hold it (a CLI that listens: that jail takes no listening socket
-   *  either): its network is open then, saying why. */
-  readonly networkOpen?: string;
+  /** How many listening sockets it makes on loopback, where it won't start without them (agy's language server): the
+   *  network-only jail makes them itself, which nothing can connect to (pane-jail.ts PaneJailed.listens). */
+  readonly listens?: number;
   readonly path: string;
   readonly read: readonly string[];
   readonly write: readonly string[];
@@ -134,23 +134,27 @@ export function ptyIsolation(isolation: PaneIsolation, jailed: Pick<PtyPaneJaile
 }
 
 /** What a CLI reaches in the jail: its own reads (and /proc where it needs it, only ever under tier A), writes and
- *  ports. */
-export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: { readonly write: readonly string[]; readonly connect: readonly number[] }): { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] } {
+ *  ports, and the listening sockets the network-only jail makes for it. */
+export function ptyReach(jailed: PtyPaneJailed, isolation: PaneIsolation, own: { readonly write: readonly string[]; readonly connect: readonly number[] }): PtyReach {
   return {
     read: [...jailed.read, ...(jailed.proc && isolation.tier !== "none" && isolation.tier !== "B" ? ["/proc"] : [])],
     write: [...jailed.write, ...own.write],
     connect: [...own.connect, ...(jailed.connect ?? [])],
+    ...(jailed.listens ? { listens: jailed.listens } : {}),
   };
 }
+
+/** What a terminal's CLI reaches in the jail (ptyReach). */
+export type PtyReach = { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[]; readonly listens?: number };
 
 export type PtyPane = { stop(): Promise<void>; readonly ended: Promise<string>; readonly host: PtyHost; readonly isolation: PaneIsolation };
 
 /** `program` as a terminal runs it under `isolation`: in the jail (its arguments, every environment name kept by name,
  *  the terminal's names among them), or as it is. */
-export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: { readonly read: readonly string[]; readonly write: readonly string[]; readonly connect: readonly number[] }): PtyProgram {
+export function ptyProgramIn(program: PtyProgram, isolation: PaneIsolation, jail: string, reach: PtyReach): PtyProgram {
   const env = { ...TERMINAL_ENV, ...program.env };
   if (!inJail(isolation)) return { ...program, env };
-  // With none, in the network-only jail: its ports alone, no file confined.
+  // With none, in the network-only jail: its ports alone, no file confined, its listening sockets the jail's.
   return { file: jail, args: paneJailArgs({ program: program.file, args: program.args, cwd: program.cwd, env, ...reach }, process.pid, isolation.tier === "none"), cwd: program.cwd, env };
 }
 
@@ -223,8 +227,8 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
     stops.push(() => rm(opts.dir, { recursive: true, force: true }));
     // Asked first: a jail that fails its probe fails the pane before anything else starts.
     const jail = opts.jail ?? PANE_JAIL;
-    const probe = { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])] };
-    const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe, opts.jailed.networkOpen);
+    const probe = { program: opts.jailed.probe, args: ["--version"], cwd: opts.dir, env: { PATH: opts.jailed.path }, read: [...opts.jailed.read, ...(opts.jailed.proc ? ["/proc"] : [])], ...(opts.jailed.listens ? { listens: opts.jailed.listens } : {}) };
+    const isolation = await holdNetwork(ptyIsolation(await paneIsolation(jail, probe), opts.jailed), jail, probe);
     say?.(paneIsolationLine(isolation));
 
     // Let go on the session's one clock, as Codex's and pi's are: never while a tool or a model turn runs. A sandbox its
