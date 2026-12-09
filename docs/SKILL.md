@@ -330,6 +330,15 @@ The new-agent choices do not override an existing agent's harness or model.
 
 ### Local or self-hosted setup
 
+The installer and service startup can open a browser themselves. Before **you execute** any installer or service
+install, start or restart command from this skill, pass `CI=1` to that command only, on every machine, even when
+`DISPLAY` or `WAYLAND_DISPLAY` is set. For a pipeline, put it on the shell that runs the installer:
+`curl -fsSL https://agentrun.ai/install | CI=1 sh`; for a service command, use
+`CI=1 ~/.agentrun/bin/agentrun service install`. Keep the same prefix with additional flags or environment variables.
+The command examples below show the manual form a person can run; add this prefix whenever you run them yourself.
+This supported browser suppression also defaults anonymous telemetry off when no saved or supplied setting exists;
+preserve an explicit telemetry setting and do not enable it as part of setup. Do not export `CI` for the whole session.
+
 On **Check**, run the step 4 scan now, while AgentRun installs; it looks at this computer wherever AgentRun runs. On
 **I'll tell you**, ask for the job and its folder (free text, one plain message), and bring it in at step 5.
 
@@ -368,8 +377,9 @@ machine. It starts AgentRun as a service of this user (launchd on macOS, systemd
 the terminal closes and starts again at login. Where there is no service manager, such as a container, it starts
 AgentRun in the background and says so. Either way it returns once AgentRun answers and prints
 `AgentRun is running at <address>`. Its data is in `~/.agentrun`, and it takes the first free port from 7340 on
-loopback. If it fails, read the lines it printed and explain the error without quoting a token. On a computer with a
-browser it ends by opening the setup page there, where they set the owner password; otherwise give them its link (below).
+loopback. If it fails, read the lines it printed and explain the error without quoting a token. A person running the
+manual installer on their own computer may get its setup page opened there. Your `CI=1` invocation prints the link
+without opening a browser; give it to the person as described below.
 Wait until they say the password is set; a request from here does not show that.
 
 The command is now `~/.agentrun/bin/agentrun`. The installer adds `~/.agentrun/bin` to PATH in the shell's startup
@@ -642,6 +652,6 @@ Report the console address, the agent link and any requested run's link and cost
 On this computer, say how it runs: as a service that starts again at login (`~/.agentrun/bin/agentrun service
 uninstall` removes it and keeps the data), or in the background until the machine stops. Offer **Learning** (off by
 default; turned on in the agent's **Learning** tab; reflection and grading add model usage). Don't turn on learning or
-import more history unasked. Tell them AgentRun counts itself anonymously (a random id, version and platform; never
-prompts, files or keys), and that https://github.com/Parcha-ai/agentrun/blob/main/docs/telemetry.md says how to turn
-it off.
+import more history unasked. Report whether anonymous telemetry is enabled; installation under `CI=1` defaults it
+off unless explicitly configured. When enabled, it counts a random id, version and platform, never prompts, files
+or keys. https://github.com/Parcha-ai/agentrun/blob/main/docs/telemetry.md explains the setting.
