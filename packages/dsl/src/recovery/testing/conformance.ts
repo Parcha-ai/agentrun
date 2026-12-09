@@ -170,6 +170,24 @@ export function registerStoreConformance(name: string, create: () => RecoverySto
     await journal.close();
   });
 
+  // `retract` is optional: a store without it leaves every effect not completed unknown, and this case holds trivially.
+  it("retract takes back an effect not completed, with its note, in one commit; a completed effect is refused", async (store) => {
+    const first = await store.open(BOUND);
+    if (typeof first.retract !== "function") { await first.close(); return; }
+    await first.admit("e1", "lookup", "args-1", {});
+    await first.admit("e2", "pages", "args-2", {});
+    await first.complete("e1", { value: 1 }, {});
+    await first.retract("e2", { id: "e2", why: "abandoned" });
+    await assert.rejects(first.retract("e1", { id: "e1" }), refused());
+    await assert.rejects(first.retract("e3", { id: "e3" }), refused());
+    assert.equal(first.revision, 4);
+    await first.close();
+    const second = await store.open(BOUND);
+    assert.deepEqual(second.effects().map((effect) => [effect.id, effect.status]), [["e1", "completed"]]);
+    assert.deepEqual(second.notes().map((note) => [note.revision, note.kind, note.detail]), [[4, "effect_retracted", { id: "e2", why: "abandoned" }]]);
+    await second.close();
+  });
+
   it("a journal has one owner: a second open of a live journal is refused, and closing lets the next one in", async (store) => {
     const owner = await store.open(BOUND);
     await owner.save({ by: "owner" });

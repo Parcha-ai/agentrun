@@ -9,8 +9,9 @@
 export type RecoveryBinding = { binding: string; inputs?: Record<string, string> };
 
 /** A decision recorded beside the state, with the revision of the commit that wrote it. `layout` says once per open
- *  that the driver keeps the whole state in one record although the host asked for the keyed layout, and why. */
-export type RecoveryNote = { revision: number; kind: "escalation" | "handoff" | "inherited" | "layout"; detail: unknown; at: string };
+ *  that the driver keeps the whole state in one record although the host asked for the keyed layout, and why.
+ *  `effect_retracted` names a read's admission the driver took back (`retract`): its id, its label and why. */
+export type RecoveryNote = { revision: number; kind: "escalation" | "handoff" | "inherited" | "layout" | "effect_retracted"; detail: unknown; at: string };
 
 /** A map item's record, as a store keeps it beside the state: plain JSON the driver writes and reads back. The store
  *  reads one field of it, `effects`: the ids of the effects admitted with this item as their owner. */
@@ -72,6 +73,12 @@ export type RecoveryJournal = {
    *  effect held, and the effect's `calls` carries it from then on, at every later open. They are evidence for the host; no
    *  resume depends on them. A caller that adds to the calls an earlier process kept passes the earlier ones first. */
   called(id: string, calls: unknown): Promise<void>;
+  /** Take back the admission of an effect that is not completed, with an `effect_retracted` note carrying `detail`, in one
+   *  commit: the effect leaves `effects()`, and every map item's record that listed it lists it no more. The driver
+   *  retracts only a call the host declared a read, which changed nothing outside the run, so that a resume runs it again
+   *  instead of refusing it. A completed effect is refused: a receipt is never discarded. Optional: a journal without it
+   *  leaves such an effect unknown, as before. */
+  retract?(id: string, detail: unknown): Promise<void>;
   /** Let go of the journal. No later commit is made through this open, and the next open is the next generation. */
   close(): Promise<void>;
   /** The records of the map items at `paths`, as the last commit that wrote each left it (undefined for one never
