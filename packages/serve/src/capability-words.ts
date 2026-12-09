@@ -90,7 +90,33 @@ function placesFor(places: Json): Json {
 // A decision provider's `note` (how this server reaches one that runs) is no fact a caller acts on: left out, as any
 // string the list does not name.
 const DECISION: Allowlist = { facts: ["id", "route", "models"], words: { reason: (offer) => `A decision node naming the provider "${String(offer.id)}" ${offer.available === false ? "can't run" : "runs"} on this server.` } };
-const LEARNING_MODEL: Allowlist = { facts: ["location", "model", "needs"], words: { reason: (learning) => (learning.ready === false ? "Learning has no model on this server." : null) } };
+/** A managed agent's learning on each run's own model key, in words. */
+const ON_RUN_KEYS = "Managed agents learn on each run's own model key (`model_key`).";
+/** Each kind of agent's learning (learning_model.kinds), in words made from its facts: served or not, ready or not, what
+ *  it needs and on whose key. A kind not named here has no words. */
+const KIND_WORDS: Readonly<Record<string, (kind: Json) => string | null>> = {
+  managed: (kind) => (kind.ready === false ? "Managed agents' learning has no model on this server." : kind.model_key === "run" ? ON_RUN_KEYS : null),
+  connected: (kind) => {
+    const needsKey = kind.ready === false && kind.needs === "key";
+    if (kind.served === false) return `Connected and SDK agents are not served here, so their background learning is not offered${needsKey ? ": tied to no run, it would need this server's own model key" : ""}.`;
+    if (kind.ready !== false) return null;
+    return needsKey ? "Connected and SDK agents' background learning is tied to no run, so it needs this server's own model key, which it does not hold." : "Connected and SDK agents' background learning has no model on this server.";
+  },
+};
+/** Whether learning_model's top-level answer is managed agents' on their runs' keys: connected learning is not served. */
+const onRunKeys = (learning: Json): boolean => {
+  const kinds = isObject(learning.kinds) ? learning.kinds : {};
+  return isObject(kinds.connected) && kinds.connected.served === false && isObject(kinds.managed) && kinds.managed.model_key === "run";
+};
+const LEARNING_MODEL: Allowlist = { facts: ["location", "model", "needs"], words: { reason: (learning) => (learning.ready === false ? "Learning has no model on this server." : onRunKeys(learning) ? ON_RUN_KEYS : null) } };
+/** learning_model as a caller reads it: its own strings and each kind's through their allowlists. */
+function learningModelFor(learning: Json): Json {
+  const out = allowed(learning, LEARNING_MODEL);
+  if (isObject(learning.kinds)) {
+    out.kinds = Object.fromEntries(Object.entries(learning.kinds).map(([name, kind]) => [name, allowed(isObject(kind) ? kind : {}, { facts: ["model", "needs", "model_key"], words: { reason: KIND_WORDS[name] ?? (() => null) } })]));
+  }
+  return out;
+}
 
 /** `doc`, the capabilities document as the operator reads it, as a caller who can't change this server's keys reads
  *  it: the same items and facts, each item's strings through its allowlist, and the server's runner refusal in words
@@ -100,7 +126,7 @@ export function withoutRemedies<T extends object>(doc: T): T {
   const out: Json = { ...caps };
   const harnesses = objects(caps.harnesses);
   if (harnesses) out.harnesses = harnesses.map((harness) => allowed(harness, HARNESS));
-  if (isObject(caps.learning_model)) out.learning_model = allowed(caps.learning_model, LEARNING_MODEL);
+  if (isObject(caps.learning_model)) out.learning_model = learningModelFor(caps.learning_model);
   const tools = objects(caps.tools);
   if (tools) out.tools = tools.map(toolFor);
   if (isObject(caps.places)) out.places = placesFor(caps.places);

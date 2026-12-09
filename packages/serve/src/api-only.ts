@@ -87,6 +87,14 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "getWrapped",
 ]);
 
+/** The routes a connected agent learns through: an SDK agent's run (startSdkRun) and a connected CLI's prompt window
+ *  (startCliLearningRun), each compiled after it on the server's own model route, tied to no run's key. */
+const CONNECTED_LEARNING_ROUTES = ["startSdkRun", "startCliLearningRun"];
+
+/** Whether a server serves connected learning (capabilities.learning_model.kinds.connected.served): any server but an
+ *  API-only (`apiOnly`) one, which serves it only where it serves one of those routes. */
+export const servesConnectedLearning = (apiOnly: boolean): boolean => !apiOnly || CONNECTED_LEARNING_ROUTES.some((name) => API_ONLY_ROUTES.has(name));
+
 /** The trigger sources an API-only server with the launch hook turns on and fires. A schedule and a feed fire on its own
  *  clock, and its apply makes them; a webhook, made with POST /triggers in a workspace alone (apiOnlyTriggerSkipped),
  *  fires on a signed request to its own hook (/v2/hooks/{trigger_id}, served with the launch hook: servedApiOnly). Each firing goes to the backend in front of it (trigger-launch-hook.ts), which starts the
