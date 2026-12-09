@@ -16,6 +16,8 @@ import { scratch, serve } from "./support.mjs";
 const { API_ONLY_ROUTES, WORKSPACE_ROUTES, servedApiOnly, servedScoped } = await import("../dist/api-only.js");
 const { HELD_OPERATIONS } = await import("../dist/computers-held.js");
 const { ROUTES } = await import("../dist/server.js");
+const { volumeOwnerOf } = await import("../dist/workspace/computer-for-claim.js");
+const { ownedVolumes, providerVolumeName } = await import("../dist/volume-owner.js");
 
 /** Every held-computer operation: HELD_OPERATIONS and the four server.ts answers after heldRunOf. */
 const HELD = [...HELD_OPERATIONS, "callHeldComputer", "execHeldComputer", "pushHeldComputer", "openHeldComputerPort"];
@@ -124,4 +126,51 @@ test("on an API-only server, a workspace starts, calls, lists, reads and lets go
     const refused = await inW1(method, path, method === "GET" ? undefined : {});
     assert.notEqual(refused.status, 200, `${method} ${path}: ${refused.text}`);
   }
+});
+
+/** An API-only server with the scoped token, its claims through `seam`. */
+const scopedHeldServer = (t, seam) => serve(t, { apiOnly: true, tokens: [{ id: "v2", token: SCOPED }], workspaceTokens: ["v2"], mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+
+test("a held computer's claim, as the runner makes it, mounts its volumes as its run's workspace's: two workspaces' starts share one held agent, and each names its own volume at the provider, the one its own delete deletes", { timeout: 240_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const claimed = [];
+  const claimOf = seam.computerForClaim;
+  // The runner's own claim (adapter-run-spec.ts): its launch carries the run's agent, and the store is the server's.
+  seam.computerForClaim = async (launch, store) => {
+    claimed.push({ runId: launch.runId, agentId: launch.agentId, owner: await volumeOwnerOf(launch, store) });
+    return claimOf(launch, store);
+  };
+  const server = await scopedHeldServer(t, seam);
+  const one = await send(server, "POST", "/v2/computers/held", W1, { kind: "desktop" });
+  const two = await send(server, "POST", "/v2/computers/held", W2, { kind: "desktop" });
+  assert.equal(one.status, 201, one.text);
+  assert.equal(two.status, 201, two.text);
+  const of = (id) => claimed.find((each) => each.runId === id);
+  const [a, b] = [of(one.body.id), of(two.body.id)];
+  assert.ok(a && b, `each start's run was claimed: ${JSON.stringify(claimed)}`);
+  assert.equal(typeof a.agentId, "string", "the claim carries the run's agent");
+  assert.equal(a.agentId, b.agentId, "one held agent for both workspaces' computers of a kind and provider");
+  assert.deepEqual([a.owner, b.owner], [W1, W2], "each claim's volumes are its run's workspace's, never the shared agent's (none)");
+  const mounted = (owner) => ownedVolumes({ "/data": "cache" }, owner)["/data"];
+  assert.notEqual(mounted(a.owner), mounted(b.owner), "two workspaces naming one volume mount two at the provider");
+  assert.equal(mounted(a.owner), providerVolumeName(W1, "cache"), "W1's mount is the volume W1's delete deletes (computers-held.ts deleteVolumeAnswer)");
+  assert.notEqual(mounted(a.owner), providerVolumeName(W2, "cache"), "never W2's");
+  assert.notEqual(mounted(b.owner), providerVolumeName(null, "cache"), "and never the server's own");
+  for (const [workspace, id] of [[W1, one.body.id], [W2, two.body.id]]) await send(server, "DELETE", `/v2/computers/held/${id}`, workspace);
+});
+
+test("in a workspace, a held start takes only a provider of the server's held list: an operator's paired computer or any other name is refused in words, nothing claimed and no run made", { timeout: 240_000 }, async (t) => {
+  const seam = claimSeam(await scratch(t));
+  const server = await scopedHeldServer(t, seam);
+  for (const provider of ["cmp-desk", "no-such-provider"]) {
+    const refused = await send(server, "POST", "/v2/computers/held", W1, { kind: "desktop", provider });
+    assert.deepEqual([refused.status, refused.body?.error?.code, refused.body?.error?.fields?.[0]?.field, refused.body?.error?.fields?.[0]?.reason], [422, "input_invalid", "provider", "not_an_option"], `${provider}: ${refused.text}`);
+    assert.match(refused.body.error.fields[0].message, new RegExp(`${provider} is not one of this server's providers`));
+  }
+  assert.deepEqual(seam.opened, {}, "nothing claimed");
+  assert.deepEqual((await send(server, "GET", "/v2/runs", W1)).body.runs, [], "no run made");
+  // A provider of the list, named, starts as before.
+  const named = await send(server, "POST", "/v2/computers/held", W1, { kind: "desktop", provider: "faux-desktop" });
+  assert.deepEqual([named.status, named.body.provider], [201, "faux-desktop"], named.text);
+  await send(server, "DELETE", `/v2/computers/held/${named.body.id}`, W1);
 });

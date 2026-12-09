@@ -393,7 +393,7 @@ const unavailable = (words: string): Error => Object.assign(new Error(words), { 
  *  (Runs.workspace): the workspace its start was made in, whose volume row the held routes keyed (computers-held.ts
  *  ownerNow), null for one made unscoped. An agent or a run the store no longer has is refused: whose volumes they are
  *  can't be told, and none is mounted as anyone's. */
-async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<VolumeOwner> {
+export async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<VolumeOwner> {
   if (launch.agentId === undefined) {
     const workspace = await store.runs?.workspace(launch.runId);
     if (workspace === undefined) throw unavailable(`This computer names volumes, and its run ${launch.runId} can't be read here, so whose they are can't be told: none is mounted.`);
