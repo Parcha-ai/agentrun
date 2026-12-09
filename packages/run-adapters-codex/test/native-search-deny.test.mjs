@@ -25,6 +25,9 @@ const skip = problem && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? prob
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-search-deny-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
+/** An id no Codex catalog lists, so Codex sends the classic shape and offers the provider its live web search in `tools`.
+ *  A code-mode-only model (gpt-6.1-terra since Codex 0.174.0) is offered no web search at all. */
+const CLASSIC_SEARCH_MODEL = 'gpt-6-classic-test';
 const DENIED = 'Permission denied: web_search is set to deny.';
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 110 };
 const sse = (n, items, searches) => [
@@ -46,7 +49,7 @@ async function searching(t, setting) {
     seen.push(body);
     return new Response(sse(seen.length, offersSearch(body) ? [search(seen.length), say(seen.length)] : [say(seen.length)], offersSearch(body) ? 1 : 0), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const codex = codexAdapter({ model: 'gpt-6.1-terra', webSearch: 'live', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(mkdtempSync(join(ROOT, 's-')), 'sessions'), fetch, price: () => 0 });
+  const codex = codexAdapter({ model: CLASSIC_SEARCH_MODEL, webSearch: 'live', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(mkdtempSync(join(ROOT, 's-')), 'sessions'), fetch, price: () => 0 });
   const asked = [];
   const read = [];
   // The per-call gate refuses whatever the setting does not allow; the test records whether anything asked it.
@@ -67,7 +70,8 @@ async function searching(t, setting) {
 
   // Turn 1, web_search allowed: Codex offers the provider its live search, and the provider searches.
   await session.send('search');
-  assert.equal((await session.turnEnd()).status, 'completed');
+  const first = await session.turnEnd();
+  assert.equal(first.status, 'completed', JSON.stringify(first).slice(0, 1500));
   assert.ok(seen.length >= 1 && seen.every(offersSearch), `turn 1 offered web search: ${JSON.stringify(seen.map((b) => (b.tools ?? []).map((tool) => tool.type)))}`);
   /** The requests of one more turn. */
   const turn = async (text) => {

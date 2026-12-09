@@ -290,6 +290,8 @@ function pinnedPi(): string {
 export function piModels(route: PiAttachOptions["route"], proxyUrl: string, keyEnv: string): unknown {
   // The model's price as the route has it (input, output, cache read and write, its tiers), as a native pi run's session
   // has it (adapter-run-spec.ts), so pi's own count of a session's cost is the run's; a model with no known price, none.
+  // An answer whose provider states what it charged is booked at that figure, which the pane's extension sets on it
+  // (pi-pane-extension.ts statedCostOf).
   const cost = route.unpriced ? undefined : route.cost;
   // The model's own settings where the route's `like` says none (a direct Anthropic route's says only what it takes as
   // input): whether it reasons and its levels' efforts, which pi offers a person; its window, which pi compacts by; its

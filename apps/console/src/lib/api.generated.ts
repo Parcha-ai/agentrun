@@ -262,6 +262,7 @@ export interface components {
       meta?: boolean;
       sandbox_only?: boolean;
       runner_only?: boolean;
+      by_default?: boolean;
       available: boolean;
       reason?: string;
       missing?: string[];
@@ -306,6 +307,7 @@ export interface components {
           note?: string;
           route?: "parallel" | "openrouter";
           models?: string[];
+          closed?: boolean;
         }[];
       };
     };
@@ -767,6 +769,10 @@ export interface components {
     fetch_budget?: {
       header: "AgentRun-Fetch-Group";
       groups: true;
+    };
+    browser_sends?: {
+      header: "AgentRun-Browser-Sends";
+      note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
       routes: boolean;
@@ -4290,6 +4296,7 @@ export interface operations {
         parent_id: string | null;
         name: string;
         agent_label: string | null;
+        tier?: string;
         started_at: components["Timestamp"];
         ended_at: string | null;
         status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";
@@ -4376,6 +4383,10 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
       }[] | null;
+      browser_sends: {
+        count: number;
+        refused: number;
+      } | null;
       computer_intervals: {
         provider: string;
         provider_id: string;

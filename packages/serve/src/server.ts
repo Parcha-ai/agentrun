@@ -45,6 +45,7 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, a
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
+import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
@@ -153,6 +154,7 @@ import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
+import { runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -1133,10 +1135,11 @@ export const ROUTES: readonly Route[] = [
  *  screen: off says so, never that its agent has none; its browser, where it has the tool, is its view, and why that
  *  browser is unavailable is said as for any run.
  *  TODO: the agent's own `computer: {kind, provider?}` setting once definitions carry it (desktop, phone). */
-function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string): ComputerOf {
+function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string, leftOut?: string): ComputerOf {
   if (kept === ON_COMPUTER) return { kind: "browser" };
   const browser = kept === undefined ? undefined : recheckPlane({ browser: kept }, env).browser;
-  if (browser === undefined) return { off: family === "browser" ? "this run's agent has no browser tool" : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
+  // A run its start would have given the browser by default and did not (default-tools.ts) says why in its start's words.
+  if (browser === undefined) return { off: family === "browser" ? (leftOut ?? "this run's agent has no browser tool") : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
   return isUnavailable(browser) ? { off: whyUnavailable(browser) } : { kind: "browser" };
 }
 
@@ -1147,17 +1150,21 @@ const SANDBOX_NO_SCREEN = "A sandbox has no screen: what the agent runs in it is
  *  a vendor, not a stored no-key sentinel; with no browser in the plane, the default vendor when the run's revision grants
  *  the browser tool, else none. A revision that grants the tool to an agent whose computer is a browser is ON_COMPUTER:
  *  the tool's sessions are that computer's (tools.ts browserComputer), whatever the plane says. */
-async function keptBrowserOf(store: Store, runId: string): Promise<KeptBrowser> {
+async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptBrowser; leftOut?: string }> {
   const runRow = await store.runs.get(runId);
   const revision = runRow ? await store.agents.revision(runRow.revisionId) : undefined;
   const body = revision?.body as { tools?: readonly string[]; computer?: { kind?: string } } | undefined;
-  const granted = (body?.tools ?? []).includes("browser");
-  if (granted && body?.computer?.kind === "browser") return ON_COMPUTER;
   const row = await store.runs.launch(runId).catch(() => undefined);
-  const plane = row ? readLaunchBody(row.body)?.plane : undefined;
+  const launch = row ? readLaunchBody(row.body) : undefined;
+  // The run's tools are its definition's and its start's defaults (default-tools.ts runTools); one it was not given by
+  // default keeps why.
+  const granted = runTools(body?.tools, launch).includes("browser");
+  const leftOut = launch?.toolsLeftOut?.find((one) => one.tool === "browser")?.why;
+  if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
+  const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
-  if (kept !== undefined) return kept;
-  return granted ? DEFAULT_BROWSER_VENDOR : undefined;
+  if (kept !== undefined) return { kept, ...(leftOut ? { leftOut } : {}) };
+  return { kept: granted ? DEFAULT_BROWSER_VENDOR : undefined, ...(leftOut ? { leftOut } : {}) };
 }
 
 /** keptBrowserOf's answer for a run whose browser is its agent's browser computer. */
@@ -1354,6 +1361,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  `header` (fetch-group.ts) from a server token, which the run's reads are counted under with other runs' when it is
        *  in no workspace. */
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
+      /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
+       *  `header` from a server token, the operator's words in `note_header`. */
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -3396,8 +3406,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // that asks; not waited for.
   withListedModels(caps.workflows);
   // What a stop left in the ChatGPT sign-in's row (a sign-in saved, its models unlisted or the sign-in it replaced not
-  // yet revoked) is settled now, out of the start's way, once the first offers are made: models it lists make them
-  // again (keysChanged). The server's alone: a runner's reader never settles.
+  // yet revoked) is settled now, out of the start's way, once the first offers are made, and a list of the plan's
+  // models older than a day, or kept by an earlier version, is read again: models it lists make them again
+  // (keysChanged). The server's alone: a runner's reader never settles.
   plan.settleLeft();
   // Under faux, a key the server starts with is checked only against a check's own fake (fauxBrowserbase,
   // fauxMonidCheck, fauxKernel): the fakes the runs use (monid, Parallel, Jev) see the runs' calls alone, and a key with no check fake
@@ -5507,7 +5518,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutHanded(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
       });
       return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
     }
@@ -5535,9 +5546,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
    *  part of the idempotency fingerprint (a header, not the body), so a replay under the key answers the run the first made. */
-  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string } => {
+  const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string; browserSends?: BrowserSendLimits } => {
     const fetchGroup = fetchGroupOf(req);
-    return fetchGroup === undefined ? {} : { fetchGroup };
+    // The operator's browser send limits (browser-sends.ts), taken as the fetch group is: written with the run's launch,
+    // never part of the idempotency fingerprint.
+    const browserSends = browserSendsOf(req);
+    return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
   /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
@@ -7057,7 +7071,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             // answers the same id, the firing's. Its launch secrets ride as a message's do.
             const mode = modeOf(run);
             const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
+              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) } }),
             );
             const { status, state } = await runStatusState(run.id);
             return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
@@ -7215,7 +7229,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // and where a computer with no viewer is (sessionIn), both over one read of the run's journal.
         const entries = (await runEntries(store, run.id, ctx)) as unknown as readonly JournalEntry[];
         const hold = await computerHoldOf(store, run.id, { entries: async () => entries });
-        const kept = await keptBrowserOf(store, run.id);
+        const { kept, leftOut } = await keptBrowserOf(store, run.id);
         // A desktop or a phone (the run's revision's computer) whose screen is not open now is still the run's computer:
         // none with its kind, never off as if the agent had none (#2170).
         const own = family === "computer" ? await runComputerKind(store, run.id) : undefined;
@@ -7231,7 +7245,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             }
             return offeredViewer(await computerViewerLink(store, sealKey, run.id, answers(run.id)), parked);
           },
-          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own)),
+          computer: () => (viewed ? { kind: viewed } : computerOf(kept, env, family, own, leftOut)),
           session: (kind) => sessionIn(kind, entries, run.terminal || (parked && kind !== "browser")),
           // The keep's `until` is on the store's clock (computer-kept.ts Kept.until), so its lapse is judged on it; a
           // clock or a row that can't be read says nothing.
@@ -7412,17 +7426,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "listWorkspaceDiskFiles": {
         // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
-        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files.
+        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files. Each root is sorted
+        // on its own and they keep their order, desk/ first: one sort over both put agents/ first, so a disk with
+        // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
         const under = url.searchParams.get("under");
         const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
         const files: { path: string }[] = [];
         let deep = false;
         for (const root of roots) {
           const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
-          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })));
+          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
           deep ||= walked.deep;
         }
-        files.sort((a, b) => a.path.localeCompare(b.path));
+        // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
+        // is now, so it is true. Where the list stopped is `truncated`'s.
         return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
       }
       case "readWorkspaceDiskFile": {
@@ -7654,15 +7671,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
         // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
         // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
-        // index is then made once, in the background. Records are read FILE_LIST_BATCH at a time in parallel (each may be a
-        // remote read), taken in order.
-        const indexed = await kept.idsIn?.(workspace);
+        // index is then made once, in the background: once that pass has listed the index, the ids are the workspace's names
+        // and the files the pass found unnamed. Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote
+        // read), taken in order.
+        let indexed = await kept.idsIn?.(workspace);
         if (indexed === undefined && kept.index && !uploadsIndexing) {
           const index = kept.index.bind(kept);
           uploadsIndexing = outsideWorkspace(index)
             .then(() => void log?.(logLine("uploads_indexed", {})))
             .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
             .finally(() => (uploadsIndexing = undefined));
+          indexed = await kept.idsIn?.(workspace);
         }
         const ids = indexed ?? (await kept.ids());
         const files: UploadedFile[] = [];
@@ -8769,6 +8788,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const serverToken = bearerOf(req.headers.authorization) !== undefined;
       if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
       const refused = fetchGroupRefusal(req, operation, serverToken);
+      if (refused) return fail(new ApiError("bad_request", refused));
+    }
+    // A run's browser send limits (browser-sends.ts): the operator's, taken as the fetch group is, on a run's start alone
+    // from a request a server token opened; malformed, or anywhere else, the request is refused before it is served.
+    if (req.headers[BROWSER_SENDS_HEADER] !== undefined || req.headers[BROWSER_SENDS_NOTE_HEADER] !== undefined) {
+      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
+      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
+      const serverToken = bearerOf(req.headers.authorization) !== undefined;
+      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+      const refused = browserSendsRefusal(req, operation, serverToken);
       if (refused) return fail(new ApiError("bad_request", refused));
     }
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,

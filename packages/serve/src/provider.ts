@@ -209,6 +209,14 @@ const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => (
 /** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
 const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;
 
+/** The id the route sends `model` on, on Gemini's API, where the route translates it there (a Gemini model OpenRouter
+ *  serves): the bare one (gemini-4-neon for google/gemini-4-neon), as Gemini's path segment holds no slash. Undefined for
+ *  any other model. providerFor sends on it, and a run's usage (run-usage.ts upstreamOf) reads a request booked under it
+ *  as the launch's own model. */
+export function routedGeminiId(model: ModelRef): string | undefined {
+  return routed("gemini-generate", model) && OPENROUTER_GEMINI.test(model.modelId) ? model.modelId.slice(model.modelId.lastIndexOf("/") + 1) : undefined;
+}
+
 /** How a caller's proxy forwards: `forwardsRoute`, with the provider's own `fetch` (a pane's proxy does), so a model the
  *  route translates onto the wire runs for it whatever its harness's table entry says (harnessRuns). */
 export type ProviderAsk = { readonly forwardsRoute?: boolean };
@@ -223,10 +231,11 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   // the route's fetch; its id on the wire is the bare one (gemini-4-neon), as Gemini's path segment holds no slash.
   if (wire === "gemini-generate") {
     if (!env.AGENT_MODEL_BASE_URL && routed(wire, model)) {
-      if (!OPENROUTER_GEMINI.test(model.modelId)) throw new HarnessUnavailable(`${who} runs Gemini models; through OpenRouter that is google/gemini-..., and the run's model is ${named}.`);
+      const wireId = routedGeminiId(model);
+      if (wireId === undefined) throw new HarnessUnavailable(`${who} runs Gemini models; through OpenRouter that is google/gemini-..., and the run's model is ${named}.`);
       if (!(ask.forwardsRoute === true || harnessRuns(env, named, who))) throw new HarnessUnavailable(`${who} doesn't forward AgentRun's model route, so it can't run ${named}: it runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
       openRouterKey(env, who, named);
-      return routedProvider(env, wire, model, model.modelId.slice(model.modelId.lastIndexOf("/") + 1));
+      return routedProvider(env, wire, model, wireId);
     }
     if (!env.AGENT_MODEL_BASE_URL) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
     if (model.provider !== MODEL_PROVIDER) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway; the run's model is ${named}.`);

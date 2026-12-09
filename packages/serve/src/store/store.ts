@@ -921,12 +921,27 @@ export interface Firing {
   readonly payload?: string | null;
 }
 
+/** A hosted firing start whose run and receipt commit together. Without prior admission, use the store's clock. */
+export interface FiringStart {
+  readonly triggerId: string;
+  readonly key: string;
+  readonly admittedAt?: number;
+}
+
 export type FiringStatus = "due" | "started" | "sent" | "skipped" | "failed" | "missed" | "ignored";
+/** The stored status and clock slot distinguish a due retry, either host window, and a delivery receipt. */
+export type FiringState =
+  | { readonly kind: "due"; readonly retryAt: number | null; readonly waitsOn: string | null }
+  | { readonly kind: "awaiting_host_start"; readonly startBy: number }
+  | { readonly kind: "awaiting_host_delivery"; readonly startBy: number; readonly runId: string }
+  | { readonly kind: "delivered"; readonly runId: string | null }
+  | { readonly kind: "started"; readonly runId: string | null }
+  | { readonly kind: "skipped" | "failed" | "missed" | "ignored" };
 /** A trigger's firing as its row keeps it. `shown`: in the trigger's history (the newest HISTORY_KEPT); false, kept only
  *  for its key's day. `retryAt`: a due firing's next try; `waitsOn`: what a due firing waits behind for its trigger's
  *  room, a run's id, or a firing's key while the trigger has no run yet (triggers.ts busy).
- *  `startBy`: a firing its launch hook's host took with no run (sent), the time until which the host may still start
- *  its run (triggers.ts handedStart); null on any other. `hooked`: what the launch hook told the host of the firing's
+ *  `startBy`: a sent firing's deadline for the host to start a run or deliver to its recipient. The typed state keeps
+ *  each window apart from a retry, including after it expires. `hooked`: what the launch hook told the host of the firing's
  *  run, written at its first hand (Triggers.hooked) and lowered by any later hand that told less: the lowest cap the
  *  host was told, which that run never passes; null for a firing never handed (or handed by a build that kept none). */
 export interface FiringRow {
@@ -934,6 +949,7 @@ export interface FiringRow {
   readonly key: string;
   readonly by: string;
   readonly nominalAt: number;
+  readonly state: FiringState;
   readonly status: FiringStatus;
   readonly at: number;
   readonly runId: string | null;
@@ -980,6 +996,8 @@ export interface MessageFiring {
   readonly triggerId: string;
   readonly key: string;
   readonly conversation?: string;
+  /** The server clock at the host's delivery check. Without prior admission, use the store's clock. */
+  readonly admittedAt?: number;
 }
 /** What holds a trigger's room toward max_active_runs (Triggers.roomTaken), once each: a run in progress, by its `id`, or
  *  a firing its launch hook's host took with no run yet, by its key as its `id`. `keys`: the trigger's firings it is
@@ -1034,42 +1052,22 @@ export interface NewTrigger {
 /** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). */
 export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
-/** A firing's new state. Out of due, a firing keeps no retry, wait, payload, attrs (unless `keepAttrs`) nor the reason its
- *  last try gave (unless given), and no time but a sent firing's `startBy`. */
-export interface FiringChange {
-  readonly status?: FiringStatus;
-  readonly runId?: string;
-  readonly reason?: string | null;
-  readonly error?: { code: string; message: string };
-  readonly attempts?: number;
-  readonly retryAt?: number | null;
-  readonly waitsOn?: string | null;
-  readonly notified?: boolean;
-  /** Settled, the firing keeps its attrs: one its launch hook's host took with no run yet, whose run, started late
-   *  (triggers.ts handedStart), is tagged and titled from them as one started first is. */
-  readonly keepAttrs?: boolean;
-  /** Settled `sent`: the time until which its launch hook's host may still start its run (FiringRow.startBy). It is kept
-   *  in the firing's retry_at column, which only a due firing holds otherwise, and is never read back as a retry. Any
-   *  other status keeps none. */
-  readonly startBy?: number;
-  /** Written only while the firing's status is this one, read in the settle's own transaction: a firing whose host's run
-   *  started it meanwhile (triggers.ts handedRan) is left as it is, and nothing is written. */
-  readonly from?: FiringStatus;
-  /** Written only while the firing holds its trigger's room at this time (the triggers' clock): sent with no run, its
-   *  startBy not passed. Read in the settle's own transaction: a host start that pushes a startBy out (triggers.ts
-   *  handedStart) leaves a firing whose window closed, or whose run started, meanwhile as it is. */
-  readonly holdsAt?: number;
-  /** Written only while the firing is sent and its startBy is still this one, read in the settle's own transaction: a
-   *  host start that pushed a startBy out and wrote no run puts it back (triggers.ts handedStart), unless its run
-   *  started, or another start moved it, meanwhile; a host's delivery that the run refused ends a message firing only
-   *  while no other delivery of it was written (which clears its startBy: triggers.ts undelivered). A start firing that
-   *  is sent has no run, so for one this is also "with no run". */
-  readonly startByWas?: number;
-  /** Written only while the firing has no run, read in the settle's own transaction (with `from`, a firing's start by a
-   *  run written apart from it, triggers.ts handedRan): one a release failed, or another run started, meanwhile is left
-   *  as it is. */
-  readonly noRun?: true;
-}
+/** The receipt read by a host operation before it tried to act. */
+type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
+
+/** A settlement event, applied while its trigger is locked. Host windows keep attrs for the eventual start or delivery.
+ *  The eval seeder links a run to its pre-recorded skipped history row. Live starts link a due firing or a host receipt. */
+export type FiringChange =
+  | { readonly status?: undefined; readonly retryAt?: number | null; readonly waitsOn?: string | null; readonly reason?: string | null; readonly attempts?: number; readonly error?: { code: string; message: string } }
+  | { readonly status?: undefined; readonly notified: true }
+  | ({ readonly status: "sent"; readonly reason?: string | null } & (
+    | { readonly runId: string; readonly startBy?: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
+  ))
+  | { readonly status: "started"; readonly runId: string; readonly from?: "due" | "awaiting_host_start" | "skipped" }
+  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }> }
+  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
  *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
 export type FiringStreak = { readonly reset: true } | { readonly failure: true; readonly pauseAt: number };
@@ -1338,7 +1336,7 @@ export interface Runs {
    *  `fetchGroup`: the name its start's AgentRun-Fetch-Group header gave (fetch-group.ts), written only when given, which
    *  its web_fetch reads are counted under with other runs' (Runs.fetchScope); it scopes nothing. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string; pane?: true; fetchGroup?: string },
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: FiringStart; workspace?: string; pane?: true; fetchGroup?: string },
     launch?: RunLaunchInput, initialSetting?: { readonly key: string; readonly value: unknown; readonly unpurgedRuns?: readonly string[] }): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
@@ -1773,14 +1771,21 @@ export interface SettingRow {
 export const agentComputerRecordKey = (agentId: string): string => `agent_computer:${agentId}`;
 export const agentComputerHoldKey = (agentId: string): string => `agent_computer_hold:${agentId}`;
 
+export type AgentComputerRecordChange =
+  | { readonly kind: "publish"; readonly value: unknown }
+  | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
+  | { readonly kind: "remove"; readonly expected: string };
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */
   put(key: string, value: unknown): Promise<void>;
-  /** Publish only while the agent's hold has these exact bytes. This is the sole computer record writer outside
-   *  forget and reconcile. */
-  moveAgentComputerRecord(agentId: string, expectedHold: string, value: unknown): Promise<boolean>;
+  /** Exact stored JSON of an agent's computer record, for its compare-and-set. */
+  agentComputerRecordText(agentId: string): Promise<string | undefined>;
+  /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
+   *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
+  moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -1909,6 +1914,36 @@ export interface ComputerIntervals {
   booked(provider: string, providerId: string, ms: number): Promise<void>;
   /** The run's computers, by when each was made. */
   forRun(runId: string): Promise<ComputerIntervalRow[]>;
+  /** A claim held the computer from `from` to `to` (ms, the runner's clock, as its ledger steps named the stretch), its
+   *  resources priced as `priced`, and its run's ledger refused to book it: kept owed (once per stretch) for the run's next
+   *  claim, while the run has not ended. False, with nothing written, where it is not kept: the run has ended (no claim
+   *  of it books anything again), the computer has no row, or the bounds are no stretch. */
+  owe(provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]): Promise<boolean>;
+  /** Every stretch the run's computers are owed, by computer and from when, each with what its computer was made with. */
+  owedForRun(runId: string): Promise<ComputerOwedRow[]>;
+  /** The stretch of the computer from `from` was booked: it goes, its time added to the computer's booked time, in one
+   *  write. False, with nothing written, where it was not owed (booked already). */
+  paidOwed(provider: string, providerId: string, from: number): Promise<boolean>;
+}
+
+/** One resource of an owed stretch as the claim that held it priced it (compute-cost.ts Priced): its unit's figure a second
+ *  and its rate. */
+export interface OwedPrice {
+  readonly resource: "vcpu" | "memory" | "gpu" | "disk";
+  readonly gpuType: string | null;
+  readonly perSecond: number;
+  readonly rate: number;
+}
+
+/** A stretch of a computer's time a claim held and its run's ledger refused to book (ComputerIntervals.owe). `priced`:
+ *  its resources as that claim priced them, or null where the stored ones can't be read. */
+export interface ComputerOwedRow {
+  readonly runId: string;
+  readonly provider: string;
+  readonly providerId: string;
+  readonly from: number;
+  readonly to: number;
+  readonly priced: readonly OwedPrice[] | null;
 }
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by

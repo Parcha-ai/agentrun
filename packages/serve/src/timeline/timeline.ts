@@ -3,6 +3,7 @@ import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scr
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
+import { moveRequestUsage, usageRead, type RequestPrice, type RequestUsageState, type UsageRead } from "./request-usage.js";
 
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
@@ -452,7 +453,7 @@ function createMeter() {
   const pending: boolean[] = [];
   const addCost = (cost: unknown) => (typeof cost === "number" && Number.isFinite(cost) ? (known += cost) : (unknown += 1));
   let marked = 0;
-  let inFlight = false;
+  let current: RequestUsageState = { kind: "idle" };
   let refused = 0;
   // Requests a host's spend cap refused (a start mark of their own, `capRefused`), still to be answered by pi's error
   // entry: never sent, so no request, no cost and no figure. A request started after one means its entry never came.
@@ -470,24 +471,22 @@ function createMeter() {
   // unknown: one counted once the next request leaves with no answer between (pi tried it again), and whether the latest
   // end was one (its answer, an error's entry, may still come).
   let freeUnanswered = 0;
-  let freeEnded = false;
   // Marked requests cut with no answer and booked at their hold (their end mark's `atMostUsd`, runner.ts CUT_AT_HOLD):
   // counted at that figure, the most each can have cost, never a cost unknown; and the latest end's figure while its
   // request is still the newest (the next request's mark counts it).
   let atMostUnanswered = 0;
   let atMostKnown = 0;
-  let atMostEnded: number | undefined;
   // Marked requests our side stopped part way with no answer, booked at what streamed (their end mark's `usd`, runner.ts
   // STOPPED_RULE): that figure is their cost, known; and the latest end's figure while its request is still the newest.
   let stoppedUnanswered = 0;
   let stoppedKnown = 0;
-  let stoppedEnded: number | undefined;
   // Stopped answers (pi's `aborted` entry) priced by their request's end mark, before or after it: at its hold, how many
   // and their sum, counted as holds are; a figure that is no hold joins the known cost.
   let abortedHolds = 0;
   let abortedHeld = 0;
   // Ends with no answer yet still the newest request's: what an end mark or a summary may close.
   const unanswered = () => marked - answered - freeUnanswered - atMostUnanswered - stoppedUnanswered;
+  const currentPrice = (): RequestPrice | undefined => current.kind === "ended" ? current.price : undefined;
   // Whether the latest answer's cost was counted unknown (a cut answer's): a free end mark written after it makes it $0.
   let lastUnknown = false;
   // Side requests (compactions, a tool's own requests), apart: one may run beside a generation. Each closes with its
@@ -533,7 +532,8 @@ function createMeter() {
       // answer pi stores beside it (what the session booked since the last one), so this entry is that request's answer,
       // at no cost of its own here, its tokens unknown to pi's entries. One a host marked as a side request is closed by
       // its own cost entry, never here. Shown as its phase row all the same.
-      if (summaryAnswered && unanswered() - (freeEnded ? 1 : 0) - (atMostEnded !== undefined ? 1 : 0) - (stoppedEnded !== undefined ? 1 : 0) > 0) {
+      const price = currentPrice();
+      if (summaryAnswered && unanswered() - (price && price.kind !== "unknown" ? 1 : 0) > 0) {
         (requests += 1), (answered += 1);
         addTokens(undefined);
       }
@@ -586,27 +586,27 @@ function createMeter() {
       refusedAny = true;
     } else if (entry.kind === REQUEST_STARTED) {
       capRefusals = 0;
-      if (freeEnded) freeUnanswered += 1;
-      freeEnded = false;
-      if (atMostEnded !== undefined) (atMostUnanswered += 1), (atMostKnown += atMostEnded);
-      atMostEnded = undefined;
-      if (stoppedEnded !== undefined) (stoppedUnanswered += 1), (stoppedKnown += stoppedEnded);
-      stoppedEnded = undefined;
+      const price = currentPrice();
+      if (price?.kind === "free") freeUnanswered += 1;
+      if (price?.kind === "bounded") (atMostUnanswered += 1), (atMostKnown += price.usd);
+      if (price?.kind === "exact") (stoppedUnanswered += 1), (stoppedKnown += price.usd);
       lastUnknown = false;
       marked += 1;
-      inFlight = true;
+      current = moveRequestUsage(current, { kind: "start" });
       lastClamp = clampOf(data?.clamp);
     } else if (entry.kind === REQUEST_ENDED) {
       if (unsent(entry)) marked -= 1;
-      inFlight = false;
-      // For a request still unanswered; one written after pi's entry for it (a cut answer's) makes that answer's cost $0.
-      freeEnded = data?.free === true && unanswered() > 0;
-      if (data?.free === true && !freeEnded && lastUnknown) (unknown -= 1), (lastUnknown = false);
       const figureOf = (usd: unknown) => (typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined);
       const atMost = figureOf(data?.atMostUsd);
       const stopped = atMost === undefined ? figureOf(data?.usd) : undefined;
-      atMostEnded = atMost !== undefined && unanswered() > 0 ? atMost : undefined;
-      stoppedEnded = stopped !== undefined && unanswered() > 0 ? stopped : undefined;
+      // For a request still unanswered; one written after pi's entry for it (a cut answer's) corrects that answer's cost.
+      if (unanswered() > 0) {
+        const price: RequestPrice = data?.free === true ? { kind: "free" } : atMost !== undefined ? { kind: "bounded", usd: atMost } : stopped !== undefined ? { kind: "exact", usd: stopped } : { kind: "unknown" };
+        current = moveRequestUsage(current, { kind: "end", price });
+      } else {
+        current = moveRequestUsage(current, { kind: "answer" });
+      }
+      if (data?.free === true && unanswered() <= 0 && lastUnknown) (unknown -= 1), (lastUnknown = false);
       // Written after pi's entry for its request (a stopped answer, counted unknown): that answer costs the end's figure.
       if (unanswered() <= 0 && lastUnknown && atMost !== undefined) (unknown -= 1), (lastUnknown = false), (abortedHolds += 1), (abortedHeld += atMost);
       if (unanswered() <= 0 && lastUnknown && stopped !== undefined) (unknown -= 1), (lastUnknown = false), (known += stopped);
@@ -614,15 +614,14 @@ function createMeter() {
       requests += 1;
       if (marked > 0) answered += 1;
       // Its request's free end mark came first: whatever it answered costs nothing.
-      const free = freeEnded;
-      freeEnded = false;
+      const price = currentPrice();
+      const free = price?.kind === "free";
       // An answer is no cut: its own cost counts, never the hold a cut mark before it named. One our side stopped (pi's
       // `aborted`) has no cost of its own: it costs what its end mark booked it at.
       const aborted = message.stopReason === "aborted";
-      const endHeld = aborted ? atMostEnded : undefined;
-      const endFigure = aborted ? stoppedEnded : undefined;
-      atMostEnded = undefined;
-      stoppedEnded = undefined;
+      const endHeld = aborted && price?.kind === "bounded" ? price.usd : undefined;
+      const endFigure = aborted && price?.kind === "exact" ? price.usd : undefined;
+      current = moveRequestUsage(current, { kind: "answer" });
       const name = str(message.model);
       if (name) {
         const key = metricName(str(message.provider) ? `${str(message.provider)}/${name}` : name);
@@ -651,17 +650,19 @@ function createMeter() {
    *  exact charges as `so_far_usd` and the holds as `unpriced` beside it; with one
    *  of no known cost, the hold is a ceiling that bounds nothing, so it joins no `so_far_usd` and counts as `unpriced`.
    *  `beside`: requests booked beside the entries (a pi run's side requests, TimelineOptions.side), joined by that rule. */
-  function usage(settled: boolean, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
+  function usage(read: UsageRead, beside?: SideSpend, holdsUnpriced = false): { usd: number | null; requests: number; charges: number; so_far_usd?: number; unpriced?: number; not_metered?: number; upper_bound?: true } | undefined {
     // A request marked as it left with no entry for it, other than one still in flight: counted, at a cost no one knows.
     // One in flight alone makes no row yet, so the row appears where it did before requests were marked.
     // A settled run has nothing in flight: its last request with no entry, or its open compaction, was cut by the
     // process that ended.
-    const open = (flying: boolean) => (flying && !settled ? 1 : 0);
+    const settled = read.kind !== "estimate";
+    const open = current.kind === "open" && !settled ? 1 : 0;
     // Those on a free model ended at a known $0, and those cut and booked at their hold at that figure: counted, never cut.
-    const free = freeUnanswered + (freeEnded ? 1 : 0);
-    const atMost = atMostUnanswered + (atMostEnded !== undefined ? 1 : 0);
-    const stopped = stoppedUnanswered + (stoppedEnded !== undefined ? 1 : 0);
-    const cut = marked - open(inFlight) - free - atMost - stopped > answered || compacting - (settled ? 0 : sidesOpen) > compactions;
+    const price = currentPrice();
+    const free = freeUnanswered + (price?.kind === "free" ? 1 : 0);
+    const atMost = atMostUnanswered + (price?.kind === "bounded" ? 1 : 0);
+    const stopped = stoppedUnanswered + (price?.kind === "exact" ? 1 : 0);
+    const cut = marked - open - free - atMost - stopped > answered || compacting - (settled ? 0 : sidesOpen) > compactions;
     // A paid tool call cut by a crash: its charge is unknown, so the cost is.
     const cutCalls = settled ? held.size : 0;
     const unmetered = notMetered ? { not_metered: notMetered } : {};
@@ -669,10 +670,10 @@ function createMeter() {
     if (!requests && !free && !atMost && !stopped && !compactions && !cut && !paidCalls.size && !cutCalls && !sides) return refusedAny || notMetered ? { usd: 0, requests: 0, charges: 0, ...unmetered } : undefined;
     const count = requests + Math.max(0, marked - answered) + Math.max(compactions, compacting) + sides;
     // The parts: the exact charges, the holds of cut requests (and how many), and the charges of no known cost.
-    const exact = known + stoppedKnown + (stoppedEnded ?? 0) + (beside?.known ?? 0);
-    const bounded = atMostKnown + (atMostEnded ?? 0) + abortedHeld + (beside?.bounded ?? 0);
+    const exact = known + stoppedKnown + (price?.kind === "exact" ? price.usd : 0) + (beside?.known ?? 0);
+    const bounded = atMostKnown + (price?.kind === "bounded" ? price.usd : 0) + abortedHeld + (beside?.bounded ?? 0);
     const holds = atMost + abortedHolds + (beside?.atMost ?? 0);
-    const unpriced = unknown + pending.length + Math.max(0, marked - open(inFlight) - free - atMost - stopped - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
+    const unpriced = unknown + pending.length + Math.max(0, marked - open - free - atMost - stopped - answered) + Math.max(0, compacting - (settled ? 0 : sidesOpen) - compactions) + cutCalls + (beside?.unpriced ?? 0);
     const round = (usd: number) => Math.round(usd * 1e6) / 1e6;
     const charges = paidCalls.size + cutCalls;
     // A reader that says no "at most" (TimelineOptions.holdsUnpriced) reads a hold as a cost no one knows.
@@ -699,7 +700,7 @@ function createMeter() {
 
   /** The counts of a run that ended: a request it cut has unknown tokens. */
   function settled(): Omit<RunMetrics, "tools"> {
-    const all = (usage(true)?.requests ?? 0) + decided;
+    const all = (usage({ kind: "settled" })?.requests ?? 0) + decided;
     const cut = Math.max(0, marked - answered) + Math.max(0, compacting - compactions);
     let model: string | undefined;
     for (const [key, n] of models) if (model === undefined || n > models.get(model)!) model = key;
@@ -1386,7 +1387,7 @@ function createProjector(options: TimelineOptions) {
   /** The usage row. `nothingInFlight`: read as a settled run is, a request marked with no answer being cut, for a host that
    *  knows its turn is over while its process lives on (a stopped turn). */
   function usage(nothingInFlight = false): TimelineEvent | undefined {
-    const counted = meter.usage(options.settled === true || nothingInFlight, options.side, options.holdsUnpriced === true);
+    const counted = meter.usage(usageRead(options.settled === true, nothingInFlight), options.side, options.holdsUnpriced === true);
     if (!counted || root === undefined) return undefined;
     const { usd, requests, charges, so_far_usd, unpriced, not_metered, upper_bound } = counted;
     const paid = toolCallWords(charges, not_metered);
@@ -1426,10 +1427,11 @@ export const toolCostWords = (options: Pick<TimelineOptions, "costWords">, by: s
   options.costWords === false ? `${tool} via ${by}` : `Tool cost: ${by} charged ${amount} for ${tool}`;
 /** What a failed model request's row adds when no price came back for it. */
 const UNPRICED_FAILURE = " (its cost is unknown: the provider sent no price and may still bill it)";
-/** The usage row's words after its model requests: its paid tool calls (`charges`) and its tool calls with no price
- *  (`notMetered`), each said only when there is one, the same on every harness (store-reads/journal.ts bookedUsage). */
+/** The usage row's words after its model requests: its metered tool calls (`charges`: each books a charge, which
+ *  says nothing of its price: a host may price it at nothing) and its tool calls with no meter (`notMetered`), each
+ *  said only when there is one, the same on every harness (store-reads/journal.ts bookedUsage). */
 export const toolCallWords = (charges: number, notMetered = 0): string =>
-  `${charges ? ` and ${charges} paid tool call${charges === 1 ? "" : "s"}` : ""}${notMetered ? `; ${notMetered} tool call${notMetered === 1 ? "" : "s"} not metered` : ""}`;
+  `${charges ? ` and ${charges} metered tool call${charges === 1 ? "" : "s"}` : ""}${notMetered ? `; ${notMetered} tool call${notMetered === 1 ? "" : "s"} not metered` : ""}`;
 /** `row` as an ended run's: a usage row made while it ran ("Cost so far: …") says its cost ("Cost: …"); any other row as
  *  it is. For a host that keeps rows read before the run ended. */
 export function endedUsage<T extends { kind: string; summary?: string | null }>(row: T): T {

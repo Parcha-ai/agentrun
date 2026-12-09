@@ -69,13 +69,13 @@ import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
-import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, forgetAgentComputer, holdAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
+import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
-import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
+import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -1395,12 +1395,12 @@ async function ownedStart(
   // over since (a later claim of this run, resumed, or another run once this one's row ended) has the computer now: it
   // is left as it is.
   const detach = async () => {
-    const recordDetached = await hold.releasing();
-    if (!recordDetached) return;
+    const releasing = await hold.releasing();
+    if (!releasing) return;
     const released = await provider.release(ref, "detach");
     if (!released.ok) throw failed(released.error);
-    if (!(await recordDetached(computer))) return;
-    await reconcileAgentComputer(store, agentId, async () => provider, hold);
+    if (!(await releasing.recordDetached(computer))) return;
+    await reconcileAgentComputer(store, agentId, async () => provider, releasing.write);
   };
   // A launch that fails: a computer this claim made is deleted under its claim, so one a later claim has taken since (a
   // resume whose owner's listing found it) is left to that claim, and the record goes where it names it; one it attached
@@ -1419,8 +1419,9 @@ async function ownedStart(
       const undone = await detach().then(() => undefined, whyOf("claim-detach"));
       throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
     }
+    const forget = await prepareAgentComputerForget(store, agentId, ref.id, hold.recordWriter()).catch(() => undefined);
     const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch } });
-    if (deleted.ok) await forgetAgentComputer(store, agentId, ref.id).catch(() => undefined);
+    if (deleted.ok) await forget?.().catch(() => undefined);
     throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
   };
   let connected: ComputerConnection;
@@ -1513,10 +1514,21 @@ export async function computerForClaim(
   /** Each computer this claim makes through its provider, from its create to its proven delete. */
   const written = intervalWrites(store, deps.log, now);
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
-  const meterOn = (ledger: ComputeLedger, booked?: ComputeMeterOptions["booked"]) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(booked ? { booked } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
-  // The interval's booked time is the run's ledger's meter's to write, as it was; the runner's own meter books on its
-  // ledger alone.
-  const meter = deps.compute ? (deps.compute.runner ? teeMeter(meterOn(deps.compute.runner), meterOn(deps.compute.ledger, written.booked)) : meterOn(deps.compute.ledger, written.booked)) : undefined;
+  const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), now, ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
+  // The interval's booked and owed time is the run's ledger's meter's to write, as it was; the runner's own meter books on
+  // its ledger alone.
+  const meter = deps.compute ? (deps.compute.runner ? teeMeter(meterOn(deps.compute.runner), meterOn(deps.compute.ledger, written)) : meterOn(deps.compute.ledger, written)) : undefined;
+  /** The time an earlier claim of the run held and its ledger refused (compute-cost.ts bookOwed), booked on the run's
+   *  ledger by this claim: once its cap judges, and again at its settle (owed written since, by a claim lost late), one
+   *  booking at a time, so no stretch is asked of the ledger twice at once. */
+  let owedBooking: Promise<void> = Promise.resolve();
+  const bookOwedTime = (wait: boolean): Promise<void> => {
+    const compute = deps.compute;
+    if (!compute) return Promise.resolve();
+    owedBooking = owedBooking.then(() => bookOwed({ ledger: compute.ledger, intervals: store.computerIntervals, runId: launch.runId, wait, ...(deps.log ? { log: deps.log } : {}) }));
+    return owedBooking;
+  };
+  if (launch.epoch > 1) void bookOwedTime(true);
   /** The writes, each computer's meter stopped (its time booked up to now) before it is kept or its end written. */
   const writes: IntervalWrites = meter
     ? {
@@ -2300,7 +2312,10 @@ export async function computerForClaim(
     ...(outlives ? { outlives: true as const } : {}),
     ...(reach && runComputer && runComputer.kind !== "browser" ? { reach } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
-    ...(meter ? { settle: () => meter.stopAll() } : {}),
+    ...(meter ? { settle: async () => {
+      await meter.stopAll();
+      await bookOwedTime(false);
+    } } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, reach, port, signal) } : {}),

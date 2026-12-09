@@ -20,7 +20,7 @@ import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
 import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
-import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
+import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
 import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
@@ -492,7 +492,14 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
               <Field group label="Tools" note="On by default: the tools this agent's harness runs on this server. Untick one to take it away." error={fieldError("tools")} warning={fieldWarning("tools")}>
                 <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
                   mcp={!!caps.mcp} servers={mcpServers} mcpHarnesses={caps.mcpHarnesses} choices={providerChoices} gates={permissionGates} granted={agent?.tools} settings={f.tool_settings ?? d?.tool_settings ?? {}}
-                  onRetry={onRetryMcp} onChange={(tools) => { setToolsTouched(true); set({ tools }); }}
+                  onRetry={onRetryMcp} onChange={(tools) => {
+                    setToolsTouched(true);
+                    // Unticking a tool on by default (the browser) saves a deny, or its next run gets it again; ticking it clears that. A
+                    // workflow's nodes take no default tool.
+                    const settings = f.tool_settings ?? d?.tool_settings ?? {};
+                    const next = workflow ? settings : defaultOptOut(f.tools ?? [], tools, settings, caps.tools);
+                    set(next === settings ? { tools } : { tools, tool_settings: next });
+                  }}
                   extra={workflow ? undefined : {
                     count: (query) => monidCards(f.tools ?? [], monidSeen, query).length,
                     // monid's endpoints, granted by name (a workflow's nodes bind none): each grant the agent has, and a field for another.

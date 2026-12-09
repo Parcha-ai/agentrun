@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+On the model gateway, the fal model picker (`GET /v2/settings/fal/models` and the console's Tools step) now lists fal's catalog, the same way a server on its own `FAL_KEY` does: the featured models first, then the image, video and audio models whose price serve can work out from the job's input, searchable by `q`, narrowed by `category` and paged by `cursor`. fal's catalog is read with no key. No price is shown for these models: each job is priced when it runs, at fal's price for its input. While the operator still sets `AGENT_FAL_PRICES`, a model on that list shows its price of one job, and the list's other models follow on the first page. If fal's catalog doesn't answer, the operator's models are listed alone with a note. If the list doesn't parse, nothing is offered and the note says why. Before, the gateway listed only the operator's price list and nothing at all without one. A listed model with no operator price now reads "priced when it runs" in the console, not "refused". Nothing here takes a price from a user.
