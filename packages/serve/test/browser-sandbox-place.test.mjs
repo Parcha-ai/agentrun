@@ -108,17 +108,18 @@ test("an agent whose place is the Docker box saves with bash and the browser, an
   }
 });
 
-/** The tools a run of a sandbox-place revision on `harness` is handed by the runner's spec builder: pi's from the model's
+/** The tools a run of a revision on `harness` in `place` is handed by the runner's spec builder: pi's from the model's
  *  first request (its browser is pi's native extension), a CLI harness's from its spec's session tools (host tools). The
- *  claim makes no computer here (no box), so bash is not among them; the launch's place is the sandbox all the same. */
-async function specTools(t, harness) {
+ *  claim makes no computer here (no box), so bash is not among them; the launch's place is the one given all the same. */
+async function specTools(t, harness, place) {
   const dir = await scratch(t);
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   for (const [name, value] of Object.entries(BROWSERBASE)) await putSealedKey(server, SEAL_KEY, name, value);
-  const model = { provider: "anthropic", modelId: "claude-sonnet-5.5" };
-  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Browse.", harness, tools: ["bash", "read", "browser"], place: DOCKER } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Browse." }, title: "t", place: DOCKER, harness, model, plane: { browser: "browserbase" } } });
+  // Codex runs OpenAI models alone, so its run names one and takes no faux model.
+  const model = harness === "codex" ? { provider: "openai", modelId: "gpt-6.1-sol" } : { provider: "anthropic", modelId: "claude-sonnet-5.5" };
+  await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Browse.", harness, tools: ["bash", "read", "browser"], place } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Browse." }, title: "t", place, harness, model, plane: { browser: "browserbase" } } });
   await server.flush?.();
   const requests = [];
   let got;
@@ -129,7 +130,7 @@ async function specTools(t, harness) {
     return response;
   } };
   const origin = scriptedOrigin([{ say: "done" }], requests);
-  const deps = { env: { [FAUX_ENV]: PROBE, [FAUX_BROWSER_ENV]: FAUX_BROWSER, ANTHROPIC_API_KEY: "not-a-secret" }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
+  const deps = { env: { ...(harness === "codex" ? { OPENAI_API_KEY: "not-a-secret" } : { [FAUX_ENV]: PROBE, ANTHROPIC_API_KEY: "not-a-secret" }), [FAUX_BROWSER_ENV]: FAUX_BROWSER }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
   const build = (given, run, claim) => harness === "pi" ? adapterRunSpecFromLaunch(given, run, deps, claim) : cliRunSpecFromLaunch(given, run, deps, claim).then((spec) => (got(spec.session.tools.map((tool) => tool.name)), spec));
   const runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
@@ -143,10 +144,14 @@ async function specTools(t, harness) {
   return seen;
 }
 
-for (const harness of ["pi", "claude-agent"]) {
+for (const harness of HARNESSES) {
   test(`a sandbox-place run on ${harness} is handed the browser's tools by the runner, as a runner-place run is`, { timeout: 120_000 }, async (t) => {
-    const tools = await specTools(t, harness);
-    for (const name of BROWSER_TOOLS) assert.equal(tools.filter((one) => one === name).length, 1, `${harness} is handed ${name} once: ${JSON.stringify(tools)}`);
+    const boxed = await specTools(t, harness, DOCKER);
+    const runner = await specTools(t, harness, { mode: "runner" });
+    const browsing = (tools) => tools.filter((name) => BROWSER_TOOLS.includes(name));
+    assert.deepEqual(browsing(boxed), browsing(runner), `${harness}: the same browser tools in a box as on the runner`);
+    // Each harness gets the browser itself (snapshot, run, screenshot, read and the hand-over), each once.
+    for (const name of BROWSER_TOOLS.filter((one) => one !== "browser_downloads")) assert.equal(boxed.filter((one) => one === name).length, 1, `${harness} is handed ${name} once: ${JSON.stringify(boxed)}`);
   });
 }
 
