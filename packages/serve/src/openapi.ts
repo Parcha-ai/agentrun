@@ -5719,9 +5719,9 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "home/1",
     },
     secrets: {
-      type: "object", additionalProperties: false, required: ["names", "handoff", "condition", "limit"],
+      type: "object", additionalProperties: false, required: ["handoff"],
       properties: { names: { type: "array", items: { type: "string" } }, handoff: { enum: ["pipe"] }, condition: { type: "string" }, limit: { type: "string" } },
-      description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover.",
+      description: "How this server holds its secrets: the names it treats as secrets, handed over a pipe, the condition that rests on, and what it does not cover. On a server that serves others (API-only, or with a public URL), a caller who can't write its secrets reads `handoff` alone: `names`, `condition` and `limit` name its variables and its host's setup, and are left out. Such a caller with no owner session and no bearer the server takes also reads `switches` as an empty object and `features.mcp_client.composio_key_envs` as an empty list; one with a bearer (an API-only server's backend) reads both, which its saves need. Its owner, and anyone on a server that serves no one else, reads them all.",
       "x-agentrun-serve": "serve/1",
     },
     run_isolation: {

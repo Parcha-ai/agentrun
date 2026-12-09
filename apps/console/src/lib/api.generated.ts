@@ -319,10 +319,10 @@ export interface components {
       writes: boolean;
     };
     secrets?: {
-      names: string[];
+      names?: string[];
       handoff: "pipe";
-      condition: string;
-      limit: string;
+      condition?: string;
+      limit?: string;
     };
     run_isolation?: "uid" | "process";
     runner_refused?: string | null;

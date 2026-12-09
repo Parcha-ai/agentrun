@@ -4968,7 +4968,8 @@ serves these routes alone:
     pipe, so neither process's environment holds it, and no run is handed it: the runner sends it only as the MCP
     header of a Composio server the run is granted a tool of, and a run granted none gets nothing of it;
   - `GET /capabilities` advertises the supported names in `features.mcp_client.composio_key_envs`. Read it before
-    saving a server for a second project; an older server that omits it does not support the second key. Each saved
+    saving a server for a second project; an older server that omits it does not support the second key. On a server
+    that serves others, read it with the token: an unsigned read lists none. Each saved
     server records its selected name; re-saving that name with a different project key is `422 not_allowed` before
     Composio is called. Use separate server names for separate projects; a missing project key never
     falls back to the other key. Upgrade both the server and every runner before saving servers with the new name.
