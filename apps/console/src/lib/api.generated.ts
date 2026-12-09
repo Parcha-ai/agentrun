@@ -306,6 +306,7 @@ export interface components {
           note?: string;
           route?: "parallel" | "openrouter";
           models?: string[];
+          closed?: boolean;
         }[];
       };
     };
