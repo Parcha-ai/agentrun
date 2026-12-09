@@ -169,3 +169,42 @@ test("two posts to one channel at once, on two connections, then settles that tr
   assert.equal(await store.channels.get("msg_c"), undefined);
   assert.deepEqual((await store.channels.attempts(CHANNEL, 10)).map((a) => a.postId), ["msg_d"], "the channel keeps its newest try");
 });
+
+test("a conflicting outcome under the same token cannot requeue a sent post or alter its audit", async (t) => {
+  const { channels } = await opened(t);
+  const id = "one";
+  const options = { claim: "try-a" };
+  const sent = { state: "sent", attempts: 1 };
+  const delivered = tried(id, 2_000, { tryId: options.claim, statusCode: 200, error: null });
+  await channels.post(post(id));
+  assert.ok(await channels.claim(id, 2_000, 60_000, options.claim));
+  assert.equal(await channels.settle(id, sent, delivered, options), true);
+  assert.equal(await channels.settle(id, sent, delivered, options), true, "the resettler still gets its acknowledgement");
+  const settled = await channels.get(id);
+
+  const retry = { state: "queued", attempts: 1, nextAt: 9_000, reason: "answered 500" };
+  const failed = tried(id, 2_000, { tryId: options.claim, retryAt: 9_000 });
+  assert.equal(await channels.settle(id, retry, failed, options), false, "a conflicting outcome is refused");
+  assert.deepEqual(await channels.get(id), settled);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), [delivered], "the original audit row is the only entry");
+  assert.equal(await channels.claim(id, 9_000, 60_000, "try-b"), undefined);
+});
+
+test("only a claim can put a post in sending with a lease", async (t) => {
+  const { channels } = await opened(t);
+  await channels.post(post("queued"));
+  await channels.post(post("held"));
+  const held = await channels.claim("held", 2_000, 60_000, "old");
+  const queued = await channels.get("queued");
+  const uncustodied = { state: "sending" };
+  const unfenced = await channels.settle("queued", uncustodied);
+  const fenced = await channels.settle("held", uncustodied, undefined, { claim: "old" });
+
+  assert.deepEqual([unfenced, fenced], [false, false], "neither kind of settle can write sending");
+  assert.deepEqual(await channels.get("queued"), queued);
+  assert.deepEqual(await channels.get("held"), held);
+  assert.deepEqual(await channels.attempts(CHANNEL, 10), []);
+  assert.ok(await channels.claim("queued", 2_000, 60_000, "new"));
+  assert.equal(await channels.claim("held", 62_000, 60_000, "new"), undefined);
+  assert.ok(await channels.claim("held", 62_001, 60_000, "new"));
+});
