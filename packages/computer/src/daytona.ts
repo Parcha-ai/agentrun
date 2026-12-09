@@ -262,6 +262,9 @@ const headersOf = (key: string): Record<string, string> => ({ Authorization: `Be
 /** A sandbox's URL on the control plane, by id or name, and the sandboxes' own with neither. */
 const sandboxUrl = (api: Rest, idOrName = "", tail = ""): string => api.url(`/sandbox${idOrName === "" ? "" : `/${encodeURIComponent(idOrName)}`}${tail}`);
 
+/** Daytona's words for a create that made its sandbox and could not start it (its 400): one in error is left behind. */
+const STARTED_FAILED = /Sandbox failed to start/i;
+
 /** A sandbox by id or name; undefined when Daytona has none. */
 async function sandboxOf(api: Rest, idOrName: string, signal?: AbortSignal): Promise<Result<Sandbox | undefined>> {
 	const found = await api.json("GET", sandboxUrl(api, idOrName), { retry: true }, signal);
@@ -450,6 +453,12 @@ class DaytonaHost implements MachineHost {
 			// GPU is the snapshot's, held by the adapter's GPU label.
 		};
 		const posted = await this.#rest.json("POST", sandboxUrl(this.#rest), { json: body, timeoutMs: ctx.timeoutMs, named: true });
+		if (!posted.ok && STARTED_FAILED.test(posted.error.message)) {
+			// Daytona made the sandbox and it failed to start: it stays, in error, holding what it names (a volume it mounts
+			// can't be deleted), and reads as gone (stateOf), so no sweep finds it. Deleted here, by name.
+			const removed = await this.#rest.call("DELETE", sandboxUrl(this.#rest, req.name), { retry: true, timeoutMs: ctx.timeoutMs });
+			throw new HostError("vendor", `${posted.error.message}${removed.ok ? "" : `; deleting the sandbox it left in error failed: ${removed.error.message}`}`);
+		}
 		const sb = orThrow(posted) as Sandbox | null;
 		const id = sb?.id;
 		if (typeof id !== "string" || id === "") throw new Error("POST /sandbox: no sandbox id in the answer");

@@ -205,6 +205,7 @@ export type DefinitionInput = {
     persistent?: boolean;
     surface?: "code" | "tools";
     exec?: boolean;
+    volumes?: Record<string, string>;
     record?: boolean;
     needs?: Array<string>;
   };
@@ -416,6 +417,7 @@ export type RunSummary = {
     };
     cpus?: number;
     memory_mb?: number;
+    volumes?: Record<string, string>;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -934,6 +936,7 @@ export type Run = {
     };
     cpus?: number;
     memory_mb?: number;
+    volumes?: Record<string, string>;
     why?: string;
     held?: {
       state: "starting" | "waiting" | "started" | "ended" | "released";
@@ -3019,6 +3022,13 @@ export type CallHeldComputerResponse = {
   };
 };
 
+/** Delete a named volume and its files (DELETE /computers/volumes/{name}). */
+export type DeleteComputerVolumeResponse = {
+  name: string;
+  provider: string;
+  deleted: boolean;
+};
+
 /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
 export type ExecHeldComputerBody = {
   argv: Array<string>;
@@ -3183,6 +3193,7 @@ export interface ListComputerProvidersParams {
   size?: string;
   cpus?: number;
   memory_gb?: number;
+  volumes?: unknown;
 }
 export type ListComputerProvidersResponse = {
   kind: "sandbox" | "desktop" | "phone";
@@ -3249,6 +3260,7 @@ export type ListComputerProvidersResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    volumes: string | null;
     ports: "provider_token" | null;
   }>;
   skipped: Array<{
@@ -3321,6 +3333,7 @@ export type ListComputerProvidersResponse = {
         memory_gb?: number;
         disk_gb?: number;
       } | null;
+      volumes: string | null;
       ports: "provider_token" | null;
     }>;
     skipped: Array<{
@@ -3328,6 +3341,22 @@ export type ListComputerProvidersResponse = {
       reason: string;
     }>;
   }>;
+};
+
+/** Push a folder of files onto a held computer (POST /computers/held/{id}/push). */
+export interface PushHeldComputerParams {
+  to: string;
+  ignore?: string;
+  force?: "true" | "false";
+}
+export type PushHeldComputerResponse = {
+  id: Id;
+  to: string;
+  files_hash: string;
+  files: number;
+  bytes: number;
+  unchanged: boolean;
+  entries: number;
 };
 
 /** Let a held computer go (DELETE /computers/held/{id}). */
@@ -3361,6 +3390,7 @@ export type StartHeldComputerBody = {
     size?: string;
     cpus?: number;
     memory_gb?: number;
+    volumes?: Record<string, string>;
   };
   prefer?: "fast" | "cheap";
   region?: string;
@@ -3464,8 +3494,9 @@ export type StartHeldComputerResponse = {
       memory_gb?: number;
       disk_gb?: number;
     } | null;
+    volumes: string | null;
     ports: "provider_token" | null;
-  } | "named" | "replayed";
+  } | "named" | "volumes" | "replayed";
   tried: Array<{
     provider: string;
     run_id: Id;
@@ -3496,6 +3527,17 @@ export type StartHeldComputerResponse = {
     code?: string;
     reason?: string;
     left?: string;
+  }>;
+};
+
+/** The named volumes computers here mounted (GET /computers/volumes). */
+export type ListComputerVolumesResponse = {
+  volumes: Array<{
+    name: string;
+    provider: string;
+    size_bytes: number | null;
+    created_at: string;
+    mounted_by: Array<Id>;
   }>;
 };
 
@@ -9152,14 +9194,17 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   revokeCliLearning: {"method":"DELETE","path":"/cli-learning/connections/{connection_id}","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startCliLearningRun: {"method":"POST","path":"/cli-learning/connections/{connection_id}/runs","pathParams":["connection_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callHeldComputer: {"method":"POST","path":"/computers/held/{id}/call","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  deleteComputerVolume: {"method":"DELETE","path":"/computers/volumes/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  pushHeldComputer: {"method":"POST","path":"/computers/held/{id}/push","pathParams":["id"],"multiSegment":[],"query":["to","ignore","force"],"headers":[],"body":{"required":true,"types":["application/x-tar","application/gzip","application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseHeldComputer: {"method":"DELETE","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startHeldComputer: {"method":"POST","path":"/computers/held","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listComputerVolumes: {"method":"GET","path":"/computers/volumes","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeRemoteCommand: {"method":"POST","path":"/connectors/{connector_id}/commands/{command_id}/complete","pathParams":["connector_id","command_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollRemoteConnector: {"method":"POST","path":"/connectors/enrollment","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   grantSourceSync: {"method":"POST","path":"/connectors/{connector_id}/targets/{target_id}/sync/grant","pathParams":["connector_id","target_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9454,6 +9499,8 @@ export function resources(call: Call) {
     computers: {
       /** Send a held computer one protocol call (POST /computers/held/{id}/call). */
       call: (id: string, body: CallHeldComputerBody, options?: RequestOptions): Promise<CallHeldComputerResponse> => call("callHeldComputer", [id], body, undefined, options),
+      /** Delete a named volume and its files (DELETE /computers/volumes/{name}). */
+      deleteVolume: (name: string, options?: RequestOptions): Promise<DeleteComputerVolumeResponse> => call("deleteComputerVolume", [name], undefined, undefined, options),
       /** Start a command in the background on a held computer (POST /computers/held/{id}/exec). */
       exec: (id: string, body: ExecHeldComputerBody, options?: RequestOptions): Promise<ExecHeldComputerResponse> => call("execHeldComputer", [id], body, undefined, options),
       /** A held computer: where its start is, or the computer (GET /computers/held/{id}). */
@@ -9466,10 +9513,14 @@ export function resources(call: Call) {
       port: (id: string, body: OpenHeldComputerPortBody, options?: RequestOptions): Promise<OpenHeldComputerPortResponse> => call("openHeldComputerPort", [id], body, undefined, options),
       /** The providers a held computer of a kind would be tried on, best first, and why each other is skipped (GET /computers/providers). */
       providers: (params?: ListComputerProvidersParams, options?: RequestOptions): Promise<ListComputerProvidersResponse> => call("listComputerProviders", [], undefined, params, options),
+      /** Push a folder of files onto a held computer (POST /computers/held/{id}/push). */
+      push: (id: string, body: RawBody, params: PushHeldComputerParams, options?: BodyOptions): Promise<PushHeldComputerResponse> => call("pushHeldComputer", [id], body, params, options),
       /** Let a held computer go (DELETE /computers/held/{id}). */
       release: (id: string, options?: RequestOptions): Promise<ReleaseHeldComputerResponse> => call("releaseHeldComputer", [id], undefined, undefined, options),
       /** Get a computer: a sandbox, desktop or phone from the best provider here, held for you (POST /computers/held). */
       start: (body: StartHeldComputerBody, params?: StartHeldComputerParams, options?: RequestOptions): Promise<StartHeldComputerResponse> => call("startHeldComputer", [], body, params, options),
+      /** The named volumes computers here mounted (GET /computers/volumes). */
+      volumes: (options?: RequestOptions): Promise<ListComputerVolumesResponse> => call("listComputerVolumes", [], undefined, undefined, options),
     },
     connectors: {
       /** Complete a source command once under its valid lease (POST /connectors/{connector_id}/commands/{command_id}/complete). */

@@ -17,7 +17,7 @@ const { computerTools } = await import("../dist/mcp-computers.js");
 const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
 
 const tool = (name) => computerTools().find((one) => one.name === name);
-const CALLS = ["providers", "start", "call", "exec", "port", "list", "release"];
+const CALLS = ["providers", "start", "call", "exec", "push", "volumes", "volume_delete", "port", "list", "release"];
 const answered = (body, status = 200) => ({ status, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
 /** A tool's context whose every route call is recorded and answered by `answer` (a 200 {} by default). */
 const recording = (answer = () => answered({}), timing) => {
@@ -48,7 +48,7 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   assert.match(background, /^\s*exec\(args/m, background);
   const none = await search.run({ query: "zzqx" }, recording().context);
   assert.equal(none.isError, true);
-  assert.match(none.structuredContent.error.message, /its calls are providers, start, call, exec, port, list, release/);
+  assert.match(none.structuredContent.error.message, /its calls are providers, start, call, exec, push, volumes, volume_delete, port, list, release/);
 });
 
 test("computers_search narrows to the calls a query names, then those its short description matches, then its docs, and a call never matches through another call's name in its docs", async () => {
@@ -83,9 +83,9 @@ test("computers_code: each call of the script is its computer tool's route call 
   const refused = recording(() => answered({ error: { code: "not_found", message: "no computer run-9" } }, 404));
   const thrown = await tool("computers_code").run({ code: "try { await computers.release({ id: 'run-9' }); } catch (error) { return 'threw: ' + error.message; }" }, refused.context);
   assert.match(textOf(thrown), /^threw: .*no computer run-9/);
-  const missing = await tool("computers_code").run({ code: "return await computers.push({});" }, recording().context);
+  const missing = await tool("computers_code").run({ code: "return await computers.nothing({});" }, recording().context);
   assert.equal(missing.isError, true);
-  assert.match(textOf(missing), /The script read computers\.push, which the computers API doesn't have\. Its calls are: providers, start, call, exec, port, list, release\./);
+  assert.match(textOf(missing), /The script read computers\.nothing, which the computers API doesn't have\. Its calls are: providers, start, call, exec, push, volumes, volume_delete, port, list, release\./);
   const language = await tool("computers_code").run({ code: "1", language: "ruby" }, recording().context).catch((error) => error);
   assert.equal(language.field, "language");
 });
