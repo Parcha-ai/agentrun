@@ -12,8 +12,8 @@ export const LOST_RECREATES = 2;
 /** The code a run past its new sandboxes fails with: the one a computer that cannot be had at the claim is refused with. */
 export const COMPUTER_UNAVAILABLE_CODE = "computer_unavailable";
 
-/** How lostEnd's words begin, and only theirs. */
-const LOST_END = `${COMPUTER_UNAVAILABLE_CODE}: `;
+/** How lostEnd's words begin, and only theirs: the code every computer_unavailable end opens with, then the loss. */
+const LOST_END = `${COMPUTER_UNAVAILABLE_CODE}: the run's sandbox was lost `;
 
 /** The answer of the call in flight when its sandbox, `name`, was found lost, `why` serve's sentence for the loss
  *  (provider-error-words.ts: the machine refused or gone, which says a new one starts), never the provider's words. Its
@@ -28,8 +28,8 @@ export const lostRecreatedWords = (name: string): string => `Its computer was lo
 /** The run's end once its sandbox was lost again after `recreates` new ones (the claim's bound): serve's sentence for
  *  the loss, `why`, last. */
 export const lostEnd = (recreates: number, why: string): string =>
-  `${LOST_END}the run's sandbox was lost ${recreates + 1} ${recreates === 0 ? "time" : "times"}, and a run starts at most ${recreates} new ${recreates === 1 ? "one" : "ones"} in place of a lost one: ${why.replace(/[.!?]+$/, "")}.`;
+  `${LOST_END}${recreates + 1} ${recreates === 0 ? "time" : "times"}, and a run starts at most ${recreates} new ${recreates === 1 ? "one" : "ones"} in place of a lost one: ${why.replace(/[.!?]+$/, "")}.`;
 
 /** The message of a run's end in lostEnd's words: what follows its code; undefined for any other summary. */
 export const lostEndMessage = (summary: string | null | undefined): string | undefined =>
-  typeof summary === "string" && summary.startsWith(LOST_END) ? summary.slice(LOST_END.length) : undefined;
+  typeof summary === "string" && summary.startsWith(LOST_END) ? summary.slice(`${COMPUTER_UNAVAILABLE_CODE}: `.length) : undefined;
