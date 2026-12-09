@@ -81,9 +81,11 @@ test("a server alone traces each API request it answers: one server span per req
   }, "the first request span reached the DSN's OTLP traces endpoint", 30_000);
 
   assert.equal((await server.api("GET", "/runs/run-nope")).status, 404);
+  // Probe while the loop is healthy. The fault below deliberately records a stall; /live must report that stall until
+  // its window ends, so asserting 200 after the fault would test machine timing instead of request-span behavior.
+  assert.equal((await server.api("GET", "/live")).status, 200);
   assert.equal((await server.api("GET", "/runs/run-boom")).status, 500);
   assert.equal((await server.api("GET", "/health")).status, 200);
-  assert.equal((await server.api("GET", "/live")).status, 200);
   // The MCP endpoint, answered before the route table: its span too, by its documented operation.
   assert.equal((await server.api("POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { accept: "application/json, text/event-stream" })).status, 200);
   const mcp = await until(() => sentry.spans().find((span) => span.name === "POST /v2/mcp"), "the MCP call's span", 30_000);
