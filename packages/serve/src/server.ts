@@ -7654,15 +7654,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
         // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
         // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
-        // index is then made once, in the background. Records are read FILE_LIST_BATCH at a time in parallel (each may be a
-        // remote read), taken in order.
-        const indexed = await kept.idsIn?.(workspace);
+        // index is then made once, in the background: once that pass has listed the index, the ids are the workspace's names
+        // and the files the pass found unnamed. Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote
+        // read), taken in order.
+        let indexed = await kept.idsIn?.(workspace);
         if (indexed === undefined && kept.index && !uploadsIndexing) {
           const index = kept.index.bind(kept);
           uploadsIndexing = outsideWorkspace(index)
             .then(() => void log?.(logLine("uploads_indexed", {})))
             .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
             .finally(() => (uploadsIndexing = undefined));
+          indexed = await kept.idsIn?.(workspace);
         }
         const ids = indexed ?? (await kept.ids());
         const files: UploadedFile[] = [];
