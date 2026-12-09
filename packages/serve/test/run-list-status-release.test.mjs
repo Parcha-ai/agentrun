@@ -37,6 +37,7 @@ for (const [view, query] of Object.entries(listingViews)) {
     let store;
     let cold = false;
     let builds = 0;
+    let retryArmed = false;
     let relists = 0;
     const server = await serveList(t, {
       runner: false,
@@ -66,7 +67,7 @@ for (const [view, query] of Object.entries(listingViews)) {
         });
         const relist = store.runs.relist;
         t.mock.method(store.runs, "relist", async (options) => {
-          if (options.flags === LISTING_HELD && options.agentId === learning && ++relists === 1) throw new Error("the first relist did not land");
+          if (retryArmed && options.flags === LISTING_HELD && options.agentId === learning && ++relists === 1) throw new Error("the first relist did not land");
           return relist(options);
         });
         return store;
@@ -136,7 +137,9 @@ for (const [view, query] of Object.entries(listingViews)) {
     await store.runs.update(await claim(learning), { state: "ended", outcome: "escalated" }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal } }] });
     await server.listingSettled();
     assert.match((await read(learning, "completed", "review")).item.learning.detail, /Waiting for your OK/);
+    assert.equal((await row(learning)).behind, false, "the pending draft was kept before the approval");
     const text = (await learningAt(store, learning)).text(readme);
+    retryArmed = true;
     assert.equal((await changeWorkflow(store, learning, readme, { action: "approve", ifMatch: `"${blobOid(text)}"`, refuse: [] })).status, 200);
     await server.listingSettled();
     assert.equal(relists, 1, "the first external invalidation failed");
