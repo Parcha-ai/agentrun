@@ -213,6 +213,16 @@ export const copyEnv = <T extends object>(env: T): T => Object.create(Object.get
 /** The secrets of `env` (one withSecrets made) that were saved on the server, not its own, by name. */
 export const savedIn = (env: NodeJS.ProcessEnv): ReadonlySet<string> => (env as { [SAVED]?: Set<string> })[SAVED] ?? new Set();
 
+/** The tool keys a run carries (run-keys.ts withCarried), by name, on a copy of the server's `env` that a start's checks
+ *  and its tool plane read: never a value. */
+const CARRIED_KEYS = Symbol("agentrun.carried-keys");
+
+/** `env` (a copy of its own) marked as carrying `names` (carriedIn). */
+export const markCarried = (env: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv => Object.defineProperty(env, CARRIED_KEYS, { value: new Set(names), enumerable: false, configurable: true });
+
+/** The tool keys a run carries on `env` (markCarried), by name: none on any env withCarried did not make. */
+export const carriedIn = (env: NodeJS.ProcessEnv): ReadonlySet<string> => (env as { [CARRIED_KEYS]?: Set<string> })[CARRIED_KEYS] ?? new Set();
+
 /** The environment a child gets: `env` with every secret name taken out, and every other name shaped like a key
  *  (secret-cut.ts' keyShaped) with them, a backstop for a key no list names. Nothing passes the rule by name: a run's own
  *  descriptors (its secrets' pipe, its decision keys') are set on the environment after this cut. The server holds only

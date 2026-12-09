@@ -1,7 +1,8 @@
 // The tool plane: the capabilities a pack or a revision may grant, the providers a user may pick for the two that reach
 // the web, and what each resolves to on a run. A capability resolves in one order: (1) the provider the user picked, the
 // agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) Firecrawl on its
-// key where the server holds one (env or saved, which then bills it), else Parallel where the server holds its key; (3)
+// key where the run carries one in its own keys (run-keys.ts) or the server holds one (env or saved, which then bills
+// it), else Parallel where the server holds its key; (3)
 // the keyless fallback: Firecrawl's public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts),
 // with Exa's (providers/exa-keyless.ts) behind it for web_search and the guarded direct fetch behind it for web_fetch.
 // A keyed provider's web_fetch has the guarded direct fetch behind it. Both tools' `auto` order is one table,
@@ -37,7 +38,7 @@ import type { FetchProvider, SearchProvider } from "@parcha/agentrun-web";
 import { factsOf as tableFactsOf, harnessOf } from "./harness-table.js";
 import { viaOpenRouter, wireOf } from "./provider.js";
 import { routedId } from "./wires.js";
-import { savedIn } from "./secrets.js";
+import { carriedIn, savedIn } from "./secrets.js";
 import { hostModel } from "./model.js";
 import { NEEDS_A_COMPUTER, NO_SHELL, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { canonicalPin, defaultPermission, isPinKeys, MAX_PIN_ARGS, MAX_PIN_CHOICES, type Permission, PERMISSIONS, permissionFrom, permissionOf, type Pin, SETTINGS_UNREAD, SHELL_FAMILY, type ToolEffect } from "./tool-gate.js";
@@ -186,9 +187,10 @@ export type ResolveInput = {
   /** The server holds PARALLEL_API_KEY; `parallelKeyFrom`, where from: its own environment, or saved on Tool keys. */
   parallelKey: boolean;
   parallelKeyFrom?: "server" | "saved";
-  /** The server holds FIRECRAWL_API_KEY; `firecrawlKeyFrom`, where from, as for Parallel's. Absent, it holds none. */
+  /** The server holds FIRECRAWL_API_KEY, or the run carries it; `firecrawlKeyFrom`, where from, as for Parallel's, or
+   *  `run`: the run's own key (run-keys.ts), which its claim hands it over the server's. Absent, neither holds one. */
   firecrawlKey?: boolean;
-  firecrawlKeyFrom?: "server" | "saved";
+  firecrawlKeyFrom?: "server" | "saved" | "run";
   /** Which of the browser's providers the server holds the keys of (BROWSER_KEYS); none given, neither. */
   browserKeys?: Record<BrowserVendor, boolean>;
   /** The run has a spend cap: Codex's own search sends a request with no input bound, which a cap cannot admit. */
@@ -333,7 +335,7 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   if (input.permission === "deny") return { resolves: DENIED, why: "set to deny: the gate refuses each call" };
   if (chosen === "off") return { resolves: SEARCH_OFF, why: "turned off in settings" };
   if (chosen === "firecrawl") {
-    const firecrawlKey = `your Firecrawl key (${input.firecrawlKeyFrom ?? "server"})`;
+    const firecrawlKey = firecrawlKeyWords(input);
     if (!input.firecrawlKey) return { resolves: NO_FIRECRAWL_KEY, why: `Firecrawl is picked, and it needs ${keyNeeded([FIRECRAWL_KEY_ENV])}` };
     return { resolves: "firecrawl", why: `Firecrawl, ${picked}: ${capability === "web_fetch" ? firecrawlKeyedFetch(firecrawlKey) : `Firecrawl's search on ${firecrawlKey}`}` };
   }
@@ -357,7 +359,8 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
 }
 
 /** The order `auto` asks for each web tool: the first provider here the server can run is what auto resolves to
- *  (Firecrawl on its key and Parallel each only where the server holds that key; keyless Firecrawl always), keyless
+ *  (Firecrawl on its key where the run carries one or the server holds one, Parallel only where the server holds its
+ *  key; keyless Firecrawl always), keyless
  *  Firecrawl where none can. Capabilities' `why` and every run's plane read it (autoWeb). Firecrawl's key is first for
  *  both, then any other provider's key the server holds (Parallel's), then keyless Firecrawl: no key ever resolves to
  *  anything but Firecrawl. */
@@ -365,10 +368,13 @@ export const DEFAULT_WEB_ORDER: Readonly<Record<"web_search" | "web_fetch", read
 /** What `auto` may resolve either web tool to: the ids DEFAULT_WEB_ORDER holds. */
 type AutoWeb = "firecrawl" | "parallel" | "firecrawl-keyless";
 
+/** The Firecrawl key a run of `input` runs on, in our words: the run's own, or the server's and where from. */
+const firecrawlKeyWords = (input: ResolveInput): string => (input.firecrawlKeyFrom === "run" ? "the run's own Firecrawl key" : `your Firecrawl key (${input.firecrawlKeyFrom ?? "server"})`);
+
 /** The key a keyed provider of DEFAULT_WEB_ORDER runs on here, in our words (`your Firecrawl key (saved)`), and whether
  *  the server holds it. Keyless Firecrawl needs none. */
 const keyedBy = (id: AutoWeb, input: ResolveInput): { held: boolean; words: string } =>
-  id === "firecrawl" ? { held: input.firecrawlKey === true, words: `your Firecrawl key (${input.firecrawlKeyFrom ?? "server"})` }
+  id === "firecrawl" ? { held: input.firecrawlKey === true, words: firecrawlKeyWords(input) }
   : id === "parallel" ? { held: input.parallelKey, words: `your Parallel key (${input.parallelKeyFrom ?? "server"})` }
   : { held: true, words: "" };
 
@@ -461,13 +467,16 @@ export const JEV_TOOLS: readonly string[] = ["web_search", "web_fetch"];
 /** Whether an agent's own tool settings turn Jev off for its web tools: `jev: "off"` on web_search or on web_fetch turns
  *  it off for both. */
 export const agentJevOff = (overrides: ToolSettingsMap | undefined): boolean => JEV_TOOLS.some((name) => overrides?.[name]?.jev === "off");
-/** The server's environment's part of every resolution: its gateway and Parallel's key, and where the key is from. */
+/** The server's environment's part of every resolution: its gateway and Parallel's key, and where the key is from.
+ *  Firecrawl's key is the run's own where `env` is a start's with the run's keys (run-keys.ts withCarried): its claim
+ *  hands it the run's over any the server holds. */
 const served = (env: NodeJS.ProcessEnv) => {
   const parallelKey = PARALLEL_KEY_ENV in decisionKeysOf(env);
   const firecrawlKey = Boolean(env[FIRECRAWL_KEY_ENV]?.trim());
+  const firecrawlKeyFrom = carriedIn(env).has(FIRECRAWL_KEY_ENV) ? ("run" as const) : savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const);
   const jevWhy = jevWebWhy(env, "web_search");
   const jevFetchWhy = jevWebWhy(env, "web_fetch");
-  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
+  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
 };
 
 /** Each pickable capability on each harness under the server's `settings` and an agent's `overrides`, on `model`

@@ -12,6 +12,7 @@
 // changes.
 import { ApiError, type InputIssue } from "./errors.js";
 import { handedSecretOf } from "./handed-secret.js";
+import { markCarried } from "./secrets.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import type { Revision } from "./agent-rows.js";
 import { needsOf, type RunNeeds, unlockedFields } from "./run-secrets.js";
@@ -73,8 +74,9 @@ export function undeclaredKeys(names: readonly string[], declared: readonly stri
 const CARRIED = "(carried by the run)";
 
 /** `env` with each of `names` set, for the checks a start makes and the tool plane it resolves (never a process's
- *  environment): a key the run carries counts as one this server holds. Every property of `env` is kept, its symbols
- *  among them. */
+ *  environment): a key the run carries counts as one this server holds, and is marked as the run's (secrets.ts
+ *  carriedIn), so a web tool on `auto` that resolves to Firecrawl on it says it runs on the run's own key. Every property
+ *  of `env` is kept, its symbols among them. */
 export function withCarried(env: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv {
   if (!names.length) return env;
   // A held secret is a fixed property (secrets.ts withSecrets), set even when empty: one the run carries and `env` holds
@@ -84,7 +86,7 @@ export function withCarried(env: NodeJS.ProcessEnv, names: readonly string[]): N
   for (const name of owed) delete descriptors[name];
   const out = Object.defineProperties({}, descriptors) as NodeJS.ProcessEnv;
   for (const name of owed) Object.defineProperty(out, name, { value: CARRIED, enumerable: false, configurable: true });
-  return out;
+  return markCarried(out, names);
 }
 
 /** Under the run-keys setting, each tool key `revision`'s template declared that `env` (the server's) does not hold and
