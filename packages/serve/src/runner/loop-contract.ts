@@ -190,6 +190,28 @@ export class RunProcessGone extends Error {
   }
 }
 
+/** Whether the runner may still hand `error`'s run back for its own close (runner.ts closesUnder) rather than end it
+ *  failed: a run's process gone with no end, or dead past its turn's budget by a signal a machine's stop sends. */
+export const closeMayHandBack = (error: unknown): boolean => error instanceof RunProcessGone || (error instanceof RunProcessDied && error.byStop);
+
+/** The end of a claim's trace its loop left to its runner, by the error it threw (traceEndsAfter): a throw the runner
+ *  may yet hand back for its close (closeMayHandBack) is a failed run only once the runner has decided. */
+const traceEnds = new WeakMap<object, (failed?: string) => Promise<void>>();
+
+/** Leaves the end of the trace of the claim that threw `error` to its runner's decision (endTraceAfter). */
+export function traceEndsAfter(error: object, end: (failed?: string) => Promise<void>): void {
+  traceEnds.set(error, end);
+}
+
+/** Ends the trace the claim that threw `error` left to its runner (traceEndsAfter), with `failed` (none: the run was
+ *  handed back); a no-op for any other error. */
+export async function endTraceAfter(error: unknown, failed: string | undefined): Promise<void> {
+  if (typeof error !== "object" || error === null) return;
+  const end = traceEnds.get(error);
+  traceEnds.delete(error);
+  await end?.(failed);
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";
