@@ -17,6 +17,7 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
 
 const REGION = "aws-us-east-1";
+const FAKE_ARCHIL = "fake-test-key-archil-up-0001";
 const SCOPED = randomBytes(24).toString("hex");
 const OPERATOR = randomBytes(24).toString("hex");
 const W1 = "org:acme.one_1";
@@ -24,7 +25,7 @@ const W2 = "org:other-2";
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_UPLOAD_RETENTION"];
 
 test("Mode 2: a restarted server's first scoped GET /v2/files reads its own workspace's records, not every file's", { timeout: 120_000 }, async (t) => {
-  withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-up-0001" }, ["ARCHIL_API_KEY", ...UNSET]);
+  withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL }, ["ARCHIL_API_KEY", ...UNSET]);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "uploads-index-restart-"));
   t.after(() => writableTree(dir).then(() => rm(dir, { recursive: true, force: true })));
   const data = join(dir, "agents");
