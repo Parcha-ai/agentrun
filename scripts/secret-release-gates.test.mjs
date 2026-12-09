@@ -116,15 +116,18 @@ test("release credential gates name only the family when a boundary loses it", (
   }
 });
 
-test("the Google-key source gate names only its family", () => {
-  const [id, value] = samples.find(([sample]) => sample === "google-api-key");
-  const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
-  assert.equal(finding.rule, id);
-  assert.ok(!JSON.stringify(finding).includes(value));
-  const without = CREDENTIAL_FAMILIES.map((family) => family.id === id
-    ? { ...family, release: { ...family.release, source: { off: "mutant" } } }
-    : family);
-  assert.deepEqual(scanSourceContent("packages/example/src/index.js", value, without).findings, []);
+test("new source gates name only their credential family", () => {
+  for (const id of ["google-api-key", "jwt"]) {
+    const value = samples.find(([sample]) => sample === id)?.[1];
+    assert.ok(value, id);
+    const finding = scanSourceContent("packages/example/src/index.js", value).findings[0];
+    assert.equal(finding.rule, id);
+    assert.ok(!JSON.stringify(finding).includes(value));
+    const without = CREDENTIAL_FAMILIES.map((family) => family.id === id
+      ? { ...family, release: { ...family.release, source: { off: "mutant" } } }
+      : family);
+    assert.deepEqual(scanSourceContent("packages/example/src/index.js", value, without).findings, []);
+  }
 });
 
 test("release credential gates accept ordinary text", () => {

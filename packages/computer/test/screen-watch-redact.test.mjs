@@ -159,7 +159,7 @@ test("redactWords cuts every endpoint form it cut before, and only those", () =>
 });
 
 test("redactWords cuts a JWT from the first eyJ of its run, glued to a word character too", () => {
-	const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+	const token = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJl"].join(".");
 	// [words, cut now, cut before]: before, the start was a \b, so a token glued to a letter, digit or _ was missed
 	// from its first eyJ and cut, if at all, from a later eyJ after a dot or a dash.
 	for (const [words, now, before = now] of [
