@@ -556,3 +556,89 @@ func TestCloseSystemSocketsTakesOthersAccessOffEveryWorldWritableSocketUnderTheR
 		}
 	}
 }
+
+// A mount below /run is walked only when it is an in-memory filesystem services leave their sockets in (tmpfs, ramfs:
+// systemd's /run/user/<uid>); any other (a FUSE disk, a network one) is not gone into, told from the mount table alone:
+// on 12-06 a FUSE disk mounted under /run held a 35,000-file clone, and the walk, as root before hello, crossed it whole
+// over the network until every box on that disk timed out at hello. And the walk is bounded: past its budget it stops
+// and fails, so init refuses to start rather than leave a socket it did not reach open to the programs.
+func TestCloseSystemSocketsStopsAtAMountThatIsNoInMemoryFilesystemAndFailsPastItsBudget(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "css-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := func(path string) string {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		if err := os.Chmod(path, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	own := listen(filepath.Join(root, "rpcbind.sock"))
+	user := listen(filepath.Join(root, "user", "1000", "bus"))
+	ram := listen(filepath.Join(root, "credentials", "x.sock"))
+	disk := listen(filepath.Join(root, "view", "disk", "deep", "x.sock"))
+	proc := listen(filepath.Join(root, "cloudchamber", "x.sock"))
+	// A tmpfs a container runtime mounted below a mount the walk does not go into: walked from its own point.
+	nested := listen(filepath.Join(root, "cloudchamber", "run", "svc.sock"))
+	nestedDeeper := listen(filepath.Join(root, "cloudchamber", "run", "user", "svc.sock"))
+	// The test's mount table: user/1000 a tmpfs, credentials a ramfs, view/disk a FUSE disk, cloudchamber a proc with a
+	// tmpfs at cloudchamber/run, and another tmpfs inside that one.
+	mounts := map[string]string{
+		"/": "ext4", root: "tmpfs",
+		filepath.Join(root, "user", "1000"): "tmpfs", filepath.Join(root, "credentials"): "ramfs",
+		filepath.Join(root, "view", "disk"): "fuse.archil", filepath.Join(root, "cloudchamber"): "proc",
+		filepath.Join(root, "cloudchamber", "run"): "tmpfs", filepath.Join(root, "cloudchamber", "run", "user"): "tmpfs",
+	}
+	clock := time.Unix(0, 0)
+	if err := closeSockets(root, mounts, func() time.Time { return clock }, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{own: 0o660, user: 0o660, ram: 0o660, disk: 0o666, proc: 0o666, nested: 0o660, nestedDeeper: 0o660} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s: mode %o; want %o", path, got, want)
+		}
+	}
+
+	// Past the budget: an error naming the root and the bound, and init does not go on.
+	late := func() time.Time { clock = clock.Add(6 * time.Second); return clock }
+	err = closeSockets(root, mounts, late, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), root) || !strings.Contains(err.Error(), "10s") {
+		t.Fatalf("a walk past its budget: %v; want an error naming %s and 10s", err, root)
+	}
+}
+
+// The bound holds even when a call into a filesystem never returns (a FUSE disk whose daemon does not answer, entered
+// because the mount table could not be read): the walk runs beside the wait, and the wait ends at the bound with an
+// error, so init refuses to start in words rather than hang past hello.
+func TestBoundedFailsAtItsBudgetWhenTheWalkNeverReturns(t *testing.T) {
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	started := time.Now()
+	err := bounded("/run", 50*time.Millisecond, func() error { <-stuck; return nil })
+	if err == nil || !strings.Contains(err.Error(), "/run") {
+		t.Fatalf("a walk that never returns: %v; want an error naming /run", err)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("the wait took %s; want about the 50ms bound", took)
+	}
+	if err := bounded("/run", time.Second, func() error { return nil }); err != nil {
+		t.Fatalf("a walk that returns: %v", err)
+	}
+}

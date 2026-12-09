@@ -4,9 +4,10 @@
 // - be served past an access check: a purged run, another workspace's run;
 // - grow past its bounds.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
-import { setTimeout } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { storeOn } from "./store-helpers.mjs";
@@ -47,17 +48,35 @@ async function end(store, id, { pairs = 1, bigBytes = 0, answer = "Done.", costU
   return id;
 }
 
-/** What `run` read of any journal and rendered, of every store in this process. */
+/** The requests a server served() answers, each in this context from its start to its end: what a request does, and only
+ *  that. The server also reads an ended run on its own, in the background and at its own pace: its listing (run-listing.ts,
+ *  built from its view once the end's write moved its mark, as late as the lister's next pass) and its end's notice
+ *  (server.ts tellEnd). Those are no read of the run, so workOf counts none of them. */
+const requests = new AsyncLocalStorage();
+
+/** A test's server whose listener runs each request in `requests`. */
+async function served(t, options) {
+  const listener = createServer();
+  const emit = listener.emit;
+  listener.emit = function (event, ...args) {
+    return event === "request" ? requests.run(true, () => emit.call(this, event, ...args)) : emit.call(this, event, ...args);
+  };
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve)); // key-gate: loopback-rule the test's own loopback listener
+  t.after(() => new Promise((resolve) => (listener.listening ? listener.close(() => resolve()) : resolve())));
+  return serve(t, { ...options, listener });
+}
+
+/** What `run`'s requests to a served() server read of any journal and rendered, of every store in this process. */
 async function workOf(store, run) {
   const proto = Object.getPrototypeOf(store);
   const readJournal = proto.readJournal;
   assert.equal(typeof readJournal, "function", "the store's class reads journals");
   const work = { journals: 0, renders: 0 };
   proto.readJournal = function (...args) {
-    work.journals++;
+    if (requests.getStore()) work.journals++;
     return readJournal.apply(this, args);
   };
-  timelineRenders.seen = () => work.renders++;
+  timelineRenders.seen = () => requests.getStore() && work.renders++;
   try {
     await run(work);
   } finally {
@@ -82,14 +101,10 @@ async function warm(api, id) {
 
 for (const [name, shape] of [["a short run", {}], ["a run of 20,000 entries and a 20 MB tool result", { pairs: 10_000, bigBytes: 20_000_000 }]]) {
   test(`${name}, ended: 100 reads of it, its timeline and its usage read its journal and render it for the first alone`, { timeout: 300_000 }, async (t) => {
-    const { api, store } = await serve(t, { runner: false });
+    const { api, store } = await served(t, { runner: false });
     const id = "run-kept";
-    // The server reads an ended run twice on its own, for its listing (run-listing.ts) and to tell its end: both before
-    // these count.
-    await workOf(store, async (work) => {
-      await endedRun(store, id, shape);
-      for (const by = Date.now() + 60_000; work.journals < 2; await setTimeout(20)) assert.ok(Date.now() < by, `the server's own reads: ${work.journals}`);
-    });
+    // The server's own reads of it (its listing, its end's notice) are no request's: workOf counts the requests' alone.
+    await endedRun(store, id, shape);
     for (const read of READS) {
       let first;
       const built = await workOf(store, async () => (first = await get(api, `/runs/${id}${read}`)));
@@ -103,7 +118,7 @@ for (const [name, shape] of [["a short run", {}], ["a run of 20,000 entries and 
 }
 
 test("a run still at work is read as before: every read reads its journal", async (t) => {
-  const { api, store } = await serve(t, { runner: false });
+  const { api, store } = await served(t, { runner: false });
   await endedRun(store, "run-other");
   await store.runs.create({ id: "run-live", agentId: "kept-agent", revisionId: "rev-kept-agent" }, { body: { input: { message: "Go." }, title: "Live", place: { mode: "runner" } } });
   const journal = store.journal(await store.claim("run-live", "runner-a", { leaseMs: 600_000 }));
@@ -160,7 +175,7 @@ test("an archive and an unarchive, of the run and of its agent, show on the next
 });
 
 test("a cost stored after the run's end (a late answer's, by any process) shows on the next read", async (t) => {
-  const { api, store } = await serve(t, { runner: false });
+  const { api, store } = await served(t, { runner: false });
   // Its model answered with no cost and its end stored none, so no read can tell what it cost.
   const id = await endedRun(store, "run-kept", { pairs: 0, costUsd: null, usage: undefined });
   const cost = async () => JSON.parse(await get(api, `/runs/${id}`)).cost.usd;

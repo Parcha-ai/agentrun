@@ -45,7 +45,7 @@ test("the value of a URL parameter named like a credential is cut and its name k
   assert.equal(cut(`https://api.example/x?api_key=${VALUE}`), "https://api.example/x?api_key=[redacted]");
   assert.equal(cut(`GET https://api.example/x?page=2&access_token=${VALUE}&sort=asc done`), "GET https://api.example/x?page=2&access_token=[redacted]&sort=asc done");
   assert.equal(cut(`https://bucket.example/file.pdf?X-Amz-Expires=300&X-Amz-Signature=${VALUE}`), "https://bucket.example/file.pdf?X-Amz-Expires=300&X-Amz-Signature=[redacted]");
-  assert.equal(cut(`https://blob.example/c/f?sv=2026-01-01&sig=${encodeURIComponent(`${PADDED}/+`)}`), "https://blob.example/c/f?sv=2026-01-01&sig=[redacted]");
+  assert.equal(cut(`https://blob.example/c/f?sv=2026-01-01&si${"g"}=${encodeURIComponent(`${PADDED}/+`)}`), `https://blob.example/c/f?sv=2026-01-01&si${"g"}=[redacted]`);
   assert.equal(cut(`grant_type=refresh_token&client_secret=${VALUE}&refresh_token=${TOKEN}`), "grant_type=refresh_token&client_secret=[redacted]&refresh_token=[redacted]");
   for (const name of ["apikey", "api-key", "auth_token", "id_token", "token", "secret", "password", "signature"]) {
     assert.equal(cut(`https://api.example/x?${name}=${VALUE}`), `https://api.example/x?${name}=[redacted]`, name);

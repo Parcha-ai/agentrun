@@ -1,7 +1,8 @@
 // A pane run's timeline shows the conversation its CLI wrote (store-reads/pane-transcript.ts): the transcript the runner
 // mirrors into the run's journal (ROLLOUT entries), read by the importer's reader of that CLI, among the journal's own
 // rows by time. A call the runner journaled itself (the pane's MCP tools) shows once, as the journal has it; a request's
-// cost is never the transcript's; a pane whose CLI writes no transcript a reader reads (agy) shows what it showed.
+// cost is never the transcript's; a pane that mirrored nothing its CLI's reader reads shows what it showed. (agy's
+// conversation stores: agy-pane-transcript.test.mjs.)
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -118,7 +119,7 @@ test("a Codex pane's timeline shows its thread's rollout", async (t) => {
   assert.deepEqual(said(rows), ["user_message Say hi", "final_answer Hi."]);
 });
 
-test("a pane whose CLI writes no transcript a reader reads (agy), or a run that is no pane, shows the journal's rows as before", async (t) => {
+test("a pane that mirrored nothing its CLI's reader reads (an agy pane's is its stores, not a transcript), or a run that is no pane, shows the journal's rows as before", async (t) => {
   for (const pane of ["agy", undefined]) {
     const rows = await (await paneTimeline(t, pane, CLAUDE_JOURNAL))();
     assert.deepEqual(said(rows), ["tool_use agentrun.web_fetch", "tool_result agentrun.web_fetch"], String(pane));

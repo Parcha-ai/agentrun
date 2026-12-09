@@ -30,7 +30,10 @@
 // The journal contract (the runner writes it; the server reads it):
 //   computer.held, `{ state, at, minutes, by?, why?, kept? }`: "waiting" (the computer is up, the agent not started), "started"
 //     (row `by` started it), "ended" (the agent is done or was stopped; the run keeps the computer), "released" (row `by` released it, or
-//     `why`: "timeout" when no call came for `minutes`, "lost" when the claim that held it was lost and its computer with it).
+//     `why`: "timeout" when no call came for `minutes`, "lost" when the claim that held it was lost and its computer with it,
+//     "cap" when a computer held with no agent reached its `cap_at`, the launch's). A release the runner made itself
+//     (timeout, cap) carries `ends`: the end of each process the owner started on the computer, read before it went
+//     (computer-exec.ts endsBefore: one still running killed, its end said as the cap's or the idle hold's).
 //     An entry of the state it already has, with `kept` (how many), starts the count again from its `at`: no call came
 //     for `minutes`, but processes the owner started in the background (process.start) still ran, or (`kept` 0) the
 //     last of them had ended since the last check (runner/held-run.ts).
@@ -91,31 +94,41 @@ export const heldRefused = (refused: HeldRefusal): ApiError => new ApiError("age
  *  start and message in, as hold.refused: its agent never starts, so its claim opens no MCP and no model key either. */
 export const NO_AGENT: HeldRefusal = { message: "This computer has no agent: it was started with POST /v2/computers/held for its owner's calls alone, so nothing starts on it. Start a run of an agent to run one.", fields: [], details: { reason: "no_agent" } };
 
+/** A computer held with no agent, as POST /v2/computers/held's own create asks for it (in-process.ts AGENTLESS,
+ *  runs-over-store.ts StartOptions.agentless): its lifetime cap, when its start gave `limits.max_seconds` (let go at
+ *  `at`, ms, by its runner: runner/held-run.ts). */
+export type Agentless = { readonly cap?: { readonly at: number; readonly seconds: number } };
+
 /** Where a held computer is. */
 export type HeldState = "waiting" | "started" | "ended" | "released";
 export const HELD_STATES: readonly HeldState[] = ["waiting", "started", "ended", "released"];
-/** Why a hold ended without its owner's release. */
-export type HeldLapse = "timeout" | "lost";
+/** Why a hold ended without its owner's release: no call for its minutes (`timeout`), its claim lost (`lost`), or its
+ *  computer's lifetime cap reached (`cap`: a computer held with no agent started with `limits.max_seconds`). */
+export type HeldLapse = "timeout" | "lost" | "cap";
+const LAPSES: readonly string[] = ["timeout", "lost", "cap"];
 
 /** The hold as the run's journal has it: its state, its minutes, when it lapses (ms; the last change or call, plus its
- *  minutes), and why it ended when no row ended it. */
-export type HeldRead = { readonly state: HeldState; readonly minutes: number; readonly until: number; readonly why?: HeldLapse };
+ *  minutes), why it was let go (`release`, its owner's row; else its lapse), and the ends of the processes its owner
+ *  started that its runner kept as it let the computer go itself (`ends`, by process id: runner/held-run.ts). */
+export type HeldRead = { readonly state: HeldState; readonly minutes: number; readonly until: number; readonly why?: HeldLapse | "release"; readonly ends?: Readonly<Record<string, Record<string, unknown>>> };
 
 type Data = Record<string, unknown>;
 const dataOf = (entry: JournalEntry): Data => (entry.data && typeof entry.data === "object" ? (entry.data as Data) : {});
 
 /** The run's hold, from its journal: undefined until its computer first came up held. */
 export function heldIn(entries: readonly JournalEntry[]): HeldRead | undefined {
-  let read: { state: HeldState; minutes: number; last: number; why?: HeldLapse } | undefined;
+  let read: { state: HeldState; minutes: number; last: number; why?: HeldLapse | "release"; ends?: Record<string, Data> } | undefined;
   for (const entry of entries) {
     const data = dataOf(entry);
     const at = typeof data.at === "number" ? data.at : 0;
     if (entry.kind === HELD_KIND && HELD_STATES.includes(data.state as HeldState)) {
       const minutes = typeof data.minutes === "number" ? data.minutes : (read?.minutes ?? HOLD_MINUTES);
-      read = { state: data.state as HeldState, minutes, last: at, ...(data.why === "timeout" || data.why === "lost" ? { why: data.why } : {}) };
+      const why = LAPSES.includes(data.why as string) ? (data.why as HeldLapse) : data.state === "released" && typeof data.by === "number" ? ("release" as const) : undefined;
+      const ends = data.ends && typeof data.ends === "object" && !Array.isArray(data.ends) ? (data.ends as Record<string, Data>) : undefined;
+      read = { state: data.state as HeldState, minutes, last: at, ...(why ? { why } : {}), ...(ends ? { ends } : {}) };
     } else if (entry.kind === CALL_KIND && read) read.last = Math.max(read.last, at);
   }
-  return read && { state: read.state, minutes: read.minutes, until: read.last + read.minutes * 60_000, ...(read.why ? { why: read.why } : {}) };
+  return read && { state: read.state, minutes: read.minutes, until: read.last + read.minutes * 60_000, ...(read.why ? { why: read.why } : {}), ...(read.ends ? { ends: read.ends } : {}) };
 }
 
 /** The Timeline's words for the hold's changes. */
@@ -129,4 +142,5 @@ export const heldWords = {
   kept: (minutes: number) => `The computer is kept: no call came from its owner for ${minutes} minutes, but a process they started in the background still runs. It is let go once none runs and no call came for ${minutes} minutes`,
   keptAfterEnd: (minutes: number) => `The computer is kept for ${minutes} more minutes: the processes its owner started in the background have ended, and they have that long to read what they left`,
   lost: "The computer was let go: the runner that held it lost the run",
+  cap: (seconds: number) => `The computer was let go: it reached its limit of ${seconds} seconds`,
 };

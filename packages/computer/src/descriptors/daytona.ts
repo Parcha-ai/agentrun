@@ -141,6 +141,9 @@ export const DAYTONA = defineProvider({
 	sizes: { sandbox: { default: { name: "default", cpus: 1, memoryGb: 1 } } },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
+	// A port through its preview link (daytona.ts port), the sandbox made not public, so Daytona's proxy takes only
+	// requests with the link's token.
+	ports: "provider_token",
 	// No mount by default: on Daytona's hosted cloud, Archil's client (0.10.1) mounts on its container sandboxes, but
 	// nothing reads its /dev/fuse after, so the first statx of the folder hangs, on every kernel and mount shape tried
 	// (live, 11-14). An Archil mount is refused in these words, before any request. A self-hosted Daytona target whose
@@ -160,6 +163,9 @@ export const DAYTONA = defineProvider({
 	// selects dial itself, whatever daytonaConnect says: a provider on connect exec refuses kind desktop when it is made
 	// (kindRefusal; the why is PROVIDERS.md's Daytona bullet). Both are containers, the provider's default sandbox class.
 	capabilities: [
+		// No named volumes: Daytona's mount one over object storage that the computer's user can add a file to but not
+		// delete one from (rm: Operation not permitted), nor chown, and a create naming one failed to start 2 times in 4
+		// (400 "failed to mount S3 volume"; live 12-08). That is no folder to keep a computer's work in.
 		{ ...SANDBOX, isolation: "container", gpu: DAYTONA_GPU },
 		...DAYTONA_SIZED_TYPES.map(({ name, ...size }) => ({ ...SANDBOX, isolation: "container" as const, type: name, image: name, size })),
 		{ ...LINUX_DESKTOP, isolation: "container", options: { kind: "desktop", connect: "dial" } },
@@ -168,5 +174,9 @@ export const DAYTONA = defineProvider({
 	// The operator's own snapshot for every Daytona computer, named here; the default snapshot stands while unset. A
 	// computer with an Archil mount needs a snapshot of box/Dockerfile (box/build-daytona.py prints its name).
 	imageEnv: "AGENTRUN_DAYTONA_SNAPSHOT",
+	// A sandbox starts from a snapshot its caller names, or one Daytona builds from a spec (daytona-bake.ts buildImage: a
+	// snapshot named by the spec's digest, its Dockerfile FROM the ref with the env and each step), found by that name
+	// once built.
+	images: { names: "the name or id of a snapshot in this Daytona account", builds: true },
 	load: () => import("../daytona.js"),
 });

@@ -15,9 +15,10 @@ import termios
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from agentrun_connector.state import State
 
 import pyte
@@ -26,6 +27,20 @@ from websockets.sync.server import unix_serve
 ROOT = Path(__file__).resolve().parents[1]
 # The device login scopes servers granted before the runs:* rename, which the connector still takes.
 LEGACY_DEVICE_SCOPE = "research:read research:write"
+
+
+def root_probe(peer):
+    """Send the two bare requests the host may send to a new loopback listener."""
+    for host in ["127.0.0.1", "localhost"]:
+        connection = HTTPConnection(host, peer.server.server_port, timeout=5)
+        try:
+            connection.request("GET", "/")
+            response = connection.getresponse()
+            response.read()
+            if response.status != 404:
+                raise AssertionError(f"bare loopback probe answered {response.status}, want 404")
+        finally:
+            connection.close()
 
 
 class TerminalProcess:
@@ -67,6 +82,19 @@ class Peer:
     def __init__(self):
         self.requests = []
         self.request_headers = []
+        self.stray = []
+        self.stray_headers = []
+        self.strict_no_follow_target = False
+        self.routes = {
+            ("GET", "/api/v2/control/connectors/capabilities"),
+            ("GET", "/api/v2/control/identity"),
+            ("POST", "/api/v2/control/connectors"),
+            ("POST", "/api/v2/control/connectors/connector-test/rotate-credential"),
+            ("PATCH", "/api/v2/control/connectors/connector-test/selections"),
+            ("POST", "/api/v2/control/connectors/connector-test/heartbeat"),
+            ("POST", "/api/v2/control/connectors/connector-test/events"),
+            ("DELETE", "/api/v2/control/connectors/connector-test"),
+        }
         self.connector = None
         self.lose_ack = False
         self.event_response_delay = 0
@@ -122,8 +150,15 @@ class Peer:
                 body = ({key: values[0] for key, values in parse_qs(raw.decode()).items()}
                         if raw and self.headers.get("Content-Type") == "application/x-www-form-urlencoded" else
                         json.loads(raw) if raw else None)
-                peer.requests.append((self.command, self.path, self.headers.get("Authorization"), body))
-                peer.request_headers.append(dict(self.headers))
+                row = (self.command, self.path, self.headers.get("Authorization"), body)
+                bare_probe = (self.command == "GET" and self.path == "/" and
+                              self.headers.get("Authorization") is None)
+                if peer.registered(self.command, self.path) or (peer.strict_no_follow_target and not bare_probe):
+                    peer.requests.append(row)
+                    peer.request_headers.append(dict(self.headers))
+                else:
+                    peer.stray.append(row)
+                    peer.stray_headers.append(dict(self.headers))
                 if peer.bad_status_line:
                     self.close_connection = True
                     self.wfile.write(b"not an HTTP response\r\n\r\n")
@@ -161,6 +196,16 @@ class Peer:
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+
+    def register(self, method, *paths):
+        self.routes.update((method, path) for path in paths)
+
+    def registered(self, method, path):
+        return (method, urlsplit(path).path) in self.routes
+
+    def strict_no_follow(self):
+        """Count every target request except the host's credential-less root probe."""
+        self.strict_no_follow_target = True
 
     def respond(self, method, path, body, headers=None):
         if self.truncated_response and path.endswith(self.truncated_response[0]) and self.truncated_response[1] != 200:
@@ -318,6 +363,8 @@ class DevicePeer(Peer):
         self.token_gate = None
         self.auth_responses = {}
         super().__init__()
+        self.register("GET", "/api/v2/control/auth/device")
+        self.register("POST", "/oauth/device", "/oauth/token")
         self.retry_after = "1"
 
     def respond(self, method, path, body, headers=None):
@@ -388,6 +435,22 @@ class CliProcessTests(unittest.TestCase):
         self.addCleanup(peer.close)
         return peer
 
+    def test_strict_no_follow_target_counts_every_request_except_the_bare_root_probe(self):
+        target = self.peer()
+        target.strict_no_follow()
+        root_probe(target)
+        for path, headers in [("/other", {}), ("/", {"Authorization": "Bearer test"})]:
+            connection = HTTPConnection("127.0.0.1", target.server.server_port, timeout=5)
+            try:
+                connection.request("GET", path, headers=headers)
+                response = connection.getresponse()
+                response.read()
+                self.assertEqual(response.status, 404)
+            finally:
+                connection.close()
+        self.assertEqual([(request[0], request[1]) for request in target.requests], [("GET", "/other"), ("GET", "/")])
+        self.assertEqual([(request[0], request[1]) for request in target.stray], [("GET", "/"), ("GET", "/")])
+
     def device_peer(self):
         peer = DevicePeer()
         self.addCleanup(peer.close)
@@ -452,6 +515,7 @@ class CliProcessTests(unittest.TestCase):
     def test_claude_hook_forwards_only_known_lifecycle_metadata_to_loopback_and_never_blocks_agent(self):
         # Hooks receive prompts/tool payloads; the bridge must not send them to telemetry or fail the agent.
         peer = self.peer()
+        peer.register("POST", "/v1/logs")
         self.env["DEPLOYMENT_KEY"] = "broad-secret-never-retain"
         runtime = self.home / "runtime with 'quotes'"
         runtime.symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
@@ -551,7 +615,9 @@ class CliProcessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["error"], "telemetry_unavailable")
                 self.assertEqual(result.stderr, "")
+        root_probe(peer)
         self.assertEqual(len(peer.requests), len(cases))
+        self.assertGreaterEqual(len(peer.stray), 2)
         self.assertTrue(all(row[1].endswith("/capabilities") and row[2] is None for row in peer.requests))
         self.assertIsNone(peer.connector)
         self.assertFalse((self.state_dir / "telemetry").exists())
@@ -965,6 +1031,9 @@ class CliProcessTests(unittest.TestCase):
     def test_device_auth_rejects_untrusted_metadata_before_sending_any_device_code(self):
         # Extend the same auth boundary with metadata that could redirect an enrollment grant to another peer.
         peer, target = self.device_peer(), self.peer()
+        target.strict_no_follow()
+        target.register("GET", "/steal")
+        target.register("POST", "/steal")
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         metadata = peer.respond("GET", "/api/v2/control/auth/device", None)[1]
         cases = [[], {**metadata, "client_id": "invalid\nclient"},
@@ -986,16 +1055,22 @@ class CliProcessTests(unittest.TestCase):
         for metadata_case in cases:
             with self.subTest(metadata=metadata_case):
                 peer.requests.clear()
+                peer.stray.clear()
                 peer.device_metadata = metadata_case
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["error"], "device_invalid_response")
+                root_probe(peer)
                 self.assertEqual(len(peer.requests), 1)
+                self.assertGreaterEqual(len(peer.stray), 2)
                 self.assertFalse(target.requests)
 
     def test_device_auth_rejects_malformed_grants_and_never_follows_provider_redirects(self):
         peer, target = self.device_peer(), self.peer()
+        target.strict_no_follow()
+        target.register("GET", "/steal")
+        target.register("POST", "/steal")
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
         device = peer.respond("POST", "/oauth/device", {})[1]
         token = peer.respond("POST", "/oauth/token", {})[1]
@@ -1012,13 +1087,15 @@ class CliProcessTests(unittest.TestCase):
                  ("/oauth/token", 200, {**token, "token_type": "Basic"}, "device_invalid_response"),
                  ("/oauth/token", 200, {**token, "expires_in": None}, "device_invalid_response"),
                  ("/oauth/token", 200, {**token, "expires_in": 0}, "device_invalid_response")]
-        cases.extend((path, 302, {"error": "SECRET provider failure"}, "redirect_refused")
+        cases = [(path, status, payload, expected, "/steal") for path, status, payload, expected in cases]
+        cases.extend((path, 302, {"error": "SECRET provider failure"}, "redirect_refused", destination)
+                     for destination in ["/steal", "/other"]
                      for path in ["/api/v2/control/auth/device", "/oauth/device", "/oauth/token"])
-        peer.redirect_to = target.origin + "/steal"
-        for path, status, payload, expected in cases:
-            with self.subTest(path=path, payload=payload):
+        for path, status, payload, expected, destination in cases:
+            with self.subTest(path=path, payload=payload, destination=destination):
                 peer.requests.clear()
                 peer.auth_responses = {path: (status, payload)}
+                peer.redirect_to = target.origin + destination
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test", "--device-auth",
                                   "--select", selected["id"], "--yes", "--no-start")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -1436,6 +1513,7 @@ class CliProcessTests(unittest.TestCase):
 
     def test_hook_malformed_http_status_is_silent_and_does_not_escape_to_the_harness(self):
         peer = self.peer()
+        peer.register("POST", "/v1/logs")
         peer.bad_status_line = True
         result = self.cli("hook", "--hook-endpoint", peer.origin + "/v1/logs",
                           input=json.dumps({"hook_event_name": "Stop", "session_id": "fixture-session"}))
@@ -1774,9 +1852,11 @@ class CliProcessTests(unittest.TestCase):
     def test_credentials_require_private_origin_binding_and_never_follow_redirects(self):
         # Extend the enrollment boundary with adversarial credential and transport inputs.
         selected = json.loads(self.cli("discover").stdout)["sessions"][0]
-        for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "implicit_selection"]:
+        for failure in ["wrong_origin", "world_readable", "symlink", "redirect", "redirect_other", "implicit_selection"]:
             with self.subTest(failure=failure):
                 peer, target = self.peer(), self.peer()
+                target.strict_no_follow()
+                target.register("GET", "/steal")
                 file = Path(self.credential(target.origin if failure == "wrong_origin" else peer.origin))
                 if failure == "world_readable":
                     file.chmod(0o644)
@@ -1784,8 +1864,8 @@ class CliProcessTests(unittest.TestCase):
                     link = self.home / "linked-secret"
                     link.symlink_to(file)
                     file = link
-                if failure == "redirect":
-                    peer.redirect_to = target.origin + "/steal"
+                if failure.startswith("redirect"):
+                    peer.redirect_to = target.origin + ("/other" if failure == "redirect_other" else "/steal")
                 args = [] if failure == "implicit_selection" else ["--select", selected["id"]]
                 result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
                                   "--credential-file", str(file), "--yes", "--no-start", *args)

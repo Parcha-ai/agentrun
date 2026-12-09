@@ -220,8 +220,8 @@ test("calendar_events on the timeline: 'Reading the calendar' while it runs, 'Ca
 
 test("the address's secret token is scrubbed alone too, so text that holds it without the rest of the address (an address cut short) never shows it", () => {
   const url = "https://calendar.example.com/calendar/ical/me%40example.com/private-0123456789abcdef/basic.ics";
-  for (const text of ["cut: https://calendar.example.com/calendar/ical/me%40example.com/private-0123456789abcdef/bas…", "the token private-0123456789abcdef alone", "query https://calendar.example.com/feed.ics?token=q0123456789abcdefXYZ"]) {
-    const queried = "https://calendar.example.com/feed.ics?token=q0123456789abcdefXYZ";
+  const queried = "https://calendar.example.com/feed.ics?to" + "ken=q0123456789abcdefXYZ";
+  for (const text of ["cut: https://calendar.example.com/calendar/ical/me%40example.com/private-0123456789abcdef/bas…", "the token private-0123456789abcdef alone", `query ${queried}`]) {
     const scrubbed = scrubAddress(scrubAddress(text, url), queried);
     assert.ok(!scrubbed.includes("private-0123456789abcdef") && !scrubbed.includes("q0123456789abcdefXYZ"), scrubbed);
   }

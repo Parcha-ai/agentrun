@@ -100,6 +100,43 @@ test("paidStep: under raises never, a step of the agent's own refused for room a
   assert.equal(paused[0].refuse, words);
 });
 
+test("paidStep: under raises never, a step of the agent's own refused for room is handed to the ledger's `refused` once, with its call, its provider and what its allowance lacked; an owed step and a run that may be raised hand it nothing", async () => {
+  const cases = [
+    [{ provider: "fal", allowanceLeftUsd: null, poolLeftUsd: 0 }, { call: "call-1", provider: "fal", allowance: "none" }],
+    [{ provider: "fal", allowanceLeftUsd: 0.001, poolLeftUsd: 0 }, { call: "call-1", provider: "fal", allowance: "short" }],
+    [{ provider: null, allowanceLeftUsd: null, poolLeftUsd: 0 }, { call: "call-1", provider: "fal", allowance: null }],
+    [undefined, { call: "call-1", provider: "fal", allowance: null }],
+  ];
+  const fee = { name: STEP.name, holdUsd: STEP.holdUsd, basis: STEP.basis, by: "fal" };
+  const ran = () => assert.fail("a refused step never runs");
+  for (const [allowance, expected] of cases) {
+    const figures = { spentUsd: 0, heldUsd: 0, needsUsd: 0.003, leastCapUsd: 0.01, step: STEP, ...(allowance ? { allowance } : {}) };
+    const { booking } = refusing(figures);
+    const told = [];
+    const refused = async (note) => void told.push(note);
+    const stepped = await bookedIn({ call: "call-1", paid: booking, pause: async () => {}, refused, raises: "never" }, () => paidStep(booking, "call-1", fee, ran, () => null));
+    assert.match(stepped.refused, NO_RAISE);
+    assert.deepEqual(told, [expected], JSON.stringify(allowance));
+    told.length = 0;
+    await bookedIn({ call: "call-2", paid: booking, pause: async () => {}, refused, raises: "never" }, () => paidStep(booking, "call-2", { ...fee, owed: true }, ran, () => null));
+    await bookedIn({ call: "call-3", paid: booking, pause: async () => {}, refused }, () => paidStep(booking, "call-3", fee, ran, () => null));
+    assert.deepEqual(told, [], "an owed step pauses, and a run that may be raised pauses: neither is a refused call it goes on without");
+  }
+});
+
+test("a carried ledger keeps its `refused` across the run's channel, as it keeps its pause", async () => {
+  const { carriedLedger, withinCarried } = await import("../dist/paid-calls.js");
+  const told = [];
+  const refused = async (note) => void told.push(note);
+  const carried = await bookedIn({ call: "call-7", pause: async () => {}, refused, raises: "never" }, async () => carriedLedger());
+  assert.equal(typeof carried.refused, "function", "carried with the call");
+  const own = { over: (child) => child };
+  const figures = { spentUsd: 0, heldUsd: 0, needsUsd: 0.003, leastCapUsd: 0.01, step: STEP, allowance: { provider: "fal", allowanceLeftUsd: null, poolLeftUsd: 0 } };
+  const { booking } = refusing(figures);
+  await withinCarried({ ...carried, paid: booking }, () => paidStep(booking, "call-7", { name: STEP.name, holdUsd: STEP.holdUsd, basis: STEP.basis, by: "fal" }, () => assert.fail("never runs"), () => null), own);
+  assert.deepEqual(told, [{ call: "call-7", provider: "fal", allowance: "none" }], "the runner's side tells the run's own ledger");
+});
+
 test("a paid request in a call's ledger takes the ledger's raises: refused for room under raises never, PaidRefused says the no-raise words and the ledger's pause is never called", async () => {
   const figures = { spentUsd: 0, heldUsd: 0, needsUsd: 0.001, leastCapUsd: 0.01, step: { name: "web_search", holdUsd: 0.001, basis: "Parallel's price" } };
   const { booking } = refusing(figures);
@@ -182,6 +219,10 @@ test("raises never on a served run: a fal job past fal's allowance and the pool 
   assert.equal(rows.at(-1)?.kind === "usage" ? rows.at(-2)?.kind : rows.at(-1)?.kind, "final_answer", "the agent answered after it");
   assert.doesNotMatch(said, /Raise the cap/);
   assert.equal(view.cost.tools_usd ?? 0, 0, "nothing charged for the job");
+  // The refused call is on the run's read (paidrefused/1), by its provider and what its allowance lacked, and it is no
+  // wind-down for the cap: stopped_for and budget_refused_calls stay as they were.
+  assert.deepEqual(view.paid_calls_refused, [{ provider: "fal", allowance: "short", calls: 1 }]);
+  assert.deepEqual([view.stopped_for, view.budget_refused_calls], [null, 0]);
 });
 
 test("without raises, the same served run pauses at its cap for a raise, the job unsent", { timeout: 120_000 }, async (t) => {
@@ -190,4 +231,28 @@ test("without raises, the same served run pauses at its cap for a raise, the job
   assert.equal(view.status, "input_required", JSON.stringify({ status: view.status, error: view.error, pending: view.pending }));
   assert.equal(view.pending?.kind, "budget", JSON.stringify(view.pending));
   assert.equal("raises" in view, false);
+  assert.deepEqual(view.paid_calls_refused, [], "a pause is no call the run went on without");
+});
+
+test("the run's view groups its refused paid calls by provider and what the allowance lacked, each call once (a replay is the same call), in the order first refused, its end-of-run turn's left out", async () => {
+  const { paidCallsRefusedOf } = await import("../dist/run-view.js");
+  const { PAID_CALL_REFUSED } = await import("../dist/timeline/index.js");
+  const entry = (id, call, provider, allowance) => ({ id, kind: PAID_CALL_REFUSED, data: { call, provider, allowance } });
+  const entries = [
+    entry(1, "c1", "monid", "none"),
+    { id: 2, kind: "agentrun.cap_refused", data: { callId: "c9", capUsd: 1 } },
+    entry(3, "c2", "fal", "short"),
+    entry(4, "c1", "monid", "none"),
+    entry(5, "c3", "monid", "none"),
+    entry(6, "c4", "parallel", null),
+    entry(7, "c5", "fal", "short"),
+    entry(8, "c6", "exa", null),
+  ];
+  assert.deepEqual(paidCallsRefusedOf(entries, (id) => id === 8), [
+    { provider: "monid", allowance: "none", calls: 2 },
+    { provider: "fal", allowance: "short", calls: 2 },
+    { provider: "parallel", allowance: null, calls: 1 },
+  ]);
+  assert.deepEqual(paidCallsRefusedOf([]), []);
+  assert.deepEqual(paidCallsRefusedOf([{ id: 1, kind: PAID_CALL_REFUSED, data: { provider: "fal" } }]), [], "an entry with no call is not counted");
 });

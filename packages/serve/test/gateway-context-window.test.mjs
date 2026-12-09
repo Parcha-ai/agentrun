@@ -15,7 +15,8 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { catalogPrice, catalogPrices, catalogWindow } = await import("../dist/model.js");
-const { roomRefusal } = await import("../dist/port-models.js");
+const { CONTEXT_WINDOW_REFUSAL, roomRefusal } = await import("../dist/port-models.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { isContextOverflow } = await import("@earendil-works/pi-ai/utils/overflow");
 after(closeOpenSessions);
 
@@ -72,6 +73,13 @@ test("a run whose input leaves its model under 1,024 tokens fails in those words
   assert.deepEqual(judged, [], "the cap held no request");
   assert.ok(row.costUsd === null || row.costUsd === 0, `cost: ${row.costUsd}`);
   assert.match(JSON.stringify(entries), /Not sent: the input fills unlisted-model's context window of 128,000 tokens: it leaves 1 token for the answer, under the least of 1,024/);
+  // The run passed a limit of its own, its model's window, so its end's class is `limit`, never its model provider's
+  // error: the request was never sent. It is read from the answer's mark (CONTEXT_WINDOW_REFUSAL), not its words.
+  const refusal = entries.filter((entry) => entry.kind === "pi.assistant").map((entry) => entry.data?.model?.[0] ?? entry.model?.[0]).findLast((answer) => answer?.stopReason === "error");
+  assert.equal(refusal?.refusal, CONTEXT_WINDOW_REFUSAL, JSON.stringify(refusal));
+  const end = entries.findLast((entry) => entry.kind === KINDS.end);
+  assert.equal(end?.data?.state, "failed", JSON.stringify(end));
+  assert.equal(end?.data?.cause, "limit", JSON.stringify(end));
 });
 
 test("a conversation grown past what its window leaves an answer is compacted, and the run goes on with its whole output", async (t) => {

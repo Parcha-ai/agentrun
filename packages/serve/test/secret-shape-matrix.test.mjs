@@ -162,14 +162,14 @@ const gateToken = samples.get("github-token").text;
 test("source export flags a supported token in source text", () => {
   const file = "packages/example/src/index.js";
   assert.deepEqual(scanSourceContent(file, gateExample).findings, []);
-  assert.deepEqual(scanSourceContent(file, gateToken).findings.map(({ rule }) => rule), ["github_token"]);
+  assert.deepEqual(scanSourceContent(file, gateToken).findings.map(({ rule }) => rule), ["github-token"]);
 });
 
 test("archive verification rejects a supported token in packed text", () => {
   const file = "package/dist/index.js";
   assert.doesNotThrow(() => assertArchiveContent(gateExample, file));
   assert.throws(() => assertArchiveContent(gateToken, file), {
-    message: /^GitHub token found in .*; content omitted$/,
+    message: /^github-token found in .*; content omitted$/,
   });
 });
 

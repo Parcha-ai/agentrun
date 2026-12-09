@@ -1183,6 +1183,28 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "delete-volume"
+    ],
+    "operationId": "deleteComputerVolume",
+    "method": "DELETE",
+    "path": "/computers/volumes/{name}",
+    "pathParams": [
+      "name"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Delete a named volume and its files"
+  },
+  {
+    "command": [
+      "computers",
       "exec"
     ],
     "operationId": "execHeldComputer",
@@ -1266,7 +1288,14 @@ export const COMMANDS = [
     "path": "/computers/held",
     "pathParams": [],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "Only the computers whose start gave this name."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -1274,7 +1303,38 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "The computers held for you now"
+    "summary": "The computers held for you now, and those let go in the last day"
+  },
+  {
+    "command": [
+      "computers",
+      "port"
+    ],
+    "operationId": "openHeldComputerPort",
+    "method": "POST",
+    "path": "/computers/held/{id}/ports",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "port",
+        "type": "integer",
+        "required": true,
+        "description": "The port a program on the computer listens on."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Open a port of a held computer through its provider's tunnel"
   },
   {
     "command": [
@@ -1362,6 +1422,12 @@ export const COMMANDS = [
         "type": "number",
         "required": false,
         "description": "A sandbox's or a desktop's memory in GB at least, picked as `cpus` is."
+      },
+      {
+        "name": "volumes",
+        "type": "string",
+        "required": false,
+        "description": "`true`: only providers that mount named volumes (a start's `needs.volumes`) are picked, every other skipped saying so."
       }
     ],
     "headers": [],
@@ -1372,6 +1438,55 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "The providers a held computer of a kind would be tried on, best first, and why each other is skipped"
+  },
+  {
+    "command": [
+      "computers",
+      "push"
+    ],
+    "operationId": "pushHeldComputer",
+    "method": "POST",
+    "path": "/computers/held/{id}/push",
+    "pathParams": [
+      "id"
+    ],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "to",
+        "type": "string",
+        "required": true,
+        "description": "The folder on the computer the archive unpacks into: an absolute path with no `..` part, made where missing. It is cleaned (`.` parts, repeated and trailing slashes dropped), so `/app`, `/app/` and `/app/.` are one folder, and the answer's `to` is the cleaned path; one that cleans to `/` is refused."
+      },
+      {
+        "name": "ignore",
+        "type": "string",
+        "required": false,
+        "description": "Patterns of names to leave out, comma-separated (`node_modules,*.pyc`), up to 100; the parameter may be repeated too."
+      },
+      {
+        "name": "force",
+        "type": "string",
+        "enum": [
+          "true",
+          "false"
+        ],
+        "required": false,
+        "description": "`true`: push even when files_hash is the last push's."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/x-tar",
+      "application/gzip",
+      "application/octet-stream"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Push a folder of files onto a held computer"
   },
   {
     "command": [
@@ -1459,6 +1574,12 @@ export const COMMANDS = [
         "type": "boolean",
         "required": false,
         "description": "True: answer once the computer is up (201). False: answer at once (202), the start moved on by GET /computers/held/{id}."
+      },
+      {
+        "name": "name",
+        "type": "string",
+        "required": false,
+        "description": "A name of your own for the computer (a job's, a task's): on every answer of it, and GET /computers/held?name= lists the computers of that name. Text with no control character."
       }
     ],
     "hasBody": true,
@@ -1469,6 +1590,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Get a computer: a sandbox, desktop or phone from the best provider here, held for you"
+  },
+  {
+    "command": [
+      "computers",
+      "volumes"
+    ],
+    "operationId": "listComputerVolumes",
+    "method": "GET",
+    "path": "/computers/volumes",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "The named volumes computers here mounted"
   },
   {
     "command": [

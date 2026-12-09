@@ -24,8 +24,8 @@ const NATIVE = { runtime: "codex", project: "/fixture/project", selector: { kind
 /** Run `id` of agent-1, a CLI run whose two requests were booked at $0.01 and $0.02, ended with `costUsd` stored (null:
  *  its end could not read the booking), or left running with `ended` false. `booked` false: no request booked at all.
  *  `native`: its launch names a native connection. `stopped`: a person's stop ended its turn (state and outcome
- *  `stopped`), which reads running (store.ts stoppedByPerson). */
-async function seeded(store, id, { costUsd = null, ended = true, booked = true, native = false, stopped = false } = {}) {
+ *  `stopped`), which reads running (store.ts stoppedByPerson). `said`: its last message; `quoted`: kept beside each. */
+async function seeded(store, id, { costUsd = null, ended = true, booked = true, native = false, stopped = false, said = "Done.", quoted } = {}) {
   if (!(await store.agents.get("agent-1"))) await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent" } });
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Hi" }, title: "t", place: { mode: "runner" }, ...(native ? { native: NATIVE } : {}) } });
   const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
@@ -33,7 +33,7 @@ async function seeded(store, id, { costUsd = null, ended = true, booked = true, 
   const HARNESS = await journal.mintId();
   const writes = [{ type: "conversation", value: { id: ROOT } }, { type: "conversation", value: { id: HARNESS } }];
   writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.session.key", data: { key: "harness", conversation: HARNESS } } });
-  for (const text of ["Hi", "Done."]) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.message", data: { role: text === "Hi" ? "person" : "model", text } } });
+  for (const text of ["Hi", said]) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.message", data: { role: text === "Hi" ? "person" : "model", text, ...(quoted ? { quoted } : {}) } } });
   for (const [turn, usd] of booked ? [[1, 0.01], [2, 0.02]] : []) {
     writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: HARNESS, kind: "runner.request", data: { turn, model: "m", heldUsd: 0.04 } } });
     writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: HARNESS, kind: "runner.turn", data: { turn, usd, bookedUsd: usd, rule: "answered" } } });
@@ -170,4 +170,16 @@ test("the sweep reads a page at a time, counts a run whose read fails and goes o
   assert.deepEqual(pages, [[2, undefined], [2, "r2"], [2, "r4"]]);
   let reads = 0;
   assert.deepEqual(await healEndedCosts(over({ ...runs, get: async () => void (reads += 1) }), { page: 2, stopped: () => reads >= 2 }), { read: 2, healed: 0, failed: 0 });
+});
+
+test("costUnknown asks each run's journal by itself and stops between two, and a message that only quotes the booked kind is no booking", async (t) => {
+  const { store } = await storeOn(t);
+  for (const id of ["run-a", "run-b", "run-c"]) await seeded(store, id, { booked: false });
+  await seeded(store, "run-d");
+  await seeded(store, "run-q", { booked: false, said: 'the kind is "runner.turn"', quoted: { kind: "runner.turn" } });
+  assert.deepEqual(await store.runs.costUnknown({ limit: 1 }), ["run-d"], "the unbooked before it fill no page");
+  assert.deepEqual(await store.runs.costUnknown({ limit: 1, after: "run-d" }), [], "a quoted kind is not the record's");
+  let asked = 0;
+  assert.deepEqual(await store.runs.costUnknown({ limit: 10, stopped: () => (asked += 1) > 2 }), [], "stopped before the third run's journal");
+  assert.equal(asked, 3);
 });

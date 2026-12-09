@@ -2,15 +2,16 @@
 // variable where the server starts, the model gateway's address) is for whoever can change this server's keys: the
 // secret-writer verdict's owner (secret-writes.ts), or anyone at all on a server that serves no one else
 // (serves-others.ts). Every other caller (each one on an API-only server, whose backend in front holds the keys) reads
-// the same facts with no remedy, no variable's name and no address. The document's schema fields that name variables
-// (secrets, switches, composio_key_envs, a `needs` or `missing` list) are what the server reads, not words, and
-// stay as they are.
+// the same facts with no remedy, no variable's name and no address. The schema fields that list the server's variables by
+// name (secrets' names and condition, switches, composio_key_envs) are left out for that caller too: secrets keeps its
+// handoff and limit, switches is empty, composio_key_envs an empty list. A `needs` or `missing` list (what an item lacks,
+// by name) stays as it is for every caller.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { asOwner, serve, withEnv } from "./support.mjs";
 
-const { readsRemedies, withoutRemedies } = await import("../dist/capability-words.js");
+const { readsRemedies, withoutRemedies, withoutServerNames } = await import("../dist/capability-words.js");
 
 /** A hosted server's model and key setup: models through a gateway on loopback, and no vendor key of its own. */
 const HOSTED_ENV = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:4000" };
@@ -26,14 +27,18 @@ const SETUP = {
 };
 const OPERATOR_WORDS = Object.values(SETUP);
 
-/** The schema fields that name what the server reads: kept as they are, for every caller. */
-const STRUCTURAL = [/^\.secrets\b/, /^\.switches\b/, /^\.features\.mcp_client\.composio_key_envs\b/, /\.needs(?:\[|$)/, /\.missing(?:\[|$)/];
+/** The schema fields that say what an item lacks, by name: kept as they are, for every caller. */
+const STRUCTURAL = [/\.needs(?:\[|$)/, /\.missing(?:\[|$)/];
+/** The variables an API-only server's backend reads by name with its token to do its work (its switches, its Composio
+ *  key variables): kept for a caller that signed, never for one that did not. */
+const SIGNED = [/^\.switches\b/, /^\.features\.mcp_client\.composio_key_envs\b/];
 
-/** Every string field of `doc` with its path, but the structural ones. */
-function wordFields(doc) {
+/** Every string field of `doc` with its path, but the structural ones (and, `signed`, the signed caller's). */
+function wordFields(doc, { signed = false } = {}) {
   const out = [];
+  const kept = signed ? [...STRUCTURAL, ...SIGNED] : STRUCTURAL;
   const walk = (value, path) => {
-    if (STRUCTURAL.some((field) => field.test(path))) return;
+    if (kept.some((field) => field.test(path))) return;
     if (Array.isArray(value)) value.forEach((item, at) => walk(item, `${path}[${at}]`));
     else if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) walk(item, `${path}.${key}`);
     else if (typeof value === "string") out.push([path, value]);
@@ -42,7 +47,7 @@ function wordFields(doc) {
   return out;
 }
 
-const operatorWordsIn = (doc) => wordFields(doc).filter(([, text]) => OPERATOR_WORDS.some((words) => words.test(text)));
+const operatorWordsIn = (doc, options) => wordFields(doc, options).filter(([, text]) => OPERATOR_WORDS.some((words) => words.test(text)));
 
 async function capabilitiesOf(server, { token = true } = {}) {
   const res = await fetch(`${server.url}/v2/capabilities`, { headers: token ? { authorization: `Bearer ${server.token}` } : {} });
@@ -61,7 +66,8 @@ test("an API-only server's capabilities name no variable, no address and no reme
   const server = await serve(t, { apiOnly: true, publicUrl: "https://agentrun.example.test", runner: false });
   for (const token of [true, false]) {
     const doc = await capabilitiesOf(server, { token });
-    assert.deepEqual(operatorWordsIn(doc), [], `${token ? "the token's" : "an unsigned"} read`);
+    assert.deepEqual(operatorWordsIn(doc, { signed: token }), [], `${token ? "the token's" : "an unsigned"} read`);
+    if (!token) assert.deepEqual([doc.switches, doc.features.mcp_client.composio_key_envs], [{}, []], "an unsigned read names no switch and no Composio key variable");
 
     // The fields that said so before, each by name.
     const browser = doc.tools.find((tool) => tool.name === "browser");
@@ -102,7 +108,7 @@ test("on a server that serves others, its owner reads the remedies and its token
   const browser = owned.body.tools.find((tool) => tool.name === "browser");
   assert.match(browser.reason, /set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts/, "the owner reads what to set");
   assert.match(owned.body.workflows.decisions.providers.find((offer) => offer.id === "jev").note, /127\.0\.0\.1:4000/, "and the gateway Jev goes through");
-  assert.deepEqual(operatorWordsIn(await capabilitiesOf(server)), [], "the token's read on the same server names none");
+  assert.deepEqual(operatorWordsIn(await capabilitiesOf(server), { signed: true }), [], "the token's read on the same server names none");
 });
 
 test("a caller reads each item's strings through an allowlist: a field no list names is left out, a fact kept, a reason made from the item", () => {
@@ -119,7 +125,9 @@ test("a caller reads each item's strings through an allowlist: a field no list n
     learning_model: { location: "server", ready: true, model: "m", needs: null, reason: "on the gateway at http://127.0.0.1:4000" },
     workflows: { decisions: { providers: [{ id: "jev", available: true, route: "gateway", note: "http://127.0.0.1:4000/typesafe; set TYPESAFE_API_KEY", models: ["jev-latest"], hint: "TYPESAFE_API_KEY" }] } },
     runner_refused: "set AGENTRUN_RUNNER_X",
-    secrets: { names: ["TYPESAFE_API_KEY"] },
+    secrets: { names: ["TYPESAFE_API_KEY"], handoff: "pipe", condition: "the gateway's behind AGENT_MODEL_BASE_URL", limit: "a host at 0 exposes the secrets" },
+    switches: { AGENTRUN_MCP_ALLOW_LOOPBACK: { on: false, value: null, allows: "an MCP server on 127.0.0.1" } },
+    features: { mcp_client: { transports: ["streamable-http"], composio_key_envs: ["COMPOSIO_API_KEY", "AGENTRUN_COMPOSIO_API_KEY"], composio_max_tools: 20 } },
   };
   const read = withoutRemedies(doc);
   // A string field no list names is left out, whatever it says.
@@ -133,7 +141,14 @@ test("a caller reads each item's strings through an allowlist: a field no list n
   assert.deepEqual([read.harnesses[0].id, read.harnesses[0].label, read.harnesses[0].available, read.harnesses[0].max_concurrent_runs], ["pi", "Pi", false, 4]);
   assert.deepEqual([read.tools[0].name, read.tools[0].summary, read.tools[0].harnesses], ["browser", "Drive a hosted browser.", ["pi"]]);
   assert.deepEqual([read.workflows.decisions.providers[0].route, read.workflows.decisions.providers[0].models], ["gateway", ["jev-latest"]]);
-  assert.deepEqual(read.secrets, doc.secrets, "the schema's fields are not an item's words");
+  // The fields that list the server's variables by name: the secrets' none, for this caller; the switches and the Composio
+  // key variables for a caller that signed (an API-only server's backend, whose saves read them), none for one that did not.
+  assert.deepEqual(read.secrets, { handoff: "pipe" }, "secrets: how they are handed over, not which, nor the host's limits");
+  assert.deepEqual([read.switches, read.features], [doc.switches, doc.features], "a signed caller's switches and Composio key variables as they are");
+  const unsigned = withoutServerNames(read);
+  assert.deepEqual(unsigned.switches, {}, "unsigned: no switch named");
+  assert.deepEqual(unsigned.features.mcp_client, { transports: ["streamable-http"], composio_key_envs: [], composio_max_tools: 20 }, "unsigned: no Composio key variable; the rest of mcp_client as it was");
+  assert.deepEqual(operatorWordsIn(unsigned), [], "an unsigned caller's read names no variable at all");
   // Words are made from the item.
   assert.equal(read.harnesses[0].reason, "Pi can't run on this server.");
   assert.equal(read.tools[0].reason, "browser isn't available on this server.");
@@ -148,7 +163,7 @@ test("a caller reads each item's strings through an allowlist: a field no list n
   assert.equal(read.tools[1].why.pi, "web_search resolves to firecrawl on this server.");
   assert.equal(read.learning_model.reason, null, "learning that is ready: no reason (the schema's null)");
   assert.equal(read.runner_refused, "No runner here can take a run now.");
-  assert.deepEqual(operatorWordsIn(read).filter(([path]) => !path.startsWith(".secrets")), []);
+  assert.deepEqual(operatorWordsIn(read, { signed: true }), []);
 });
 
 test("every surface that serves the capabilities answer to a caller who can't write secrets serves it without remedies: the route (token, unsigned) and MCP's whoami", async (t) => {
@@ -169,7 +184,7 @@ test("every surface that serves the capabilities answer to a caller who can't wr
   // server's setup: a test reaches it on loopback, a hosted caller at its public host.
   const own = new URL(server.url).origin;
   const said = (answer) => JSON.parse(JSON.stringify(answer).replaceAll(own, "https://caller.example.test"));
-  for (const [surface, answer] of Object.entries(surfaces)) assert.deepEqual(operatorWordsIn(said(answer)), [], surface);
+  for (const [surface, answer] of Object.entries(surfaces)) assert.deepEqual(operatorWordsIn(said(answer), { signed: !surface.endsWith("unsigned") }), [], surface);
 });
 
 test("a personal server that has made an API key serves others from then on: the key's read gets no remedy, the owner's still does", async (t) => {
@@ -182,8 +197,16 @@ test("a personal server that has made an API key serves others from then on: the
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const res = await fetch(`${server.url}/v2/capabilities`, { headers: { authorization: `Bearer ${made.body.api_key}` } });
   assert.equal(res.status, 200);
-  assert.deepEqual(operatorWordsIn(await res.json()), [], "the key holder reads no remedy");
-  assert.ok(operatorWordsIn((await owner("GET", "/capabilities")).body).length > 0, "the owner still reads them");
+  const keyHolder = await res.json();
+  assert.deepEqual(operatorWordsIn(keyHolder, { signed: true }), [], "the key holder reads no remedy");
+  assert.deepEqual(Object.keys(keyHolder.secrets), ["handoff"], "nor the secrets' names, condition or limit");
+  assert.ok(Object.keys(keyHolder.switches).length > 0 && keyHolder.features.mcp_client.composio_key_envs.length > 0, "its saves still read the switches and the Composio key variables");
+  const anyone = await (await fetch(`${server.url}/v2/capabilities`)).json();
+  assert.deepEqual([Object.keys(anyone.secrets), anyone.switches, anyone.features.mcp_client.composio_key_envs], [["handoff"], {}, []], "an unsigned read names none of them");
+  const own = (await owner("GET", "/capabilities")).body;
+  assert.ok(operatorWordsIn(own).length > 0, "the owner still reads them");
+  assert.ok(own.secrets.names.length > 0 && typeof own.secrets.condition === "string", "the owner reads the secrets' names and condition");
+  assert.ok(Object.keys(own.switches).length > 0 && own.features.mcp_client.composio_key_envs.length > 0, "and each switch and Composio key variable by name");
 });
 
 // Each class of setup the scan looks for, put into the owner's view by a server set up for it, so the scan is known to see
@@ -203,8 +226,8 @@ const SETUPS = [
 
 /** Every string the answer holds at any depth (an item's nested schemas, promises and holds among them), but the
  *  structural fields', with the address the caller reached the server at said as a public host. */
-function everyString(doc, own) {
-  return wordFields(JSON.parse(JSON.stringify(doc).replaceAll(own, "https://caller.example.test")));
+function everyString(doc, own, options) {
+  return wordFields(JSON.parse(JSON.stringify(doc).replaceAll(own, "https://caller.example.test")), options);
 }
 
 test("the scan sees each class of setup where the owner reads it, and finds none of any class in a caller's read of the same server", async (t) => {
@@ -216,7 +239,7 @@ test("the scan sees each class of setup where the owner reads it, and finds none
       const owned = await asOwner(server)("GET", "/capabilities");
       assert.ok(everyString(owned.body, own).some(([, text]) => setup.owner.test(text)), `the owner's read holds it: ${setup.owner}`);
       for (const [who, doc] of [["the token", await capabilitiesOf(server)], ["unsigned", await capabilitiesOf(server, { token: false })]]) {
-        const found = everyString(doc, own).flatMap(([path, text]) => Object.entries(SETUP).filter(([, words]) => words.test(text)).map(([kind]) => `${kind} at ${path}: ${text.slice(0, 160)}`));
+        const found = everyString(doc, own, { signed: who === "the token" }).flatMap(([path, text]) => Object.entries(SETUP).filter(([, words]) => words.test(text)).map(([kind]) => `${kind} at ${path}: ${text.slice(0, 160)}`));
         assert.deepEqual(found, [], `${who}'s read`);
       }
     });

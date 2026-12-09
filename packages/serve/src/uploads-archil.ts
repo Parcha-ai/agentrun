@@ -11,7 +11,8 @@
 //   unscoped request's (workspace-scope.ts)>/<file_id>, written before its record and removed after it, so a scoped list
 //   reads its own workspace's records alone (WorkspaceUploads.idsIn). The index is trusted once a process has made it
 //   whole (index): the first scoped list a process serves starts that, naming every file with no name (one made before
-//   the index, or by a server that keeps none, as after a rollback), and lists by reading every record until it ends.
+//   the index, or by a server that keeps none, as after a rollback). Once the pass has listed the index and found those,
+//   a list reads its own names and theirs until the pass ends, so a restart whose index has none reads no other record.
 // - At a run's start with file_ids (placeRunFiles), before its row is written: the run's disk is resolved as its claim
 //   resolves it (workspace/run-disk.ts runDiskOf: the launch's, else its agent's, made when the agent has none), and each
 //   file is copied into the run's folder at work/inputs/<path> as a claim copies it in Mode 1 (uploads.ts
@@ -34,6 +35,7 @@ import type { LaunchDisk, RunLaunch } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { serialBy } from "./files.js";
 import { createHash } from "node:crypto";
+import { type StepFields, stepMarks, stepNow } from "./step-marks.js";
 import { ID, type Json } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
@@ -70,6 +72,9 @@ const INDEX_BATCH = 64;
  *  one per disk per process (archilUploads turnsOf). A whole index is never taken on the disk's word, since a server
  *  that keeps none (an older one, after a rollback) may have written files since. */
 const indexedHere = new WeakSet<Map<string, Promise<unknown>>>();
+/** A running pass's (index) files with no name in the index, found by its lists before it reads a record, per disk as
+ *  indexedHere: until the pass ends, a list reads them besides its own names (idsIn). Gone when the pass ends. */
+const unnamedHere = new WeakMap<Map<string, Promise<unknown>>, Promise<string[]>>();
 /** Each file's marks of the runs started with it. */
 const MARKS = "runs";
 /** How many files the server copies into run folders at once, across every start: its one HTTP/2 connection to
@@ -137,6 +142,12 @@ async function readBody(body: AsyncIterable<Buffer>, keep: number): Promise<{ by
 }
 
 const tooLarge = (): ApiError => new ApiError("payload_too_large", `the body is over ${MAX_UPLOAD_BYTES} bytes, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
+
+/** Waits for every one of `works`, then throws the first failure in their order: what a failed make removes is never
+ *  written again by one still under way. */
+async function allSettled(works: readonly Promise<unknown>[]): Promise<void> {
+  for (const done of await Promise.allSettled(works)) if (done.status === "rejected") throw done.reason;
+}
 
 /** Uploads kept in a Workspace: `<file_id>/bytes`, `<file_id>/file.json` and `<file_id>/runs/<run id>` at its root (the
  *  uploads disk's files/ folder). The routes' rules are Mode 1's (uploads.ts): the same checks, words and answers. */
@@ -210,6 +221,19 @@ export class WorkspaceUploads implements UploadStore {
     await this.write(`${indexOf(workspace)}/${id}`, "");
   }
 
+  /** New file `id`'s folder and its name in `workspace`'s index, side by side: a name with no record reads as no file. The
+   *  folder is a head start: a disk that makes no parent for a put refuses the first write under one not there, which
+   *  then looks for each folder above it and is sent again. Whatever its put meets, the write after it decides. */
+  private async folderFor(id: string, workspace: string | undefined): Promise<void> {
+    await allSettled([this.workspace.mkdir(id).catch(() => undefined), this.indexIn(id, workspace)]);
+  }
+
+  /** The folder of new file `id`'s run marks (mark), so the first run given the file writes its mark at its first put: a
+   *  head start, as its own folder is. */
+  private async marksFolder(id: string): Promise<void> {
+    await this.workspace.mkdir(`${id}/${MARKS}`).catch(() => undefined);
+  }
+
   /** File `id`'s name in `workspace`'s folder of the index, gone. */
   private async unindex(id: string, workspace: string | undefined): Promise<void> {
     await this.workspace.remove(`${indexOf(workspace)}/${id}`, { force: true });
@@ -224,11 +248,13 @@ export class WorkspaceUploads implements UploadStore {
     return entries.filter((entry) => entry.kind === "file" && ID.test(entry.name)).map((entry) => entry.name);
   }
 
-  /** Every file's id in `workspace`'s index, newest first; undefined until this process found the index whole (index),
-   *  when a list reads every record instead. A name whose record is gone or another's reads as none (get). */
+  /** Every file's id in `workspace`'s index, newest first; while this process's pass runs (index), the files it found
+   *  with no name too, once its lists have found them; undefined before a pass of this process found them, when a list
+   *  reads every record instead. A name whose record is gone or another's reads as none (get). */
   async idsIn(workspace: string): Promise<string[] | undefined> {
-    if (!indexedHere.has(this.commits)) return undefined;
-    return (await this.namesIn(indexOf(workspace))).sort().reverse();
+    const unnamed = indexedHere.has(this.commits) ? [] : await unnamedHere.get(this.commits)?.catch(() => undefined);
+    if (unnamed === undefined) return undefined;
+    return [...new Set([...(await this.namesIn(indexOf(workspace))), ...unnamed])].sort().reverse();
   }
 
   /** Makes the index whole, once a process: every file with no name in any folder of the index (one made before it, or by
@@ -238,20 +264,39 @@ export class WorkspaceUploads implements UploadStore {
    *  whose file is gone is left: it reads as none, and one of a file being made may be there before its folder is. */
   async index(): Promise<void> {
     if (indexedHere.has(this.commits)) return;
+    const found = this.unnamed();
+    unnamedHere.set(this.commits, found);
+    try {
+      const unnamed = await found;
+      for (let at = 0; at < unnamed.length; at += INDEX_BATCH) {
+        await Promise.all(unnamed.slice(at, at + INDEX_BATCH).map(async (id) => {
+          const record = await this.kept(id);
+          if (record) await this.indexIn(id, record.workspace);
+        }));
+      }
+      indexedHere.add(this.commits);
+    } finally {
+      if (unnamedHere.get(this.commits) === found) unnamedHere.delete(this.commits);
+    }
+  }
+
+  /** Every file with no name in any folder of the index: lists alone, INDEX_BATCH folders at a time. */
+  private async unnamed(): Promise<string[]> {
     const folders = (await this.workspace.list(INDEX).catch((error: unknown) => {
       if (isWorkspaceError(error, "NOT_FOUND")) return [];
       throw error;
     })).filter((entry) => entry.kind === "dir");
-    const named = new Set<string>();
-    for (const folder of folders) for (const id of await this.namesIn(`${INDEX}/${folder.name}`)) named.add(id);
-    const unnamed = (await this.ids()).filter((id) => !named.has(id));
-    for (let at = 0; at < unnamed.length; at += INDEX_BATCH) {
-      await Promise.all(unnamed.slice(at, at + INDEX_BATCH).map(async (id) => {
-        const record = await this.kept(id);
-        if (record) await this.indexIn(id, record.workspace);
-      }));
-    }
-    indexedHere.add(this.commits);
+    const listed = async (): Promise<Set<string>> => {
+      const named = new Set<string>();
+      for (let at = 0; at < folders.length; at += INDEX_BATCH) {
+        const lists = await Promise.all(folders.slice(at, at + INDEX_BATCH).map((folder) => this.namesIn(`${INDEX}/${folder.name}`)));
+        for (const id of lists.flat()) named.add(id);
+      }
+      return named;
+    };
+    // A file made while these run names itself; at worst it is counted unnamed, and its record read once more.
+    const [ids, named] = await Promise.all([this.ids(), listed()]);
+    return ids.filter((id) => !named.has(id));
   }
 
   async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
@@ -266,8 +311,8 @@ export class WorkspaceUploads implements UploadStore {
         const file: UploadedFile = { file_id: uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
         const workspace = workspaceNow();
         try {
-          await this.write(`${file.file_id}/${BYTES}`, bytes);
-          await this.indexIn(file.file_id, workspace);
+          await this.folderFor(file.file_id, workspace);
+          await allSettled([this.write(`${file.file_id}/${BYTES}`, bytes), this.marksFolder(file.file_id)]);
           await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
         } catch (error) {
           await this.drop(file.file_id, workspace);
@@ -284,8 +329,8 @@ export class WorkspaceUploads implements UploadStore {
     const file = reservation(body, archilPathProblem);
     const workspace = workspaceNow();
     try {
-      await this.indexIn(file.file_id, workspace);
-      await this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace));
+      await this.folderFor(file.file_id, workspace);
+      await allSettled([this.write(`${file.file_id}/${RECORD}`, recordText(file, workspace)), this.marksFolder(file.file_id)]);
     } catch (error) {
       await this.drop(file.file_id, workspace);
       throw error;
@@ -403,6 +448,8 @@ export interface ArchilUploadsOptions {
    *  tried (default UPLOAD_WRITE_BUDGET_MS): a test's. */
   readonly backoff?: Backoff;
   readonly uploadWriteBudgetMs?: number;
+  /** Where a start's placing says its step marks (step-marks.ts): the server's log. None, and it says none. */
+  readonly log?: (line: string) => void;
 }
 
 /** What a start with files gets from placeRunFiles: its launch, saying its files are placed and naming its disk, and how
@@ -503,26 +550,68 @@ export function archilUploads(options: ArchilUploadsOptions) {
     /** The run's folder's parent on its disk, once the disk is resolved: what undo removes the run's folder from. */
     let runs: Workspace | undefined;
     let disk: { diskId: string; kind: "launch" | "agent" } | undefined;
+    /** The placing's step marks (step-marks.ts), said once it is done: a refused start says none. */
+    const steps: string[] = [];
+    const took = (step: string, startedAt: number, fields?: StepFields): void => stepMarks(runId, (line) => void steps.push(line))(step, startedAt, fields);
     // All of the placing (the records read, the run's disk, the marks, the copy) is one piece of work, raced against the
     // deadline: the start answers by then whatever a call to Archil is still waiting on.
     const work = (async () => {
       const uploads = (await here(false))!;
-      const files = await uploads.readyFiles(ids);
-      try {
+      // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
+      // is told, the records' first, so nothing of a refused start is still being made.
+      const diskAt = stepNow();
+      const [records, resolved] = await Promise.allSettled([
+        uploads.readyFiles(ids),
         // The claim's resolver, without the run (its row is not written yet): the disk then rides the launch, so every
         // claim of the run mounts this one.
-        disk = await runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs });
-      } catch (error) {
+        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), control: open.control, signal, availableMs: timeoutMs }),
+      ]);
+      if (records.status === "rejected") throw records.reason;
+      if (resolved.status === "rejected") {
+        const error: unknown = resolved.reason;
         throw refused(error instanceof ArchilClaimRefused ? error.message : signal.aborted ? `its disk was not ready: ${late}` : String((error as Error)?.message ?? error));
       }
+      const files = records.value;
+      disk = resolved.value;
       signal.throwIfAborted();
+      took("run.files.disk", diskAt);
       const runDisk = diskOf(open.settings, open.key, disk.diskId);
-      runs = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
-      await uploads.mark(ids, runId);
+      const runFolders = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
+      runs = runFolders;
+      // Beside the marks and the copy's look at what inputs/ holds, the run's folders are made from the top down, so each
+      // file's put lands at once on an Archil that makes no parent for a put (workspace/archil.ts #put). A folder already
+      // there is left as it is. They are only a head start: whatever they meet, each file's own write decides.
+      const folders = (async () => {
+        for (const dir of [runId, `${runId}/work`, `${runId}/work/${INPUTS_DIR}`]) {
+          if (signal.aborted) return;
+          await runFolders.mkdir(dir);
+        }
+      })().catch(() => undefined);
+      const readyAt = stepNow();
+      const marked = uploads.mark(ids, runId);
+      // No file is written before its marks are: a mark that fails refuses the start, as the copy's own failure does.
+      const ready = Promise.allSettled([marked, folders]).then(() => marked).then(() => took("run.files.ready", readyAt));
+      ready.catch(() => undefined);
       // Archil's own words for a failed write go to the runner log under this run's id.
       const tell = { runId, log: stderrLog, secrets: [open.key] };
       const backoff = options.backoff ?? ARCHIL_BACKOFF;
-      await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn: copying, signal, again: { after: (error, tries) => againAfter(error, tries, backoff), deadlineAt } });
+      const copyAt = stepNow();
+      /** The longest a file of this start waited for a copy slot (PLACE_CONCURRENCY), in ms. */
+      let waited = 0;
+      const turn = (copy: () => Promise<void>): Promise<void> => {
+        const asked = stepNow();
+        return copying(() => {
+          waited = Math.max(waited, stepNow() - asked);
+          return copy();
+        });
+      };
+      try {
+        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: (error, tries) => againAfter(error, tries, backoff), deadlineAt }, ready });
+      } finally {
+        // Settled before the placing is, so no folder lands after an undo.
+        await ready.catch(() => undefined);
+      }
+      took("run.files.copy", copyAt, { count: files.length, waited: Math.round(waited) });
     })();
     /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. */
     const undo = async (): Promise<void> => {
@@ -546,6 +635,10 @@ export function archilUploads(options: ArchilUploadsOptions) {
       await undo();
       throw error instanceof ApiError ? error : refused(String((error as Error)?.message ?? error));
     }
+    // A log that throws is never the start's failure (step-marks.ts): the files are placed, and the caller needs the undo.
+    try {
+      for (const line of steps) options.log?.(line);
+    } catch {}
     const launchDisk: LaunchDisk = launch.archilDisk ?? { diskId: disk!.diskId, kind: disk!.kind };
     return { launch: { ...launch, archilDisk: launchDisk, filesPlaced: true }, undo };
   }
