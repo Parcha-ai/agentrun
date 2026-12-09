@@ -26,7 +26,8 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { computerForClaim, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
-const { childLoops } = await import("../dist/runner/run-child-host.js");
+const { childLoop, childLoops } = await import("../dist/runner/run-child-host.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
@@ -115,4 +116,50 @@ test("a Mode 2 claim reads its run's disk at Archil while its runner still makes
     }
   }, "the claim's Archil keys released", 10_000);
   assert.match(released.message, /released/);
+});
+
+test("a Mode 2 claim handed back before its inputs releases the early disk read", { timeout: 15_000 }, async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "archil-claim-handback-"));
+  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  t.after(async () => {
+    await store.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+  await store.agents.create({ id: AGENT, name: "Early" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: [] } });
+  await putSealedKey(store, SEAL_KEY, "ANTHROPIC_API_KEY", "fake-test-key-archil-handback-model");
+  await saveArchilSettings(store, DISK);
+  await storeAgentDisk(store, AGENT, { diskId: DISK.diskId });
+  await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-archil-claim-handback"));
+  await store.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  const claim = await store.claim(RUN, "runner-a", { leaseMs: 60_000 });
+  assert.ok(claim);
+
+  const control = archilControlFetch({ region: DISK.region, strict: true, disks: [{ id: DISK.diskId, name: "agent-disk" }] });
+  const { promise: diskReady, resolve: readDisk } = Promise.withResolvers();
+  const deps = {
+    data, store, sealKey: SEAL_KEY, env: { AGENTRUN_TELEMETRY: "0" }, routeOf,
+    computerForClaim: async () => { throw new Error("the computer must not start"); },
+    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
+    makeArchilDisk: (options) => {
+      readDisk(options);
+      return new FakeArchilDisk();
+    },
+  };
+  const slots = { take: async () => { await diskReady; return undefined; } };
+  const loop = childLoop({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {} }, slots, {
+    signal: new AbortController().signal, journal: (current) => store.journal(current), flush: async () => {},
+    delivered: Promise.resolve(), redact: heldRedactor((text) => text),
+  }, undefined);
+  assert.deepEqual(await loop.start(claim), { state: "interrupted", unstarted: true });
+  const diskOptions = await diskReady;
+  const released = await until(() => {
+    try {
+      diskOptions.key();
+      return false;
+    } catch (error) {
+      return error;
+    }
+  }, "the abandoned claim's Archil key released", 2_000);
+  assert.match(released.message, /released/);
+  assert.deepEqual(control.requests.map((request) => request.method), ["GET"]);
 });
