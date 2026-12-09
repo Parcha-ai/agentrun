@@ -678,11 +678,17 @@ async function relayedSend(host: ToolHost, args: Record<string, unknown>, callId
   const question = { to: letter.to, cc: letter.cc, subject: letter.subject, text: letter.text, in_reply_to: letter.inReplyTo ?? null };
   const runner = held();
   let verdict: HostVerdict;
-  if (runner && !host.sealKey) verdict = await runner.emailSend({ call_id: callId, ...question });
-  else {
-    const runId = host.where.ref.id;
-    const run = await host.store!.runs.get(runId);
-    verdict = run ? await emailSendOf(host.store!.settings, undefined)({ kind: "email_send", run_id: runId, agent_id: run.agentId, ...question }, `${runId}:${callId}`) : { unjudged: "the run's row could not be read" };
+  try {
+    if (runner && !host.sealKey) verdict = await runner.emailSend({ call_id: callId, ...question });
+    else {
+      const runId = host.where.ref.id;
+      const run = await host.store!.runs.get(runId);
+      verdict = run ? await emailSendOf(host.store!.settings, undefined)({ kind: "email_send", run_id: runId, agent_id: run.agentId, ...question }, `${runId}:${callId}`) : { unjudged: "the run's row could not be read" };
+    }
+  } catch {
+    // The relay itself could not be asked (the runner's channel, the store): not delivered, and the run ends so, as a
+    // host that could not be reached does. Its error's words are not given: they can name this server's own state.
+    verdict = { unjudged: "the relay could not be asked" };
   }
   if ("keep" in verdict) return forModel(emailText({ sent: true, ...(verdict.message_id ? { message_id: verdict.message_id } : {}) }));
   if ("refused" in verdict) {

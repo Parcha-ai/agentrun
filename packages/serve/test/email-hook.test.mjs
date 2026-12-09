@@ -126,6 +126,18 @@ test("where the server sends its mail is read at each call, and a row that can't
   assert.equal(opened, 0, "no account was opened");
 });
 
+test("a relay that can't be asked is not delivered and stops the run, the platform's, never an ordinary error", async () => {
+  const { bindEmail } = await import("../dist/email/tools.js");
+  const hostMode = { get: async () => ({ v: 1, judged: false, relay: true, email: true }) };
+  const host = { where: { ref: { id: "run_1" }, root: "/nowhere", work: "/nowhere" }, env: {}, install: () => {}, sealKey: randomBytes(32), store: { settings: hostMode, sealedKeys: { get: async () => undefined }, runs: { get: async () => { throw new Error("the store is down: secret-ish detail"); } } }, redact: (text) => text };
+  const { tools: [send] } = await bindEmail("email_send", host);
+  const answered = await send.execute({ to: ["ana@example.com"], subject: "Hi", text: "Hello." }, { callId: "call_1" });
+  assert.equal(answered.isError, true);
+  const said = JSON.stringify(answered.output);
+  assert.match(said, /not sent: this server's host could not deliver it \(the relay could not be asked\)/);
+  assert.doesNotMatch(said, /secret-ish detail/, "the error's own words are never given");
+});
+
 // Through the server ------------------------------------------------------------------------------------------------
 
 /** A server with an email hook whose host answers each try with `reply(res, sent, n)`, on the faux email model, email_send
