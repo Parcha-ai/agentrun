@@ -10811,11 +10811,15 @@ class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_max_tools: int
 
 
-class FeaturesWebhooks(TypedDict):
+class _FeaturesWebhooksRequired(TypedDict):
     routes: bool
     events: list[Literal["run.needs_input", "run.ended", "trigger.failed"]]
     signing: Literal["standard-webhooks/v1"]
     at_rest: Literal["sealed"]
+
+
+class FeaturesWebhooks(_FeaturesWebhooksRequired, total=False):
+    env: bool
 
 
 class FeaturesWorkspaces(TypedDict):
@@ -14173,7 +14177,7 @@ class GetWebhookResponseObject2(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: GetWebhookResponseObject2Disabled | None
     updated_at: str
 
@@ -14198,7 +14202,7 @@ class RotateWebhookSecretResponse(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: RotateWebhookSecretResponseDisabled | None
     updated_at: str
     signing_secret: str
@@ -14220,7 +14224,7 @@ class SaveWebhookResponseObject1(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject1Disabled | None
     updated_at: str
 
@@ -14234,7 +14238,7 @@ class SaveWebhookResponseObject21(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject21Disabled | None
     updated_at: str
     signing_secret: str
@@ -14249,7 +14253,7 @@ class SaveWebhookResponseObject22(TypedDict):
     configured: Literal[True]
     url: str
     secret: SecretMeta
-    signing: Literal["sealed", "unreadable"]
+    signing: Literal["sealed", "unreadable", "env"]
     disabled: SaveWebhookResponseObject22Disabled | None
     updated_at: str
     note: str

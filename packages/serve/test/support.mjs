@@ -150,6 +150,9 @@ export const launchHookCanary = (canary) => (assert.ok(canary.length <= 43, cana
  *  canary: a PEM reader skips the text before the key's first line, so the canary leads it. */
 export const relaySigningCanary = (canary) => `${canary}\n${generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })}`;
 export const LAUNCH_HOOK_URL = { AGENTRUN_LAUNCH_HOOK_URL: `${NO_SLACK}/firings` };
+/** For a test that sets every launcher secret: the outbound webhook's URL a start needs beside its secret (the same port
+ *  nothing answers), its secret made as the launch hook's is (launchHookCanary). */
+export const WEBHOOK_URL = { AGENTRUN_WEBHOOK_URL: `${NO_SLACK}/messages` };
 
 // No test reaches a box provider: the boxes the environment running the suite lists are not the tests'. A server here,
 // or one a test starts in a process of its own, probes none, Docker included (on by default when AGENTRUN_BOXES is not

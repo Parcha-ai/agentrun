@@ -1713,6 +1713,7 @@ export type Features = {
     events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
+    env?: boolean;
   };
   workspaces?: {
     header: "AgentRun-Workspace";
@@ -8885,7 +8886,7 @@ export type GetWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8910,7 +8911,7 @@ export type RotateWebhookSecretResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8927,7 +8928,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8937,7 +8938,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
@@ -8948,7 +8949,7 @@ export type SaveWebhookResponse = {
   configured: true;
   url: string;
   secret: SecretMeta;
-  signing: "sealed" | "unreadable";
+  signing: "sealed" | "unreadable" | "env";
   disabled: {
     at: string;
     reason: string;
