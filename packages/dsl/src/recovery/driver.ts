@@ -1129,15 +1129,21 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
     },
     wrapEffect(run: (params: RecoveryEffectParams) => Promise<unknown>): NonNullable<WorkflowDeps["runEffect"]> {
       /** Take back a read's admission (`journal.retract`), with the outside calls it kept as the note's evidence, once per
-       *  effect. Its attempt clock goes with it in the same commit, so the read that runs again is a new attempt with a
-       *  deadline of its own, and no process can end between the two. */
+       *  admission. It decides at its turn on the commit chain: an effect already gone, or completed (its receipt landed
+       *  first, as when a deadline fires while the receipt is written), is left as it is. Its attempt clock goes in the
+       *  same commit, so the read that runs again is a new attempt with a deadline of its own, and no process can end
+       *  between the two. */
       const retract = (id: string, label: string, why: string): Promise<void> => {
         const started = retracting.get(id);
         if (started) return started;
-        queued.delete(id);
-        delete snapshot.clocks[`attempt:${id}`];
-        const write = writeOf();
-        const done = persist(() => { const calls = journal.effect(id)?.calls; return journal.retract!(id, { id, label, why, ...(calls?.length ? { calls } : {}) }, write.state, write.parts); });
+        const done = persist(async () => {
+          const known = journal.effect(id);
+          if (!known || known.status === "completed") return;
+          queued.delete(id);
+          delete snapshot.clocks[`attempt:${id}`];
+          const write = writeOf();
+          await journal.retract!(id, { id, label, why, ...(known.calls?.length ? { calls: known.calls } : {}) }, write.state, write.parts);
+        });
         retracting.set(id, done);
         return done;
       };
@@ -1155,7 +1161,11 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
         const retractable = params.readOnly === true && journal.retract !== undefined;
         // A read changed nothing outside the run: an earlier process that ended mid-read leaves nothing to reconcile, so
         // its admission is taken back and the read runs again. A write is refused until the host reconciles it.
-        if (retractable && existing && existing.argsHash === argsHash && existing.status !== "completed") await retract(id, String(params.node.label), "resumed: the previous process ended mid-read");
+        if (retractable && existing && existing.argsHash === argsHash && existing.status !== "completed") {
+          await retract(id, String(params.node.label), "resumed: the previous process ended mid-read");
+          // The read is admitted again below, under the same id: that admission is retracted on its own if it is cut.
+          retracting.delete(id);
+        }
         else if (existing) {
           if (existing.argsHash !== argsHash) throw failure("FROZEN_INPUT_CHANGED", "Recovered effect arguments changed");
           if (existing.status !== "completed") throw failure("FROZEN_EFFECT_UNKNOWN", `Reconcile ${id} before resuming; it will not be repeated`);
@@ -1211,7 +1221,9 @@ export async function openRecovery(store: RecoveryStore, workflow: Workflow, opt
           // makes is kept on its record as it ends, on the driver's commit chain, so a process killed mid-effect keeps the
           // calls it made and a commit that fails is the run's failure, which aborts the effect at once.
           const calls: unknown[] = [];
-          const keep = (record: unknown) => { calls.push(record); const held = [...calls]; persist(() => journal.called(id, held)).catch(() => undefined); };
+          // A read whose retraction started has no admission to record on: what it reports after (a stopped call, from its
+          // abort handler) stays with the dispatch, and the retraction's note holds what was kept before.
+          const keep = (record: unknown) => { calls.push(record); if (retracting.has(id)) return; const held = [...calls]; persist(() => journal.called(id, held)).catch(() => undefined); };
           let value: unknown;
           try { value = await run({ ...params, signal, call: keep, effect: { id, argsHash } }); }
           catch (error) {

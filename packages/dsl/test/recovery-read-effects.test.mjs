@@ -189,3 +189,46 @@ test('a collecting map under recovery collects an item whose read its deadline c
     assert.deepEqual((await held(store, workflow)).effects.filter((effect) => effect.status !== 'completed'), [], 'nothing left unknown');
   }
 });
+
+const collecting = (deadline_s = 0.05) => ({ v: 2, name: 'each', schemas: SCHEMAS, input: { schemaId: 'In' }, output: { schemaId: 'Out', path: 'final' },
+  root: { node: 'chain', steps: [{ node: 'map', label: 'each', itemsPath: 'docs', as: 'pages', maxConcurrency: 2, onItemFailure: 'collect', failedAs: 'missed', body: pages({ args: { path: '{item}' }, deadline_s }) }, finish] } });
+
+test('a read a resume retracted and admitted again is retracted again when its new attempt is cut: the map collects it', async () => {
+  const workflow = collecting(5);
+  const input = { docs: ['a.pdf', 'slow.pdf'] };
+  const store = unlocked(); let hold;
+  const first = await openRecovery(store, workflow, { key: KEY });
+  const dying = runWorkflow(workflow, input, withRecovery(first, { effectOf: readsOnly, runEffect: ({ input: args }) => (args.path === 'slow.pdf' ? new Promise((resolve) => { hold = resolve; }) : Promise.resolve({ pages: 1 })) }));
+  while (!hold) await new Promise((resolve) => setImmediate(resolve));
+  // The next process: the read left unknown is retracted and admitted again, and this attempt is cut by a stop.
+  const stop = new AbortController();
+  const resumed = run(store, workflow, { effectOf: readsOnly, signal: stop.signal, runEffect: ({ input: args, signal }) => (args.path === 'slow.pdf'
+    ? new Promise((_resolve, reject) => { setTimeout(() => stop.abort(new Error('stopped')), 20); signal.addEventListener('abort', () => reject(signal.reason), { once: true }); })
+    : Promise.resolve({ pages: 1 })) }, { input });
+  await assert.rejects(resumed);
+  const journal = await held(store, workflow);
+  assert.deepEqual(journal.effects.filter((effect) => effect.status !== 'completed'), [], 'the second admission was retracted too');
+  hold({ late: true }); await assert.rejects(dying); await first.close();
+});
+
+test('a read that reports its stopped call from its abort handler, after its retraction started, does not fail the run', async () => {
+  const store = memoryStore();
+  const out = await run(store, collecting(), { effectOf: readsOnly, runEffect: ({ input: args, signal, call }) => (args.path === 'slow.pdf'
+    ? new Promise((_resolve, reject) => signal.addEventListener('abort', () => { call({ stopped: true }); setTimeout(() => reject(signal.reason), 10); }, { once: true }))
+    : Promise.resolve({ pages: 1 })) }, { input: { docs: ['a.pdf', 'slow.pdf'] } });
+  assert.equal(out.status, 'complete');
+  assert.equal(out.state.missed.length, 1);
+  assert.deepEqual((await held(store, collecting())).effects.filter((effect) => effect.status !== 'completed'), [], 'nothing left unknown');
+});
+
+test('a deadline that fires while a read\'s receipt is being written leaves the receipt and fails nothing', async () => {
+  // A store slow to take the slow read's completion: its deadline fires while the receipt is written.
+  let record;
+  const backend = { acquire: async () => async () => {}, read: async () => record && structuredClone(record), write: async (next) => {
+    if (next.effects.some((effect) => effect.status === 'completed' && /items\/1/.test(effect.id))) await new Promise((resolve) => setTimeout(resolve, 150));
+    record = structuredClone(next);
+  } };
+  const store = { open: (bound) => openJournal(backend, bound) };
+  const out = await run(store, collecting(0.1), { effectOf: readsOnly, runEffect: ({ input: args }) => (args.path === 'slow.pdf' ? new Promise((resolve) => setTimeout(() => resolve({ pages: 2 }), 40)) : Promise.resolve({ pages: 1 })) }, { input: { docs: ['a.pdf', 'slow.pdf'] } });
+  assert.equal(out.status, 'complete', 'the driver did not fail on a retraction of a completed receipt');
+});
