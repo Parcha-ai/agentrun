@@ -1,4 +1,4 @@
-// A run's main artifact (GRE-5884): the one deliverable a console shows first, named by what travels with the agent (its
+// A run's main artifact: the one deliverable a console shows first, named by what travels with the agent (its
 // output schema's x-artifact, its workflow's artifact or report node, else its answer), never guessed from a file's name.
 // The run's read serves it as result.artifact (openapi artifact/1); the run's own read also looks for its file.
 import assert from "node:assert/strict";

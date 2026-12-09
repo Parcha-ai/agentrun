@@ -1,4 +1,4 @@
-// A run's main artifact (GRE-5884): the one deliverable a console shows first, a report or one of the run's files, named
+// A run's main artifact: the one deliverable a console shows first, a report or one of the run's files, named
 // by what travels with the agent, never guessed from a file's name. An agentic agent's output schema names the field in
 // `x-artifact` (built as `x-carried` is: a root keyword, checked at save); without it, its first Markdown field is the
 // report. A workflow's terminal `artifact` node leaves its file at the output's `artifact`, a `report` node its text at
