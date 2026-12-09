@@ -132,7 +132,7 @@ describe("starting a race: an agent and a run of it per lane", () => {
       { name: "write", available: true, harnesses: ["pi", "codex", "claude-agent"] },
       { name: "web_search", available: false, reason: "No key.", harnesses: ["pi"] },
       { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
-      { name: "browser", available: true, harnesses: ["pi"] },
+      { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
     ]);
     // Places not read: the runner's tools, no shell.
     expect(laneKit("pi", offers, null, null)).toEqual({ tools: ["read", "write", "browser"] });
@@ -156,7 +156,7 @@ describe("starting a race: an agent and a run of it per lane", () => {
       { name: "read", available: true, harnesses: ["pi", "codex"] },
       { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
       { name: "bash_background", available: true, sandbox_only: true, harnesses: ["pi"] },
-      { name: "browser", available: true, harnesses: ["pi"] },
+      { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
     ]);
     const none = (shell: string) => [{ kind: "none", providers: [], shell }] as unknown as ComputerKindView[];
     const runner: Places = { modes: ["runner", "sandbox"], boxes: [{ id: "modal", available: true }], defaultPlace: { mode: "runner" } };
