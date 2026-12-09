@@ -536,6 +536,11 @@ export type RunSummary = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  paid_calls_refused?: Array<{
+    provider: string;
+    allowance: "none" | "short" | null;
+    calls: number;
+  }>;
   effort?: Effort;
   error?: RunError | null;
   learning?: {
@@ -880,6 +885,11 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  paid_calls_refused?: Array<{
+    provider: string;
+    allowance: "none" | "short" | null;
+    calls: number;
+  }>;
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;

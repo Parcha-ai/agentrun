@@ -1266,6 +1266,7 @@ __all__ = [
     "RunNativeUsage",
     "RunNativeUsageReflectionItem",
     "RunNativeUsageTask",
+    "RunPaidCallsRefusedItem",
     "RunPending1",
     "RunPending2",
     "RunPending3",
@@ -1305,6 +1306,7 @@ __all__ = [
     "RunSummaryNativeUsage",
     "RunSummaryNativeUsageReflectionItem",
     "RunSummaryNativeUsageTask",
+    "RunSummaryPaidCallsRefusedItem",
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
@@ -3809,6 +3811,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    paid_calls_refused: list[RunSummaryPaidCallsRefusedItem]
     effort: Effort
     error: RunError | None
     learning: RunSummaryLearning | None
@@ -4080,6 +4083,12 @@ class RunSummaryFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
+
+
+class RunSummaryPaidCallsRefusedItem(TypedDict):
+    provider: str
+    allowance: Literal["none", "short"] | None
+    calls: int
 
 
 Effort: TypeAlias = "Literal[\"low\", \"medium\", \"high\"]"
@@ -7229,6 +7238,7 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    paid_calls_refused: list[RunPaidCallsRefusedItem]
     tool_quotas: list[RunToolQuotasItem]
     cap_pricing: Literal["expected"]
     raises: Literal["never"]
@@ -7402,6 +7412,12 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
+
+
+class RunPaidCallsRefusedItem(TypedDict):
+    provider: str
+    allowance: Literal["none", "short"] | None
+    calls: int
 
 
 class _RunToolQuotasItemRequired(TypedDict):

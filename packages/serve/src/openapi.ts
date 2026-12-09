@@ -4872,6 +4872,20 @@ const RUN_FIELDS: Record<string, Json> = {
     description: "How many of the run's tool calls its spend cap's wrap-up refused, each call once: once what the run keeps back to answer no longer fits under `max_cost_usd`, every tool call its model makes is refused, unrun, and the model answers. 0 for a run with no cap or never near it. Its end-of-run learning turn's calls are not counted. Sent with `stopped_for`.",
     "x-agentrun-serve": "stoppedfor/1",
   },
+  paid_calls_refused: {
+    type: "array",
+    description: "The paid tool calls the run went on without, on a run started with `raises: \"never\"`: each a call of the agent's own that its cap had no room for, answered to the agent in words that say so (nothing sent, nothing charged), after which the run went on. One item per provider and what its allowance lacked, in the order each was first refused, each call once (a replay is the same call); its end-of-run learning turn's calls are not counted. These calls are no wind-down for the cap: `stopped_for` and `budget_refused_calls` never count them. Empty for every other run: one that may be raised pauses at its cap (`pending.kind` `budget`) instead, and a workflow run or a pane keeps none. Sent on the run read by a server that keeps it (`paidrefused/1`); absent from an earlier one's answer and from list items.",
+    items: {
+      type: "object",
+      required: ["provider", "allowance", "calls"],
+      properties: {
+        provider: { type: "string", description: "Who charges for the calls: the provider its allowance names, else the call's own (`monid`, `fal`, an MCP server)." },
+        allowance: { oneOf: [{ enum: ["none", "short"] }, { type: "null" }], description: "What its allowance lacked: `none`, the run has no allowance for this provider (`limits.allowances`) and its budget outside them had too little left; `short`, its allowance had too little left; null, no allowance was in it, only the run's budget had too little left." },
+        calls: { type: "integer", minimum: 1, description: "How many of its calls were refused, each once." },
+      },
+    },
+    "x-agentrun-serve": "paidrefused/1",
+  },
 };
 /** What a run waits on, one field for every kind, told apart by `kind`: a question it asked a person, or a tool call
  *  that waits for approval. */
