@@ -19,7 +19,8 @@ async function gatewayFor(send) {
         ...(body ? { body } : {}),
       });
       response.writeHead(answer.status, Object.fromEntries(answer.headers));
-      response.end(Buffer.from(await answer.arrayBuffer()));
+      if (answer.body) for await (const chunk of answer.body) response.write(Buffer.from(chunk));
+      response.end();
     } catch (error) {
       response.writeHead(500, { "content-type": "text/plain" });
       response.end(error instanceof Error ? error.message : String(error));
