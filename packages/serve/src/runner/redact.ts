@@ -594,6 +594,24 @@ export function carriedRecordCut(redact: Pick<HeldRedact, "carried">, runId: str
   };
 }
 
+/** A pane's session-file text (a piece of a CLI's JSONL transcript, as the mirror journals it: whole lines) cut of `cut`'s
+ *  values before it is journaled, so neither the journal at rest nor any reader of it holds them, and the file the next
+ *  claim restores from it still parses (both CLIs resume such a file: GRE-5936). Line by line: a line the cut leaves as
+ *  it is stays byte for byte; one it changes is read as JSON and each string in it cut (cutDeep), so a string the cut
+ *  takes whole becomes "[redacted]" and the line stays JSON; a line that is no JSON is cut as text. */
+export function cutSessionText(text: string, cut: Redact): string {
+  return text.split("\n").map((line) => {
+    if (line === "" || cut(line) === line) return line;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return cut(line);
+    }
+    return JSON.stringify(cutDeep(parsed, cut));
+  }).join("\n");
+}
+
 /** The variable a run's own process is told the names of the run's carried keys in (comma-separated): their values
  *  come to it with the claim's other keys (run-child-host.ts handedKeys), never on this variable. */
 export const CARRIED_NAMES_ENV = "AGENTRUN_CARRIED_KEYS";

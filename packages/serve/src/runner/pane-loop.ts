@@ -68,7 +68,7 @@ import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type Pan
 import { RUN_ENDED, SESSION_GONE } from "./codex-front.js";
 import { PANE_STATE, PANE_STATE_BUDGET, PANE_STATE_CEILING, paneDriverOf, ROLLOUT, type PaneHost, type PaneSession } from "./pane-drivers.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
-import { holdClaimed, mustHold } from "./redact.js";
+import { cutSessionText, holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
@@ -845,10 +845,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 stateSaid = [];
               }
             };
+            // A piece of a session file cut of every value carried for the run before it is journaled (redact.ts
+            // cutSessionText): its granted 1Password values among them (paneSecrets' carry), so the journal at rest and
+            // every reader of it (the timeline, a restore) hold none raw. Read at each tick: a value granted since is cut
+            // from then on, and prime() carries every granted value before the claim serves anything.
+            const rolloutText = (text: string): string => {
+              const carried = deps.redact.carried(claim.runId);
+              return carried ? cutSessionText(text, carried) : text;
+            };
             // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
             mirror = (drain = false) => {
               const attempt = mirroring.catch(() => undefined).then(async () => {
-                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { under: sessions, keep: driver.keep, drain });
+                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text: rolloutText(text) }), { under: sessions, keep: driver.keep, drain });
                 await snap();
               });
               mirroring = attempt;
