@@ -6666,6 +6666,7 @@ export type GetRunTraceResponse = {
     parent_id: string | null;
     name: string;
     agent_label: string | null;
+    tier?: string;
     started_at: Timestamp;
     ended_at: string | null;
     status: "ok" | "failed" | "refused" | "interrupted" | "waiting" | "running";

@@ -351,6 +351,8 @@ await browser.reconcile(harness, () => true, context);   // settles what a dead 
 // A conversation selects the extension and writes its BrowserConfig in its creating commit (`browser.docs.Config`);
 // when it ends: `await browser.release(conversation, "close", context)`.
 // Before `harness.close()`: `await browser.drain(harness, context)`, so the releases reach the provider.
+// Handing the tools to a harness that renders no extension section (a CLI agent whose system prompt you write):
+// `browser.section(toolNames)` is the same prompt text, undefined when none of the names is the browser's.
 ```
 
 `createBrowserExtension` takes no key and sends nothing anywhere but the provider you give it. The options:

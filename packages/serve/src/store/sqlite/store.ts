@@ -31,8 +31,8 @@ import {
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
-import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, undelivered, type FiringRecord } from "../trigger-firing-state.js";
-import { linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, startRecordedFiring } from "../trigger-firings.js";
+import { awaitsHost, FIRING_COLUMNS, firingOf, firingStateOf, holdsRoom, reopensRun, settledFiringTime, type FiringRecord } from "../trigger-firing-state.js";
+import { deliverable, linkConversation, recordFiring, recordStartedFiring, retireDeliveriesTo, skipDelivery, startRecordedFiring, writeDelivery } from "../trigger-firings.js";
 
 /** The run a launch body is made from (Runs.madeFrom): the run whose input it replays (`replay.of`) or audits (`audit.of`). */
 const madeOf = (body: unknown): string | undefined => {
@@ -1550,19 +1550,20 @@ class SqliteStore implements Store {
         }),
       pending: async () =>
         (await db.all<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0)) ORDER BY at, ${d.firingOrder}`)).map(firingOf),
-      message: async ({ triggerId, key, conversation }, runId, command, bound, launchSealed) => {
+      message: async (firing, runId, command, bound, launchSealed) => {
         const sent = await db.transaction(async (tx) => {
+          const { triggerId, key, conversation } = firing;
           const at = now();
+          const admittedAt = firing.admittedAt ?? at;
           await d.lockRow(tx, "triggers", "id", triggerId);
-          const firing = await tx.get<{ n: number }>(`SELECT 1 AS n FROM trigger_firings WHERE trigger_id = ? AND key = ? AND ${undelivered}`, triggerId, key, runId);
-          if (!firing) return undefined;
+          const eligible = await tx.get<{ n: number }>(`SELECT 1 AS n FROM trigger_firings WHERE trigger_id = ? AND key = ? AND ${deliverable}`, triggerId, key, runId, admittedAt);
+          if (!eligible) return undefined;
           if (conversation !== undefined) await refuseConversationMoved(tx, triggerId, conversation, runId);
           const waiting = (await tx.get<{ n: number }>(
             `SELECT COUNT(*) AS n FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${d.jsonText(readableJson(d, "body"), ["origin", "trigger_id"])} = ?`, runId, triggerId,
           ))!.n;
-          const clear = "retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0";
           if (waiting >= bound.max) {
-            await tx.run(`UPDATE trigger_firings SET status = 'skipped', reason = ?, ${clear} WHERE trigger_id = ? AND key = ?`, bound.reason, triggerId, key);
+            await skipDelivery(tx, firing, bound.reason);
             return { skipped: bound.reason };
           }
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
@@ -1572,7 +1573,7 @@ class SqliteStore implements Store {
           if (!row) throw new RunFinal(runId);
           // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
-          await tx.run(`UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, ${clear} WHERE trigger_id = ? AND key = ?`, runId, triggerId, key);
+          await writeDelivery(tx, firing, runId, admittedAt);
           await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", at, triggerId);
           return { sent: true as const, commandId: row!.id };
         });
@@ -2253,11 +2254,7 @@ class SqliteStore implements Store {
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
-            const sent = await tx.runCounted(
-              `UPDATE trigger_firings SET status = 'sent', run_id = ?, reason = NULL, retry_at = NULL, waits_on = NULL, payload = NULL, attrs = NULL, attempts = 0 WHERE trigger_id = ? AND key = ? AND ${undelivered}`,
-              runId, firing.triggerId, firing.key, runId,
-            );
-            if (sent === 0) throw new FiringMoved(firing.triggerId, firing.key);
+            await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
           return commandOf(row!);

@@ -210,7 +210,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   let result: ExecResult;
   try {
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
-    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;
@@ -420,7 +420,7 @@ export async function pushBranch(options: PushOptions): Promise<PushAnswer> {
       runIn = localWorkspace(made);
       src = "git";
     }
-    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? ""], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? ""], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
     return { ok: false, text: `Nothing was pushed: the push could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}` };

@@ -916,3 +916,51 @@ test("template apply --grant names each MCP tool to grant, added to a --body's g
   assert.match(help.out, /--grant mcp:<toolkit>\/<tool>/);
   assert.match(help.out, /--grant-all/);
 });
+
+// `runs stop`: the server answers with the run as it reads when the stop is taken, and the runner applies it a few seconds
+// later, so a stopped turn's answer said `working`. The CLI reads the run until it settles (10 s at most) and prints that.
+const RUN = "01a25ada-d13c-7000-82d1-b1afb33ea354";
+const stopAnswer = (status = "working", stopped = true) => [200, "application/json", JSON.stringify({ run_id: RUN, stopped, status, state: "idle" })];
+const runRead = (status, state = "idle") => [200, "application/json", JSON.stringify({ run_id: RUN, status, state })];
+const stopTarget = async (t, reads) => {
+  const { env } = scratch(t);
+  let read = 0;
+  const server = await listener(t, (request) => (request.method === "POST" ? stopAnswer() : reads[Math.min(read++, reads.length - 1)]));
+  return { server, target: { ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") } };
+};
+
+test("runs stop prints the status the run settles on, read until it leaves working: input_required for a run that takes messages", async (t) => {
+  const { server, target } = await stopTarget(t, [runRead("working", "busy"), runRead("working"), runRead("input_required")]);
+  const done = await run(target, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "input_required", state: "idle" });
+  assert.deepEqual(server.requests.map((one) => [one.method, one.url]), [["POST", `/v2/runs/${RUN}/stop`], ...Array(3).fill(["GET", `/v2/runs/${RUN}`])]);
+});
+
+test("runs stop on a TUI pane's run prints cancelled, a failed read read again", async (t) => {
+  const { target } = await stopTarget(t, [[500, "application/json", '{"error":{"code":"internal","message":"x"}}'], runRead("cancelled")]);
+  const done = await run(target, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.equal(done.err, "");
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "cancelled", state: "idle" });
+});
+
+test("runs stop with no turn stopped prints the server's answer as it came, and reads nothing more", async (t) => {
+  const { env } = scratch(t);
+  const server = await listener(t, () => stopAnswer("completed", false));
+  const done = await run({ ...env, AGENTRUN_BASE_URL: server.base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") }, ["runs", "stop", RUN]);
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: false, status: "completed", state: "idle" });
+  assert.equal(server.requests.length, 1);
+});
+
+test("runs stop prints status stopping when the run is still working after 10 s", { timeout: 30_000 }, async (t) => {
+  const { server, target } = await stopTarget(t, [runRead("working", "busy")]);
+  const began = Date.now();
+  const done = await run(target, ["runs", "stop", RUN]);
+  const took = Date.now() - began;
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { run_id: RUN, stopped: true, status: "stopping", state: "idle" });
+  assert.ok(took >= 10_000 && took < 15_000, `bounded at about 10 s: ${took} ms`);
+  assert.ok(server.requests.length > 10, `read every 250 ms or so: ${server.requests.length}`);
+});

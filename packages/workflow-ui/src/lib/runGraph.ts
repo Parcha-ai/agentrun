@@ -354,9 +354,9 @@ export function elapsed(msTotal: number) {
   return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
 
-/** The run's elapsed time: the server's total as read, and, while the run goes, the time since that read (the browser's
- *  clock never compared with the server's). */
+/** The run's elapsed time: the server's total as read, and, until the run ends, the time since that read (the browser's
+ *  clock never compared with the server's). A paused run's clock goes on: the server's total counts the pause. */
 export const elapsedNow = (g: RunGraph, readAt: number, now: number) => {
   const base = g.totals.elapsed_ms ?? (Date.parse(g.run.endedAt ?? "") || readAt) - Date.parse(g.run.startedAt);
-  return isFinal(g.run.status) || g.run.paused ? base : base + Math.max(0, now - readAt);
+  return isFinal(g.run.status) ? base : base + Math.max(0, now - readAt);
 };
