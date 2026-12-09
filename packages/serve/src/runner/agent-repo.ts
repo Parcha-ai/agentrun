@@ -23,6 +23,10 @@
 //     goes last, so a copy cut short leaves a .git git does not take for a repository, which the next pane is told of.
 // A clone that fails never stops the pane: its session starts, and its first thread is told why.
 //
+// EXPERIMENTAL, on a workspace disk with a mirror of the repository (repo-mirror.ts): the clone borrows from the mirror
+// instead (git's alternates at /ws/<mirror>/objects, which every pane reads), with no token, and a push's private copy
+// borrows from the server's own mount of the same mirror (borrowedMirror), never from a path the agent wrote.
+//
 // The push (pushBranch), when the agent asks (pane-mcp.ts push_branch): the workspace's HEAD pushed to
 // refs/heads/<branch> (the current branch's own name unless one is given), never to the repository's default branch.
 // git never runs with a token in the agent's .git: the objects, refs, packed-refs and HEAD are copied into a bare
@@ -35,7 +39,7 @@
 // The pull request (openPullRequest), EXPERIMENTAL: GitHub's REST API (github-pull-request.ts openPull) with the App's
 // token for the repository, pull requests write alone, for a branch a push of this claim made.
 import { randomUUID } from "node:crypto";
-import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
+import { ARCHIL_TOOL_UID, WORKSPACE_VIEW } from "@parcha/agentrun-computer";
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +50,23 @@ import { localFolderOf, localWorkspace, localWriter } from "../workspace/local.j
 import { isWorkspaceError, type ExecResult, type Workspace } from "../workspace/workspace.js";
 import type { GithubAppMint } from "./mcp-github.js";
 import { CHECKOUT_MS, checkoutEnv, GIT_CALLS, tail } from "./pr-checkout.js";
+
+/** Where a clone's or a push's exec mounts the workspace's mirror: /mnt/archil/<MIRROR_MOUNT>. */
+const MIRROR_MOUNT = "mirror";
+
+/** The mirror (a key from the disk's root) the workspace's repository borrows from, read from its
+ *  .git/objects/info/alternates: only a line that is exactly /ws/<one of repo-mirror.ts's keys for `repo`>/objects. The
+ *  agent writes that file, so any other line names nothing, and a push's copy never borrows from a path the agent chose. */
+export async function borrowedMirror(workspace: Workspace, repo: string): Promise<string | undefined> {
+  const text = await workspace.read(".git/objects/info/alternates").then((bytes) => Buffer.from(bytes).toString("utf8"), () => "");
+  const own = `repos/${repo}.git`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const line = new RegExp(`^${WORKSPACE_VIEW}/(${own}(?:@[1-9][0-9]{0,5})?)/objects$`);
+  for (const at of text.split("\n")) {
+    const found = line.exec(at.trim());
+    if (found) return found[1];
+  }
+  return undefined;
+}
 
 /** The private repository a clone is made in, and a push pushes from, in its exec machine's own /tmp, by an id of the
  *  call's own. */
@@ -80,6 +101,9 @@ export interface AgentRepoOptions {
   readonly revoke?: (token: string) => Promise<void>;
   /** Each secret handed to the run's redactor before it is used. */
   readonly hold?: (secrets: readonly string[]) => void;
+  /** EXPERIMENTAL: the workspace's mirror of the repository (repo-mirror.ts), a key from its disk's root, where an
+   *  Archil exec runs the clone: the clone borrows its objects (alternates at /ws/<key>/objects) and needs no token. */
+  readonly mirror?: string;
   /** GitHub's site: a test's own. Absent, https://github.com. */
   readonly web?: string;
   readonly signal?: AbortSignal;
@@ -98,8 +122,11 @@ export const PUSH_WORDS = "You hold no GitHub token, so `git push` from here fai
 
 /** The clone's script, run in the workspace's root or a private folder: $1 the remote's URL (no credential), $2 the URL
  *  prefix the header is for, $3 the clone's id, $4 "copy" when the clone is then copied (Mode 1: links become files,
- *  core.symlinks false), $5 the owner, uid:gid, an exec running as root writes the clone as. Its stdin's first line is an
- *  Authorization header, or empty. Exit 0 with "present" when a .git is there; else "cloned <branch> <sha>". Its exit
+ *  core.symlinks false), $5 the owner, uid:gid, an exec running as root writes the clone as, and where it borrows from
+ *  the workspace's mirror (EXPERIMENTAL): $6 the mirror as the exec mounts it, $7 the mirror as the pane reads it
+ *  (/ws/<key>). Then the branch is the mirror's HEAD, its objects borrowed through alternates (nothing fetched from
+ *  GitHub, no token, no partial clone), and the .git copied into the workspace names $7/objects as its alternates. Its
+ *  stdin's first line is an Authorization header, or empty. Exit 0 with "present" when a .git is there; else "cloned <branch> <sha>". Its exit
  *  codes name the step that failed: 10 the folder, 11 the fetch, 12 the checkout, 13 no default branch, 14 a path of the
  *  clone's the workspace holds already (printed "conflict <path>"), before anything is copied: a folder on both sides is
  *  looked into, and a regular file on both sides with the same bytes is no conflict (a copy cut short, tried again).
@@ -111,7 +138,7 @@ export const PUSH_WORDS = "You hold no GitHub token, so `git push` from here fai
  *  user first, on the exec machine's own disk, and the copy writes nothing that walk would have to change. Run as anyone
  *  else (Mode 1 on this machine, a computer's exec as the tool user) it owns what it writes already. */
 const CLONE_SCRIPT = `set -u
-url=$1 scope=$2 claim=$3 copy=$4 owner=$5
+url=$1 scope=$2 claim=$3 copy=$4 owner=$5 mirror=\${6:-} borrow=\${7:-}
 IFS= read -r auth || true
 ${GIT_CALLS}
 here=$(pwd) || exit 10
@@ -125,11 +152,18 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 g init -q --template= "$P" >/dev/null 2>&1 && cd "$P" && g remote add origin "$url" || exit 10
-branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
-[ -n "$branch" ] && g check-ref-format "refs/heads/$branch" || exit 13
-g config core.repositoryformatversion 1 && g config remote.origin.promisor true && g config remote.origin.partialclonefilter blob:none || exit 10
-if [ "$copy" = copy ]; then g config core.symlinks false || exit 10; fi
-net -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "+refs/heads/$branch:refs/remotes/origin/$branch" || exit 11
+if [ -n "$mirror" ]; then
+  branch=$(g --git-dir="$mirror" symbolic-ref -q --short HEAD)
+  [ -n "$branch" ] && g check-ref-format "refs/heads/$branch" || exit 13
+  mkdir -p .git/objects/info && printf '%s\\n' "$mirror/objects" > .git/objects/info/alternates || exit 10
+  g -c protocol.file.allow=always -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules "$mirror" "+refs/heads/$branch:refs/remotes/origin/$branch" || exit 11
+else
+  branch=$(net ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
+  [ -n "$branch" ] && g check-ref-format "refs/heads/$branch" || exit 13
+  g config core.repositoryformatversion 1 && g config remote.origin.promisor true && g config remote.origin.partialclonefilter blob:none || exit 10
+  if [ "$copy" = copy ]; then g config core.symlinks false || exit 10; fi
+  net -c maintenance.auto=false -c gc.auto=0 fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "+refs/heads/$branch:refs/remotes/origin/$branch" || exit 11
+fi
 g update-ref "refs/heads/$branch" "refs/remotes/origin/$branch" && g symbolic-ref HEAD "refs/heads/$branch" && g symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$branch" || exit 12
 g config "branch.$branch.remote" origin && g config "branch.$branch.merge" "refs/heads/$branch" || exit 12
 net -c maintenance.auto=false -c gc.auto=0 checkout -q -f "$branch" || exit 11
@@ -158,6 +192,10 @@ for f in "$P"/* "$P"/.[!.]* "$P"/..?*; do
 done
 t=".git.agentrun-$claim"
 rm -rf "$t" && cp -a "$P/.git" "$t" || { rm -rf "$t"; exit 10; }
+if [ -n "$mirror" ]; then
+  printf '%s\\n' "$borrow/objects" > "$t/objects/info/alternates" || { rm -rf "$t"; exit 10; }
+  if [ "$(id -u)" = 0 ]; then chown -h "$owner" "$t/objects/info/alternates" || { rm -rf "$t"; exit 10; }; fi
+fi
 if there; then rm -rf "$t"; printf 'present\\n'; exit 0; fi
 mv "$t" .git || { rm -rf "$t"; exit 10; }
 printf 'cloned %s %s\\n' "$branch" "$sha"
@@ -198,19 +236,23 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
       return failed(`no computer could be started to clone it in: ${tail(String((error as Error)?.message ?? error), [])}`);
     }
   }
-  const got = await tokenFor(options.mint, repo, { contents: "read" });
-  if (got.secrets.length) options.hold?.(got.secrets);
-  const claim = randomUUID();
   const folder = localFolderOf(workspace);
   const write = localWriter(workspace);
   const local = options.execIn === undefined && folder !== undefined && write !== undefined;
+  // Borrowed from the workspace's mirror, where Archil's exec runs it: the mirror is mounted beside the workspace, and
+  // no token is made, since nothing is fetched from GitHub.
+  const borrow = options.mirror !== undefined && box === undefined && !local ? options.mirror : undefined;
+  const got = borrow !== undefined ? { header: "", secrets: [], why: "" } as Awaited<ReturnType<typeof tokenFor>> : await tokenFor(options.mint, repo, { contents: "read" });
+  if (got.secrets.length) options.hold?.(got.secrets);
+  const claim = randomUUID();
   const timeoutMs = options.timeoutMs ?? CHECKOUT_MS;
   const deadline = Date.now() + timeoutMs;
   let made: string | undefined;
   let result: ExecResult;
   try {
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
-    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    const borrowing = borrow === undefined ? [] : [`/mnt/archil/${MIRROR_MOUNT}`, `${WORKSPACE_VIEW}/${borrow}`];
+    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER, ...borrowing], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(borrow === undefined ? {} : { mounts: { [MIRROR_MOUNT]: borrow } }), ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;
@@ -243,6 +285,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
       }
     }
     const at_ = /^[0-9a-f]{40,64}$/.test(sha) ? `, at ${sha}` : "";
+    if (borrow !== undefined) return { cloned: true, note: repoNote(repo, `The server cloned the repository ${repo} into it when this pane started: its default branch ${branch}${at_}, a local branch tracking origin (${web}/${repo}). It borrows every object from the workspace's mirror of the repository at ${WORKSPACE_VIEW}/${borrow} (git's alternates), so the whole history is here and its .git holds only what this workspace adds.`) };
     return { cloned: true, note: repoNote(repo, `The server cloned the repository ${repo} into it when this pane started: its default branch ${branch}${at_}, a local branch tracking origin (${web}/${repo}). It is a partial clone: the branch's whole history, each file's contents fetched from origin when git first needs them (which works only for a public repository, since no credential is kept here).`) };
   } finally {
     if (made) await rm(made, { recursive: true, force: true });
@@ -341,13 +384,14 @@ async function copyInto(workspace: Workspace, from: string, signal: AbortSignal 
 
 /** The push's script: $1 the folder holding the repository to copy (a .git, or a copy of its objects, refs, packed-refs
  *  and HEAD), $2 the remote's URL (no credential), $3 the URL prefix the header is for, $4 the push's id, $5 the branch to
- *  push to (empty: the current branch's own name). Its stdin's first line is an Authorization header. It copies the
+ *  push to (empty: the current branch's own name), $6 (EXPERIMENTAL) the workspace's mirror as the exec mounts it, which
+ *  the copy borrows from in place of the alternates the workspace names. Its stdin's first line is an Authorization header. It copies the
  *  repository into a bare one of its own in /tmp (its config the script's: no hook, alternates or link), and pushes HEAD
  *  there, not forced, from inside $P (no git of it runs in the workspace). Exit codes: 10 the copy, 11 GitHub (ls-remote or the push), 12 no commit at HEAD, 13 no branch to
  *  push to (a detached HEAD with none given, or a name git refuses), 15 the default branch. Prints "pushed <branch> <sha>
  *  <default branch>". */
 const PUSH_SCRIPT = `set -u
-src=$1 url=$2 scope=$3 claim=$4 branch=$5
+src=$1 url=$2 scope=$3 claim=$4 branch=$5 mirror=\${6:-}
 IFS= read -r auth || true
 ${GIT_CALLS}
 here=$(pwd) || exit 10
@@ -368,10 +412,11 @@ for f in packed-refs shallow; do if [ -f "$src/$f" ] && [ ! -L "$src/$f" ]; then
 [ -f "$src/HEAD" ] && [ ! -L "$src/HEAD" ] && cp -P "$src/HEAD" "$R/HEAD" || exit 12
 find "$R" -type l -exec rm -f {} + || exit 10
 rm -f "$R/objects/info/alternates" "$R/objects/info/http-alternates" || exit 10
+if [ -n "$mirror" ]; then [ -d "$mirror/objects" ] && printf '%s\\n' "$mirror/objects" > "$R/objects/info/alternates" || exit 10; fi
 cd "$P" || exit 10
 r() { g --git-dir="$R" "$@"; }
 r config core.repositoryformatversion 1 && r remote add origin "$url" && r config remote.origin.promisor true && r config remote.origin.partialclonefilter blob:none || exit 10
-sha=$(r rev-parse --verify -q "HEAD^{commit}") || exit 12
+sha=$(net --git-dir="$R" rev-parse --verify -q "HEAD^{commit}") || exit 12
 if [ -z "$branch" ]; then branch=$(r symbolic-ref -q --short HEAD) || exit 13; fi
 r check-ref-format "refs/heads/$branch" || exit 13
 default=$(net --git-dir="$R" ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }')
@@ -420,7 +465,12 @@ export async function pushBranch(options: PushOptions): Promise<PushAnswer> {
       runIn = localWorkspace(made);
       src = "git";
     }
-    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? ""], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    // On the disk, a repository that borrows from the workspace's mirror pushes from a copy that borrows from the server's
+    // own mount of that mirror (borrowedMirror). A copy read out to this machine (while the pane's sandbox holds the
+    // folder, or where the region runs no exec) has no mirror: the objects it lacks (a borrowed HEAD, a base's history),
+    // its git fetches from origin with the push's token, as a partial clone's would.
+    const mirror = options.where === "disk" ? await borrowedMirror(workspace, repo) : undefined;
+    result = await runIn.exec(["sh", "-c", PUSH_SCRIPT, "sh", src, `${web}/${repo}.git`, `${web}/`, claim, options.branch ?? "", ...(mirror === undefined ? [] : [`/mnt/archil/${MIRROR_MOUNT}`])], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), secretStdin: true, timeoutMs, ...(mirror === undefined ? {} : { mounts: { [MIRROR_MOUNT]: mirror } }), ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (options.signal?.aborted) throw error;
     return { ok: false, text: `Nothing was pushed: the push could not run: ${tail(String((error as Error)?.message ?? error), got.secrets)}` };
