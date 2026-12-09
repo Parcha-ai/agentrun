@@ -135,7 +135,7 @@ import { type RunMoment, type State, type Status } from "./run-view.js";
 import { isRunStatus, STATUSES } from "./run-status.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
 import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
@@ -6326,9 +6326,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // runner_refused: why no runner here can take a run, in their words, while every runner there refused to claim
       // (runner/presence.ts); null while one can, or none is there yet.
       const runnerRefused = (await refusedNow().catch(() => undefined)) ?? null;
-      // features.messages.said and .learn: whether every live runner's build knows the field (runner/presence.ts
+      // features.messages.said, .learn and .expect_mode: whether every live runner's build knows the field (runner/presence.ts
       // messageFieldsKnown), since the runner that ends a run reads it, not this server; neither on a read that failed.
-      const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false }));
+      const messageFields = await messageFieldsKnown(store.runners).catch(() => ({ said: false, learn: false, expect_mode: false }));
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
@@ -7074,7 +7074,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // (412), never sent as a steer or a follow-up.
           const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
             const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
-            if (expected !== undefined && modeOf(now) !== expected) throw modeNotExpected(modeOf(now));
+            if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
             if (asked !== undefined && now.questionAskedAt !== asked) {
               const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
               throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });

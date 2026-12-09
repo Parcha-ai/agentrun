@@ -218,6 +218,24 @@ export function knowsSaid(version: string | null, server: string = RUNNER_VERSIO
   return knowsSince(SAID_FLOOR, version, server);
 }
 
+/** The first release that knows a message's `expect_mode` (messagemode/1): its runner's end refuses a steer row marked
+ *  `reopens: false` instead of opening the completed run again for it (store run-patch.ts refuseLeftovers, which runs in
+ *  the end's own commit, on the runner that ends the run). The release that carries this change sets it before it is
+ *  tagged: if that is not 0.1.0-beta.84, the floor moves to the release that is. */
+export const EXPECT_MODE_FLOOR = "0.1.0-beta.84";
+
+/** Whether a runner whose row says `version` knows a message's `expect_mode` (EXPECT_MODE_FLOOR), by knowsLearn's rule. */
+export function knowsExpectMode(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(EXPECT_MODE_FLOOR, version, server);
+}
+
+/** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
+ *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
+ *  no turn for. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsExpectMode, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+}
+
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
 function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
@@ -237,9 +255,9 @@ function knowsSince(floor: string, version: string | null, server: string): bool
  *  that died without its close) does not count. With no runner there both are true: nothing runs until one comes, and
  *  learn: false is taken then too (refuseLearnWhileEarlierRunner). The runner beside a server (no --no-runner) says this
  *  build on its row, and is read by the same rule as any other, as learn: false's refusal reads it. */
-export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean }> {
+export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean; expect_mode: boolean }> {
   const live = await runners.live(RUNNER_STALE_MS);
-  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)) };
+  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)), expect_mode: live.every((row) => knowsExpectMode(row.version, build)) };
 }
 
 /** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not
@@ -319,11 +337,11 @@ export async function offersRunnersRun<T extends { readonly id: string; readonly
 }
 
 /** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
-async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string): Promise<void> {
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
   const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): ${harm}, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */

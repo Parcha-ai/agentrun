@@ -5,7 +5,7 @@
 // which are skipped — is the store's trigger side (store.triggers), not this policy; this says only which runs a
 // trigger may touch and what each refusal answers with.
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { message, type MessageMode, modeNotExpected, modeOf, type RunMoment, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { message, type MessageMode, modeNotExpected, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { type FiringHooked, type LaunchSealed, RunFinal, type Store } from "./store/index.js";
@@ -232,7 +232,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     if (expected === undefined) return run;
     const now = await deps.momentOf(run.id);
     if (!now) throw new ApiError("not_found", `There is no run ${run.id}.`);
-    if (modeOf(now) !== expected) throw modeNotExpected(modeOf(now));
+    if (!takesAs(now, expected)) throw modeNotExpected(modeOf(now));
     return now;
   }
 
@@ -347,7 +347,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A host's delivery that names the mode it is sent as (expect_mode): written only as that, never a reopen of a run
       // that ended meanwhile when it is a steer (conversationMessage, message's steerOnly).
       const expected = options?.expectMode;
-      if (expected !== undefined && modeOf(run) !== expected) throw modeNotExpected(modeOf(run));
+      if (expected !== undefined && !takesAs(run, expected)) throw modeNotExpected(modeOf(run));
       if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here.");
       // Never a turn on a harness this server does not offer (harness-allow.ts): refused at each firing, never queued.
       await deps.refuseHarness?.(run.harness ?? DEFAULT_HARNESS);

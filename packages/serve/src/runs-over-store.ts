@@ -41,7 +41,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { PRESENCE_RENEW_MS, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { RevisionMoved, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { FiringStart } from "./store/store.js";
@@ -237,6 +237,12 @@ export const MESSAGE_MODES: ReadonlySet<string> = new Set(["steer", "answer", "f
 export const modeNotExpected = (mode: MessageMode): ApiError =>
   new ApiError("precondition_failed", `Not sent: the run would take this message as a ${mode.replace("_", "-")} now. Read the run again.`, { details: { reason: "mode_not_expected", mode } });
 
+/** Whether a message sent as `expected` (expect_mode) may be written to the run as `moment` reads: a `steer` while the run
+ *  is working, whatever its harness does with it (the turn in flight takes it, or one that takes no message mid-turn runs
+ *  it right after, in the same run: never a reopen); `answer` and `follow_up` when the run would take it as that. */
+export const takesAs = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">, expected: MessageMode): boolean =>
+  expected === "steer" ? moment.working === true : modeOf(moment) === expected;
+
 export const modeOf = (moment: Pick<RunMoment, "working" | "steers" | "awaitingAnswer">): MessageMode => (moment.working ? (moment.steers ? "steer" : "follow_up") : moment.awaitingAnswer ? "answer" : "follow_up");
 
 /** One message to an agentic run: a command row the run's runner reads and delivers. A person's message that declines a tool
@@ -269,6 +275,7 @@ export async function message(
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
   if (learn === false) await refuseLearnWhileEarlierRunner(store.runners);
+  if (steerOnly) await refuseExpectModeWhileEarlierRunner(store.runners);
   // And a runner that does not know said would keep the whole content in its place.
   if (said !== undefined) await refuseSaidWhileEarlierRunner(store.runners);
   // And a runner of an earlier build that does not run the run's harness would claim its turn and fail the run for good.
